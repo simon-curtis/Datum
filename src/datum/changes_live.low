@@ -1,0 +1,288 @@
+import app
+import rope
+import sql
+import std/time
+import std/time/duration
+import std/ui
+
+const changes_live_pause_ms: i64 = 300
+
+/// The runs of lines of a tab that differ from the left side of the Changes tab, each placing lines of the tab where lines of the left side stood, as of the tab's revision `revision`. An edit carries them and marks them `carried` until a comparison of the new revision lands. `right_rows` and `left_rows` count, through each run, the blank rows that side shows opposite lines only the other side has.
+pub struct ChangesRuns {
+    pub hunks: AnnotateHunk[] = []
+    pub revision: u64 = 0
+    pub checked: bool = false
+    pub carried: bool = false
+    pub right_rows: i64[] = []
+    pub left_rows: i64[] = []
+}
+
+/// An unstaged change whose right side is the working file: the tab whose text that side shows and edits, and the lines of the left side with the lexer state each starts in.
+pub struct ChangesLive {
+    pub id: i64
+    pub left: str[]
+    pub left_starts: sql.State[]
+}
+
+/// Whether a comparison of the right side with the left is waiting for typing to pause or running. Only the window thread reads or writes it.
+pub struct ChangesWatch {
+    pub waiting: bool = false
+    pub running: bool = false
+}
+
+/// The tab whose text the right side of the comparison edits, when it is an editable one.
+pub fn changes_live_id(held: ChangesState) -> i64? {
+    match held.load {
+        Live(found) => some(found.id)
+        _ => none
+    }
+}
+
+fn changes_rows_through(hunks: AnnotateHunk[], left: bool) -> i64[] {
+    var rows: i64[] = []
+    var total = 0
+    for hunk in hunks {
+        let right = hunk.last - hunk.first
+        let base = hunk.base_last - hunk.base_first
+        let gap = if left { right - base } else { base - right }
+        if gap > 0 {
+            total += gap
+        }
+        rows.push(total)
+    }
+    rows
+}
+
+pub fn changes_runs_of(hunks: AnnotateHunk[], revision: u64, carried: bool) -> ChangesRuns {
+    ChangesRuns { hunks, revision, checked: true, carried, right_rows: changes_rows_through(hunks, false), left_rows: changes_rows_through(hunks, true) }
+}
+
+/// The runs of the tab carried across an edit to `revision`; runs of any other revision are returned as they are.
+pub fn changes_runs_carried(tab: Tab, regions: LineRegion[], revision: u64) -> ChangesRuns {
+    if !tab.compared.checked || tab.compared.revision != tab.revision {
+        return tab.compared
+    }
+    changes_runs_of(annotate_hunks_carried(tab.compared.hunks, regions), revision, true)
+}
+
+fn changes_run_end(hunk: AnnotateHunk, left: bool) -> i64 {
+    if left { hunk.base_last } else { hunk.last }
+}
+
+fn changes_run_start(hunk: AnnotateHunk, left: bool) -> i64 {
+    if left { hunk.base_first } else { hunk.first }
+}
+
+fn changes_runs_ended(runs: ChangesRuns, left: bool, line: i64) -> i64 {
+    var low = 0
+    var high = runs.hunks.len
+    for low < high {
+        let middle = (low + high) / 2
+        if changes_run_end(runs.hunks[middle], left) <= line {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+/// The blank rows a side shows above line `line` in all, and for the line count those below its last line too.
+pub fn changes_blank_rows(runs: ChangesRuns, left: bool, line: i64) -> i64 {
+    let ended = changes_runs_ended(runs, left, line)
+    if ended == 0 {
+        return 0
+    }
+    if left { runs.left_rows[ended - 1] } else { runs.right_rows[ended - 1] }
+}
+
+/// The run line `line` of a side lies in, when it lies in one.
+pub fn changes_run_at(runs: ChangesRuns, left: bool, line: i64) -> AnnotateHunk? {
+    let at = changes_runs_ended(runs, left, line)
+    if at < runs.hunks.len && changes_run_start(runs.hunks[at], left) <= line {
+        return runs.hunks[at]
+    }
+    none
+}
+
+/// The row of the aligned sides that holds the first blank row directly above line `line`, or the line itself when it has none.
+pub fn changes_row_start(runs: ChangesRuns, left: bool, line: i64) -> i64 {
+    if line <= 0 {
+        return 0
+    }
+    line + changes_blank_rows(runs, left, line - 1)
+}
+
+/// The last of the first `count` lines of a side whose rows start at or above row `row`.
+pub fn changes_line_from_row(runs: ChangesRuns, left: bool, row: i64, count: i64) -> i64 {
+    var low = 0
+    var high = count
+    for low + 1 < high {
+        let middle = (low + high) / 2
+        if changes_row_start(runs, left, middle) <= row {
+            low = middle
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+fn changes_runs_set(hunks: AnnotateHunk[], revision: u64) -> fn(Tab) -> Tab {
+    fn(current: Tab) -> Tab {
+        if current.revision != revision {
+            return current
+        }
+        var next = current
+        next.compared = changes_runs_of(hunks, revision, false)
+        next
+    }
+}
+
+fn changes_live_landed(state: ui.Signal[Shell], serial: i64, id: i64, revision: u64, hunks: AnnotateHunk[]) {
+    let held = ui.get(state).tabs.changes.open ?? return
+    if held.serial != serial {
+        return
+    }
+    held.watch.running = false
+    ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, tabs_changed(shell.tabs, id, changes_runs_set(hunks, revision))) })
+}
+
+fn changes_live_job(post: ui.Handle, state: ui.Signal[Shell], serial: i64, id: i64, revision: u64, left: str[], document: rope.Rope) {
+    let hunks = annotate_hunks(left, annotate_lines(document))
+    ui.post(post, fn() { changes_live_landed(state, serial, id, revision, hunks) })
+}
+
+fn changes_live_waited(post: ui.Handle, state: ui.Signal[Shell], serial: i64, pause_ms: i64) {
+    if pause_ms > 0 {
+        time.sleep_for(duration.milliseconds(pause_ms))
+    }
+    ui.post(post, fn() { changes_live_due(state, serial) })
+}
+
+fn changes_live_due(state: ui.Signal[Shell], serial: i64) {
+    let shell = ui.get(state)
+    let held = shell.tabs.changes.open ?? return
+    if held.serial != serial {
+        return
+    }
+    held.watch.waiting = false
+    let post = shell.host.post ?? return
+    let found = match held.load {
+        Live(found) => found
+        _ => return
+    }
+    let tab = tabs_find(shell.tabs, found.id) ?? return
+    held.watch.running = true
+    spawn changes_live_job(post, state, serial, found.id, tab.revision, found.left, tab.text)
+}
+
+/// Compares the right side with the left again once typing has paused, when the runs do not describe the tab's text as it stands and no comparison is waiting or running; called as the Changes tab draws. The comparison runs off the window thread and its runs land only if the revision they were made for is still the tab's.
+pub fn changes_live_watched(state: ui.Signal[Shell], shell: Shell, held: ChangesState, tab: Tab) {
+    if held.watch.waiting || held.watch.running {
+        return
+    }
+    if tab.compared.checked && !tab.compared.carried && tab.compared.revision == tab.revision {
+        return
+    }
+    let post = shell.host.post ?? return
+    held.watch.waiting = true
+    spawn changes_live_waited(post, state, held.serial, if tab.compared.checked { changes_live_pause_ms } else { 0 })
+}
+
+/// The tabs with the buffer the Changes tab holds let go unless it is open on `keep`: a buffer with unsaved edits joins the strip without being chosen, and any other is dropped.
+pub fn changes_released(tabs: Tabs, keep: str?) -> Tabs {
+    let held = tabs.changes.buffer ?? return tabs
+    match keep {
+        some(path) => {
+            if path_same(held.document.path ?? "", path) {
+                return tabs
+            }
+        }
+        none => {}
+    }
+    if held.dirty {
+        return tabs_kept(tabs)
+    }
+    var next = tabs
+    next.changes.buffer = none
+    next
+}
+
+struct ChangesLiveRead {
+    left: str[] = []
+    left_starts: sql.State[] = []
+    opened: app.Opened? = none
+    hunks: AnnotateHunk[] = []
+    problem: str? = none
+}
+
+fn changes_live_read(left: ChangeSource, place: str, document: rope.Rope?, dialect: sql.Dialect) -> ChangesLiveRead {
+    let before = changes_read(left)
+    match before.problem {
+        some(reason) => return ChangesLiveRead { problem: some(reason) }
+        none => {}
+    }
+    let lines = annotate_lines(rope.from_str(before.body))
+    var read = ChangesLiveRead { left: lines, left_starts: changes_states(lines, dialect) }
+    let text = match document {
+        some(held) => held
+        none => {
+            let opened = app.open_document(place) catch {
+                error => return ChangesLiveRead { problem: some(failure_message(error)) }
+            }
+            read.opened = some(opened)
+            opened.text
+        }
+    }
+    read.hunks = annotate_hunks(lines, annotate_lines(text))
+    read
+}
+
+fn changes_live_buffered(tabs: Tabs, opened: app.Opened?, target: Target?) -> Tabs {
+    let fresh = opened ?? return tabs
+    var next = tabs
+    next.last_id += 1
+    next.changes.buffer = some(tab_new(next.last_id, fresh.document, rope.to_string(fresh.text), target))
+    next
+}
+
+fn changes_live_settled(shell: Shell, serial: i64, place: str, revision: u64, read: ChangesLiveRead) -> Shell {
+    let held = shell.tabs.changes.open ?? return shell
+    if held.serial != serial {
+        return shell
+    }
+    match read.problem {
+        some(reason) => return with_tabs(shell, changes_settled(shell.tabs, serial, ChangesLoad.Failed(reason)))
+        none => {}
+    }
+    let tabs = changes_live_buffered(shell.tabs, read.opened, environment_target(shell))
+    let tab = tabs_holding(tabs, place) ?? return shell
+    let live = ChangesLive { id: tab.id, left: read.left, left_starts: read.left_starts }
+    with_tabs(shell, changes_settled(tabs_changed(tabs, tab.id, changes_runs_set(read.hunks, revision)), serial, ChangesLoad.Live(live)))
+}
+
+fn changes_live_opened(post: ui.Handle, state: ui.Signal[Shell], serial: i64, left: ChangeSource, place: str, document: rope.Rope?, revision: u64, dialect: sql.Dialect) {
+    let read = changes_live_read(left, place, document, dialect)
+    ui.post(post, fn() {
+        ui.update(state, fn(shell: Shell) -> Shell { changes_live_settled(shell, serial, place, revision, read) })
+    })
+}
+
+/// Shows an unstaged change with its right side the working file to edit: the text of its tab when one is open, else a buffer the Changes tab reads from disk and holds until the file is opened in a tab. Git and the disk are read off the window thread.
+pub fn changes_live_show(state: ui.Signal[Shell], left: ChangeSide, right: ChangeSide, place: str) {
+    ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, changes_shown(shell.tabs, left, right, changes_dialect(shell.tabs))) })
+    let shell = ui.get(state)
+    let held = shell.tabs.changes.open ?? return
+    let post = shell.host.post ?? return
+    var document: rope.Rope? = none
+    var revision: u64 = 0
+    match tabs_holding(shell.tabs, place) {
+        some(tab) => {
+            document = some(tab.text)
+            revision = tab.revision
+        }
+        none => {}
+    }
+    spawn changes_live_opened(post, state, held.serial, left.source, place, document, revision, held.dialect)
+}

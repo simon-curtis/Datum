@@ -57,6 +57,7 @@ pub struct Tab {
     pub watch: *ProblemWatch
     pub annotations: Annotations = Annotations {}
     pub annotate_watch: *AnnotateWatch
+    pub compared: ChangesRuns = ChangesRuns {}
     pub disk: DiskCheck = DiskCheck {}
     pub flash: LineFlash? = none
 }
@@ -262,10 +263,38 @@ pub fn tabs_opened(tabs: Tabs, document: app.Document, body: str, environment: T
                 some(index) => return tabs_file_recorded(tabs_selected(tabs, index), path)
                 none => {}
             }
+            match tabs_adopted(tabs, path) {
+                some(adopted) => return adopted
+                none => {}
+            }
         }
         none => {}
     }
     tabs_added(tabs, document, body, environment ?? tabs.recent)
+}
+
+/// The tabs with the buffer the Changes tab holds on `path` moved into the strip and chosen, keeping its text, unsaved edits and history; none when it holds no buffer on `path`.
+pub fn tabs_adopted(tabs: Tabs, path: str) -> Tabs? {
+    let held = tabs.changes.buffer ?? return none
+    let place = held.document.path ?? return none
+    if !path_same(place, path) {
+        return none
+    }
+    var next = tabs_kept(tabs)
+    next.used = tabs_visited(tabs, held.id)
+    next.cycle = none
+    next.active = next.items.len - 1
+    next.changes.shown = false
+    some(tabs_file_recorded(next, path))
+}
+
+/// The tabs with the buffer the Changes tab holds placed at the end of the strip, leaving the chosen tab as it is.
+pub fn tabs_kept(tabs: Tabs) -> Tabs {
+    let held = tabs.changes.buffer ?? return tabs
+    var next = tabs
+    next.items.push(held)
+    next.changes.buffer = none
+    next
 }
 
 fn path_same(left: str, right: str) -> bool {
@@ -595,31 +624,58 @@ pub fn tabs_places(tabs: Tabs) -> str?[] {
     app.distinguish(paths)
 }
 
+/// The tab numbered `id`, whether it is in the strip or is the buffer the Changes tab holds.
 pub fn tabs_find(tabs: Tabs, id: i64) -> Tab? {
     for tab in tabs.items {
         if tab.id == id {
             return tab
         }
     }
-    none
+    let held = tabs.changes.buffer ?? return none
+    if held.id == id { some(held) } else { none }
+}
+
+/// The tab or held buffer open on `path`.
+pub fn tabs_holding(tabs: Tabs, path: str) -> Tab? {
+    match tabs_position_of(tabs, path) {
+        some(index) => return tabs.items[index]
+        none => {}
+    }
+    let held = tabs.changes.buffer ?? return none
+    let place = held.document.path ?? return none
+    if path_same(place, path) { some(held) } else { none }
+}
+
+/// The tabs of the strip, followed by the buffer the Changes tab holds when it holds one.
+pub fn tabs_with_buffer(tabs: Tabs) -> Tab[] {
+    let held = tabs.changes.buffer ?? return tabs.items
+    var all = tabs.items[0..]
+    all.push(held)
+    all
+}
+
+/// The tabs with the buffer the Changes tab holds joining the strip when it has unsaved edits, as a session keeps them.
+pub fn tabs_unsaved_kept(tabs: Tabs) -> Tabs {
+    let held = tabs.changes.buffer ?? return tabs
+    if held.dirty { tabs_kept(tabs) } else { tabs }
+}
+
+/// The tab the editing commands act on: the active tab, or while the Changes tab shows, the tab whose text its right side edits.
+pub fn tabs_editing(tabs: Tabs) -> Tab? {
+    if !tabs.changes.shown {
+        return tabs_active(tabs)
+    }
+    let held = tabs.changes.open ?? return none
+    let id = changes_live_id(held) ?? return none
+    tabs_find(tabs, id)
 }
 
 pub fn tabs_text_edited(tabs: Tabs, id: i64, edit: ui.TextEdit, before: editor.Selection) -> Tabs {
-    for index, tab in tabs.items {
-        if tab.id == id {
-            return tabs_replaced(tabs, index, tab_edited(tab, edit, before))
-        }
-    }
-    tabs
+    tabs_changed(tabs, id, fn(tab: Tab) -> Tab { tab_edited(tab, edit, before) })
 }
 
 pub fn tabs_text_edited_all(tabs: Tabs, id: i64, batch: ui.TextEdit[], before: editor.Selection[]) -> Tabs {
-    for index, tab in tabs.items {
-        if tab.id == id {
-            return tabs_replaced(tabs, index, tab.tab_edited_all(batch, before))
-        }
-    }
-    tabs
+    tabs_changed(tabs, id, fn(tab: Tab) -> Tab { tab.tab_edited_all(batch, before) })
 }
 
 pub fn tabs_changed(tabs: Tabs, id: i64, change: fn(Tab) -> Tab) -> Tabs {
@@ -628,7 +684,13 @@ pub fn tabs_changed(tabs: Tabs, id: i64, change: fn(Tab) -> Tab) -> Tabs {
             return tabs_replaced(tabs, index, change(tab))
         }
     }
-    tabs
+    let held = tabs.changes.buffer ?? return tabs
+    if held.id != id {
+        return tabs
+    }
+    var next = tabs
+    next.changes.buffer = some(change(held))
+    next
 }
 
 fn tabs_replaced(tabs: Tabs, index: i64, tab: Tab) -> Tabs {

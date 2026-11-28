@@ -86,13 +86,15 @@ pub struct ChangesDiff {
 pub enum ChangesLoad {
     Loading
     Ready(found: ChangesDiff)
+    Live(found: ChangesLive)
     Failed(problem: str)
 }
 
-/// The first line both sides of a comparison showed when they last matched, and the pixels of it scrolled out above their tops, so the side the user scrolls since leads the other.
+/// The first line both sides of a comparison showed when they last matched, and the pixels of it scrolled out above their tops, so the side the user scrolls since leads the other. An editable comparison keeps `y` instead: the pixels from the top of the aligned rows to the top of the view.
 pub struct ChangesScroll {
     pub line: i64 = 0
     pub shift: f32 = 0.0
+    pub y: f32 = 0.0
 }
 
 pub struct ChangesState {
@@ -107,13 +109,15 @@ pub struct ChangesState {
     pub collapsed: bool = true
     pub opened: i64[] = []
     pub folds: ChangesFolds = ChangesFolds {}
+    pub watch: *ChangesWatch = new(ChangesWatch {})
 }
 
-/// The Changes tab: what it compares, whether it is the tab on show, and the count that tells a late answer from the current one.
+/// The Changes tab: what it compares, whether it is the tab on show, the count that tells a late answer from the current one, and the buffer of a working file its right side edits while no tab is open on that file.
 pub struct ChangesTab {
     pub open: ChangesState? = none
     pub shown: bool = false
     pub serial: i64 = 0
+    pub buffer: Tab? = none
 }
 
 fn changes_absent(path: str, note: str) -> ChangeSide {
@@ -522,6 +526,7 @@ fn changes_lines_text(count: i64) -> str {
 pub fn changes_summary(load: ChangesLoad) -> str {
     match load {
         Loading => changes_loading_summary
+        Live(_) => changes_loading_summary
         Failed(problem) => problem
         Ready(found) => {
             if found.hunks.len == 0 {
@@ -541,7 +546,7 @@ pub fn changes_summary(load: ChangesLoad) -> str {
 
 /// The tab showing `left` against `right`, bumping the count so an answer to an earlier comparison is ignored.
 pub fn changes_shown(tabs: Tabs, left: ChangeSide, right: ChangeSide, dialect: sql.Dialect) -> Tabs {
-    var next = tabs
+    var next = changes_released(tabs, right.path)
     next.changes.serial += 1
     next.changes.shown = true
     next.changes.open = some(ChangesState { left, right, title: changes_title(left, right), dialect, serial: next.changes.serial })
@@ -563,7 +568,7 @@ pub fn changes_selected(tabs: Tabs) -> Tabs {
 }
 
 pub fn changes_closed(tabs: Tabs) -> Tabs {
-    var next = tabs
+    var next = changes_released(tabs, none)
     next.changes = ChangesTab { serial: tabs.changes.serial }
     next
 }
@@ -585,6 +590,10 @@ pub fn changes_stepped(tabs: Tabs, forward: bool) -> Tabs {
     var held = tabs.changes.open ?? return tabs
     let count = match held.load {
         Ready(found) => found.hunks.len
+        Live(live) => {
+            let tab = tabs_find(tabs, live.id) ?? return tabs
+            tab.compared.hunks.len
+        }
         _ => 0
     }
     if count == 0 {
@@ -625,19 +634,24 @@ pub fn changes_show(state: ui.Signal[Shell], left: ChangeSide, right: ChangeSide
 /// Opens the Changes tab on the versions of `change` that its area compares.
 pub fn changes_open(state: ui.Signal[Shell], repository: git.Repository, change: git.Change) {
     let place = git.file_path(repository, change.path)
+    if change.area == git.Area.Changes && change.status != git.Status.Deleted {
+        let pair = changes_pair(repository, change, none)
+        changes_live_show(state, pair.left, pair.right, place)
+        return
+    }
     let pair = changes_pair(repository, change, changes_buffer(ui.get(state).tabs, place))
     changes_show(state, pair.left, pair.right)
 }
 
-/// The text of the tab open on `place`, unsaved edits and all, when one is.
+/// The text of the tab or held buffer open on `place`, unsaved edits and all, when there is one.
 pub fn changes_buffer(tabs: Tabs, place: str) -> str? {
-    let index = tabs_position_of(tabs, place) ?? return none
-    rope.to_string(tabs.items[index].text)
+    let tab = tabs_holding(tabs, place) ?? return none
+    rope.to_string(tab.text)
 }
 
 /// `place` as the working tree holds it, read from its open tab when it has one.
 pub fn changes_working_side(tabs: Tabs, place: str) -> ChangeSide {
-    if !file.exists(place) && tabs_position_of(tabs, place) == none {
+    if !file.exists(place) && tabs_holding(tabs, place) == none {
         return changes_absent(place, changes_deleted_note)
     }
     changes_working(place, changes_buffer(tabs, place))
@@ -654,15 +668,11 @@ pub fn changes_closed_in(state: ui.Signal[Shell]) {
 
 /// Opens `place` in a tab in place of the Changes tab when that tab compares it, so a double click on a change leaves one tab.
 pub fn changes_opened_instead(state: ui.Signal[Shell], place: str) {
-    match ui.get(state).tabs.changes.open {
-        some(held) => {
-            if held.left.path == some(place) || held.right.path == some(place) {
-                changes_closed_in(state)
-            }
-        }
-        none => {}
-    }
     open_in_tab(state, place)
+    let held = ui.get(state).tabs.changes.open ?? return
+    if held.left.path == some(place) || held.right.path == some(place) {
+        changes_closed_in(state)
+    }
 }
 
 pub fn changes_selected_in(state: ui.Signal[Shell]) {

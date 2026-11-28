@@ -1,0 +1,251 @@
+import git
+import std/file
+import std/testing
+import std/text
+import std/ui
+
+fn live_rig() -> Rig {
+    var s = initial()
+    s.panel_open = false
+    ed_rig(s)
+}
+
+fn live_held(r: Rig) -> ChangesState? {
+    ui.get(r.state).tabs.changes.open
+}
+
+fn live_found(r: Rig, id: i64) -> Tab? {
+    tabs_find(ui.get(r.state).tabs, id)
+}
+
+fn live_await(t: *testing.T, r: Rig) -> ChangesLive {
+    for _ in 0..400 {
+        shot(r)
+        let held = live_held(r) ?? continue
+        match held.load {
+            Live(found) => {
+                let tab = live_found(r, found.id) ?? continue
+                if tab.compared.checked && !tab.compared.carried && tab.compared.revision == tab.revision {
+                    return found
+                }
+            }
+            Failed(problem) => t.fatal("the comparison failed: {problem}")
+            _ => {}
+        }
+        sleep(20)
+    }
+    t.fatal("the comparison did not settle")
+    ChangesLive { id: 0, left: [], left_starts: [] }
+}
+
+fn live_opened(t: *testing.T, r: Rig, fixture: ScmFixture, relative: str) -> ChangesLive {
+    changes_open(r.state, fixture.repository, chg_change(git.Area.Changes, git.Status.Modified, relative))
+    live_await(t, r)
+}
+
+fn live_typed(r: Rig, id: i64, typed: str) {
+    shot(r)
+    ui.set_focus(r.cx, editor_key(id))
+    ed_type(r, typed)
+}
+
+fn live_body(r: Rig, id: i64) -> str {
+    let tab = live_found(r, id) ?? return "<no tab {id}>"
+    tab_body(tab)
+}
+
+fn live_summary(r: Rig, id: i64) -> str {
+    let tab = live_found(r, id) ?? return ""
+    changes_live_summary(tab.compared)
+}
+
+fn live_in_tab(t: *testing.T, r: Rig, path: str) {
+    open_in_tab(r.state, path)
+    for _ in 0..400 {
+        shot(r)
+        if tabs_position_of(ui.get(r.state).tabs, path) != none {
+            return
+        }
+        sleep(20)
+    }
+    t.fatal("{path} did not open in a tab")
+}
+
+fn test_an_unstaged_change_with_no_tab_open_is_edited_in_a_buffer_the_changes_tab_holds(t: *testing.T) {
+    let fixture = chg_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = live_rig()
+    let found = live_opened(t, r, fixture, "a.sql")
+    t.equal_slice(found.left, ["two", ""])
+    live_typed(r, found.id, "x")
+    t.equal(live_body(r, found.id), "xthree\n")
+    t.equal(ui.get(r.state).tabs.items.len, 0)
+    let tab = live_found(r, found.id) ?? return
+    t.is_true(tab.dirty)
+}
+
+fn test_opening_the_file_after_editing_its_change_shares_the_edit_and_its_undo(t: *testing.T) {
+    let fixture = chg_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = live_rig()
+    let found = live_opened(t, r, fixture, "a.sql")
+    live_typed(r, found.id, "x")
+    open_in_tab(r.state, git.file_path(fixture.repository, "a.sql"))
+    shot(r)
+    let tabs = ui.get(r.state).tabs
+    t.equal(tabs.items.len, 1)
+    t.equal(tabs.items[0].id, found.id)
+    t.is_true(tabs.changes.buffer == none)
+    t.equal(tab_body(tabs.items[0]), "xthree\n")
+    ui.set_focus(r.cx, editor_key(found.id))
+    ed_ctrl(r, "z")
+    t.equal(live_body(r, found.id), "three\n")
+}
+
+fn test_typing_in_the_change_of_a_file_open_in_a_tab_edits_that_tab_and_ctrl_z_undoes_it(t: *testing.T) {
+    let fixture = chg_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = live_rig()
+    let path = git.file_path(fixture.repository, "a.sql")
+    live_in_tab(t, r, path)
+    let id = ui.get(r.state).tabs.items[0].id
+    let found = live_opened(t, r, fixture, "a.sql")
+    t.equal(found.id, id)
+    live_typed(r, id, "x")
+    t.equal(tab_body(ui.get(r.state).tabs.items[0]), "xthree\n")
+    ed_ctrl(r, "z")
+    t.equal(tab_body(ui.get(r.state).tabs.items[0]), "three\n")
+}
+
+fn test_a_buffer_with_unsaved_edits_joins_the_strip_unchosen_when_another_change_shows_and_a_clean_one_is_dropped(t: *testing.T) {
+    let fixture = chg_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    scm_write(t, fixture.repository, "gone.sql", "hi\n")
+    let r = live_rig()
+    let clean = live_opened(t, r, fixture, "gone.sql")
+    let edited = live_opened(t, r, fixture, "a.sql")
+    t.is_true(live_found(r, clean.id) == none)
+    live_typed(r, edited.id, "x")
+    let other = live_opened(t, r, fixture, "gone.sql")
+    let tabs = ui.get(r.state).tabs
+    t.equal(tabs.items.len, 1)
+    t.equal(tab_body(tabs.items[0]), "xthree\n")
+    t.is_true(tabs.changes.shown)
+    t.is_true(other.id != edited.id)
+}
+
+fn test_the_comparison_follows_the_edits_made_on_the_right(t: *testing.T) {
+    let fixture = chg_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = live_rig()
+    let found = live_opened(t, r, fixture, "a.sql")
+    t.equal(live_summary(r, found.id), "1 change · 1 line changed, 0 removed, 0 added")
+    shot(r)
+    ui.set_focus(r.cx, editor_key(found.id))
+    ui.set_text_area_selection(r.cx, editor_key(found.id), ui.TextPosition { line: 0, column: 0 }, ui.TextPosition { line: 0, column: 5 })
+    ed_type(r, "two")
+    live_await(t, r)
+    t.equal(live_summary(r, found.id), "The files are identical")
+}
+
+fn test_ctrl_s_in_the_changes_tab_saves_the_buffer_it_holds(t: *testing.T) {
+    let fixture = chg_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = live_rig()
+    let found = live_opened(t, r, fixture, "a.sql")
+    live_typed(r, found.id, "x")
+    ed_ctrl(r, "s")
+    let path = git.file_path(fixture.repository, "a.sql")
+    for _ in 0..200 {
+        shot(r)
+        let tab = live_found(r, found.id) ?? return
+        if !tab.dirty {
+            break
+        }
+        sleep(20)
+    }
+    let written = file.read_text(path) catch { e => "" }
+    t.equal(written, "xthree\n")
+}
+
+fn live_run(first: i64, last: i64, base_first: i64, base_last: i64) -> AnnotateHunk {
+    AnnotateHunk { first, last, base_first, base_last }
+}
+
+fn test_each_side_has_blank_rows_facing_the_lines_only_the_other_side_has(t: *testing.T) {
+    let runs = changes_runs_of([live_run(1, 1, 1, 3), live_run(4, 7, 6, 7)], 0, false)
+    t.equal(changes_blank_rows(runs, false, 0), 0)
+    t.equal(changes_blank_rows(runs, false, 1), 2)
+    t.equal(changes_blank_rows(runs, false, 7), 2)
+    t.equal(changes_blank_rows(runs, true, 6), 0)
+    t.equal(changes_blank_rows(runs, true, 7), 2)
+    t.equal(changes_row_start(runs, false, 2), 4)
+    t.equal(changes_row_start(runs, true, 8), 10)
+    t.equal(changes_line_from_row(runs, false, 2, 10), 1)
+    t.equal(changes_line_from_row(runs, false, 4, 10), 2)
+    t.equal(changes_line_from_row(runs, true, 9, 10), 7)
+}
+
+fn live_numbered(from: i64, until: i64) -> str[] {
+    var lines: str[] = []
+    for n in from..until {
+        lines.push("select {n}")
+    }
+    lines
+}
+
+fn live_committed(t: *testing.T, before: str, after: str) -> ScmFixture {
+    let fixture = scm_fixture(t)
+    scm_write(t, fixture.repository, "x.sql", before)
+    git.commit(fixture.repository, "First", true) catch { e => t.error(git.describe(e)) }
+    scm_write(t, fixture.repository, "x.sql", after)
+    fixture
+}
+
+fn test_the_lines_after_a_run_removed_on_the_right_sit_level_with_the_same_lines_on_the_left(t: *testing.T) {
+    let fixture = live_committed(t, "a\nb\nc\nd\n", "a\nd\n")
+    defer file.remove_all(fixture.folder) or {}
+    let r = live_rig()
+    let found = live_opened(t, r, fixture, "x.sql")
+    shot(r)
+    let left = ui.text_area_visible_row(r.cx, changes_left_id, 3) ?? -1
+    let right = ui.text_area_visible_row(r.cx, editor_key(found.id), 1) ?? -2
+    t.equal(left, 3)
+    t.equal(right, left)
+}
+
+fn test_scrolling_the_right_side_past_a_removed_run_scrolls_the_left_to_the_same_lines(t: *testing.T) {
+    var before = live_numbered(0, 200)
+    var after = live_numbered(0, 5)
+    for line in live_numbered(15, 200) {
+        after.push(line)
+    }
+    let fixture = live_committed(t, text.join(before, "\n"), text.join(after, "\n"))
+    defer file.remove_all(fixture.folder) or {}
+    let r = live_rig()
+    let found = live_opened(t, r, fixture, "x.sql")
+    shot(r)
+    ui.scroll_text_area_to(r.cx, editor_key(found.id), 50, 0.0)
+    shot(r)
+    shot(r)
+    shot(r)
+    t.equal(ui.text_area_top_line(r.cx, editor_key(found.id)), 50)
+    t.equal(ui.text_area_top_line(r.cx, changes_left_id), 60)
+}
+
+fn test_typing_in_the_change_of_a_script_of_180000_lines_stays_inside_the_budget(t: *testing.T) {
+    let body = budget_body()
+    let fixture = live_committed(t, body, "changed\r\n{body}")
+    defer file.remove_all(fixture.folder) or {}
+    let r = live_rig()
+    let found = live_opened(t, r, fixture, "x.sql")
+    shot(r)
+    let key = editor_key(found.id)
+    ui.set_focus(r.cx, key)
+    let middle = ui.TextPosition { line: budget_lines / 2, column: 4 }
+    ui.set_text_area_selection(r.cx, key, middle, middle)
+    shot(r)
+    let typed = budget_worst(r, 20, fn(step: i64) { ed_type(r, "x") })
+    t.log("a keystroke in the Changes tab: worst {typed} ms")
+    t.is_true(typed <= budget_ceiling_ms)
+}

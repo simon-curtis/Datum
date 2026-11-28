@@ -1,0 +1,170 @@
+import islands = std/ui/islands
+import std/ui
+import std/ui/geometry
+
+fn changes_live_of(state: ui.Signal[Shell]) -> ChangesLive? {
+    let held = ui.get(state).tabs.changes.open ?? return none
+    match held.load {
+        Live(found) => some(found)
+        _ => none
+    }
+}
+
+fn changes_live_runs(state: ui.Signal[Shell], id: i64) -> ChangesRuns {
+    let tab = tabs_find(ui.get(state).tabs, id) ?? return ChangesRuns {}
+    tab.compared
+}
+
+fn changes_live_tint(look: islands.Theme, runs: ChangesRuns, left: bool, line: i64) -> geometry.Color? {
+    if changes_run_at(runs, left, line) == none {
+        return none
+    }
+    some(if left { look.danger } else { look.ok })
+}
+
+fn changes_live_fill(look: islands.Theme, runs: ChangesRuns, left: bool, line: i64) -> geometry.Color? {
+    let tint = changes_live_tint(look, runs, left, line) ?? return none
+    some(geometry.with_alpha(tint, changes_tint_alpha))
+}
+
+fn changes_live_left_source(state: ui.Signal[Shell], look: islands.Theme, id: i64) -> ui.LineSource {
+    let count = fn() -> i64 {
+        let found = changes_live_of(state) ?? return 0
+        found.left.len
+    }
+    let line = fn(at: i64) -> str {
+        let found = changes_live_of(state) ?? return ""
+        if at < found.left.len { found.left[at] } else { "" }
+    }
+    var source = ui.line_source(count, line, fn(edit: ui.TextEdit) {})
+    source.line_runs = fn(at: i64) -> ui.TextRun[] {
+        let held = ui.get(state).tabs.changes.open ?? return []
+        let found = changes_live_of(state) ?? return []
+        if at >= found.left.len {
+            return []
+        }
+        line_runs(look, found.left[at], found.left_starts[at], held.dialect)
+    }
+    source.line_fill = fn(at: i64) -> geometry.Color? { changes_live_fill(look, changes_live_runs(state, id), true, at) }
+    source.blank_before = some(fn(at: i64) -> i64 { changes_blank_rows(changes_live_runs(state, id), true, at) })
+    source
+}
+
+fn changes_live_right_source(state: ui.Signal[Shell], look: islands.Theme, id: i64) -> ui.LineSource {
+    var source = editor_source(state, look, id)
+    source.line_fill = fn(at: i64) -> geometry.Color? { changes_live_fill(look, changes_live_runs(state, id), false, at) }
+    source.blank_before = some(fn(at: i64) -> i64 { changes_blank_rows(changes_live_runs(state, id), false, at) })
+    source
+}
+
+fn changes_live_y(cx: ui.Context, key: str, runs: ChangesRuns, left: bool, row: f32) -> f32 {
+    let top = ui.text_area_top_line(cx, key)
+    f32(changes_row_start(runs, left, top)) * row + ui.text_area_top_shift(cx, key)
+}
+
+fn changes_live_follow(cx: ui.Context, key: str, runs: ChangesRuns, left: bool, count: i64, y: f32, row: f32) {
+    let line = changes_line_from_row(runs, left, i64(floor(y / row)), count)
+    ui.scroll_text_area_to(cx, key, line, y - f32(changes_row_start(runs, left, line)) * row)
+}
+
+fn changes_live_synced(shell: Shell, held: ChangesState, found: ChangesLive, tab: Tab, row: f32) {
+    let cx = shell.host.context ?? return
+    let post = shell.host.post ?? return
+    let right_key = editor_key(tab.id)
+    let left = changes_live_y(cx, changes_left_id, tab.compared, true, row)
+    let right = changes_live_y(cx, right_key, tab.compared, false, row)
+    match held.scroll.y {
+        != right => {
+            changes_live_follow(cx, changes_left_id, tab.compared, true, found.left.len, right, row)
+            held.scroll.y = right
+        }
+        != left => {
+            changes_live_follow(cx, right_key, tab.compared, false, tab_line_count(tab), left, row)
+            held.scroll.y = left
+        }
+        _ => return
+    }
+    ui.post(post, fn() {})
+}
+
+fn changes_live_label(look: islands.Theme, runs: ChangesRuns, left: bool, line: i64) -> islands.GutterLabel {
+    let fill = changes_live_fill(look, runs, left, line)
+    islands.GutterLabel { text: "{line + 1}", fill, edge: changes_live_tint(look, runs, left, line) }
+}
+
+fn changes_live_labels(look: islands.Theme, runs: ChangesRuns, left: bool, first: i64, count: i64, rows: i64) -> islands.GutterLabel[] {
+    var labels: islands.GutterLabel[] = []
+    var line = first
+    for labels.len < rows && line <= count {
+        let above = if line == 0 { 0 } else { changes_blank_rows(runs, left, line - 1) }
+        for _ in 0..changes_blank_rows(runs, left, line) - above {
+            labels.push(islands.GutterLabel { text: "", fill: some(look.hover) })
+        }
+        if line < count {
+            labels.push(changes_live_label(look, runs, left, line))
+        }
+        line += 1
+    }
+    labels
+}
+
+fn changes_live_side(shell: Shell, look: islands.Theme, runs: ChangesRuns, area: ui.Element, key: str, left: bool, count: i64, widest: i64, room: geometry.Size) -> ui.Element {
+    let row = row_height(f32(shell.code_size))
+    let width = islands.gutter_width(islands.ruler(), widest, f32(shell.code_size))
+    let gutter = islands.Gutter { width, row, left: 0.0, gap: islands.gutter_padding, opacity: islands.code_number_opacity }
+    var first = 0
+    var shift: f32 = 0.0
+    match shell.host.context {
+        some(cx) => {
+            first = ui.text_area_top_line(cx, key)
+            shift = ui.text_area_top_shift(cx, key)
+        }
+        none => {}
+    }
+    let rows = islands.gutter_end(0, room.height, row, count) + 2
+    let across = if room.width - width < 1.0 { 1.0 } else { room.width - width }
+    let sized = area.size(across, room.height).shrink(0.0).line_height(row).scrollbar(islands.scrollbars(look))
+    ui.row(ui.div()).size(room.width, room.height).shrink(0.0).overflow_hidden().child(islands.gutter_labels(look, gutter, changes_live_labels(look, runs, left, first, count, rows), shift)).child(sized)
+}
+
+/// The two sides of an editable comparison: the left side read-only, the right side the tab's own text area, sharing its caret and history, each with blank rows facing the lines only the other side has.
+pub fn changes_live_compared(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, held: ChangesState, found: ChangesLive) -> ui.Element {
+    let tab = tabs_find(shell.tabs, found.id) ?? return islands.empty_state(look, "git-compare-arrows", changes_loading_title, changes_loading_detail)
+    let row = row_height(f32(shell.code_size))
+    changes_live_watched(state, shell, held, tab)
+    changes_live_synced(shell, held, found, tab, row)
+    let room = changes_room(shell)
+    let count = tab_line_count(tab)
+    let widest = if found.left.len > count { found.left.len } else { count }
+    let left_area = ui.text_area(changes_live_left_source(state, look, tab.id)).id(changes_left_id).read_only()
+    let right_key = editor_key(tab.id)
+    let right_area = ui.text_area(changes_live_right_source(state, look, tab.id)).id(right_key).tab_size(shell.tab_size)
+    let left = changes_live_side(shell, look, tab.compared, left_area, changes_left_id, true, found.left.len, widest, room)
+    let right = keys_editor(state, changes_live_side(shell, look, tab.compared, right_area, right_key, false, count, widest, room))
+    let divider = ui.div().width(1.0).shrink(0.0).background(look.border)
+    let body = ui.row(ui.div()).id(changes_body_id).grow(1.0).min_height(0.0).overflow_hidden().font_family(settings_code_family(shell)).text_size(f32(shell.code_size)).text_color(look.syntax_plain).child(left).child(divider).child(right)
+    pane_commands_handled(state, body.key_context(pane_context))
+}
+
+/// The toolbar's one-line account of an editable comparison.
+pub fn changes_live_summary(runs: ChangesRuns) -> str {
+    if !runs.checked {
+        return changes_loading_summary
+    }
+    if runs.hunks.len == 0 {
+        return changes_identical_summary
+    }
+    var changed = 0
+    var removed = 0
+    var added = 0
+    for hunk in runs.hunks {
+        let right = hunk.last - hunk.first
+        let base = hunk.base_last - hunk.base_first
+        let paired = if right < base { right } else { base }
+        changed += paired
+        removed += base - paired
+        added += right - paired
+    }
+    let noun = if runs.hunks.len == 1 { "change" } else { "changes" }
+    "{runs.hunks.len} {noun} · {changes_lines_text(changed)} changed, {removed} removed, {added} added"
+}
