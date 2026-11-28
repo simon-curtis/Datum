@@ -36,6 +36,8 @@ pub enum CommitsFilesLoad {
 pub struct CommitsFiles {
     pub commit: str
     pub load: CommitsFilesLoad
+    /// The root of the working tree whose branch holds the commit, the Graph's own first; none when no open working tree's does.
+    pub holder: str? = none
 }
 
 pub struct CommitsPick {
@@ -436,6 +438,32 @@ fn commits_target(scm: ScmState) -> ScmTracked? {
     scm_tracked_at(scm, index)
 }
 
+fn commits_holding(scm: ScmState, id: str) -> git.Repository? {
+    for entry in scm.log.files {
+        if entry.commit != id {
+            continue
+        }
+        let root = entry.holder ?? return none
+        for tracked in scm.tracked {
+            if tracked.repository.root == root {
+                return some(tracked.repository)
+            }
+        }
+    }
+    none
+}
+
+/// The working tree the Graph acts in for a file of the commit `id`: the one whose branch holds the commit, or the Graph's own when none does.
+fn commits_tree(scm: ScmState, id: str) -> git.Repository? {
+    match commits_holding(scm, id) {
+        some(repository) => repository
+        none => {
+            let tracked = commits_target(scm) ?? return none
+            tracked.repository
+        }
+    }
+}
+
 fn commits_head(tracked: ScmTracked) -> str? {
     match tracked.load {
         Ready(snapshot) => snapshot.branch.commit
@@ -710,8 +738,19 @@ fn commits_files_read(repository: git.Repository, commit: git.Commit) -> Commits
     CommitsFilesLoad.Ready(files)
 }
 
-fn commits_files_job(post: ui.Handle, state: ui.Signal[Shell], repository: git.Repository, commit: git.Commit) {
-    let load = commits_files_read(repository, commit)
+fn commits_holder(worktrees: git.Repository[], id: str) -> str? {
+    for repository in worktrees {
+        let held = git.holds(repository, id) catch { _ => false }
+        if held {
+            return some(repository.root)
+        }
+    }
+    none
+}
+
+fn commits_files_job(post: ui.Handle, state: ui.Signal[Shell], worktrees: git.Repository[], commit: git.Commit) {
+    let load = commits_files_read(worktrees[0], commit)
+    let holder = commits_holder(worktrees, commit.id)
     ui.post(post, fn() {
         commits_update(state, fn(commits: CommitsState) -> CommitsState {
             var next = commits
@@ -721,7 +760,7 @@ fn commits_files_job(post: ui.Handle, state: ui.Signal[Shell], repository: git.R
                     files.push(entry)
                 }
             }
-            files.push(CommitsFiles { commit: commit.id, load })
+            files.push(CommitsFiles { commit: commit.id, load, holder })
             next.files = files
             next
         })
@@ -748,7 +787,17 @@ pub fn commits_commit_toggled(state: ui.Signal[Shell], at: i64) {
         next.files.push(CommitsFiles { commit: commit.id, load: CommitsFilesLoad.Loading })
         next
     })
-    spawn commits_files_job(post, state, tracked.repository, commit)
+    spawn commits_files_job(post, state, commits_worktrees(shell.source_control, tracked.repository), commit)
+}
+
+fn commits_worktrees(scm: ScmState, own: git.Repository) -> git.Repository[] {
+    var found = [own]
+    for other in scm.tracked {
+        if other.repository.root != own.root && other.repository.common_dir == own.common_dir {
+            found.push(other.repository)
+        }
+    }
+    found
 }
 
 /// The two versions a commit's file is shown between: its first parent's and its own, with `New` and `Deleted` standing in for a side that has no file.
@@ -773,19 +822,19 @@ pub fn commits_file_chosen(state: ui.Signal[Shell], at: i64, entry: i64, open: b
     let shell = ui.get(state)
     let log = shell.source_control.log
     let found = commits_file_at(log, at, entry) ?? return
-    let tracked = commits_target(shell.source_control) ?? return
     let commit = log.commits[at]
+    let repository = commits_tree(shell.source_control, commit.id) ?? return
     commits_update(state, fn(commits: CommitsState) -> CommitsState {
         var next = commits
         next.selected = some(CommitsPick { commit: commit.id, path: found.path })
         next
     })
-    let place = git.file_path(tracked.repository, found.path)
+    let place = git.file_path(repository, found.path)
     if open && file.exists(place) {
         changes_opened_instead(state, place)
         return
     }
-    let pair = commits_pair(tracked.repository, commit, found)
+    let pair = commits_pair(repository, commit, found)
     changes_show(state, pair.left, pair.right)
 }
 
@@ -816,9 +865,9 @@ pub fn commits_compared_with_working(state: ui.Signal[Shell], spot: CommitsSpot)
     let shell = ui.get(state)
     let log = shell.source_control.log
     let found = commits_file_at(log, spot.at, spot.entry) ?? return
-    let tracked = commits_target(shell.source_control) ?? return
-    let left = changes_at(tracked.repository, log.commits[spot.at].id, found.path)
-    changes_show(state, left, changes_working_side(shell.tabs, git.file_path(tracked.repository, found.path)))
+    let id = log.commits[spot.at].id
+    let repository = commits_tree(shell.source_control, id) ?? return
+    changes_show(state, changes_at(repository, id, found.path), changes_working_side(shell.tabs, git.file_path(repository, found.path)))
 }
 
 pub fn commits_reverting(commit: git.Commit, found: git.CommitFile) -> ScmConfirmation {
@@ -833,6 +882,10 @@ pub fn commits_restoring(commit: git.Commit, found: git.CommitFile) -> ScmConfir
     let short = git.short_id(commit.id)
     let detail = "{found.path}\n\nThe file is overwritten with its content at {short}; edits made to it since, committed or not, are lost from the working tree."
     ScmConfirmation { title: "Restore {name} as it was at {short}?", detail, verb: "Restore" }
+}
+
+pub fn commits_unheld_text(commit: git.Commit) -> str {
+    "{git.short_id(commit.id)} is on no branch checked out here, so there is no change of it to revert"
 }
 
 pub fn commits_conflicts_text(path: str, conflicts: i64) -> str {
@@ -880,15 +933,19 @@ pub fn commits_rewrite(state: ui.Signal[Shell], spot: CommitsSpot, restore: bool
     let shell = ui.get(state)
     let log = shell.source_control.log
     let found = commits_file_at(log, spot.at, spot.entry) ?? return
-    let tracked = commits_target(shell.source_control) ?? return
     if shell.source_control.busy {
         return
     }
     let commit = log.commits[spot.at]
-    let repository = tracked.repository
+    let repository = commits_tree(shell.source_control, commit.id) ?? return
     if restore {
         let confirmed = fn() { commits_rewrite_started(state, repository, CommitsRewrite.Restore(commit.id, found.path)) }
         scm_ask(state, repository, commits_restore_dialog_id, commits_restoring(commit, found), confirmed)
+        return
+    }
+    if commits_holding(shell.source_control, commit.id) == none {
+        let refused = commits_unheld_text(commit)
+        scm_update(state, fn(scm: ScmState) -> ScmState { scm_ran(scm, some(refused)) })
         return
     }
     let confirmed = fn() { commits_rewrite_started(state, repository, CommitsRewrite.Revert(commit, found)) }
