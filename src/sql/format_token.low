@@ -1,0 +1,603 @@
+import std/text
+import std/unicode
+
+enum FormatKind {
+    TypeSpecifier
+    Whitespace
+    String
+    Reserved
+    ReservedTopLevel
+    ReservedTopLevelNoIndent
+    ReservedNewline
+    ReservedNewlineAfter
+    Operator
+    OpenParen
+    CloseParen
+    LineComment
+    BlockComment
+    Number
+    Placeholder
+    Word
+    Join
+}
+
+struct FormatToken {
+    kind: FormatKind
+    value: str
+    alias: str
+}
+
+struct FormatWords {
+    text: str
+    starts: i64[]
+}
+
+struct FormatLexer {
+    src: str
+    pos: i64
+    dialect: Dialect
+    plain: [str: bool]
+    previous: FormatToken?
+    last_reserved: FormatToken?
+    last_top: FormatToken?
+}
+
+fn format_token(kind: FormatKind, value: str) -> FormatToken {
+    FormatToken { kind, value, alias: value }
+}
+
+fn format_is_word(code: u32) -> bool {
+    if code < 0x80 {
+        return code >= 'a' && code <= 'z' || code >= 'A' && code <= 'Z' || code >= '0' && code <= '9' || code == '_'
+    }
+    unicode.is_alphanumeric(code) || unicode.is_mark(code) || unicode.category(code) == unicode.Category.ConnectorPunctuation
+}
+
+fn format_word_end(body: str, at: i64) -> i64 {
+    var end = at
+    for end < body.len {
+        let rune = unicode.decode_rune(body, end)
+        if !format_is_word(rune.code) {
+            break
+        }
+        end += rune.size
+    }
+    end
+}
+
+fn format_ends_word(body: str, at: i64) -> bool {
+    at >= body.len || !format_is_word(unicode.decode_rune(body, at).code)
+}
+
+fn format_digits_end(body: str, at: i64) -> i64 {
+    var end = at
+    for end < body.len && body[end] >= '0' && body[end] <= '9' {
+        end += 1
+    }
+    end
+}
+
+fn format_has_at(body: str, at: i64, expected: str) -> bool {
+    at + expected.len <= body.len && body[at..at + expected.len] == expected
+}
+
+fn format_has_caseless(body: str, at: i64, expected: str) -> bool {
+    at + expected.len <= body.len && text.equal_fold(body[at..at + expected.len], expected)
+}
+
+fn format_is_operator_byte(byte: u8) -> bool {
+    byte == '!' || byte == '<' || byte == '>' || byte == '=' || byte == '|' || byte == ':' || byte == '-' || byte == '~' || byte == '*' || byte == '&' || byte == '@' || byte == '^' || byte == '?' || byte == '#' || byte == '/' || byte == '%'
+}
+
+fn format_whitespace(lexer: *FormatLexer) -> FormatToken? {
+    let src = lexer.src
+    var end = lexer.pos
+    for end < src.len {
+        let rune = unicode.decode_rune(src, end)
+        if !unicode.is_space(rune.code) {
+            break
+        }
+        end += rune.size
+    }
+    if end == lexer.pos {
+        return none
+    }
+    some(format_token(FormatKind.Whitespace, src[lexer.pos..end]))
+}
+
+fn format_comment(lexer: *FormatLexer) -> FormatToken? {
+    let src = lexer.src
+    let at = lexer.pos
+    if format_has_at(src, at, "--") {
+        var end = at + 2
+        for end < src.len && src[end] != '\n' && src[end] != '\r' {
+            end += 1
+        }
+        return some(format_token(FormatKind.LineComment, src[at..end]))
+    }
+    if format_has_at(src, at, "/*") {
+        let close = text.index(src[at + 2..], "*/")
+        let end = if close >= 0 { at + 2 + close + 2 } else { src.len }
+        return some(format_token(FormatKind.BlockComment, src[at..end]))
+    }
+    none
+}
+
+fn format_type_allowed(previous: FormatToken?) -> bool {
+    match previous {
+        some(token) => {
+            match token.kind {
+                CloseParen => true
+                Placeholder => true
+                Reserved => true
+                String => true
+                Number => true
+                TypeSpecifier => true
+                Word => true
+                _ => false
+            }
+        }
+        none => true
+    }
+}
+
+fn format_type_specifier(lexer: *FormatLexer) -> FormatToken? {
+    if !format_type_allowed(lexer.previous) {
+        return none
+    }
+    let src = lexer.src
+    let at = lexer.pos
+    if format_has_at(src, at, "::") || format_has_at(src, at, "[]") {
+        return some(format_token(FormatKind.TypeSpecifier, src[at..at + 2]))
+    }
+    none
+}
+
+fn format_quoted_end(src: str, from: i64, desired: u8, escapes: str) -> i64 {
+    var at = from
+    for at < src.len {
+        let byte = src[at]
+        if text.index_byte(escapes, byte) >= 0 && at + 1 < src.len && src[at + 1] == desired {
+            at += 2
+            continue
+        }
+        if byte == desired {
+            return at + 1
+        }
+        at += 1
+    }
+    -1
+}
+
+fn format_string_end(lexer: *FormatLexer, at: i64, placeholder: bool) -> i64 {
+    let src = lexer.src
+    if at >= src.len {
+        return -1
+    }
+    let first = src[at]
+    let doubled = if placeholder { "\\" } else { "\"\\" }
+    let single = if placeholder { "\\" } else { "'\\" }
+    let followed = at + 1 < src.len && src[at + 1] == '\''
+    if first == '`' {
+        return format_quoted_end(src, at + 1, '`', "`")
+    }
+    if first == '[' && lexer.dialect == Dialect.TSql {
+        return format_quoted_end(src, at + 1, ']', "]")
+    }
+    if first == '"' {
+        return format_quoted_end(src, at + 1, '"', doubled)
+    }
+    if first == '\'' {
+        return format_quoted_end(src, at + 1, '\'', single)
+    }
+    if (first == 'N' || first == 'E' && !placeholder) && followed {
+        return format_quoted_end(src, at + 2, '\'', single)
+    }
+    if (first == 'x' || first == 'X') && !placeholder && followed {
+        return format_quoted_end(src, at + 2, '\'', "")
+    }
+    -1
+}
+
+fn format_string(lexer: *FormatLexer) -> FormatToken? {
+    let end = format_string_end(lexer, lexer.pos, false)
+    if end < 0 {
+        return none
+    }
+    some(format_token(FormatKind.String, lexer.src[lexer.pos..end]))
+}
+
+fn format_open_paren(lexer: *FormatLexer) -> FormatToken? {
+    let src = lexer.src
+    let at = lexer.pos
+    let first = src[at]
+    if first == '(' || first == '[' && lexer.dialect == Dialect.Postgres {
+        return some(format_token(FormatKind.OpenParen, src[at..at + 1]))
+    }
+    if format_has_caseless(src, at, "CASE") && format_ends_word(src, at + 4) {
+        return some(format_token(FormatKind.OpenParen, src[at..at + 4]))
+    }
+    none
+}
+
+fn format_close_paren(lexer: *FormatLexer) -> FormatToken? {
+    let src = lexer.src
+    let at = lexer.pos
+    let first = src[at]
+    if first == ')' || first == ']' && lexer.dialect == Dialect.Postgres {
+        return some(format_token(FormatKind.CloseParen, src[at..at + 1]))
+    }
+    if format_has_caseless(src, at, "END") && format_ends_word(src, at + 3) {
+        return some(format_token(FormatKind.CloseParen, src[at..at + 3]))
+    }
+    none
+}
+
+fn format_number(lexer: *FormatLexer) -> FormatToken? {
+    let src = lexer.src
+    let at = lexer.pos
+    let start = if src[at] == '-' { at + 1 } else { at }
+    let whole = format_digits_end(src, start)
+    if whole == start {
+        return none
+    }
+    var decimal = -1
+    if whole < src.len && src[whole] == '.' {
+        decimal = format_digits_end(src, whole + 1)
+    }
+    let base = if decimal >= 0 { decimal } else { whole }
+    if base < src.len && src[base] == 'e' {
+        var exponent = base + 1
+        if exponent < src.len && (src[exponent] == '-' || src[exponent] == '+') {
+            exponent += 1
+        }
+        let last = format_digits_end(src, exponent)
+        if last > exponent {
+            return some(format_token(FormatKind.Number, src[at..last]))
+        }
+    }
+    some(format_token(FormatKind.Number, src[at..base]))
+}
+
+fn format_uc_words(src: str, at: i64) -> FormatWords {
+    var upper: u8[] = []
+    var starts: i64[] = []
+    var index = at
+    for starts.len < 4 && index < src.len {
+        let rune = unicode.decode_rune(src, index)
+        if unicode.is_space(rune.code) {
+            index += rune.size
+            continue
+        }
+        if starts.len > 0 {
+            upper.push(' ')
+        }
+        starts.push(index)
+        for index < src.len {
+            let inner = unicode.decode_rune(src, index)
+            if unicode.is_space(inner.code) {
+                break
+            }
+            for at in 0..inner.size {
+                let byte = src[index + at]
+                upper.push(if byte >= 'a' && byte <= 'z' { byte - 32 } else { byte })
+            }
+            index += inner.size
+        }
+    }
+    FormatWords { text: str(upper), starts }
+}
+
+fn format_pattern(words: FormatWords, patterns: str[]) -> str? {
+    let upper = words.text
+    if upper.len == 0 {
+        return none
+    }
+    for pattern in patterns {
+        if pattern[0] == upper[0] && format_has_at(upper, 0, pattern) && format_ends_word(upper, pattern.len) {
+            return some(pattern)
+        }
+    }
+    none
+}
+
+fn format_pattern_end(words: FormatWords, pattern: str) -> i64 {
+    let count = text.count(pattern, " ")
+    let last = text.last_index_byte(pattern, ' ')
+    let width = pattern.len - last - 1
+    words.starts[count] + width
+}
+
+fn format_reserved_token(lexer: *FormatLexer, words: FormatWords, pattern: str, kind: FormatKind) -> FormatToken {
+    let at = lexer.pos
+    let value = lexer.src[at..format_pattern_end(words, pattern)]
+    format_token(kind, value)
+}
+
+fn format_top_alias(lexer: *FormatLexer) -> str {
+    match lexer.last_top {
+        some(token) => token.alias
+        none => ""
+    }
+}
+
+fn format_last_reserved(lexer: *FormatLexer) -> str {
+    match lexer.last_reserved {
+        some(token) => token.value
+        none => ""
+    }
+}
+
+fn format_top_level_kind(lexer: *FormatLexer, value: str) -> FormatKind {
+    let top = format_top_alias(lexer)
+    if value == "EXCEPT" && top == "SELECT" {
+        return FormatKind.Reserved
+    }
+    if value == "SET" && top == "UPDATE" {
+        return FormatKind.ReservedNewlineAfter
+    }
+    if value == "USING" && top != "MERGE INTO" && top != "DELETE FROM" {
+        return FormatKind.Reserved
+    }
+    FormatKind.ReservedTopLevel
+}
+
+fn format_reserved(lexer: *FormatLexer) -> FormatToken? {
+    let src = lexer.src
+    let at = lexer.pos
+    match lexer.previous {
+        some(token) => {
+            if token.value == "." {
+                return none
+            }
+        }
+        none => {}
+    }
+    let first = src[at]
+    if !(first >= 'a' && first <= 'z' || first >= 'A' && first <= 'Z' || first == '$') {
+        return none
+    }
+    let words = format_uc_words(src, at)
+    match format_pattern(words, format_top_level_words()) {
+        some(pattern) => {
+            let token = format_reserved_token(lexer, words, pattern, FormatKind.ReservedTopLevel)
+            let alias = if text.starts_with(token.value, "CREATE") { "CREATE" } else if text.starts_with(token.value, "SELECT") { "SELECT" } else { token.value }
+            return some(FormatToken { kind: format_top_level_kind(lexer, token.value), value: token.value, alias })
+        }
+        none => {}
+    }
+    match format_pattern(words, format_newline_after_words()) {
+        some(pattern) => return some(format_reserved_token(lexer, words, pattern, FormatKind.ReservedNewlineAfter))
+        none => {}
+    }
+    match format_pattern(words, format_newline_words()) {
+        some(pattern) => {
+            let token = format_reserved_token(lexer, words, pattern, FormatKind.ReservedNewline)
+            let after_between = token.value == "AND" && format_last_reserved(lexer) == "BETWEEN"
+            return some(FormatToken { kind: if after_between { FormatKind.Reserved } else { FormatKind.ReservedNewline }, value: token.value, alias: token.alias })
+        }
+        none => {}
+    }
+    match format_pattern(words, format_join_words()) {
+        some(pattern) => return some(format_reserved_token(lexer, words, pattern, FormatKind.Join))
+        none => {}
+    }
+    match format_pattern(words, format_no_indent_words()) {
+        some(pattern) => return some(format_reserved_token(lexer, words, pattern, FormatKind.ReservedTopLevelNoIndent))
+        none => {}
+    }
+    match format_pattern(words, format_plain_two_words()) {
+        some(pattern) => return some(format_reserved_token(lexer, words, pattern, FormatKind.Reserved))
+        none => {}
+    }
+    format_plain(lexer, words)
+}
+
+fn format_plain(lexer: *FormatLexer, words: FormatWords) -> FormatToken? {
+    let upper = words.text
+    if format_has_at(upper, 0, "NOW()") && format_ends_word(upper, 5) {
+        return some(format_token(FormatKind.Reserved, lexer.src[lexer.pos..lexer.pos + 5]))
+    }
+    let end = format_word_end(upper, 0)
+    if end == 0 {
+        return none
+    }
+    if (lexer.plain[upper[..end]] ?? false) {
+        return some(format_token(FormatKind.Reserved, lexer.src[lexer.pos..lexer.pos + end]))
+    }
+    none
+}
+
+fn format_plain_set() -> [str: bool] {
+    let set: [str: bool] = [:]
+    for word in format_plain_words() {
+        set[word] = true
+    }
+    set
+}
+
+fn format_global(lexer: *FormatLexer) -> FormatToken? {
+    let src = lexer.src
+    let at = lexer.pos
+    if lexer.dialect != Dialect.TSql {
+        return none
+    }
+    if src[at] == '#' {
+        var start = at
+        for start < src.len && src[start] == '#' {
+            start += 1
+        }
+        let end = format_word_end(src, start)
+        if end > start {
+            return some(format_token(FormatKind.Word, src[at..end]))
+        }
+        return none
+    }
+    if format_has_at(src, at, "@@") {
+        let end = format_word_end(src, at + 2)
+        if end > at + 2 {
+            return some(format_token(FormatKind.Placeholder, src[at..end]))
+        }
+    }
+    none
+}
+
+fn format_operator(lexer: *FormatLexer) -> FormatToken? {
+    let src = lexer.src
+    let at = lexer.pos
+    var end = at
+    for end < src.len && end - at < 5 && format_is_operator_byte(src[end]) {
+        end += 1
+    }
+    if end - at < 2 {
+        return none
+    }
+    some(format_token(FormatKind.Operator, src[at..end]))
+}
+
+fn format_name_end(src: str, at: i64) -> i64 {
+    var end = at
+    for end < src.len {
+        let rune = unicode.decode_rune(src, end)
+        let code = rune.code
+        if !(unicode.is_alphanumeric(code) || code == '.' || code == '_' || code == '$') {
+            break
+        }
+        end += rune.size
+    }
+    end
+}
+
+fn format_placeholder(lexer: *FormatLexer) -> FormatToken? {
+    let src = lexer.src
+    let at = lexer.pos
+    let first = src[at]
+    if first == '?' || first == '$' {
+        let digits = format_digits_end(src, at + 1)
+        if digits > at + 1 {
+            return some(format_token(FormatKind.Placeholder, src[at..digits]))
+        }
+        if first == '?' {
+            return some(format_token(FormatKind.Placeholder, src[at..at + 1]))
+        }
+    }
+    if first == '@' || first == ':' || first == '$' {
+        let end = format_name_end(src, at + 1)
+        if end > at + 1 {
+            return some(format_token(FormatKind.Placeholder, src[at..end]))
+        }
+    }
+    if first == '@' || first == ':' {
+        let end = format_string_end(lexer, at + 1, true)
+        if end >= 0 {
+            return some(format_token(FormatKind.Placeholder, src[at..end]))
+        }
+    }
+    none
+}
+
+fn format_word(lexer: *FormatLexer) -> FormatToken? {
+    let src = lexer.src
+    let at = lexer.pos
+    let end = format_word_end(src, at)
+    if end == at {
+        return none
+    }
+    some(format_token(FormatKind.Word, src[at..end]))
+}
+
+fn format_other(lexer: *FormatLexer) -> FormatToken? {
+    let src = lexer.src
+    let at = lexer.pos
+    if src[at] == '\n' || src[at] == '\r' {
+        return none
+    }
+    let size = unicode.decode_rune(src, at).size
+    some(format_token(FormatKind.Operator, src[at..at + size]))
+}
+
+fn format_next(lexer: *FormatLexer) -> FormatToken? {
+    let comment = format_comment(lexer)
+    if comment != none {
+        return comment
+    }
+    let specifier = format_type_specifier(lexer)
+    if specifier != none {
+        return specifier
+    }
+    let quoted = format_string(lexer)
+    if quoted != none {
+        return quoted
+    }
+    let open = format_open_paren(lexer)
+    if open != none {
+        return open
+    }
+    let close = format_close_paren(lexer)
+    if close != none {
+        return close
+    }
+    let number = format_number(lexer)
+    if number != none {
+        return number
+    }
+    let reserved = format_reserved(lexer)
+    if reserved != none {
+        return reserved
+    }
+    let global = format_global(lexer)
+    if global != none {
+        return global
+    }
+    let operator = format_operator(lexer)
+    if operator != none {
+        return operator
+    }
+    let placeholder = format_placeholder(lexer)
+    if placeholder != none {
+        return placeholder
+    }
+    let word = format_word(lexer)
+    if word != none {
+        return word
+    }
+    format_other(lexer)
+}
+
+fn format_gap(lexer: *FormatLexer, mut tokens: FormatToken[]) {
+    match format_whitespace(lexer) {
+        some(space) => {
+            tokens.push(space)
+            lexer.pos += space.value.len
+        }
+        none => {}
+    }
+}
+
+fn format_tokens(body: str, dialect: Dialect) -> FormatToken[] {
+    let lexer = new(FormatLexer { src: body, pos: 0, dialect, plain: format_plain_set(), previous: none, last_reserved: none, last_top: none })
+    var tokens: FormatToken[] = []
+    lexer.format_gap(mut tokens)
+    for lexer.pos < body.len {
+        let found = format_next(lexer)
+        match found {
+            some(next) => {
+                var token = next
+                match token.kind {
+                    Reserved => { lexer.last_reserved = some(token) }
+                    ReservedTopLevel => { lexer.last_top = some(token) }
+                    Join => {
+                        token.kind = FormatKind.ReservedNewline
+                    }
+                    _ => {}
+                }
+                lexer.pos += token.value.len
+                lexer.previous = some(token)
+                tokens.push(token)
+                lexer.format_gap(mut tokens)
+            }
+            none => break
+        }
+    }
+    tokens
+}

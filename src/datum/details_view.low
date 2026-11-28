@@ -1,0 +1,298 @@
+import core
+import islands = std/ui/islands
+import std/text
+import std/ui
+import std/ui/geometry
+
+const details_text_id: str = "details-text"
+const details_body_id: str = "details-body"
+const details_table_id: str = "details-table"
+const details_fallback_height: f32 = 420.0
+const details_name_width: f32 = 220.0
+const details_pair_width: f32 = 116.0
+const details_list_width: f32 = 96.0
+const details_row_pad: f32 = 5.0
+const details_nothing_text: str = "Nothing to show"
+const details_not_set_text: str = "Not set"
+const details_default_marker: str = "(database default)"
+
+fn details_kind_of(path: core.Path) -> str? {
+    match path {
+        Database(_) => some("Database")
+        Object(_, folder, _, _) => {
+            match folder {
+                Tables => some("Table")
+                Views => some("View")
+                Functions => some("Function")
+                Procedures => some("Procedure")
+            }
+        }
+        Entry(_, kind, _, _, _) => some(core.kind_singular(kind))
+        _ => none
+    }
+}
+
+/// The line under an object's name that says what it is and where it lives: its kind, schema and database.
+pub fn details_place(path: core.Path) -> str {
+    var parts: str[] = []
+    let name = core.path_name(path)
+    for part in [details_kind_of(path), core.path_schema(path), core.path_database(path)] {
+        match part {
+            some(found) => {
+                if found != name {
+                    parts.push(found)
+                }
+            }
+            none => {}
+        }
+    }
+    if parts.len == 0 {
+        return ""
+    }
+    "· {text.join(parts, " · ")}"
+}
+
+fn details_blank(cell: core.Cell) -> bool {
+    match cell.value {
+        some(value) => value == ""
+        none => true
+    }
+}
+
+fn details_says(cell: core.Cell, wanted: str) -> bool {
+    match cell.value {
+        some(value) => value == wanted
+        none => false
+    }
+}
+
+fn details_sentence(value: str) -> str {
+    if value.len == 0 {
+        return value
+    }
+    "{text.upper(value[..1])}{value[1..]}"
+}
+
+/// How a cell reads in the pane: blank values show as a dash, and the Property and Value table reads true and false as Yes and No, the database default as Default and a persistence in sentence case.
+pub fn details_cell_text(row: core.Cell[], index: i64, pairs: bool) -> str {
+    let cell = row[index]
+    let value = cell.value ?? ""
+    if value == "" && index > 0 {
+        return text.from_char(8212)
+    }
+    if !pairs || index == 0 {
+        return value
+    }
+    if value == details_default_marker {
+        return "Default"
+    }
+    if details_says(row[0], "Persistence") {
+        return details_sentence(value)
+    }
+    match value {
+        "true" => "Yes"
+        "false" => "No"
+        _ => value
+    }
+}
+
+fn details_cell(look: islands.Theme, row: core.Cell[], index: i64, pairs: bool) -> ui.Element {
+    let cell = row[index]
+    let quiet = details_blank(cell) || details_says(cell, details_default_marker)
+    let shown = ui.text(details_cell_text(row, index, pairs)).nowrap().ellipsis()
+    let holder = ui.row(ui.div()).min_width(0.0).overflow_hidden().child(shown)
+    if index == 0 {
+        let width = if pairs { details_pair_width } else { details_list_width }
+        return holder.width(width).shrink(0.0).text_color(look.muted)
+    }
+    holder.grow(1.0).text_color(if quiet { look.faint } else { look.text })
+}
+
+fn details_row(look: islands.Theme, row: core.Cell[], position: i64, pairs: bool) -> ui.Element {
+    var cells: ui.Element[] = []
+    for index in 0..row.len {
+        cells.push(details_cell(look, row, index, pairs))
+    }
+    let line = ui.row(ui.div()).gap(islands.step(2.0)).padding_xy(islands.step(3.0), details_row_pad).children(cells)
+    if position > 0 && !pairs {
+        return ui.column(ui.div()).child(islands.line(look)).child(line)
+    }
+    line
+}
+
+fn details_header_row(look: islands.Theme, columns: str[]) -> ui.Element {
+    var labels: ui.Element[] = []
+    for index, column in columns {
+        let label = ui.row(ui.div()).min_width(0.0).overflow_hidden().child(ui.text(column).nowrap().ellipsis())
+        if index == 0 {
+            labels.push(label.width(details_list_width).shrink(0.0))
+        } else {
+            labels.push(label.grow(1.0))
+        }
+    }
+    ui.row(ui.div()).gap(islands.step(2.0)).padding_xy(islands.step(3.0), islands.step(1.0)).text_size(islands.caption_size).text_color(look.faint).font_weight(islands.semibold).children(labels)
+}
+
+fn details_unset(row: core.Cell[], pairs: bool) -> bool {
+    if !pairs {
+        return false
+    }
+    if row.len < 2 {
+        return true
+    }
+    details_blank(row[1])
+}
+
+fn details_named(row: core.Cell[], pairs: bool) -> bool {
+    if !pairs || row.len == 0 {
+        return false
+    }
+    details_says(row[0], "Name") || details_says(row[0], "Kind")
+}
+
+fn details_is_pairs(table: core.Table) -> bool {
+    table.columns.len == 2 && table.columns[0] == "Property"
+}
+
+/// The properties a Property and Value table has no value for, which the pane lists apart under a Not set heading.
+pub fn details_unset_names(table: core.Table) -> str[] {
+    var missing: str[] = []
+    if !details_is_pairs(table) {
+        return missing
+    }
+    for row in table.rows {
+        if details_unset(row, true) && row.len > 0 {
+            match row[0].value {
+                some(name) => missing.push(name)
+                none => {}
+            }
+        }
+    }
+    missing
+}
+
+fn details_table_view(look: islands.Theme, table: core.Table) -> ui.Element {
+    if table.rows.len == 0 {
+        return islands.empty(look, details_nothing_text)
+    }
+    let pairs = details_is_pairs(table)
+    var parts: ui.Element[] = []
+    if !pairs {
+        parts.push(details_header_row(look, table.columns))
+    }
+    var position = 0
+    for row in table.rows {
+        if details_unset(row, pairs) || details_named(row, pairs) {
+            continue
+        }
+        parts.push(details_row(look, row, position, pairs))
+        position += 1
+    }
+    let missing = details_unset_names(table)
+    if missing.len > 0 {
+        let names = ui.text(text.join(missing, ", ")).wrapping().text_size(islands.caption_size).text_color(look.faint)
+        let note = ui.column(ui.div()).gap(islands.step(1.0)).padding_xy(islands.step(3.0), islands.step(2.0)).child(islands.line(look)).child(islands.field_label(look, details_not_set_text)).child(names)
+        parts.push(note)
+    }
+    ui.column(ui.div()).id(details_table_id).grow(1.0).min_height(0.0).overflow_y_scroll().text_size(islands.small_size).children(parts).scrollbar(islands.scrollbars(look))
+}
+
+fn details_room(shell: Shell) -> geometry.Size {
+    let fallback = geometry.size(shell.widths.details, details_fallback_height)
+    let cx = shell.host.context ?? return fallback
+    let bounds = ui.bounds_of(cx, details_body_id) ?? return fallback
+    geometry.size(if bounds.width < 1.0 { 1.0 } else { bounds.width }, if bounds.height < 1.0 { 1.0 } else { bounds.height })
+}
+
+fn details_runs(look: islands.Theme, details: DetailsState, line: i64) -> ui.TextRun[] {
+    let subject = details.subject ?? return []
+    if line < 0 || line >= details.lines.len || line >= details.starts.len {
+        return []
+    }
+    line_runs(look, details.lines[line], details.starts[line], details_dialect(subject))
+}
+
+fn details_source(state: ui.Signal[Shell], look: islands.Theme) -> ui.LineSource {
+    let count = fn() -> i64 { ui.get(state).details.lines.len }
+    let line = fn(at: i64) -> str {
+        let lines = ui.get(state).details.lines
+        if at < 0 || at >= lines.len {
+            return ""
+        }
+        lines[at]
+    }
+    let edited = fn(edit: ui.TextEdit) {}
+    var source = ui.line_source(count, line, edited)
+    source.line_runs = fn(at: i64) -> ui.TextRun[] { details_runs(look, ui.get(state).details, at) }
+    source
+}
+
+fn details_top_line(shell: Shell, total: i64) -> i64 {
+    let cx = shell.host.context ?? return 0
+    let top = ui.text_area_top_line(cx, details_text_id)
+    if top > total - 1 { total - 1 } else { top }
+}
+
+fn details_text_view(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let total = shell.details.lines.len
+    let block = islands.CodeBlock { id: details_text_id, source: details_source(state, look), room: details_room(shell), total, first: details_top_line(shell, total), family: islands.code_font, size: islands.small_size }
+    islands.code_block(look, block)
+}
+
+fn details_content(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    match shell.details.load {
+        Idle => islands.empty(look, details_idle_text)
+        Loading => islands.empty(look, details_loading_text)
+        Failed(reason) => ui.div().padding_xy(islands.step(3.0), islands.step(2.0)).text_size(islands.small_size).text_color(look.danger).child(ui.text(reason).wrapping())
+        Loaded(found) => {
+            match found {
+                Table(table) => details_table_view(look, table)
+                Text(_) => details_text_view(state, shell, look)
+            }
+        }
+    }
+}
+
+fn details_actions(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element[] {
+    var actions: ui.Element[] = []
+    match details_script(shell.details) {
+        some(_) => {}
+        none => return actions
+    }
+    actions.push(islands.tool_icon(look, "inspect-copy", "copy", look.muted, fn() { details_copy_script(ui.get(state)) }))
+    let subject = shell.details.subject ?? return actions
+    match subject.target {
+        some(_) => actions.push(islands.tool_icon(look, "inspect-open", "file-plus", look.muted, fn() { details_open_script(state) }))
+        none => {}
+    }
+    actions
+}
+
+fn details_subject_row(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, subject: DetailsSubject) -> ui.Element {
+    let name = ui.row(ui.div()).max_width(details_name_width).shrink(0.0).overflow_hidden().child(ui.text(core.path_name(subject.path)).nowrap().ellipsis().text_size(islands.body_size).text_color(look.text).font_weight(islands.semibold))
+    let place = ui.row(ui.div()).grow(1.0).min_width(0.0).overflow_hidden().child(ui.text(details_place(subject.path)).nowrap().ellipsis().text_size(islands.small_size).text_color(look.faint))
+    let actions = ui.row(ui.div()).shrink(0.0).children(details_actions(state, shell, look))
+    let row = ui.row(ui.div()).height(islands.info_height).shrink(0.0).items_center().gap(islands.step(2.0)).padding_xy(islands.step(3.0), 0.0).child(name).child(place).child(actions)
+    ui.column(ui.div()).shrink(0.0).child(row).child(islands.line(look))
+}
+
+fn details_body(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let subject = shell.details.subject ?? {
+        return islands.empty_state(look, "mouse-pointer-click", nothing_selected_title, nothing_selected_body)
+    }
+    let content = ui.column(ui.div()).id(details_body_id).grow(1.0).min_height(0.0).overflow_hidden().child(details_content(state, shell, look))
+    ui.column(ui.div()).grow(1.0).min_height(0.0).overflow_hidden().child(details_subject_row(state, shell, look, subject)).child(content)
+}
+
+pub fn details_panel(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let header = islands.panel_header(look, islands.panel_title(look, aspect_short(shell.aspect)), [])
+    let ringed = fn(visual: ui.Visual) -> ui.Visual { visual.with_border_color(look.accent) }
+    let island = ui.column(islands.island(look)).id(details_pane_id).focusable().width(shell.widths.details).shrink(0.0).overflow_hidden().child(header).child(details_body(state, shell, look))
+    var card = ui.focus(island, ringed)
+    var frame = ui.row(ui.div()).relative().shrink(0.0)
+    if shell.widths.overlay {
+        card = card.shadow(islands.popover_shadow())
+        frame = frame.absolute().top(0.0).bottom(0.0).right(0.0)
+    }
+    frame.child(spacer(island_gap)).child(card).child(details_handle())
+}

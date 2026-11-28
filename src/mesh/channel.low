@@ -1,0 +1,198 @@
+import std/crypto
+import std/crypto/aead
+import std/crypto/hash
+import std/io
+import std/unicode
+
+const hello_frame: u8 = 1
+const proof_frame: u8 = 2
+const data_frame: u8 = 3
+const nonce_bytes = 32
+const tag_bytes = 16
+
+pub enum ChannelError {
+    Broken(reason: str)
+}
+
+pub enum ChannelEvent {
+    Reply(frame: u8[])
+    Opened
+    Data(data: u8[])
+    KeepAlive
+}
+
+struct Keys {
+    send: aead.Aead
+    receive: aead.Aead
+    send_direction: i64
+    receive_direction: i64
+    proof: u8[]
+}
+
+pub struct SecureChannel {
+    session_key: u8[]
+    self_id: str
+    nonce: u8[]
+    peer_id: str?
+    keys: Keys?
+    open: bool
+    send_counter: u64
+    receive_counter: u64
+}
+
+fn broken(reason: str) -> ChannelError {
+    ChannelError.Broken(reason)
+}
+
+fn no_data() -> u8[] {
+    []
+}
+
+pub fn new_channel(session_key: u8[], self_id: str) -> *SecureChannel {
+    channel_with_nonce(session_key, self_id, crypto.random(nonce_bytes))
+}
+
+fn channel_with_nonce(session_key: u8[], self_id: str, nonce: u8[]) -> *SecureChannel {
+    new(SecureChannel { session_key, self_id, nonce, peer_id: none, keys: none, open: false, send_counter: 0, receive_counter: 0 })
+}
+
+pub fn channel_peer_id(channel: *SecureChannel) -> str? {
+    channel.peer_id
+}
+
+pub fn channel_is_open(channel: *SecureChannel) -> bool {
+    channel.open
+}
+
+pub fn channel_has_greeted(channel: *SecureChannel) -> bool {
+    match channel.peer_id {
+        some(_) => true
+        none => false
+    }
+}
+
+pub fn is_hello(frame: u8[]) -> bool {
+    frame.len > 0 && frame[0] == hello_frame
+}
+
+pub fn channel_hello(channel: *SecureChannel) -> u8[] {
+    var frame: u8[] = [hello_frame]
+    io.append(mut frame, channel.nonce)
+    io.append(mut frame, bytes(channel.self_id))
+    frame
+}
+
+pub fn receive_frame(channel: *SecureChannel, frame: u8[]) -> ChannelEvent ! ChannelError {
+    if frame.len == 0 {
+        fail broken("an empty frame arrived")
+    }
+    let kind = frame[0]
+    let body = frame[1..]
+    match kind {
+        hello_frame => channel.receive_hello(body)?
+        proof_frame => channel.receive_proof(body)?
+        data_frame => channel.receive_data(body)?
+        _ => fail broken("frame type {kind} is unknown")
+    }
+}
+
+pub fn seal_data(channel: *SecureChannel, data: u8[]) -> u8[]? {
+    let keys = channel.keys ?? return none
+    if !channel.open {
+        return none
+    }
+    let counter = channel.send_counter
+    channel.send_counter += 1
+    let sealed = keys.send.seal(counter_nonce(keys.send_direction, counter), data, no_data())
+    var frame: u8[] = [data_frame]
+    io.put_be64(mut frame, i64(counter))
+    io.append(mut frame, sealed)
+    frame
+}
+
+fn receive_hello(channel: *SecureChannel, body: u8[]) -> ChannelEvent ! ChannelError {
+    match channel.keys {
+        some(_) => fail broken("the peer said hello twice")
+        none => {}
+    }
+    if body.len <= nonce_bytes {
+        fail broken("the hello is truncated")
+    }
+    let peer_nonce = body[..nonce_bytes]
+    let peer_text = str(body[nonce_bytes..])
+    if !unicode.utf8_valid(peer_text) {
+        fail broken("the peer's device ID is not UTF-8")
+    }
+    let peer_id = peer_text
+    if peer_id == channel.self_id {
+        fail broken("the link leads back to this device")
+    }
+    let self_first = channel.self_id < peer_id
+    let low_id = if self_first { channel.self_id } else { peer_id }
+    let high_id = if self_first { peer_id } else { channel.self_id }
+    var salt: u8[] = []
+    io.append(mut salt, if self_first { channel.nonce } else { peer_nonce })
+    io.append(mut salt, if self_first { peer_nonce } else { channel.nonce })
+    let sha256 = hash.sha256()
+    let pseudo_random_key = hash.hkdf_extract(sha256, salt, channel.session_key)
+    let material = hash.hkdf_expand(sha256, pseudo_random_key, bytes("datum share v1 {low_id} {high_id}"), 96)
+    let low_to_high = aead.aes_gcm(material[..32]) catch { error => fail broken("the session key cannot key the cipher") }
+    let high_to_low = aead.aes_gcm(material[32..64]) catch { error => fail broken("the session key cannot key the cipher") }
+    let proof = material[64..]
+    let send = if self_first { low_to_high } else { high_to_low }
+    let receive = if self_first { high_to_low } else { low_to_high }
+    let send_direction = if self_first { 0 } else { 1 }
+    let receive_direction = if self_first { 1 } else { 0 }
+    let keys = Keys { send, receive, send_direction, receive_direction, proof }
+    channel.keys = keys
+    channel.peer_id = peer_id
+    var reply: u8[] = [proof_frame]
+    io.append(mut reply, proof_for(keys, channel.self_id))
+    ChannelEvent.Reply(reply)
+}
+
+fn receive_proof(channel: *SecureChannel, body: u8[]) -> ChannelEvent ! ChannelError {
+    let keys = channel.keys ?? fail broken("the proof arrived out of order")
+    let peer_id = channel.peer_id ?? fail broken("the proof arrived out of order")
+    if channel.open {
+        fail broken("the proof arrived out of order")
+    }
+    if !hash.equal(proof_for(keys, peer_id), body) {
+        fail broken("the peer does not hold this session's key")
+    }
+    channel.open = true
+    ChannelEvent.Opened
+}
+
+fn receive_data(channel: *SecureChannel, body: u8[]) -> ChannelEvent ! ChannelError {
+    let keys = channel.keys ?? fail broken("data arrived before the handshake finished")
+    if !channel.open {
+        fail broken("data arrived before the handshake finished")
+    }
+    if body.len < 8 + tag_bytes {
+        fail broken("a data frame is truncated")
+    }
+    let counter = io.u64_be(body, 0)
+    if counter != channel.receive_counter {
+        fail broken("data frame {counter} arrived when {channel.receive_counter} was due")
+    }
+    let data = keys.receive.open(counter_nonce(keys.receive_direction, counter), body[8..], no_data()) catch {
+        error => fail broken("a data frame failed authentication")
+    }
+    channel.receive_counter += 1
+    if data.len == 0 {
+        return ChannelEvent.KeepAlive
+    }
+    ChannelEvent.Data(data)
+}
+
+fn proof_for(keys: Keys, device_id: str) -> u8[] {
+    hash.hmac(hash.sha256(), keys.proof, bytes("proof {device_id}"))
+}
+
+fn counter_nonce(direction: i64, counter: u64) -> u8[] {
+    var nonce: u8[] = []
+    io.put_be32(mut nonce, direction)
+    io.put_be64(mut nonce, i64(counter))
+    nonce
+}

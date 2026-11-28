@@ -1,0 +1,244 @@
+import core
+import profiles
+import std/testing
+import std/ui
+import std/ui/platform
+
+fn commands_rig(body: str, kind: profiles.Kind, seen: chan[EngineWork]) -> Rig {
+    let profile = engine_profile_of("1", kind)
+    let r = engine_rig(engine_running_shell(body, profile), engine_recording_serve(seen))
+    shot(r)
+    ui.set_focus(r.cx, editor_key(1))
+    shot(r)
+    r
+}
+
+fn commands_open(body: str) -> Rig {
+    let r = rig(editing(body))
+    ui.update(r.state, fn(s: Shell) -> Shell { linked(r.cx, s) })
+    shot(r)
+    ui.set_focus(r.cx, editor_key(1))
+    shot(r)
+    r
+}
+
+fn commands_ctrl_enter(r: Rig) {
+    ed_modified(r, platform.NamedKey.Enter, false, true)
+}
+
+fn commands_shift_f5(r: Rig) {
+    ed_modified(r, platform.NamedKey.Function(5), true, false)
+}
+
+fn commands_ctrl_g(r: Rig) {
+    ed_ctrl(r, "g")
+}
+
+fn commands_select(r: Rig, from: ui.TextPosition, to: ui.TextPosition) {
+    ui.set_text_area_selection(r.cx, editor_key(1), from, to)
+    shot(r)
+}
+
+fn commands_text_of(work: EngineWork) -> str {
+    match work {
+        Script(text, _) => text
+        Batches(batches) => batches[0].text
+        Ending(_) => ""
+    }
+}
+
+fn commands_line_of(work: EngineWork) -> i64 {
+    match work {
+        Script(_, line) => line
+        Batches(batches) => batches[0].line
+        Ending(_) => -1
+    }
+}
+
+fn commands_command(r: Rig, title: str) -> PaletteCommand {
+    for command in palette_commands(r.state, ui.get(r.state)) {
+        if command.title == title {
+            return command
+        }
+    }
+    panic("the palette has no {title}")
+}
+
+fn commands_invoked(r: Rig, title: str) {
+    let run = commands_command(r, title).run
+    run()
+    shot(r)
+}
+
+fn commands_notice(r: Rig) -> str {
+    ed_tab(r).notice ?? ""
+}
+
+fn test_ctrl_enter_runs_the_statement_at_the_caret_and_types_nothing(t: *testing.T) {
+    let seen = chan[EngineWork](1)
+    let r = commands_rig("select 1;\nselect 2;\nselect 3;", profiles.Kind.Postgres, seen)
+    ed_put(r, 1, 3)
+    commands_ctrl_enter(r)
+    let work = engine_pulled(seen) ?? panic("nothing was run")
+    t.equal(commands_text_of(work), "select 2;")
+    t.equal(commands_line_of(work), 2)
+    t.equal(ed_body(r), "select 1;\nselect 2;\nselect 3;")
+    core.release_output(ed_tab(r).output)
+}
+
+fn test_shift_f5_runs_the_statement_at_the_caret(t: *testing.T) {
+    let seen = chan[EngineWork](1)
+    let r = commands_rig("select 1;\nselect 2;", profiles.Kind.Postgres, seen)
+    ed_put(r, 0, 2)
+    commands_shift_f5(r)
+    let work = engine_pulled(seen) ?? panic("nothing was run")
+    t.equal(commands_text_of(work), "select 1;")
+    core.release_output(ed_tab(r).output)
+}
+
+fn test_the_statement_on_sql_server_is_the_batch_between_the_go_lines(t: *testing.T) {
+    let seen = chan[EngineWork](1)
+    let r = commands_rig("select 1\r\nGO\r\nselect 2\r\nselect 3\r\nGO\r\nselect 4", profiles.Kind.SqlServer, seen)
+    ed_put(r, 3, 2)
+    let s = ui.get(r.state)
+    let part = engine_statement(s, ed_tab(r)) ?? panic("no statement")
+    t.equal(part.text, "select 2\r\nselect 3")
+    t.equal(part.line, 3)
+}
+
+fn test_run_statement_runs_the_selection_in_place_of_the_statement(t: *testing.T) {
+    let seen = chan[EngineWork](1)
+    let r = commands_rig("select 1;\nselect 2;", profiles.Kind.Postgres, seen)
+    commands_select(r, ui.TextPosition { line: 1, column: 7 }, ui.TextPosition { line: 1, column: 8 })
+    commands_ctrl_enter(r)
+    let work = engine_pulled(seen) ?? panic("nothing was run")
+    t.equal(commands_text_of(work), "2")
+    t.equal(commands_line_of(work), 2)
+    core.release_output(ed_tab(r).output)
+}
+
+fn test_run_statement_on_a_blank_script_says_there_is_no_statement(t: *testing.T) {
+    let seen = chan[EngineWork](1)
+    let r = commands_rig("  \n", profiles.Kind.Postgres, seen)
+    commands_ctrl_enter(r)
+    t.equal(commands_notice(r), no_statement_notice)
+    t.is_none(ed_tab(r).run)
+}
+
+fn test_the_toolbar_run_statement_button_runs_the_statement_at_the_caret(t: *testing.T) {
+    let seen = chan[EngineWork](1)
+    let r = commands_rig("select 1;\nselect 2;", profiles.Kind.Postgres, seen)
+    press(r, "toolbar-run-statement")
+    let work = engine_pulled(seen) ?? panic("nothing was run")
+    t.equal(commands_text_of(work), "select 1;")
+    core.release_output(ed_tab(r).output)
+}
+
+fn test_the_whitespace_command_shows_and_hides_the_editor_marks(t: *testing.T) {
+    let r = commands_open("select  1")
+    t.is_false(ui.get(r.state).appearance.show_whitespace)
+    t.is_true(ui.dispatch_action(r.cx, toggle_whitespace_action))
+    shot(r)
+    t.is_true(ui.get(r.state).appearance.show_whitespace)
+    t.is_true(ui.dispatch_action(r.cx, toggle_whitespace_action))
+    shot(r)
+    t.is_false(ui.get(r.state).appearance.show_whitespace)
+}
+
+fn test_cancel_stops_a_run_from_the_keymap_action_and_the_run_statement_button_hides_meanwhile(t: *testing.T) {
+    let proceed = chan[bool](1)
+    let profile = engine_profile_of("1", profiles.Kind.Postgres)
+    let r = engine_rig(engine_running_shell("select pg_sleep(60)", profile), engine_cancellable_serve(proceed))
+    shot(r)
+    t.is_true(ui.bounds_of(r.cx, "toolbar-run-statement") != none)
+    ui.set_focus(r.cx, editor_key(1))
+    run_active(r.state)
+    t.is_true(engine_eventually(r, fn() -> bool { tab_running(ed_tab(r)) && ui.bounds_of(r.cx, "toolbar-cancel") != none }))
+    t.is_none(ui.bounds_of(r.cx, "toolbar-run-statement"))
+    t.is_true(ui.dispatch_action(r.cx, cancel_run_action))
+    shot(r)
+    t.is_true((ed_tab(r).run ?? panic("no run")).cancelling)
+    proceed <- true
+    t.is_true(engine_eventually(r, fn() -> bool { engine_finished(r) }))
+    t.is_true(ui.bounds_of(r.cx, "toolbar-run-statement") != none)
+    core.release_output(ed_tab(r).output)
+}
+
+fn test_ctrl_g_opens_the_bar_and_a_line_number_moves_the_caret_there(t: *testing.T) {
+    let r = commands_open("one\r\ntwo\r\nthree\r\nfour")
+    commands_ctrl_g(r)
+    t.equal(ui.get(r.state).go_to.tab, 1)
+    t.equal(ui.focused(r.cx), go_to_field_id)
+    ed_type(r, "3")
+    ed_press(r, platform.NamedKey.Enter)
+    t.equal(ed_caret(r).line, 2)
+    t.equal(ed_caret(r).column, 0)
+    t.equal(ui.get(r.state).go_to.tab, 0)
+    t.is_none(ui.bounds_of(r.cx, go_to_field_id))
+    t.equal(ui.focused(r.cx), editor_key(1))
+}
+
+fn test_a_line_past_the_end_goes_to_the_last_line(t: *testing.T) {
+    let r = commands_open("one\r\ntwo\r\nthree")
+    commands_ctrl_g(r)
+    ed_type(r, "99")
+    ed_press(r, platform.NamedKey.Enter)
+    t.equal(ed_caret(r).line, 2)
+}
+
+fn test_a_bad_line_keeps_the_bar_open_and_says_what_to_enter(t: *testing.T) {
+    let r = commands_open("one\r\ntwo\r\nthree")
+    commands_ctrl_g(r)
+    ed_type(r, "0")
+    ed_press(r, platform.NamedKey.Enter)
+    t.equal(commands_notice(r), "Enter a line number from 1 to 3")
+    t.equal(ui.get(r.state).go_to.tab, 1)
+    t.is_true(ui.bounds_of(r.cx, go_to_field_id) != none)
+}
+
+fn test_escape_closes_the_bar_and_returns_focus_to_the_editor(t: *testing.T) {
+    let r = commands_open("one\r\ntwo")
+    commands_ctrl_g(r)
+    ed_press(r, platform.NamedKey.Escape)
+    t.equal(ui.get(r.state).go_to.tab, 0)
+    t.equal(ui.focused(r.cx), editor_key(1))
+}
+
+fn test_the_bar_stays_with_its_tab(t: *testing.T) {
+    let r = commands_open("one\r\ntwo")
+    commands_ctrl_g(r)
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, tabs_new_query(s.tabs)) })
+    shot(r)
+    t.is_none(ui.bounds_of(r.cx, go_to_field_id))
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, tabs_selected(s.tabs, 0)) })
+    shot(r)
+    t.is_true(ui.bounds_of(r.cx, go_to_field_id) != none)
+}
+
+fn test_the_palette_lists_the_editor_commands_with_rusts_chords(t: *testing.T) {
+    let r = commands_open("select 1")
+    let commands = palette_commands(r.state, ui.get(r.state))
+    t.equal(palette_chord_for(commands, "Edit: Copy"), "Ctrl+Insert")
+    t.equal(palette_chord_for(commands, "Edit: Paste"), "Shift+Insert")
+    t.equal(palette_chord_for(commands, "Edit: Go to line…"), "Ctrl+G")
+    t.equal(palette_chord_for(commands, "Query: Run"), "F5")
+    t.equal(palette_chord_for(commands, "Query: Run statement"), "Shift+F5")
+    t.equal(palette_chord_for(commands, "Query: Cancel"), "Ctrl+Break")
+}
+
+fn test_the_palette_go_to_line_opens_the_bar(t: *testing.T) {
+    let r = commands_open("one\r\ntwo")
+    commands_invoked(r, "Edit: Go to line…")
+    t.equal(ui.get(r.state).go_to.tab, 1)
+    t.equal(ui.focused(r.cx), go_to_field_id)
+}
+
+fn test_the_palette_copy_and_paste_reach_the_text_area(t: *testing.T) {
+    let r = commands_open("hello world")
+    commands_select(r, ui.TextPosition { line: 0, column: 0 }, ui.TextPosition { line: 0, column: 5 })
+    commands_invoked(r, "Edit: Copy")
+    t.equal(ui.clipboard(r.cx) ?? "", "hello")
+    ed_put(r, 0, 11)
+    commands_invoked(r, "Edit: Paste")
+    t.equal(ed_body(r), "hello worldhello")
+}

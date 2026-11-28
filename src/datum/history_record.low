@@ -1,0 +1,75 @@
+import app
+import core
+import std/ui
+
+pub struct Remembered {
+    pub directory: str
+    pub script: str
+    pub target: Target
+    pub began: i64
+}
+
+pub fn history_remembering(directory: str, request: RunRequest, began: i64) -> Remembered {
+    Remembered { directory, script: request.script, target: request.target, began }
+}
+
+fn history_outcome(summary: core.Summary) -> str {
+    match summary.outcome {
+        some(outcome) => {
+            match outcome {
+                Completed => "completed"
+                Cancelled(_) => "cancelled"
+                Lost(_) => "stopped"
+            }
+        }
+        none => "stopped"
+    }
+}
+
+fn history_millis(nanos: i64) -> u64 {
+    if nanos <= 0 {
+        return 0
+    }
+    u64(nanos / 1000000)
+}
+
+/// Returns the record of a finished run, or none when the data folder is unknown or the script is longer than the history keeps.
+pub fn history_record_of(remembered: Remembered, summary: core.Summary, finished: i64, at: u64) -> app.HistoryRecord? {
+    if remembered.directory.len == 0 || remembered.script.len > app.history_longest {
+        return none
+    }
+    some(app.HistoryRecord {
+        at
+        connection: remembered.target.label
+        database: remembered.target.database
+        text: remembered.script
+        millis: history_millis(finished - remembered.began)
+        rows: summary.rows
+        errors: summary.errors
+        outcome: history_outcome(summary)
+    })
+}
+
+fn history_unwritten(state: ui.Signal[Shell], id: i64, output: *core.Output, message: str) {
+    ui.update(state, fn(shell: Shell) -> Shell {
+        let index = tabs_index_of(shell.tabs, id) ?? return shell
+        var tab = shell.tabs.items[index]
+        if tab.output != output {
+            return shell
+        }
+        tab.notice = some(message)
+        with_tabs(shell, tabs_replaced(shell.tabs, index, tab))
+    })
+}
+
+/// Appends the finished run to the history file, and says in the tab's notice when it cannot, unless a newer run has since replaced that output. Runs on the thread that watched the run, never the window thread.
+pub fn history_remember(post: ui.Handle, state: ui.Signal[Shell], id: i64, remembered: Remembered, output: *core.Output, finished: i64) {
+    let summary = core.with_log(output, core.log_summary)
+    let record = history_record_of(remembered, summary, finished, app.now_seconds()) ?? return
+    app.append_history(remembered.directory, record) catch {
+        error => {
+            let message = failure_message(error)
+            ui.post(post, fn() { history_unwritten(state, id, output, message) })
+        }
+    }
+}

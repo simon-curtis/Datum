@@ -1,0 +1,112 @@
+import std/file
+import std/testing
+
+fn sample_message(index: i64) -> Entry {
+    let line: i64? = index when index % 8 == 1
+    let procedure: str? = "dbo.Proc" when index % 3 == 0
+    let code = if index % 2 == 0 { "50000" } else { "22012" }
+    Entry.Message(line, procedure, code, u8(index % 16), "message {index} £")
+}
+
+fn sample_entry(index: i64) -> Entry {
+    match index % 4 {
+        0 => Entry.Batch(index, index * 3)
+        1 => sample_message(index)
+        2 => Entry.Rows(u64(index))
+        _ => Entry.Affected(u64(index))
+    }
+}
+
+fn test_entries_read_back_unchanged_across_spilled_chunks_and_the_tail(t: *testing.T) {
+    let log = new_log()
+    defer release_log(log)
+    let total = log_chunk * 3 + 17
+    var expected: Entry[] = []
+    for index in 0..total {
+        expected.push(sample_entry(index))
+    }
+    for item in expected {
+        log_push(log, item) catch { e => t.fatal("entry not recorded: {e}") }
+    }
+    log_push(log, Entry.Finished(Outcome.Cancelled(42))) catch { e => t.fatal("outcome not recorded: {e}") }
+    t.equal(log_len(log), total + 1)
+    let everything = log_read(log, 0, total) catch { e => t.must(e, no_entries()) }
+    t.equal_slice(everything, expected)
+    let straddling = log_read(log, log_chunk - 2, log_chunk + 2) catch { e => t.must(e, no_entries()) }
+    t.equal_slice(straddling, expected[log_chunk - 2..log_chunk + 2])
+    let tail = log_read(log, total - 3, total + 5) catch { e => t.must(e, no_entries()) }
+    t.equal(tail.len, 4)
+    t.equal(tail[tail.len - 1], Entry.Finished(Outcome.Cancelled(42)))
+    var errors: u64 = 0
+    for item in expected {
+        if entry_is_error(item) {
+            errors += 1
+        }
+    }
+    let summary = log_summary(log)
+    t.equal(summary.errors, errors)
+    t.equal(summary.outcome, Outcome.Cancelled(42))
+}
+
+fn test_summary_counts_every_entry_kind(t: *testing.T) {
+    let log = new_log()
+    defer release_log(log)
+    let entries = [
+        Entry.Batch(3, 10),
+        Entry.Message(none, none, "1", 10, "info"),
+        Entry.Message(7, "dbo.Load", "50000", 16, "error"),
+        Entry.Rows(5),
+        Entry.Rows(7),
+        Entry.Affected(2),
+        Entry.Finished(Outcome.Lost("gone")),
+    ]
+    for item in entries {
+        log_push(log, item) catch { e => t.fatal("entry not recorded: {e}") }
+    }
+    let summary = log_summary(log)
+    t.equal(summary.batch, 3)
+    t.equal(summary.messages, 1)
+    t.equal(summary.errors, 1)
+    t.equal(summary.rows, 12)
+    t.equal(summary.affected, 2)
+    t.equal(summary.outcome, Outcome.Lost("gone"))
+    let read = log_read(log, 0, entries.len) catch { e => t.must(e, no_entries()) }
+    t.equal_slice(read, entries)
+}
+
+fn test_unseen_since_is_taken_once_after_a_push(t: *testing.T) {
+    let log = new_log()
+    defer release_log(log)
+    t.is_true(log_is_empty(log))
+    t.is_none(take_unseen_since(log))
+    log_push(log, Entry.Rows(1)) catch { e => t.fatal("entry not recorded: {e}") }
+    log_push(log, Entry.Rows(2)) catch { e => t.fatal("entry not recorded: {e}") }
+    t.is_some(take_unseen_since(log))
+    t.is_none(take_unseen_since(log))
+    t.is_false(log_is_empty(log))
+}
+
+fn test_reading_outside_the_range_returns_what_exists(t: *testing.T) {
+    let log = new_log()
+    defer release_log(log)
+    for index in 0..5 {
+        log_push(log, sample_entry(index)) catch { e => t.fatal("entry not recorded: {e}") }
+    }
+    let clipped = log_read(log, 3, 100) catch { e => t.must(e, no_entries()) }
+    t.equal(clipped.len, 2)
+    let empty = log_read(log, 4, 2) catch { e => t.must(e, no_entries()) }
+    t.equal(empty.len, 0)
+    let beyond = log_read(log, 9, 12) catch { e => t.must(e, no_entries()) }
+    t.equal(beyond.len, 0)
+}
+
+fn test_log_release_removes_the_spill_file(t: *testing.T) {
+    let log = new_log()
+    for index in 0..log_chunk {
+        log_push(log, sample_entry(index)) catch { e => t.fatal("entry not recorded: {e}") }
+    }
+    let spill = log.entries.spill ?? new(Spill { path: "", offsets: [], written: 0 })
+    t.is_true(file.exists(spill.path))
+    release_log(log)
+    t.is_false(file.exists(spill.path))
+}

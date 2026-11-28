@@ -1,0 +1,532 @@
+import mssql
+import std/text
+
+pub const mssql_backup_no_destination: str = "Add a destination for the backup"
+pub const mssql_backup_master_note: str = "master takes only full backups"
+pub const mssql_backup_no_pieces: str = "Choose the files or filegroups to back up"
+pub const mssql_backup_no_name: str = "Name the backup set"
+pub const mssql_backup_days_note: str = "Keep the backup for a whole number of days"
+pub const mssql_backup_date_note: str = "Give the date the backup set expires"
+pub const mssql_backup_new_media_note: str = "An encrypted backup needs a new media set; choose one under Media"
+pub const mssql_backup_no_encryptor: str = "Choose the certificate or asymmetric key that encrypts the backup"
+pub const mssql_backup_no_device: str = "Name the device and the file or URL it stands for"
+
+/// The pages of the Back up window.
+pub enum MssqlBackupPage {
+    General
+    Media
+    Options
+}
+
+/// Where a backup is written: a file on the server, a URL or a backup device.
+pub enum MssqlBackupPlace {
+    Disk
+    Url
+    Device
+}
+
+/// What a backup does to the media it is written to.
+pub enum MssqlBackupMedia {
+    Append
+    Overwrite
+    Format
+}
+
+/// How long a backup set is kept.
+pub enum MssqlBackupExpiry {
+    Never
+    Days
+    Date
+}
+
+/// Whether a backup is compressed, as the Compression choice has it.
+pub enum MssqlBackupCompression {
+    Default
+    On
+    Off
+    Qat
+}
+
+/// A file or filegroup of the database that a partial backup can take, with where it lives and whether it is ticked.
+pub struct MssqlBackupPart {
+    pub piece: mssql.Piece
+    pub detail: str
+    pub chosen: bool
+}
+
+/// A backup device of the server.
+pub struct MssqlBackupDevice {
+    pub name: str
+    pub kind: str
+    pub physical: str
+}
+
+/// A certificate or asymmetric key that can encrypt a backup, with the date a certificate expires.
+pub struct MssqlBackupEncryptor {
+    pub encryptor: mssql.Encryptor
+    pub expires: str
+}
+
+/// Everything the Back up window holds: what the server told it and what the person has chosen or typed.
+pub struct MssqlBackupDraft {
+    pub database: str
+    pub databases: str[]
+    pub facts: mssql.BackupDatabase
+    pub server: mssql.BackupServer
+    pub kind: mssql.BackupKind
+    pub copy_only: bool
+    pub whole: bool
+    pub parts: MssqlBackupPart[]
+    pub place: MssqlBackupPlace
+    pub media: mssql.Medium[]
+    pub media_default: bool
+    pub medium: str
+    pub credential: str?
+    pub credentials: str[]
+    pub devices: MssqlBackupDevice[]
+    pub device_name: str
+    pub device_path: str
+    pub media_choice: MssqlBackupMedia
+    pub check_media: bool
+    pub media_name: str
+    pub media_description: str
+    pub verify: bool
+    pub checksum: bool
+    pub continue_after_error: bool
+    pub log_end: mssql.LogEnd
+    pub name: str
+    pub name_default: str
+    pub description: str
+    pub expiry: MssqlBackupExpiry
+    pub expiry_value: str
+    pub compression: MssqlBackupCompression
+    pub encrypt: bool
+    pub algorithm: i64
+    pub encryptor: i64
+    pub encryptors: MssqlBackupEncryptor[]
+    pub page: MssqlBackupPage
+}
+
+/// Why a draft describes no backup.
+pub enum MssqlBackupInvalid {
+    Problem(reason: str)
+}
+
+/// What building a backup from a draft came to: the backup, or what the person must put right first.
+pub struct MssqlBackupBuilt {
+    pub backup: mssql.Backup?
+    pub problem: str?
+}
+
+fn mssql_backup_no_facts() -> mssql.BackupDatabase {
+    mssql.BackupDatabase { name: "", recovery_model: "", state: "", access: "", last_full: "", last_file: "", last_log_file: "" }
+}
+
+fn mssql_backup_no_server() -> mssql.BackupServer {
+    mssql.BackupServer { data_path: "", log_path: "", backup_path: "", major: 0, compressed: false, name: "" }
+}
+
+fn mssql_backup_nobody() -> str? {
+    none
+}
+
+fn mssql_backup_no_names() -> str[] {
+    []
+}
+
+fn mssql_backup_no_parts() -> MssqlBackupPart[] {
+    []
+}
+
+fn mssql_backup_no_media() -> mssql.Medium[] {
+    []
+}
+
+/// A draft for a full backup of `database`, with nothing read from the server yet.
+pub fn mssql_backup_draft(database: str) -> MssqlBackupDraft {
+    let name = mssql.default_name(database, mssql.BackupKind.Full)
+    MssqlBackupDraft {
+        database
+        databases: mssql_backup_no_names()
+        facts: mssql_backup_no_facts()
+        server: mssql_backup_no_server()
+        kind: mssql.BackupKind.Full
+        copy_only: false
+        whole: true
+        parts: mssql_backup_no_parts()
+        place: MssqlBackupPlace.Disk
+        media: mssql_backup_no_media()
+        media_default: true
+        medium: ""
+        credential: mssql_backup_nobody()
+        credentials: mssql_backup_no_names()
+        devices: []
+        device_name: ""
+        device_path: ""
+        media_choice: MssqlBackupMedia.Append
+        check_media: false
+        media_name: ""
+        media_description: ""
+        verify: false
+        checksum: false
+        continue_after_error: false
+        log_end: mssql.LogEnd.Truncate
+        name
+        name_default: name
+        description: ""
+        expiry: MssqlBackupExpiry.Never
+        expiry_value: ""
+        compression: MssqlBackupCompression.Default
+        encrypt: false
+        algorithm: 2
+        encryptor: -1
+        encryptors: []
+        page: MssqlBackupPage.General
+    }
+}
+
+fn mssql_backup_is_log(kind: mssql.BackupKind) -> bool {
+    match kind {
+        Log => true
+        _ => false
+    }
+}
+
+fn mssql_backup_is_differential(kind: mssql.BackupKind) -> bool {
+    match kind {
+        Differential => true
+        _ => false
+    }
+}
+
+fn mssql_backup_simple_refusal(draft: MssqlBackupDraft) -> str {
+    "{draft.database} uses the simple recovery model, which keeps no log to back up"
+}
+
+/// The file a disk backup goes to unless the person says otherwise: the last file the database was backed up to, or one named for it in the server's backup folder.
+pub fn mssql_backup_default_media(draft: MssqlBackupDraft) -> mssql.Medium[] {
+    let last = if mssql_backup_is_log(draft.kind) { draft.facts.last_log_file } else { draft.facts.last_file }
+    let file = if last == "" { mssql.default_file(draft.server.backup_path, draft.database, draft.kind) } else { last }
+    [mssql.Medium.Disk(file)]
+}
+
+fn mssql_backup_refreshed(draft: MssqlBackupDraft) -> MssqlBackupDraft {
+    var next = draft
+    if next.media_default {
+        next.media = mssql_backup_default_media(next)
+    }
+    next
+}
+
+/// The draft once the server's folders and version are known.
+pub fn mssql_backup_with_server(draft: MssqlBackupDraft, server: mssql.BackupServer) -> MssqlBackupDraft {
+    var next = draft
+    next.server = server
+    mssql_backup_refreshed(next)
+}
+
+/// The draft once the database's recovery model and last backups are known; a database that keeps no log cannot be backed up as a log.
+pub fn mssql_backup_with_facts(draft: MssqlBackupDraft, facts: mssql.BackupDatabase) -> MssqlBackupDraft {
+    var next = draft
+    next.facts = facts
+    if mssql_backup_is_log(next.kind) && mssql.database_simple(facts) {
+        next.kind = mssql.BackupKind.Full
+    }
+    mssql_backup_refreshed(next)
+}
+
+/// The files and filegroups of the database, none ticked.
+pub fn mssql_backup_with_parts(draft: MssqlBackupDraft, parts: MssqlBackupPart[]) -> MssqlBackupDraft {
+    var next = draft
+    next.parts = parts
+    next
+}
+
+/// The draft once another database is chosen: its files, destinations and default name start again.
+pub fn mssql_backup_database_chosen(draft: MssqlBackupDraft, database: str) -> MssqlBackupDraft {
+    var next = draft
+    next.database = database
+    next.media_default = true
+    next.parts = mssql_backup_no_parts()
+    next.whole = true
+    next.facts = mssql_backup_no_facts()
+    next.name = mssql_backup_renamed(next, database, next.kind)
+    next.name_default = mssql.default_name(database, next.kind)
+    mssql_backup_refreshed(next)
+}
+
+fn mssql_backup_renamed(draft: MssqlBackupDraft, database: str, kind: mssql.BackupKind) -> str {
+    if text.trim(draft.name) == draft.name_default {
+        return mssql.default_name(database, kind)
+    }
+    draft.name
+}
+
+/// Why the kind cannot be chosen, or none: a database on the simple recovery model keeps no log.
+pub fn mssql_backup_kind_refusal(draft: MssqlBackupDraft, kind: mssql.BackupKind) -> str? {
+    if mssql_backup_is_log(kind) && mssql.database_simple(draft.facts) {
+        return some(mssql_backup_simple_refusal(draft))
+    }
+    none
+}
+
+/// The draft with the kind chosen; the default name and the default destination follow it.
+pub fn mssql_backup_kind_chosen(draft: MssqlBackupDraft, kind: mssql.BackupKind) -> MssqlBackupDraft {
+    if mssql_backup_kind_refusal(draft, kind) != none {
+        return draft
+    }
+    var next = draft
+    next.kind = kind
+    if next.media_default && next.place == MssqlBackupPlace.Disk {
+        next.media = mssql_backup_default_media(next)
+    }
+    next.name = mssql_backup_renamed(next, next.database, kind)
+    next.name_default = mssql.default_name(next.database, kind)
+    next
+}
+
+/// The draft with the place chosen; a disk place starts at the default file, any other at none.
+pub fn mssql_backup_place_chosen(draft: MssqlBackupDraft, place: MssqlBackupPlace) -> MssqlBackupDraft {
+    if place == draft.place {
+        return draft
+    }
+    var next = draft
+    next.place = place
+    if place == MssqlBackupPlace.Disk {
+        next.media = mssql_backup_default_media(next)
+        next.media_default = true
+    } else {
+        next.media = mssql_backup_no_media()
+        next.media_default = false
+    }
+    next
+}
+
+fn mssql_backup_same_medium(left: mssql.Medium, medium: mssql.Medium) -> bool {
+    mssql.medium_shown(left) == mssql.medium_shown(medium) && mssql_backup_medium_tag(left) == mssql_backup_medium_tag(medium)
+}
+
+fn mssql_backup_medium_tag(medium: mssql.Medium) -> str {
+    match medium {
+        Disk(path) => "disk"
+        Url(url) => "url"
+        Device(name) => "device"
+    }
+}
+
+/// The draft with `medium` added as a destination, replacing the default one, unless it is already there.
+pub fn mssql_backup_medium_pushed(draft: MssqlBackupDraft, medium: mssql.Medium) -> MssqlBackupDraft {
+    var next = draft
+    if next.media_default {
+        next.media = mssql_backup_no_media()
+        next.media_default = false
+    }
+    for held in next.media {
+        if mssql_backup_same_medium(held, medium) {
+            return next
+        }
+    }
+    next.media.push(medium)
+    next
+}
+
+/// The draft with the destination typed in the field added, as a file, URL or device by the place chosen; nothing is added while the field is empty.
+pub fn mssql_backup_medium_added(draft: MssqlBackupDraft) -> MssqlBackupDraft {
+    let typed = text.trim(draft.medium)
+    if typed == "" {
+        return draft
+    }
+    var medium = mssql.Medium.Disk(typed)
+    match draft.place {
+        Disk => {}
+        Url => { medium = mssql.Medium.Url(typed) }
+        Device => { medium = mssql.Medium.Device(typed) }
+    }
+    var next = mssql_backup_medium_pushed(draft, medium)
+    next.medium = ""
+    next
+}
+
+/// The draft without the destination at `index`.
+pub fn mssql_backup_medium_removed(draft: MssqlBackupDraft, index: i64) -> MssqlBackupDraft {
+    if index < 0 || index >= draft.media.len {
+        return draft
+    }
+    var kept: mssql.Medium[] = []
+    for at, medium in draft.media {
+        if at != index {
+            kept.push(medium)
+        }
+    }
+    var next = draft
+    next.media = kept
+    next.media_default = false
+    next
+}
+
+/// The draft with the file or filegroup at `index` ticked or unticked.
+pub fn mssql_backup_part_flipped(draft: MssqlBackupDraft, index: i64) -> MssqlBackupDraft {
+    if index < 0 || index >= draft.parts.len {
+        return draft
+    }
+    var parts: MssqlBackupPart[] = []
+    for at, part in draft.parts {
+        if at == index {
+            parts.push(MssqlBackupPart { piece: part.piece, detail: part.detail, chosen: !part.chosen })
+        } else {
+            parts.push(part)
+        }
+    }
+    var next = draft
+    next.parts = parts
+    next
+}
+
+fn mssql_backup_pieces(draft: MssqlBackupDraft) -> mssql.Piece[] {
+    var pieces: mssql.Piece[] = []
+    if draft.whole || mssql_backup_is_log(draft.kind) {
+        return pieces
+    }
+    for part in draft.parts {
+        if part.chosen {
+            pieces.push(part.piece)
+        }
+    }
+    pieces
+}
+
+fn mssql_backup_media_set(draft: MssqlBackupDraft) -> mssql.MediaSet {
+    match draft.media_choice {
+        Append => mssql.MediaSet.Append
+        Overwrite => mssql.MediaSet.Overwrite
+        Format => mssql.MediaSet.Format(text.trim(draft.media_name), text.trim(draft.media_description))
+    }
+}
+
+fn mssql_backup_expiry_of(draft: MssqlBackupDraft) -> mssql.Expiry ! MssqlBackupInvalid {
+    let value = text.trim(draft.expiry_value)
+    match draft.expiry {
+        Never => mssql.Expiry.Never
+        Days => {
+            let days = mssql_backup_days(value) ?? fail MssqlBackupInvalid.Problem(mssql_backup_days_note)
+            mssql.Expiry.Days(u32(days))
+        }
+        Date => {
+            if value == "" {
+                fail MssqlBackupInvalid.Problem(mssql_backup_date_note)
+            }
+            mssql.Expiry.Date(value)
+        }
+    }
+}
+
+fn mssql_backup_days(value: str) -> i64? {
+    if value == "" {
+        return none
+    }
+    for code in value {
+        if code < '0' || code > '9' {
+            return none
+        }
+    }
+    let number = text.parse_uint(value, 10) catch {
+        error => return none
+    }
+    if number > 4294967295 {
+        return none
+    }
+    some(number)
+}
+
+fn mssql_backup_compression_of(choice: MssqlBackupCompression) -> mssql.Compression {
+    match choice {
+        Default => mssql.Compression.Default
+        On => mssql.Compression.On
+        Off => mssql.Compression.Off
+        Qat => mssql.Compression.Algorithm("QAT_DEFLATE")
+    }
+}
+
+fn mssql_backup_encryption_of(draft: MssqlBackupDraft) -> mssql.Encryption? ! MssqlBackupInvalid {
+    if !draft.encrypt {
+        return none
+    }
+    if draft.media_choice != MssqlBackupMedia.Format {
+        fail MssqlBackupInvalid.Problem(mssql_backup_new_media_note)
+    }
+    if draft.encryptor < 0 || draft.encryptor >= draft.encryptors.len {
+        fail MssqlBackupInvalid.Problem(mssql_backup_no_encryptor)
+    }
+    let chosen = draft.encryptors[draft.encryptor]
+    some(mssql.Encryption { algorithm: mssql.algorithms()[draft.algorithm], encryptor: chosen.encryptor })
+}
+
+fn mssql_backup_problem(draft: MssqlBackupDraft) -> str? {
+    if draft.media.len == 0 {
+        return some(mssql_backup_no_destination)
+    }
+    if mssql_backup_is_log(draft.kind) && mssql.database_simple(draft.facts) {
+        return some(mssql_backup_simple_refusal(draft))
+    }
+    if mssql_backup_is_differential(draft.kind) && text.equal_fold(draft.database, "master") {
+        return some(mssql_backup_master_note)
+    }
+    if !draft.whole && !mssql_backup_is_log(draft.kind) && mssql_backup_pieces(draft).len == 0 {
+        return some(mssql_backup_no_pieces)
+    }
+    if text.trim(draft.name) == "" {
+        return some(mssql_backup_no_name)
+    }
+    none
+}
+
+fn mssql_backup_assembled(draft: MssqlBackupDraft) -> mssql.Backup ! MssqlBackupInvalid {
+    let expiry = mssql_backup_expiry_of(draft)?
+    let encryption = mssql_backup_encryption_of(draft)?
+    var backup = mssql.backup_new(draft.database, draft.kind, draft.media)
+    backup.copy_only = draft.copy_only
+    backup.pieces = mssql_backup_pieces(draft)
+    backup.media_set = mssql_backup_media_set(draft)
+    if draft.media_choice != MssqlBackupMedia.Format && draft.check_media {
+        backup.check_media = some(text.trim(draft.media_name))
+    }
+    backup.name = text.trim(draft.name)
+    backup.description = text.trim(draft.description)
+    backup.expiry = expiry
+    backup.compression = mssql_backup_compression_of(draft.compression)
+    backup.encryption = encryption
+    backup.checksum = draft.checksum
+    backup.continue_after_error = draft.continue_after_error
+    backup.log_end = draft.log_end
+    if draft.place == MssqlBackupPlace.Url {
+        backup.credential = draft.credential
+    }
+    backup.verify = draft.verify
+    backup
+}
+
+/// The backup the draft describes, or the first thing wrong with it: no destination, a log of a simple database, a differential of master, no files chosen, no name, a bad expiry, or encryption without a new media set or a key.
+pub fn mssql_backup_built(draft: MssqlBackupDraft) -> MssqlBackupBuilt {
+    let problem = mssql_backup_problem(draft)
+    if problem != none {
+        return MssqlBackupBuilt { backup: none, problem }
+    }
+    let backup = mssql_backup_assembled(draft) catch {
+        Problem(reason) => return MssqlBackupBuilt { backup: none, problem: some(reason) }
+    }
+    MssqlBackupBuilt { backup: some(backup), problem: none }
+}
+
+/// The statements as a script: each one followed by a GO line, the batches apart by a blank line.
+pub fn mssql_backup_script(statements: str[]) -> str {
+    var blocks: str[] = []
+    for statement in statements {
+        blocks.push("{statement}\nGO\n")
+    }
+    text.join(blocks, "\n")
+}
+
+/// The title of the job a backup runs as.
+pub fn mssql_backup_title(draft: MssqlBackupDraft) -> str {
+    "{mssql.backup_kind_label(draft.kind)} backup of {draft.database}"
+}

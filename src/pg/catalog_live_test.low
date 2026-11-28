@@ -1,0 +1,358 @@
+import core
+import std/testing
+import std/time
+
+struct Seeded {
+    catalog: *Catalog
+    database: str
+    schema: str
+}
+
+fn seeded_script(schema: str) -> str {
+    let statements = [
+        "CREATE SCHEMA {schema}",
+        "CREATE TABLE {schema}.orders (id int PRIMARY KEY, total numeric(10,2) NOT NULL, note text)",
+        "CREATE INDEX orders_total_idx ON {schema}.orders (total)",
+        "ALTER TABLE {schema}.orders ADD CONSTRAINT orders_total_check CHECK (total >= 0)",
+        "CREATE TABLE {schema}.\"50%_off\" (x int)",
+        "CREATE TABLE {schema}.\"50xxoff\" (x int)",
+        "CREATE TABLE {schema}.events (id int, at date) PARTITION BY RANGE (at)",
+        "CREATE TABLE {schema}.events_2026 PARTITION OF {schema}.events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
+        "CREATE VIEW {schema}.recent AS SELECT id FROM {schema}.orders",
+        "CREATE FUNCTION {schema}.touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+        "CREATE FUNCTION {schema}.add(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT a + b'",
+        "CREATE PROCEDURE {schema}.reset() LANGUAGE sql AS 'SELECT 1'",
+        "CREATE TRIGGER orders_touch BEFORE INSERT ON {schema}.orders FOR EACH ROW EXECUTE FUNCTION {schema}.touch()",
+        "CREATE POLICY orders_policy ON {schema}.orders USING (true)"
+    ]
+    var script = ""
+    for statement in statements {
+        script = "{script}{statement};\n"
+    }
+    script
+}
+
+fn seeded_open(t: *testing.T) -> Seeded {
+    let catalog = request_catalog(t)
+    let database = catalog_execute(catalog, "", "SELECT current_database()::text") catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return Seeded { catalog, database: "", schema: "" }
+        }
+    }
+    let schema = "datum_catalog_{time.monotonic()}"
+    catalog_table(catalog, "", seeded_script(schema)) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            core.Table { columns: [], rows: [], truncated: false }
+        }
+    }
+    Seeded { catalog, database: database ?? "", schema }
+}
+
+fn seeded_close(seeded: Seeded) {
+    catalog_table(seeded.catalog, "", "DROP SCHEMA IF EXISTS {seeded.schema} CASCADE") or core.Table { columns: [], rows: [], truncated: false }
+    catalog_close(seeded.catalog)
+}
+
+fn nodes_named(nodes: core.Node[]) -> str[] {
+    var names: str[] = []
+    for node in nodes {
+        names.push(core.path_name(node.path))
+    }
+    names
+}
+
+fn seeded_entries(t: *testing.T, seeded: Seeded, group: core.Path) -> core.Node[] {
+    catalog_children(seeded.catalog, group) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            []
+        }
+    }
+}
+
+fn seeded_entry(t: *testing.T, seeded: Seeded, group: core.Path, name: str) -> core.Path {
+    for node in seeded_entries(t, seeded, group) {
+        if core.path_name(node.path) == name {
+            return node.path
+        }
+    }
+    t.fatal("{name} is not under its group")
+    group
+}
+
+fn seeded_schema_entry(t: *testing.T, seeded: Seeded) -> core.Path {
+    seeded_entry(t, seeded, core.path_group(core.Path.Database(seeded.database), core.Kind.Schema), seeded.schema)
+}
+
+fn seeded_found_anywhere(t: *testing.T, seeded: Seeded, words: str, kind: core.Kind?) -> core.Node[] {
+    catalog_search(seeded.catalog, seeded.database, words, kind) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            []
+        }
+    }
+}
+
+fn seeded_found(t: *testing.T, seeded: Seeded, words: str, kind: core.Kind?) -> core.Node[] {
+    var own: core.Node[] = []
+    for node in seeded_found_anywhere(t, seeded, words, kind) {
+        if core.path_schema(node.path) == some(seeded.schema) {
+            own.push(node)
+        }
+    }
+    own
+}
+
+fn test_names_list_the_tables_views_functions_and_procedures_of_the_connected_database(t: *testing.T) {
+    let seeded = seeded_open(t)
+    defer seeded_close(seeded)
+    let names = catalog_names(seeded.catalog) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    var kinds: str[] = []
+    for node in names {
+        match node.path {
+            Object(database, folder, schema, name) => {
+                t.equal(database, seeded.database)
+                t.not_equal(schema, "pg_catalog")
+                t.not_equal(schema, "information_schema")
+                if schema == seeded.schema {
+                    kinds.push("{name}:{core.folder_code(folder)}")
+                }
+            }
+            _ => t.fatal("a name was not an object")
+        }
+    }
+    t.equal_slice(kinds, ["50%_off:T", "50xxoff:T", "add:F", "events:T", "events_2026:T", "orders:T", "recent:V", "reset:P", "touch:F"])
+}
+
+fn test_the_server_lists_the_databases_its_login_may_connect_to_and_template_databases_only_when_system_objects_show(t: *testing.T) {
+    let seeded = seeded_open(t)
+    defer seeded_close(seeded)
+    let plain = nodes_named(seeded_entries(t, seeded, core.Path.Server))
+    t.contains_item(plain, seeded.database)
+    t.is_false(has_name(plain, "template1"))
+    catalog_show_system(seeded.catalog, true)
+    let every = nodes_named(seeded_entries(t, seeded, core.Path.Server))
+    t.contains_item(every, "template1")
+}
+
+fn has_name(names: str[], wanted: str) -> bool {
+    for name in names {
+        if name == wanted {
+            return true
+        }
+    }
+    false
+}
+
+fn test_a_folder_lists_its_objects_with_a_routines_arguments_and_an_object_lists_its_columns(t: *testing.T) {
+    let seeded = seeded_open(t)
+    defer seeded_close(seeded)
+    var tables: str[] = []
+    for node in seeded_entries(t, seeded, core.Path.Folder(seeded.database, core.Folder.Tables)) {
+        match node.path {
+            Object(_, _, schema, name) => {
+                if schema == seeded.schema {
+                    tables.push(name)
+                }
+            }
+            _ => {}
+        }
+    }
+    t.equal_slice(tables, ["50%_off", "50xxoff", "events", "events_2026", "orders"])
+    var views: str[] = []
+    for node in seeded_entries(t, seeded, core.Path.Folder(seeded.database, core.Folder.Views)) {
+        match node.path {
+            Object(_, _, schema, name) => {
+                if schema == seeded.schema {
+                    views.push(name)
+                }
+            }
+            _ => {}
+        }
+    }
+    t.equal_slice(views, ["recent"])
+    var routines: str[] = []
+    for node in seeded_entries(t, seeded, core.Path.Folder(seeded.database, core.Folder.Functions)) {
+        match node.path {
+            Object(_, _, schema, name) => {
+                if schema == seeded.schema {
+                    let arguments = node.detail ?? "none"
+                    routines.push("{name}({arguments})")
+                }
+            }
+            _ => {}
+        }
+    }
+    t.equal_slice(routines, ["add(a integer, b integer)", "touch(none)"])
+    let orders = core.Path.Object(seeded.database, core.Folder.Tables, seeded.schema, "orders")
+    let columns = seeded_entries(t, seeded, orders)
+    t.equal_slice(nodes_named(columns), ["id", "total", "note"])
+    t.equal(columns[0].detail, some("integer, not null"))
+    t.equal(columns[1].detail, some("numeric(10,2), not null"))
+    t.equal(columns[2].detail, some("text, null"))
+    let function = core.Path.Object(seeded.database, core.Folder.Functions, seeded.schema, "add")
+    t.equal(seeded_entries(t, seeded, function).len, 0)
+}
+
+fn test_a_schema_lists_what_it_holds_by_kind_and_a_table_lists_what_hangs_from_it(t: *testing.T) {
+    let seeded = seeded_open(t)
+    defer seeded_close(seeded)
+    let schema = seeded_schema_entry(t, seeded)
+    let orders = seeded_entry(t, seeded, core.path_group(schema, core.Kind.Table), "orders")
+    t.equal_slice(nodes_named(seeded_entries(t, seeded, core.path_group(orders, core.Kind.Column))), ["id", "total", "note"])
+    t.equal_slice(nodes_named(seeded_entries(t, seeded, core.path_group(orders, core.Kind.Index))), ["orders_pkey", "orders_total_idx"])
+    t.equal_slice(nodes_named(seeded_entries(t, seeded, core.path_group(orders, core.Kind.Trigger))), ["orders_touch"])
+    t.equal_slice(nodes_named(seeded_entries(t, seeded, core.path_group(orders, core.Kind.Policy))), ["orders_policy"])
+    let constraints = seeded_entries(t, seeded, core.path_group(orders, core.Kind.Constraint))
+    t.equal_slice(nodes_named(constraints), ["orders_pkey", "orders_total_check"])
+    t.equal(constraints[0].detail, some("primary key"))
+    t.equal(constraints[1].detail, some("check"))
+    let events = seeded_entry(t, seeded, core.path_group(schema, core.Kind.Table), "events")
+    let partitions = seeded_entries(t, seeded, core.path_group(events, core.Kind.Partition))
+    t.equal_slice(nodes_named(partitions), ["events_2026"])
+    t.equal(partitions[0].detail, some("FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')"))
+    t.equal(core.path_schema(partitions[0].path), core.path_schema(events))
+    t.equal_slice(nodes_named(seeded_entries(t, seeded, core.path_group(schema, core.Kind.View))), ["recent"])
+    t.equal_slice(nodes_named(seeded_entries(t, seeded, core.path_group(schema, core.Kind.Procedure))), ["reset"])
+    t.equal_slice(nodes_named(seeded_entries(t, seeded, core.path_group(schema, core.Kind.TriggerFunction))), ["touch"])
+    t.equal_slice(nodes_named(seeded_entries(t, seeded, core.path_group(schema, core.Kind.Function))), ["add"])
+}
+
+fn test_the_servers_own_schemas_are_listed_only_when_system_objects_show(t: *testing.T) {
+    let seeded = seeded_open(t)
+    defer seeded_close(seeded)
+    let schemas = core.path_group(core.Path.Database(seeded.database), core.Kind.Schema)
+    let plain = nodes_named(seeded_entries(t, seeded, schemas))
+    t.contains_item(plain, seeded.schema)
+    t.contains_item(plain, "public")
+    t.is_false(has_name(plain, "pg_catalog"))
+    t.is_false(has_name(plain, "information_schema"))
+    catalog_show_system(seeded.catalog, true)
+    let every = nodes_named(seeded_entries(t, seeded, schemas))
+    t.contains_item(every, "pg_catalog")
+    t.contains_item(every, "information_schema")
+}
+
+fn test_every_kind_of_entry_is_accepted_by_the_server_whatever_it_hangs_from(t: *testing.T) {
+    let seeded = seeded_open(t)
+    defer seeded_close(seeded)
+    for system in [false, true] {
+        catalog_show_system(seeded.catalog, system)
+        for kind in core.all_kinds() {
+            let group = core.path_group(core.Path.Database(seeded.database), kind)
+            catalog_children(seeded.catalog, group) catch {
+                e => {
+                    t.fatal("{core.kind_code(kind)}: {describe_session_error(e)}")
+                    []
+                }
+            }
+        }
+    }
+}
+
+fn test_search_finds_objects_by_a_part_of_their_name_and_places_them_in_the_tree(t: *testing.T) {
+    let seeded = seeded_open(t)
+    defer seeded_close(seeded)
+    let schema = seeded_schema_entry(t, seeded)
+    let orders = seeded_entry(t, seeded, core.path_group(schema, core.Kind.Table), "orders")
+    let tables = seeded_found(t, seeded, "ORDERS", none)
+    var found = false
+    for node in tables {
+        if core.paths_equal(node.path, orders) {
+            found = true
+        }
+    }
+    t.is_true(found)
+    let total = seeded_found(t, seeded, "orders_total", none)
+    var held: str[] = []
+    for node in total {
+        match node.path {
+            Entry(parent, kind, _, name, _) => {
+                match *parent {
+                    Group(owner, group) => {
+                        if core.paths_equal(*owner, orders) {
+                            held.push("{core.kind_code(group)}:{core.kind_code(kind)}:{name}")
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    t.equal_slice(held, ["constraint:constraint:orders_total_check", "index:index:orders_total_idx"])
+}
+
+fn test_search_narrows_to_one_kind_and_matches_percent_and_underscore_literally(t: *testing.T) {
+    let seeded = seeded_open(t)
+    defer seeded_close(seeded)
+    let literal = nodes_named(seeded_found(t, seeded, "50%_off", none))
+    t.equal_slice(literal, ["50%_off"])
+    let wildcards = nodes_named(seeded_found(t, seeded, "50", core.Kind.Table))
+    t.equal_slice(wildcards, ["50%_off", "50xxoff"])
+    let triggers = nodes_named(seeded_found(t, seeded, "touch", core.Kind.Trigger))
+    t.equal_slice(triggers, ["orders_touch"])
+    let functions = seeded_found(t, seeded, "touch", core.Kind.TriggerFunction)
+    t.equal_slice(nodes_named(functions), ["touch"])
+    t.equal(functions[0].detail, none)
+    let routines = seeded_found(t, seeded, "add", core.Kind.Function)
+    t.equal(routines[0].detail, some("a integer, b integer"))
+}
+
+fn test_search_places_a_partition_under_its_parent(t: *testing.T) {
+    let seeded = seeded_open(t)
+    defer seeded_close(seeded)
+    let schema = seeded_schema_entry(t, seeded)
+    let events = seeded_entry(t, seeded, core.path_group(schema, core.Kind.Table), "events")
+    let partition = seeded_found(t, seeded, "events_2026", core.Kind.Table)
+    t.equal(partition.len, 1)
+    t.equal(partition[0].detail, some("FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')"))
+    t.equal(core.path_schema(partition[0].path), core.path_schema(events))
+    match partition[0].path {
+        Entry(parent, _, _, _, _) => {
+            match *parent {
+                Group(owner, group) => {
+                    t.equal(group, core.Kind.Partition)
+                    t.is_true(core.paths_equal(*owner, events))
+                }
+                _ => t.fatal("the partition has no group")
+            }
+        }
+        _ => t.fatal("the partition is not an entry")
+    }
+}
+
+fn test_search_hides_the_servers_own_objects_until_system_objects_show(t: *testing.T) {
+    let seeded = seeded_open(t)
+    defer seeded_close(seeded)
+    t.equal(seeded_found_anywhere(t, seeded, "pg_class", core.Kind.Table).len, 0)
+    catalog_show_system(seeded.catalog, true)
+    t.is_true(seeded_found_anywhere(t, seeded, "pg_class", core.Kind.Table).len > 0)
+}
+
+fn test_search_answers_at_most_five_hundred_hits(t: *testing.T) {
+    let seeded = seeded_open(t)
+    defer seeded_close(seeded)
+    catalog_show_system(seeded.catalog, true)
+    t.equal(seeded_found_anywhere(t, seeded, "a", none).len, core.search_limit)
+}
+
+fn test_a_search_of_another_database_reads_that_databases_catalog(t: *testing.T) {
+    let seeded = seeded_open(t)
+    defer seeded_close(seeded)
+    let elsewhere = catalog_search(seeded.catalog, "template1", seeded.schema, core.Kind.Schema) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    t.equal(elsewhere.len, 0)
+    t.equal(seeded_found(t, seeded, seeded.schema, core.Kind.Schema).len, 1)
+}

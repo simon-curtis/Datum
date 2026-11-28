@@ -1,0 +1,103 @@
+import std/ui
+import win32
+
+pub const prompts_missing_notice: str = "No file dialog is attached to this build."
+
+pub struct PathsRequest {
+    pub label: str
+    pub folders: bool
+    pub multiple: bool
+}
+
+pub struct NewPathRequest {
+    pub directory: str
+    pub name: str
+}
+
+pub struct Prompted {
+    pub paths: str[] = []
+    pub failure: str? = none
+}
+
+pub struct Prompts {
+    pub paths: fn(PathsRequest) -> Prompted
+    pub new_path: fn(NewPathRequest) -> Prompted
+}
+
+fn prompts_native_paths(owner: str, request: PathsRequest) -> Prompted {
+    let options = win32.OpenOptions { owner, label: request.label, folders: request.folders, multiple: request.multiple }
+    let paths = win32.open_paths(options) catch {
+        error => return Prompted { failure: some(win32.describe_dialog(error)) }
+    }
+    Prompted { paths }
+}
+
+fn prompts_native_new_path(owner: str, request: NewPathRequest) -> Prompted {
+    let chosen = win32.save_path(owner, request.directory, request.name) catch {
+        error => return Prompted { failure: some(win32.describe_dialog(error)) }
+    }
+    match chosen {
+        some(path) => Prompted { paths: [path] }
+        none => Prompted {}
+    }
+}
+
+/// The Windows common dialogs, modal to the window titled `owner`.
+pub fn prompts_native(owner: str) -> Prompts {
+    Prompts {
+        paths: fn(request: PathsRequest) -> Prompted { prompts_native_paths(owner, request) },
+        new_path: fn(request: NewPathRequest) -> Prompted { prompts_native_new_path(owner, request) },
+    }
+}
+
+fn prompts_settled(prompted: Prompted, chosen: fn(str[]), failed: fn(str)) {
+    match prompted.failure {
+        some(message) => failed(message)
+        none => {
+            if prompted.paths.len > 0 {
+                chosen(prompted.paths)
+            }
+        }
+    }
+}
+
+fn prompts_paths_job(post: ui.Handle, prompts: Prompts, request: PathsRequest, chosen: fn(str[]), failed: fn(str)) {
+    let prompted = prompts.paths(request)
+    ui.post(post, fn() { prompts_settled(prompted, chosen, failed) })
+}
+
+fn prompts_new_path_job(post: ui.Handle, prompts: Prompts, request: NewPathRequest, chosen: fn(str[]), failed: fn(str)) {
+    let prompted = prompts.new_path(request)
+    ui.post(post, fn() { prompts_settled(prompted, chosen, failed) })
+}
+
+/// Asks for files or folders on a thread of its own, so the window keeps drawing while the dialog is open, then hands the chosen paths to `chosen` on the window thread, or the reason it could not open to `failed`. A cancelled dialog calls neither.
+pub fn prompts_ask_paths(state: ui.Signal[Shell], request: PathsRequest, chosen: fn(str[]), failed: fn(str)) {
+    let host = ui.get(state).host
+    let prompts = host.prompts ?? {
+        prompts_settled(Prompted { failure: some(prompts_missing_notice) }, chosen, failed)
+        return
+    }
+    match host.post {
+        some(post) => {
+            spawn prompts_paths_job(post, prompts, request, chosen, failed)
+        }
+        none => prompts_settled(prompts.paths(request), chosen, failed)
+    }
+}
+
+/// Asks where to save on a thread of its own and hands the chosen path to `chosen` on the window thread, or the reason it could not open to `failed`. A cancelled dialog calls neither.
+pub fn prompts_ask_new_path(state: ui.Signal[Shell], request: NewPathRequest, chosen: fn(str), failed: fn(str)) {
+    let host = ui.get(state).host
+    let accepted = fn(paths: str[]) { chosen(paths[0]) }
+    let prompts = host.prompts ?? {
+        prompts_settled(Prompted { failure: some(prompts_missing_notice) }, accepted, failed)
+        return
+    }
+    match host.post {
+        some(post) => {
+            spawn prompts_new_path_job(post, prompts, request, accepted, failed)
+        }
+        none => prompts_settled(prompts.new_path(request), accepted, failed)
+    }
+}

@@ -1,0 +1,220 @@
+import core
+import islands = std/ui/islands
+import mssql
+import std/slices
+import std/text
+import std/ui
+import std/unicode
+
+pub const mssql_files_dialog_id: str = "server-files"
+pub const mssql_files_name_note: str = "Name the file"
+pub const mssql_files_folder_note: str = "Choose a folder"
+
+/// What a server files card chooses: a file in a folder, or a folder.
+pub enum MssqlFilesPurpose {
+    File
+    Folder
+}
+
+/// The state of the server files card of one window: the folder it lists and what that folder holds, whether a listing is under way, why the last one failed, the file name being typed, and the ticket of the newest listing, so an older reply is dropped.
+pub struct MssqlFiles {
+    pub server: str
+    pub folder: ui.Signal[str]
+    pub entries: ui.Signal[islands.PathEntry[]]
+    pub loading: ui.Signal[bool]
+    pub status: ui.Signal[str?]
+    pub name: ui.Signal[str]
+    pub ticket: ui.Signal[i64]
+}
+
+/// What choosing in the card came to: the path chosen, or what the person must put right first.
+pub struct MssqlFilesChoice {
+    pub path: str?
+    pub status: str?
+}
+
+/// A card with nothing listed, for the server under `server`.
+pub fn mssql_files_made(cx: ui.Context, server: str) -> MssqlFiles {
+    MssqlFiles {
+        server
+        folder: ui.signal(cx, "")
+        entries: ui.signal(cx, mssql_files_nothing())
+        loading: ui.signal(cx, false)
+        status: ui.signal(cx, mssql_files_unsaid())
+        name: ui.signal(cx, "")
+        ticket: ui.signal(cx, 0)
+    }
+}
+
+fn mssql_files_nothing() -> islands.PathEntry[] {
+    []
+}
+
+fn mssql_files_unsaid() -> str? {
+    none
+}
+
+fn mssql_files_cell(row: core.Cell[], index: i64) -> str {
+    if index >= row.len {
+        return ""
+    }
+    row[index].value ?? ""
+}
+
+fn mssql_files_before(path_entry: islands.PathEntry, entry: islands.PathEntry) -> bool {
+    if path_entry.directory != entry.directory {
+        return path_entry.directory
+    }
+    let left = unicode.lower(path_entry.name)
+    let right = unicode.lower(entry.name)
+    if left != right {
+        return left < right
+    }
+    path_entry.name < entry.name
+}
+
+/// The rows of a listing, folders before files and each group by name without regard to case. A drive listing names each drive's root; a folder listing carries the name in its first column and 1 in its third for a file.
+pub fn mssql_files_entries(table: core.Table, drives: bool) -> islands.PathEntry[] {
+    var entries: islands.PathEntry[] = []
+    for row in table.rows {
+        if drives {
+            entries.push(islands.PathEntry { name: "{mssql_files_cell(row, 0)}:\\", directory: true })
+        } else {
+            entries.push(islands.PathEntry { name: mssql_files_cell(row, 0), directory: mssql_files_cell(row, 2) != "1" })
+        }
+    }
+    slices.sort_by(mut entries, mssql_files_before)
+    entries
+}
+
+fn mssql_files_has_separator(name: str) -> bool {
+    text.contains(name, "\\") || text.contains(name, "/")
+}
+
+fn mssql_files_trimmed(folder: str) -> str {
+    var end = folder.len
+    for end > 0 && (folder[end - 1] == '\\' || folder[end - 1] == '/') {
+        end -= 1
+    }
+    folder[..end]
+}
+
+/// The path the Choose button picks: for a file, the typed name inside the folder unless it already holds a separator; for a folder, the folder without its closing separator. Nothing is picked until a name or a folder is there.
+pub fn mssql_files_choice(purpose: MssqlFilesPurpose, folder: str, name: str) -> MssqlFilesChoice {
+    var chosen = ""
+    match purpose {
+        File => {
+            let typed = text.trim(name)
+            if typed == "" {
+                return MssqlFilesChoice { path: none, status: some(mssql_files_name_note) }
+            }
+            chosen = if mssql_files_has_separator(typed) { typed } else { mssql.join_path(folder, typed) }
+        }
+        Folder => {
+            chosen = mssql_files_trimmed(folder)
+        }
+    }
+    if chosen == "" {
+        return MssqlFilesChoice { path: none, status: some(mssql_files_folder_note) }
+    }
+    MssqlFilesChoice { path: some(chosen), status: none }
+}
+
+fn mssql_files_failure(reason: str) -> str {
+    "The server could not list this folder: {reason}"
+}
+
+fn mssql_files_settled(files: MssqlFiles, ticket: i64, drives: bool, answer: core.Answer[core.Table]) {
+    if ui.get(files.ticket) != ticket {
+        return
+    }
+    ui.set(files.loading, false)
+    match answer.failure {
+        some(reason) => {
+            ui.set(files.entries, mssql_files_nothing())
+            ui.set(files.status, some(mssql_files_failure(reason)))
+            return
+        }
+        none => {}
+    }
+    let table = answer.value ?? return
+    ui.set(files.entries, mssql_files_entries(table, drives))
+}
+
+fn mssql_files_loaded(state: ui.Signal[Shell], files: MssqlFiles, folder: str) {
+    let drives = folder == ""
+    let sql = if drives { mssql.drives_query } else { mssql.listing(folder) }
+    let ticket = ui.get(files.ticket) + 1
+    ui.set(files.ticket, ticket)
+    ui.set(files.folder, folder)
+    ui.set(files.loading, true)
+    ui.set(files.status, mssql_files_unsaid())
+    let work = fn(link: *EngineLink) -> core.Answer[core.Table] { engine_table(link, "", sql) }
+    let done = fn(answer: core.Answer[core.Table]) { mssql_files_settled(files, ticket, drives, answer) }
+    if !tree_sql(state, files.server, work, done) {
+        ui.set(files.loading, false)
+        ui.set(files.entries, mssql_files_nothing())
+        ui.set(files.status, some(mssql_files_failure("the server is not connected")))
+    }
+}
+
+fn mssql_files_row_opened(state: ui.Signal[Shell], files: MssqlFiles, purpose: MssqlFilesPurpose, index: i64) {
+    let entries = ui.get(files.entries)
+    if index < 0 || index >= entries.len {
+        return
+    }
+    let entry = entries[index]
+    if entry.directory {
+        mssql_files_loaded(state, files, mssql.join_path(ui.get(files.folder), entry.name))
+        return
+    }
+    if purpose == MssqlFilesPurpose.File {
+        ui.set(files.name, entry.name)
+    }
+}
+
+fn mssql_files_picked(cx: ui.Context, files: MssqlFiles, purpose: MssqlFilesPurpose, chosen: fn(str)) {
+    let choice = mssql_files_choice(purpose, ui.get(files.folder), ui.get(files.name))
+    match choice.path {
+        some(path) => {
+            ui.close_overlay(cx, mssql_files_dialog_id)
+            chosen(path)
+        }
+        none => ui.set(files.status, choice.status)
+    }
+}
+
+fn mssql_files_view(files: MssqlFiles, purpose: MssqlFilesPurpose, title: str) -> islands.PathBrowser {
+    var file: str? = none
+    if purpose == MssqlFilesPurpose.File {
+        file = some(ui.get(files.name))
+    }
+    let verb = if purpose == MssqlFilesPurpose.File { "Choose file" } else { "Choose folder" }
+    islands.PathBrowser { id: mssql_files_dialog_id, title, place: ui.get(files.folder), entries: ui.get(files.entries), loading: ui.get(files.loading), status: ui.get(files.status), file, verb }
+}
+
+fn mssql_files_handlers(state: ui.Signal[Shell], cx: ui.Context, files: MssqlFiles, purpose: MssqlFilesPurpose, chosen: fn(str)) -> islands.PathBrowserHandlers {
+    islands.PathBrowserHandlers {
+        up: fn() { mssql_files_loaded(state, files, mssql.parent_path(ui.get(files.folder))) }
+        drives: fn() { mssql_files_loaded(state, files, "") }
+        opened: fn(index: i64) { mssql_files_row_opened(state, files, purpose, index) }
+        named: fn(name: str) { ui.set(files.name, name) }
+        chosen: fn() { mssql_files_picked(cx, files, purpose, chosen) }
+        dismissed: fn() { ui.close_overlay(cx, mssql_files_dialog_id) }
+    }
+}
+
+/// Opens the card on the window that holds `cx`, listing the folder of `start`, or the drives when `start` names none. For a file the card starts with the file name of `start`; for a folder `start` is the folder. Choosing closes the card and calls `chosen` with the path.
+pub fn mssql_files_opened(state: ui.Signal[Shell], cx: ui.Context, look: islands.Theme, files: MssqlFiles, purpose: MssqlFilesPurpose, title: str, start: str, chosen: fn(str)) {
+    var folder = start
+    var name = ""
+    if purpose == MssqlFilesPurpose.File {
+        let parts = mssql.split_path(start)
+        folder = parts.folder
+        name = parts.name
+    }
+    ui.set(files.name, name)
+    mssql_files_loaded(state, files, folder)
+    let handlers = mssql_files_handlers(state, cx, files, purpose, chosen)
+    ui.open_dialog(cx, mssql_files_dialog_id, fn() -> ui.Element { islands.path_browser(look, mssql_files_view(files, purpose, title), handlers) })
+}

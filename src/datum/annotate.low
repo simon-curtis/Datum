@@ -1,0 +1,349 @@
+import diff
+import git
+import rope
+import std/filepath
+import std/text
+import std/time
+import std/time/duration
+import std/ui
+
+const annotate_pause_ms: i64 = 300
+
+/// A run of lines of a tab that differs from its file as HEAD holds it: lines `first` up to but not including `last` of the tab stand where lines `base_first` up to but not including `base_last` of HEAD stood. Either run can be empty, not both.
+pub struct AnnotateHunk {
+    pub first: i64
+    pub last: i64
+    pub base_first: i64
+    pub base_last: i64
+}
+
+/// The file of a tab as the commit `head` holds it, a line to an entry without its line break.
+pub struct AnnotateBase {
+    pub repository: git.Repository
+    pub relative: str
+    pub head: str
+    pub lines: str[]
+}
+
+/// What git says of the text of one revision of a tab: the file as HEAD holds it, the runs of lines that differ from it in ascending order, none touching the next, and who wrote each line of HEAD. An edit carries the runs to the new revision and marks them `carried` until a comparison of that revision lands. `blamed` names the commit `blame` was read at.
+pub struct Annotations {
+    pub base: AnnotateBase? = none
+    pub hunks: AnnotateHunk[] = []
+    pub checked: bool = false
+    pub carried: bool = false
+    pub revision: u64 = 0
+    pub blame: git.Blame = git.Blame {}
+    pub blamed: str = ""
+}
+
+/// How a tab's comparisons with HEAD are scheduled, and the lines its eyebrows sit above as of revision `brows_revision` of the tab. Only the window thread reads or writes it. `stale` asks the next comparison to read HEAD again.
+pub struct AnnotateWatch {
+    pub waiting: bool = false
+    pub running: bool = false
+    pub blaming: bool = false
+    pub stale: bool = true
+    pub brows: i64[] = []
+    pub brows_revision: u64 = 0
+    pub brows_read: bool = false
+}
+
+/// Returns whether the runs of the tab sit on the lines of its text as they stand now.
+pub fn annotate_shown(tab: Tab) -> bool {
+    tab.annotations.checked && tab.annotations.revision == tab.revision
+}
+
+fn annotate_brows_read(tab: Tab) -> i64[] {
+    var brows: i64[] = []
+    var waiting = true
+    for line, info in tab.lines {
+        if info.separator {
+            waiting = true
+            continue
+        }
+        if waiting && text.trim(rope_line(tab.text, line)) != "" {
+            brows.push(line)
+            waiting = false
+        }
+    }
+    brows
+}
+
+/// Returns the lines of the tab an eyebrow sits above, in ascending order: the first line holding text of each batch, once the blame of HEAD is read.
+pub fn annotate_brows(tab: Tab) -> i64[] {
+    if tab.annotations.base == none || tab.annotations.blame.lines.len == 0 {
+        return []
+    }
+    let watch = tab.annotate_watch
+    if !watch.brows_read || watch.brows_revision != tab.revision {
+        watch.brows = annotate_brows_read(tab)
+        watch.brows_revision = tab.revision
+        watch.brows_read = true
+    }
+    watch.brows
+}
+
+fn annotate_settled(tab: Tab) -> bool {
+    annotate_shown(tab) && !tab.annotations.carried
+}
+
+fn annotate_moved(hunk: AnnotateHunk, shift: i64) -> AnnotateHunk {
+    AnnotateHunk { first: hunk.first + shift, last: hunk.last + shift, base_first: hunk.base_first, base_last: hunk.base_last }
+}
+
+fn annotate_grown(region: LineRegion) -> i64 {
+    (region.new_last - region.new_first) - (region.old_last - region.old_first)
+}
+
+/// Returns the runs carried across an edit that replaced the line regions, which are in ascending order and in the lines before the edit. A region and every run it touches become one run, which stands where the same lines of HEAD stood, and the runs below move by the lines the regions before them added or removed.
+pub fn annotate_hunks_carried(hunks: AnnotateHunk[], regions: LineRegion[]) -> AnnotateHunk[] {
+    var out: AnnotateHunk[] = []
+    var at = 0
+    var index = 0
+    var shift = 0
+    var drift = 0
+    for index < regions.len {
+        let start = regions[index].old_first
+        for at < hunks.len && hunks[at].last < start {
+            out.push(annotate_moved(hunks[at], shift))
+            drift = hunks[at].last - hunks[at].base_last
+            at += 1
+        }
+        let before = drift
+        var first = start
+        var last = start
+        var grown = 0
+        for {
+            if index < regions.len && regions[index].old_first <= last {
+                if regions[index].old_last + 1 > last {
+                    last = regions[index].old_last + 1
+                }
+                grown += annotate_grown(regions[index])
+                index += 1
+                continue
+            }
+            if at < hunks.len && hunks[at].first <= last {
+                if hunks[at].first < first {
+                    first = hunks[at].first
+                }
+                if hunks[at].last > last {
+                    last = hunks[at].last
+                }
+                drift = hunks[at].last - hunks[at].base_last
+                at += 1
+                continue
+            }
+            break
+        }
+        out.push(AnnotateHunk { first: first + shift, last: last + shift + grown, base_first: first - before, base_last: last - drift })
+        shift += grown
+    }
+    for at < hunks.len {
+        out.push(annotate_moved(hunks[at], shift))
+        at += 1
+    }
+    out
+}
+
+/// Returns what git says of the tab carried across an edit to `revision`. Runs of any other revision are returned as they are, and a tab with no file in HEAD has nothing to compare again.
+pub fn annotate_carried(tab: Tab, regions: LineRegion[], revision: u64) -> Annotations {
+    var next = tab.annotations
+    if !annotate_shown(tab) {
+        return next
+    }
+    next.revision = revision
+    if next.base == none {
+        return next
+    }
+    next.hunks = annotate_hunks_carried(tab.annotations.hunks, regions)
+    next.carried = true
+    next
+}
+
+/// Returns the index of the first run whose lines end at or after `line`.
+pub fn annotate_first_from(hunks: AnnotateHunk[], line: i64) -> i64 {
+    var low = 0
+    var high = hunks.len
+    for low < high {
+        let middle = (low + high) / 2
+        if hunks[middle].last < line {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+/// Returns the line of HEAD that `line` of the tab stands for, or `none` for a line inside a run that differs from HEAD.
+pub fn annotate_base_line(hunks: AnnotateHunk[], line: i64) -> i64? {
+    let at = annotate_first_from(hunks, line)
+    if at < hunks.len && hunks[at].first <= line && line < hunks[at].last {
+        return none
+    }
+    if at < hunks.len && hunks[at].last == line {
+        return some(line - (hunks[at].last - hunks[at].base_last))
+    }
+    if at == 0 {
+        return some(line)
+    }
+    some(line - (hunks[at - 1].last - hunks[at - 1].base_last))
+}
+
+/// Returns the lines of a document without their line breaks.
+pub fn annotate_lines(document: rope.Rope) -> str[] {
+    var lines: str[] = []
+    for line in 0..rope.len_lines(document) {
+        lines.push(rope_line(document, line))
+    }
+    lines
+}
+
+/// Returns the runs of `lines` that differ from `base`, placed where `git diff` places them.
+pub fn annotate_hunks(base: str[], lines: str[]) -> AnnotateHunk[] {
+    let found = diff.compute(diff.Algorithm.Histogram, diff.input(base, lines), some(diff.Text { before: base, after: lines }))
+    var hunks: AnnotateHunk[] = []
+    for hunk in diff.hunks(found) {
+        hunks.push(AnnotateHunk { first: hunk.after.start, last: hunk.after.end, base_first: hunk.before.start, base_last: hunk.before.end })
+    }
+    hunks
+}
+
+fn annotate_repository(path: str) -> git.Repository? {
+    git.discover(filepath.dir(path)) catch { error => none }
+}
+
+fn annotate_base_at(repository: git.Repository, relative: str, head: str) -> AnnotateBase? {
+    let body = git.show(repository, "{head}:{relative}") catch { error => return none }
+    AnnotateBase { repository, relative, head, lines: annotate_lines(rope.from_str(body)) }
+}
+
+/// Reads the file at `path` as HEAD holds it, or returns `held` when HEAD still names the commit it was read at. A file outside a repository, or one HEAD does not hold, has none.
+pub fn annotate_base_read(path: str, held: AnnotateBase?) -> AnnotateBase? {
+    let repository = annotate_repository(path) ?? return none
+    let relative = git.relative_path(repository, path) ?? return none
+    let head = git.head(repository) catch { error => return none }
+    match held {
+        some(known) => {
+            if known.head == head && known.relative == relative {
+                return held
+            }
+        }
+        none => {}
+    }
+    annotate_base_at(repository, relative, head)
+}
+
+fn annotate_set(base: AnnotateBase?, hunks: AnnotateHunk[], revision: u64) -> fn(Tab) -> Tab {
+    fn(current: Tab) -> Tab {
+        var next = current
+        next.annotations.base = base
+        if current.revision == revision {
+            next.annotations.hunks = hunks
+            next.annotations.checked = true
+            next.annotations.carried = false
+            next.annotations.revision = revision
+        }
+        next
+    }
+}
+
+fn annotate_landed(state: ui.Signal[Shell], id: i64, revision: u64, base: AnnotateBase?, hunks: AnnotateHunk[]) {
+    let tab = tabs_find(ui.get(state).tabs, id) ?? return
+    tab.annotate_watch.running = false
+    tab_swapped(state, id, annotate_set(base, hunks, revision))
+}
+
+fn annotate_job(post: ui.Handle, state: ui.Signal[Shell], id: i64, revision: u64, path: str, document: rope.Rope, held: AnnotateBase?, reread: bool) {
+    let base = if reread { annotate_base_read(path, held) } else { held }
+    var hunks: AnnotateHunk[] = []
+    match base {
+        some(known) => {
+            hunks = annotate_hunks(known.lines, annotate_lines(document))
+        }
+        none => {}
+    }
+    ui.post(post, fn() { annotate_landed(state, id, revision, base, hunks) })
+}
+
+fn annotate_waited(post: ui.Handle, state: ui.Signal[Shell], id: i64, revision: u64, pause_ms: i64) {
+    if pause_ms > 0 {
+        time.sleep_for(duration.milliseconds(pause_ms))
+    }
+    ui.post(post, fn() { annotate_due(state, id, revision) })
+}
+
+fn annotate_scheduled(state: ui.Signal[Shell], post: ui.Handle, tab: Tab, pause_ms: i64) {
+    tab.annotate_watch.waiting = true
+    spawn annotate_waited(post, state, tab.id, tab.revision, pause_ms)
+}
+
+fn annotate_due(state: ui.Signal[Shell], id: i64, asked: u64) {
+    let shell = ui.get(state)
+    let tab = tabs_find(shell.tabs, id) ?? return
+    tab.annotate_watch.waiting = false
+    let post = shell.host.post ?? return
+    let path = tab.document.path ?? return
+    if tab.revision != asked {
+        annotate_scheduled(state, post, tab, annotate_pause_ms)
+        return
+    }
+    let reread = tab.annotate_watch.stale
+    tab.annotate_watch.stale = false
+    tab.annotate_watch.running = true
+    spawn annotate_job(post, state, id, tab.revision, path, tab.text, tab.annotations.base, reread)
+}
+
+fn annotate_blame_set(head: str, found: git.Blame) -> fn(Tab) -> Tab {
+    fn(current: Tab) -> Tab {
+        var next = current
+        next.annotations.blame = found
+        next.annotations.blamed = head
+        next
+    }
+}
+
+fn annotate_blame_landed(state: ui.Signal[Shell], id: i64, head: str, found: git.Blame) {
+    let tab = tabs_find(ui.get(state).tabs, id) ?? return
+    tab.annotate_watch.blaming = false
+    tab_swapped(state, id, annotate_blame_set(head, found))
+}
+
+fn annotate_blame_job(post: ui.Handle, state: ui.Signal[Shell], id: i64, base: AnnotateBase) {
+    let found = git.blame(base.repository, base.head, base.relative) catch { error => git.Blame {} }
+    ui.post(post, fn() { annotate_blame_landed(state, id, base.head, found) })
+}
+
+fn annotate_blame_watched(state: ui.Signal[Shell], shell: Shell, tab: Tab) {
+    if tab.annotate_watch.blaming {
+        return
+    }
+    let base = tab.annotations.base ?? return
+    if tab.annotations.blamed == base.head {
+        return
+    }
+    let post = shell.host.post ?? return
+    tab.annotate_watch.blaming = true
+    spawn annotate_blame_job(post, state, tab.id, base)
+}
+
+/// Compares the tab with its file in HEAD once typing has paused, when its runs do not describe its text as it stands or HEAD may have moved, and no comparison is waiting or running; called as the editor draws. The first comparison of a tab starts at once. While the blame column shows, it reads who wrote each line of HEAD once for each commit HEAD names. Git and the comparison run off the window thread, and the runs land only if the revision they were made for is still the tab's.
+pub fn annotate_watched(state: ui.Signal[Shell], shell: Shell, tab: Tab) {
+    if tab.document.path == none || tab.annotate_watch.waiting || tab.annotate_watch.running {
+        return
+    }
+    annotate_blame_watched(state, shell, tab)
+    if annotate_settled(tab) && !tab.annotate_watch.stale {
+        return
+    }
+    let post = shell.host.post ?? return
+    let pause = if tab.annotations.checked && !tab.annotate_watch.stale { annotate_pause_ms } else { 0 }
+    annotate_scheduled(state, post, tab, pause)
+}
+
+/// Asks every tab to read HEAD again at its next comparison, for when a commit, a checkout or a pull may have moved it.
+pub fn annotate_stale(state: ui.Signal[Shell]) {
+    for tab in ui.get(state).tabs.items {
+        tab.annotate_watch.stale = true
+    }
+    ui.update(state, fn(shell: Shell) -> Shell { shell })
+}

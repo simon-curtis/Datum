@@ -1,0 +1,128 @@
+import editor
+import std/file
+import std/testing
+import std/text
+import std/time
+import std/time/duration
+import std/ui
+
+fn disk_path(directory: str) -> str {
+    "{directory}/query.sql"
+}
+
+fn disk_rewritten(t: *testing.T, directory: str, body: str) {
+    file.write_text(disk_path(directory), body) catch { e => t.fatal("the file was not rewritten") }
+}
+
+fn disk_told(r: Rig, directory: str) {
+    watching_changed(r.state, FolderChanges { folder: directory, paths: [disk_path(directory)] })
+}
+
+fn disk_awaited(t: *testing.T, r: Rig, settled: fn(Tab) -> bool) {
+    for _ in 0..400 {
+        shot(r)
+        let tab = ed_tab(r)
+        if !tab.disk.checking && settled(tab) {
+            return
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    t.fatal("the check against the disk did not settle")
+}
+
+fn test_a_tab_with_no_unsaved_changes_takes_the_new_text_of_its_file(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let r = saving_rig(saving_file(t, directory, "select 1\r\nfrom t"), saving_nothing())
+    disk_rewritten(t, directory, "select 2\r\nfrom t")
+    disk_told(r, directory)
+    disk_awaited(t, r, fn(tab: Tab) -> bool { ed_body(r) == "select 2\r\nfrom t" })
+    t.is_false(ed_tab(r).dirty)
+    t.is_none(ed_tab(r).notice)
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "select 1\r\nfrom t")
+    t.is_true(ed_tab(r).dirty)
+}
+
+fn test_a_tab_with_unsaved_changes_keeps_them_and_says_the_file_changed(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let r = saving_rig(saving_file(t, directory, "select 1"), saving_nothing())
+    ed_type(r, "x")
+    disk_rewritten(t, directory, "select 2")
+    disk_told(r, directory)
+    disk_awaited(t, r, fn(tab: Tab) -> bool { tab.notice != none })
+    t.equal(ed_body(r), "xselect 1")
+    t.is_true(text.contains(ed_tab(r).notice ?? "", "changed on disk"))
+    ed_ctrl(r, "s")
+    saving_awaited(t, r)
+    t.equal(saving_disk(t, directory), "select 2")
+}
+
+fn test_revert_file_replaces_unsaved_changes_with_the_file(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let r = saving_rig(saving_file(t, directory, "select 1"), saving_nothing())
+    ed_type(r, "x")
+    disk_rewritten(t, directory, "select 2")
+    tab_reverted(r.state)
+    disk_awaited(t, r, fn(tab: Tab) -> bool { ed_body(r) == "select 2" })
+    t.is_false(ed_tab(r).dirty)
+    ed_ctrl(r, "s")
+    saving_awaited(t, r)
+    t.equal(ed_tab(r).notice ?? "", "Saved")
+}
+
+fn test_a_deleted_file_is_noted_and_save_writes_it_again(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let r = saving_rig(saving_file(t, directory, "select 1"), saving_nothing())
+    file.remove(disk_path(directory)) catch { e => t.fatal("the file was not deleted") }
+    disk_told(r, directory)
+    disk_awaited(t, r, fn(tab: Tab) -> bool { tab.disk.missing })
+    t.is_true(text.contains(ed_tab(r).notice ?? "", "deleted on disk"))
+    ed_ctrl(r, "s")
+    saving_awaited(t, r)
+    t.equal(saving_disk(t, directory), "select 1")
+    t.is_false(ed_tab(r).disk.missing)
+}
+
+fn test_a_change_elsewhere_in_the_folder_leaves_the_tab_alone(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let r = saving_rig(saving_file(t, directory, "select 1"), saving_nothing())
+    disk_rewritten(t, directory, "select 2")
+    watching_changed(r.state, FolderChanges { folder: directory, paths: ["{directory}/other.sql"] })
+    t.is_false(ed_tab(r).disk.checking)
+    t.equal(ed_body(r), "select 1")
+}
+
+fn test_the_reload_edit_spans_only_what_differs(t: *testing.T) {
+    t.equal(disk_edit("select 1\r\nfrom t", "select 2\r\nfrom t"), editor.Edit { start: 7, removed: "1", inserted: "2" })
+    t.equal(disk_edit("café 1", "café 2"), editor.Edit { start: 5, removed: "1", inserted: "2" })
+    t.equal(disk_edit("a\r\nb", "a\r\n\r\nb"), editor.Edit { start: 3, removed: "", inserted: "\r\n" })
+    t.equal(disk_edit("a\r\nb", "a\nb"), editor.Edit { start: 1, removed: "\r\n", inserted: "\n" })
+    t.equal(disk_edit("", "select 1"), editor.Edit { start: 0, removed: "", inserted: "select 1" })
+    t.equal(disk_edit("select 1", "select 1"), editor.Edit { start: 8, removed: "", inserted: "" })
+}
+
+fn test_a_file_rewritten_on_disk_reaches_its_tab_through_the_folder_watch(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let r = saving_rig(saving_file(t, directory, "select 1"), saving_nothing())
+    ui.update(r.state, fn(current: Shell) -> Shell {
+        var next = current
+        next.host.watcher = some(watcher_native())
+        next
+    })
+    shot(r)
+    disk_rewritten(t, directory, "select 2")
+    disk_awaited(t, r, fn(tab: Tab) -> bool { ed_body(r) == "select 2" })
+    ui.update(r.state, fn(current: Shell) -> Shell {
+        var next = current
+        next.host.watcher = none
+        next
+    })
+    watching_stopped(r.state)
+    saving_idle(r)
+}

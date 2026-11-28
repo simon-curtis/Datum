@@ -1,0 +1,229 @@
+import app
+import islands = std/ui/islands
+import std/text
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+const settings_profile_picture_edge: f32 = 64.0
+const settings_profile_picture_label: str = "Choose a picture"
+const settings_profile_swatch_ring: f32 = 24.0
+const settings_profile_swatch_dot: f32 = 16.0
+
+fn settings_profile_saved_status(shell: Shell, edited: app.Identity, done: str) -> Shell {
+    if settings_has_directory(shell) {
+        app.save_identity(edited, shell.host.directory) catch {
+            error => return settings_failed(shell, some(failure_message(error)))
+        }
+    }
+    var form = shell.settings
+    form.name = edited.name
+    form.colour = edited.colour
+    settings_failed(art_refreshed(with_face(settings_with_form(shell, form), some(edited))), some(done))
+}
+
+fn settings_profile_unreadable(shell: Shell) -> Shell {
+    settings_failed(shell, some("Your profile could not be read, so it is left unchanged."))
+}
+
+fn settings_profile_saved(shell: Shell) -> Shell {
+    let identity = shell.face ?? return settings_profile_unreadable(shell)
+    let edited = app.identity_with(identity, shell.settings.name, shell.settings.colour) catch {
+        error => return settings_failed(shell, some(failure_message(error)))
+    }
+    settings_profile_saved_status(shell, edited, "Saved your profile.")
+}
+
+fn settings_profile_picture_applied(shell: Shell, picture: u8[]) -> Shell {
+    let identity = shell.face ?? return settings_profile_unreadable(shell)
+    var done = "Saved your picture."
+    if picture.len == 0 {
+        done = "Removed your picture."
+    }
+    settings_profile_saved_status(shell, app.identity_with_picture(identity, picture), done)
+}
+
+fn settings_profile_name_filled(shell: Shell, name: str) -> Shell {
+    settings_with_form(shell, settings_field_set(shell.settings, "name", name))
+}
+
+fn settings_profile_windows_name_job(post: ui.Handle, state: ui.Signal[Shell]) {
+    let name = app.windows_name()
+    ui.post(post, fn() { ui.update(state, fn(shell: Shell) -> Shell { settings_profile_name_filled(shell, name) }) })
+}
+
+fn settings_profile_windows_name(state: ui.Signal[Shell]) -> fn() {
+    fn() {
+        match ui.get(state).host.post {
+            some(post) => {
+                spawn settings_profile_windows_name_job(post, state)
+            }
+            none => {
+                let name = app.windows_name()
+                ui.update(state, fn(shell: Shell) -> Shell { settings_profile_name_filled(shell, name) })
+            }
+        }
+    }
+}
+
+fn settings_profile_windows_picture_found() -> u8[] ! app.SettingsError {
+    app.windows_picture()?
+}
+
+fn settings_profile_picture_settled(state: ui.Signal[Shell], found: u8[], problem: str?) {
+    ui.update(state, fn(shell: Shell) -> Shell {
+        match problem {
+            some(message) => settings_failed(shell, some(message))
+            none => settings_profile_picture_applied(shell, found)
+        }
+    })
+}
+
+fn settings_profile_windows_picture_job(post: ui.Handle, state: ui.Signal[Shell]) {
+    var problem: str? = none
+    let found = settings_profile_windows_picture_found() catch {
+        error => {
+            problem = some(failure_message(error))
+            []
+        }
+    }
+    ui.post(post, fn() { settings_profile_picture_settled(state, found, problem) })
+}
+
+fn settings_profile_windows_picture(state: ui.Signal[Shell]) -> fn() {
+    fn() {
+        match ui.get(state).host.post {
+            some(post) => {
+                spawn settings_profile_windows_picture_job(post, state)
+            }
+            none => {
+                var problem: str? = none
+                let found = settings_profile_windows_picture_found() catch {
+                    error => {
+                        problem = some(failure_message(error))
+                        []
+                    }
+                }
+                settings_profile_picture_settled(state, found, problem)
+            }
+        }
+    }
+}
+
+fn settings_profile_picture_job(post: ui.Handle, state: ui.Signal[Shell], path: str) {
+    var problem: str? = none
+    let found = app.prepare_picture(path) catch {
+        error => {
+            problem = some(failure_message(error))
+            []
+        }
+    }
+    ui.post(post, fn() { settings_profile_picture_settled(state, found, problem) })
+}
+
+fn settings_profile_picture_taken(state: ui.Signal[Shell], path: str) {
+    match ui.get(state).host.post {
+        some(post) => {
+            spawn settings_profile_picture_job(post, state, path)
+        }
+        none => {
+            var problem: str? = none
+            let found = app.prepare_picture(path) catch {
+                error => {
+                    problem = some(failure_message(error))
+                    []
+                }
+            }
+            settings_profile_picture_settled(state, found, problem)
+        }
+    }
+}
+
+fn settings_profile_picture_failed(state: ui.Signal[Shell]) -> fn(str) {
+    fn(message: str) { ui.update(state, fn(shell: Shell) -> Shell { settings_failed(shell, some(message)) }) }
+}
+
+fn settings_profile_picture_chosen(state: ui.Signal[Shell]) -> fn() {
+    fn() {
+        let request = PathsRequest { label: settings_profile_picture_label, folders: false, multiple: false }
+        prompts_ask_paths(state, request, fn(paths: str[]) { settings_profile_picture_taken(state, paths[0]) }, settings_profile_picture_failed(state))
+    }
+}
+
+fn settings_profile_picture_removed(state: ui.Signal[Shell]) -> fn() {
+    fn() { ui.update(state, fn(shell: Shell) -> Shell { settings_profile_picture_applied(shell, []) }) }
+}
+
+fn settings_profile_save_clicked(state: ui.Signal[Shell]) -> fn() {
+    fn() { ui.update(state, settings_profile_saved) }
+}
+
+fn settings_profile_colour_chosen(state: ui.Signal[Shell], hex: str) -> fn() {
+    fn() { ui.update(state, fn(shell: Shell) -> Shell { settings_with_form(shell, settings_field_set(shell.settings, "colour", hex)) }) }
+}
+
+fn settings_profile_preview_digits(shell: Shell) -> u32? {
+    let typed = text.lower(text.trim(shell.settings.colour))
+    if !app.is_colour(typed) {
+        return none
+    }
+    colour_digits(typed)
+}
+
+fn settings_profile_face(shell: Shell, look: islands.Theme) -> ui.Element {
+    let identity = shell.face ?? return ui.div().size(settings_profile_picture_edge, settings_profile_picture_edge).shrink(0.0).rounded(settings_profile_picture_edge / 2.0).background(look.accent)
+    islands.picture(shell.art, identity.picture, settings_profile_picture_edge) ?? islands.marble(shell.art, identity.device_id, settings_profile_preview_digits(shell) ?? face_digits(identity), settings_profile_picture_edge)
+}
+
+fn settings_profile_picture_row(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    var items: ui.Element[] = [
+        settings_profile_face(shell, look),
+        settings_button(look, "profile-choose-picture", "Choose…", settings_profile_picture_chosen(state)),
+        settings_button(look, "profile-windows-picture", "Use Windows picture", settings_profile_windows_picture(state)),
+    ]
+    match shell.face {
+        some(identity) => {
+            if identity.picture.len > 0 {
+                items.push(settings_button(look, "profile-remove-picture", "Remove", settings_profile_picture_removed(state)))
+            }
+        }
+        none => {}
+    }
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(3.0)).children(items)
+}
+
+fn settings_profile_swatch(look: islands.Theme, state: ui.Signal[Shell], hex: str, chosen: bool) -> ui.Element {
+    var ring = geometry.Color {}
+    if chosen {
+        ring = look.text
+    }
+    let dot = ui.div().size(settings_profile_swatch_dot, settings_profile_swatch_dot).shrink(0.0).rounded(settings_profile_swatch_dot / 2.0).background(ui.rgb(colour_digits(hex) ?? 0))
+    ui.row(ui.div()).id("profile-colour-{hex[1..]}").size(settings_profile_swatch_ring, settings_profile_swatch_ring).shrink(0.0).items_center().justify_center().rounded(settings_profile_swatch_ring / 2.0).cursor(platform.Cursor.Pointer).border(2.0, ring).hover(fn(visual: ui.Visual) -> ui.Visual { visual.with_border_color(look.muted) }).on_click(islands.click(settings_profile_colour_chosen(state, hex))).child(dot)
+}
+
+fn settings_profile_colour_row(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let chosen = text.lower(text.trim(shell.settings.colour))
+    var swatches: ui.Element[] = []
+    for hex in app.palette() {
+        swatches.push(settings_profile_swatch(look, state, hex, chosen == hex))
+    }
+    let strip = ui.row(ui.div()).shrink(0.0).gap(islands.step(1.0)).children(swatches)
+    let entry = settings_input(look, "profile-colour", shell.settings.colour, "#0090ff", settings_typed(state, "colour")).width(110.0).grow(0.0)
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(3.0)).child(strip).child(entry)
+}
+
+fn settings_profile_name_row(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let entry = settings_input(look, "profile-name", shell.settings.name, "Name", settings_typed(state, "name"))
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(2.0)).child(entry).child(settings_button(look, "profile-windows-name", "Use Windows name", settings_profile_windows_name(state)))
+}
+
+pub fn settings_profile_body(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let save = ui.row(ui.div()).shrink(0.0).child(settings_button(look, "settings-save-profile", "Save profile", settings_profile_save_clicked(state)))
+    let parts = [
+        section(look, "Picture", "Shown on the left rail and to others in a shared script. PNG or JPEG, cropped square. Without one, a marble made for this device stands in, swirled in your colour.", settings_profile_picture_row(state, shell, look), true),
+        section(look, "Name", "Shown beside your cursor and in the share card when you edit a script with others.", settings_profile_name_row(state, shell, look), false),
+        section(look, "Colour", "Your cursor, selection and marble in shared scripts.", settings_profile_colour_row(state, shell, look), false),
+        save,
+    ]
+    ui.column(ui.div()).shrink(0.0).children(parts)
+}

@@ -1,0 +1,306 @@
+import std/file
+import std/testing
+import std/text
+import rope
+import win32
+
+fn raw_file(t: *testing.T, location: str, content: u8[]) {
+    file.mkdir_all(parent_path(location)) catch { e => t.fatal("{location} was not prepared: {describe_io(e)}") }
+    file.write_file(location, content) catch { e => t.fatal("{location} was not written: {describe_io(e)}") }
+}
+
+fn byte_order_mark() -> u8[] {
+    [0xEF, 0xBB, 0xBF]
+}
+
+fn opened_from(t: *testing.T, location: str) -> Opened {
+    open_document(location) catch { e => t.unexpected(failure_text(e), untitled_document("", "")) }
+}
+
+fn open_failure(location: str) -> str {
+    let opened = open_document(location) catch { e => return failure_text(e) }
+    "opened {opened.document.title}"
+}
+
+fn test_a_file_with_a_byte_order_mark_opens_without_it_and_remembers_it(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let location = "{folder}/marked.sql"
+    var content = byte_order_mark()
+    content.push('S')
+    content.push('\r')
+    content.push('\n')
+    content.push('T')
+    raw_file(t, location, content)
+    let opened = opened_from(t, location)
+    t.equal(rope.to_string(opened.text), "S\r\nT")
+    t.is_true(opened.document.bom)
+    t.equal(opened.document.line_ending, "\r\n")
+    t.equal(opened.document.title, "marked.sql")
+}
+
+fn test_a_file_without_a_byte_order_mark_has_none(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let location = "{folder}/plain.sql"
+    write_file(t, location, "SELECT 1")
+    let opened = opened_from(t, location)
+    t.is_false(opened.document.bom)
+    t.equal(rope.to_string(opened.text), "SELECT 1")
+}
+
+fn test_the_first_line_break_sets_the_line_ending(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    write_file(t, "{folder}/unix.sql", "a\nb\r\nc")
+    write_file(t, "{folder}/windows.sql", "a\r\nb\nc")
+    write_file(t, "{folder}/single.sql", "abc")
+    t.equal(opened_from(t, "{folder}/unix.sql").document.line_ending, "\n")
+    t.equal(opened_from(t, "{folder}/windows.sql").document.line_ending, "\r\n")
+    t.equal(opened_from(t, "{folder}/single.sql").document.line_ending, "\r\n")
+}
+
+fn test_a_file_that_is_not_utf8_is_refused_naming_it(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let location = "{folder}/latin.sql"
+    raw_file(t, location, [0x53, 0xFF, 0xFE, 0x41])
+    let failure = open_failure(location)
+    t.is_true(text.starts_with(failure, location))
+    t.is_true(text.contains(failure, "is not UTF-8 text"))
+}
+
+fn test_a_missing_file_is_a_read_failure(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let location = "{folder}/absent.sql"
+    t.is_true(text.contains(open_failure(location), "cannot be read"))
+}
+
+fn test_the_modified_time_matches_the_file_system_to_the_second(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let location = "{folder}/timed.sql"
+    write_file(t, location, "SELECT 1")
+    let stamp = modified_of(location) ?? t.unexpected("a modified time was expected", SystemTime { secs_since_epoch: 0, nanos_since_epoch: 0 })
+    let info = file.stat(location) catch { e => t.unexpected(describe_io(e), file.Info { size: 0, mode: 0, dir: false, modified: -1 }) }
+    t.equal(stamp.secs_since_epoch, u64(info.modified))
+}
+
+fn saved_bytes(t: *testing.T, location: str) -> u8[] {
+    file.read_file(location) catch { e => t.unexpected(describe_io(e), str_bytes("")) }
+}
+
+fn str_bytes(content: str) -> u8[] {
+    var bytes: u8[] = []
+    for i in 0..content.len {
+        bytes.push(u8(content[i]))
+    }
+    bytes
+}
+
+fn saved_failure(document: Document, text: rope.Rope) -> str {
+    save_document(document, text) catch { e => return failure_text(e) }
+    "saved"
+}
+
+fn saved_document(t: *testing.T, document: Document, text: rope.Rope) -> Document {
+    save_document(document, text) catch { e => t.unexpected(failure_text(e), document) }
+}
+
+fn fixture_document(t: *testing.T, folder: str, name: str, body: str) -> Document {
+    let location = "{folder}/{name}"
+    write_file(t, location, body)
+    opened_from(t, location).document
+}
+
+fn folder_entries(t: *testing.T, folder: str) -> i64 {
+    let entries = file.list(folder) catch { e => t.unexpected(describe_io(e), no_names()) }
+    entries.len
+}
+
+fn repeated(unit: str, times: i64) -> str {
+    var parts: str[] = []
+    for _ in 0..times {
+        parts.push(unit)
+    }
+    text.join(parts, "")
+}
+
+fn test_saving_an_unchanged_file_reproduces_its_bytes(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    var marked = byte_order_mark()
+    for byte in str_bytes("PRINT 'x'\n") {
+        marked.push(byte)
+    }
+    let fixtures: u8[][] = [str_bytes("SELECT 1\r\nGO\r\n"), marked, str_bytes("SELECT 1")]
+    for at, bytes in fixtures {
+        let location = "{folder}/fixture{at}.sql"
+        raw_file(t, location, bytes)
+        let opened = opened_from(t, location)
+        saved_document(t, opened.document, opened.text)
+        t.equal_slice(saved_bytes(t, location), bytes)
+    }
+}
+
+fn test_a_large_file_of_mixed_line_endings_and_wide_characters_saves_byte_for_byte(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let unit = "PRINT N'café ’x’'\r\nGO\nSELECT 1\rX"
+    let copies = 8192
+    let body = repeated(unit, copies)
+    let location = "{folder}/large.sql"
+    write_file(t, location, body)
+    let opened = opened_from(t, location)
+    let saved = saved_document(t, opened.document, opened.text)
+    t.equal_slice(saved_bytes(t, location), str_bytes(body))
+    t.equal(saved.size ?? 0, i64(body.len))
+    let middle = copies / 2
+    let from = middle * text.char_count(unit)
+    var changed = opened.text
+    rope.remove(mut changed, from, from + 1)
+    rope.insert(mut changed, from, "p")
+    saved_document(t, saved, changed)
+    let edited = "{repeated(unit, middle)}pRINT N'café ’x’'\r\nGO\nSELECT 1\rX{repeated(unit, copies - middle - 1)}"
+    t.equal_slice(saved_bytes(t, location), str_bytes(edited))
+}
+
+fn test_one_changed_character_changes_that_character_only(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let location = "{folder}/edit.sql"
+    write_file(t, location, "SELECT 1\r\nFROM t")
+    let opened = opened_from(t, location)
+    var changed = opened.text
+    rope.remove(mut changed, 7, 8)
+    rope.insert(mut changed, 7, "2")
+    saved_document(t, opened.document, changed)
+    t.equal(read_file(t, location), "SELECT 2\r\nFROM t")
+}
+
+fn test_a_saved_document_leaves_no_temporary_file_and_saves_again(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let opened_document = fixture_document(t, folder, "again.sql", "a")
+    let saved = saved_document(t, opened_document, rope.from_str("b"))
+    t.is_true(saved.modified == modified_of("{folder}/again.sql"))
+    t.equal(saved.size ?? -1, 1)
+    saved_document(t, saved, rope.from_str("cc"))
+    t.equal(read_file(t, "{folder}/again.sql"), "cc")
+    t.equal(folder_entries(t, folder), 1)
+}
+
+fn test_an_untitled_document_saves_once_placed_and_starts_in_the_documents_folder(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let opened = untitled_document("SQLQuery1.sql", "SELECT 1")
+    t.is_true(text.contains(saved_failure(opened.document, opened.text), "has no file yet"))
+    let documents = win32.documents_folder() ?? t.unexpected("no documents folder", "")
+    t.equal(document_directory(opened.document), documents)
+    var document = opened.document
+    let location = "{folder}/query.sql"
+    place_document(mut document, location)
+    let saved = saved_document(t, document, opened.text)
+    t.equal(read_file(t, location), "SELECT 1")
+    t.equal(saved.title, "query.sql")
+    t.equal(document_directory(saved), parent_path(location))
+}
+
+fn test_a_file_changed_on_disk_after_opening_is_not_overwritten(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    var document = fixture_document(t, folder, "changed.sql", "SELECT 1")
+    document.modified = some(SystemTime { secs_since_epoch: 1, nanos_since_epoch: 0 })
+    let failure = saved_failure(document, rope.from_str("SELECT 2"))
+    t.equal(failure, "{folder}/changed.sql changed on disk after it was opened; it was not overwritten")
+    t.equal(read_file(t, "{folder}/changed.sql"), "SELECT 1")
+}
+
+fn test_a_write_in_the_same_second_with_a_later_tick_is_a_change(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    var document = fixture_document(t, folder, "tick.sql", "SELECT 1")
+    let stamp = document.modified ?? t.unexpected("no modified time", SystemTime { secs_since_epoch: 0, nanos_since_epoch: 0 })
+    document.modified = some(SystemTime { secs_since_epoch: stamp.secs_since_epoch, nanos_since_epoch: stamp.nanos_since_epoch + 100 })
+    t.is_true(text.contains(saved_failure(document, rope.from_str("SELECT 2")), "changed on disk"))
+    t.equal(read_file(t, "{folder}/tick.sql"), "SELECT 1")
+}
+
+fn test_a_file_with_the_same_time_and_another_size_is_a_change(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    var document = fixture_document(t, folder, "size.sql", "SELECT 1")
+    t.equal(document.size ?? -1, 8)
+    document.size = some(9)
+    t.is_true(text.contains(saved_failure(document, rope.from_str("SELECT 2")), "changed on disk"))
+    t.equal(read_file(t, "{folder}/size.sql"), "SELECT 1")
+}
+
+fn test_a_document_whose_time_is_unknown_is_not_saved_over_an_existing_file(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    var document = fixture_document(t, folder, "unknown.sql", "SELECT 1")
+    document.modified = none
+    t.is_true(text.contains(saved_failure(document, rope.from_str("SELECT 2")), "changed on disk"))
+    t.equal(read_file(t, "{folder}/unknown.sql"), "SELECT 1")
+}
+
+fn test_a_file_deleted_on_disk_is_not_recreated_by_a_save(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let document = fixture_document(t, folder, "gone.sql", "SELECT 1")
+    file.remove("{folder}/gone.sql") catch { e => t.fatal(describe_io(e)) }
+    t.is_true(text.contains(saved_failure(document, rope.from_str("SELECT 2")), "changed on disk"))
+    t.is_false(file.exists("{folder}/gone.sql"))
+    t.equal(folder_entries(t, folder), 0)
+}
+
+fn test_a_save_into_a_missing_folder_is_reported_naming_the_temporary_file_and_creates_nothing(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    var document = untitled_document("SQLQuery1.sql", "").document
+    place_document(mut document, "{folder}/absent/query.sql")
+    let failure = saved_failure(document, rope.from_str("SELECT 1"))
+    t.is_true(text.starts_with(failure, "{folder}/absent/query.sql."))
+    t.is_true(text.contains(failure, "cannot be written"))
+    t.is_false(file.exists("{folder}/absent"))
+}
+
+fn test_a_read_only_file_is_kept_and_leaves_no_temporary_file(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let location = "{folder}/locked.sql"
+    let document = fixture_document(t, folder, "locked.sql", "SELECT 1")
+    file.chmod(location, 0o444) catch { e => t.fatal(describe_io(e)) }
+    defer file.chmod(location, 0o644) or {}
+    let failure = saved_failure(document, rope.from_str("SELECT 2"))
+    t.is_true(text.contains(failure, "cannot be replaced"))
+    t.equal(read_file(t, location), "SELECT 1")
+    t.equal(folder_entries(t, folder), 1)
+}
+
+fn test_saving_keeps_the_streams_of_the_file(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let location = "{folder}/zoned.sql"
+    let mark = "[ZoneTransfer]\r\nZoneId=3\r\n"
+    write_file(t, location, "SELECT 1")
+    write_file(t, "{location}:Zone.Identifier", mark)
+    let document = opened_from(t, location).document
+    saved_document(t, document, rope.from_str("SELECT 2"))
+    t.equal(read_file(t, location), "SELECT 2")
+    t.equal(read_file(t, "{location}:Zone.Identifier"), mark)
+}
+
+fn test_a_file_opens_with_its_size_and_a_placed_document_takes_the_size_of_its_file(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let document = fixture_document(t, folder, "sized.sql", "SELECT 12")
+    t.equal(document.size ?? -1, 9)
+    var untitled = untitled_document("SQLQuery1.sql", "").document
+    t.is_true(untitled.size == none)
+    place_document(mut untitled, "{folder}/sized.sql")
+    t.equal(untitled.size ?? -1, 9)
+    t.is_true(untitled.modified == document.modified)
+}

@@ -1,0 +1,197 @@
+import app
+import islands = std/ui/islands
+import std/builder
+import std/file
+import std/io
+
+const export_page: i64 = 1024
+const export_flush_bytes: i64 = 65536
+const export_excel_rows: i64 = 1048575
+const export_excel_columns: i64 = 16384
+
+/// Why an export stopped, in words for the status line.
+pub enum ExportError {
+    Message(text: str)
+}
+
+/// What an export did: the rows written, or why it stopped.
+pub struct ExportOutcome {
+    pub rows: i64
+    pub failure: str? = none
+}
+
+struct ExportSink {
+    path: str
+    handle: file.FileHandle
+    pending: builder.Builder
+}
+
+pub fn export_write_failure(path: str, error: io.Error) -> ExportError {
+    ExportError.Message("{path} could not be written: {app.describe_io(error)}")
+}
+
+fn export_sink_flush(sink: *ExportSink) ! ExportError {
+    if builder.len(sink.pending) == 0 {
+        return
+    }
+    file.write_all_on(sink.handle, builder.to_bytes(sink.pending)) catch {
+        error => fail export_write_failure(sink.path, error)
+    }
+    builder.reset(mut sink.pending)
+}
+
+fn export_row_done(sink: *ExportSink) ! ExportError {
+    if builder.len(sink.pending) >= export_flush_bytes {
+        sink.export_sink_flush()?
+    }
+}
+
+/// Reads the rows of `block` a page at a time and hands each with its position inside the block to `each`.
+pub fn export_each_row(source: islands.SheetSource, block: islands.SheetBlock, each: fn(str?[], i64) ! ExportError) ! ExportError {
+    var start = block.first_row
+    for start < block.end_row {
+        let stop = if start + export_page < block.end_row { start + export_page } else { block.end_row }
+        let page = source.read(start, stop, block.first_column, block.end_column)
+        match page.failure {
+            some(reason) => fail ExportError.Message(reason)
+            none => {}
+        }
+        for offset, row in page.rows {
+            each(row, start + offset - block.first_row)?
+        }
+        start = stop
+    }
+}
+
+/// The names of the columns of `block`, as the header row shows them.
+pub fn export_block_columns(source: islands.SheetSource, block: islands.SheetBlock) -> str[] {
+    var names: str[] = []
+    for column in block.first_column..block.end_column {
+        if column < source.columns.len {
+            names.push(source.columns[column])
+        } else {
+            names.push("")
+        }
+    }
+    names
+}
+
+fn export_cell(cells: str?[], column: i64) -> str? {
+    if column < cells.len {
+        return cells[column]
+    }
+    none
+}
+
+fn export_csv(source: islands.SheetSource, block: islands.SheetBlock, sink: *ExportSink) ! ExportError {
+    let bom: u8[] = [0xEF, 0xBB, 0xBF]
+    builder.write_bytes(mut sink.pending, bom)
+    sink.pending.export_csv_header(export_block_columns(source, block))
+    export_each_row(source, block, fn(cells: str?[], index: i64) ! ExportError {
+        sink.pending.export_csv_line(cells)
+        sink.export_row_done()?
+    })?
+}
+
+fn export_json(source: islands.SheetSource, block: islands.SheetBlock, sink: *ExportSink) ! ExportError {
+    var keys: str[] = []
+    for name in export_unique(export_block_columns(source, block)) {
+        var quoted = builder.builder()
+        quoted.export_json_string(name)
+        keys.push(builder.to_str(quoted))
+    }
+    builder.write(mut sink.pending, "[")
+    export_each_row(source, block, fn(cells: str?[], index: i64) ! ExportError {
+        builder.write(mut sink.pending, if index == 0 { "\r\n  {{" } else { ",\r\n  {{" })
+        for column, key in keys {
+            if column > 0 {
+                builder.write(mut sink.pending, ", ")
+            }
+            builder.write(mut sink.pending, key)
+            builder.write(mut sink.pending, ": ")
+            sink.pending.export_json_value(export_cell(cells, column))
+        }
+        builder.write_byte(mut sink.pending, '}')
+        sink.export_row_done()?
+    })?
+    builder.write(mut sink.pending, if block.end_row > block.first_row { "\r\n]\r\n" } else { "]\r\n" })
+}
+
+fn export_xml(source: islands.SheetSource, block: islands.SheetBlock, sink: *ExportSink) ! ExportError {
+    var names: str[] = []
+    for name in export_unique(export_block_columns(source, block)) {
+        var escaped = builder.builder()
+        escaped.export_xml_text(name)
+        names.push(builder.to_str(escaped))
+    }
+    builder.write(mut sink.pending, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<data>\r\n")
+    export_each_row(source, block, fn(cells: str?[], index: i64) ! ExportError {
+        builder.write(mut sink.pending, "  <row>\r\n")
+        for column, name in names {
+            builder.write(mut sink.pending, "    <field name=\"")
+            builder.write(mut sink.pending, name)
+            match export_cell(cells, column) {
+                some(value) => {
+                    builder.write(mut sink.pending, "\">")
+                    sink.pending.export_xml_text(value)
+                    builder.write(mut sink.pending, "</field>\r\n")
+                }
+                none => builder.write(mut sink.pending, "\" null=\"true\" />\r\n")
+            }
+        }
+        builder.write(mut sink.pending, "  </row>\r\n")
+        sink.export_row_done()?
+    })?
+    builder.write(mut sink.pending, "</data>\r\n")
+}
+
+fn export_text_file(source: islands.SheetSource, block: islands.SheetBlock, format: ExportFormat, path: str) ! ExportError {
+    using output = file.create(path) catch { error => fail export_write_failure(path, error) }
+    let sink = new(ExportSink { path, handle: output.handle, pending: builder.with_capacity(export_flush_bytes + 4096) })
+    match format {
+        Csv => export_csv(source, block, sink)?
+        Json => export_json(source, block, sink)?
+        Xml => export_xml(source, block, sink)?
+        Excel => {}
+    }
+    sink.export_sink_flush()?
+}
+
+fn export_excel_limits(block: islands.SheetBlock) ! ExportError {
+    let rows = islands.sheet_block_rows(block)
+    if rows > export_excel_rows {
+        fail ExportError.Message("Excel holds {export_excel_rows} rows below the header and this has {rows}; export to CSV instead.")
+    }
+    if islands.sheet_block_columns(block) > export_excel_columns {
+        fail ExportError.Message("Excel holds at most 16,384 columns.")
+    }
+}
+
+fn export_write(source: islands.SheetSource, block: islands.SheetBlock, format: ExportFormat, path: str) ! ExportError {
+    match format {
+        Excel => export_xlsx_file(source, block, path)?
+        _ => export_text_file(source, block, format, path)?
+    }
+}
+
+/// Writes the cells of `block` to `path` in `format`, a page of rows at a time, and removes the file when it cannot be finished.
+pub fn export_save(source: islands.SheetSource, block: islands.SheetBlock, format: ExportFormat, path: str) -> ExportOutcome {
+    if format == ExportFormat.Excel {
+        export_excel_limits(block) catch {
+            error => return ExportOutcome { rows: 0, failure: some(export_error_text(error)) }
+        }
+    }
+    export_write(source, block, format, path) catch {
+        error => {
+            file.remove(path) or {}
+            return ExportOutcome { rows: 0, failure: some(export_error_text(error)) }
+        }
+    }
+    ExportOutcome { rows: islands.sheet_block_rows(block) }
+}
+
+pub fn export_error_text(error: ExportError) -> str {
+    match error {
+        Message(text) => text
+    }
+}

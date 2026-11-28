@@ -1,0 +1,695 @@
+import editor
+import islands = std/ui/islands
+import rope
+import std/atomic
+import std/text
+import std/time
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+pub const find_field_id: str = "find-entry"
+pub const replace_field_id: str = "replace-entry"
+pub const find_case_id: str = "find-case"
+pub const find_word_id: str = "find-word"
+pub const find_regex_id: str = "find-regex"
+pub const find_toggle_id: str = "find-toggle-replace"
+pub const find_previous_id: str = "find-previous"
+pub const find_next_id: str = "find-next"
+pub const find_close_id: str = "find-close"
+pub const replace_one_id: str = "replace-one"
+pub const replace_all_id: str = "replace-all"
+pub const replacing_notice: str = "Replacing…"
+pub const script_changed_notice: str = "The script changed while matches were being found; replace again"
+const find_width: f32 = 320.0
+const find_hint: str = "Find"
+const replace_hint: str = "Replace"
+const find_toggle_tip: str = "Show or hide replace (Ctrl+H)"
+const find_previous_tip: str = "Previous match (Shift+F3)"
+const find_next_tip: str = "Next match (F3)"
+const find_close_tip: str = "Close (Escape)"
+
+/// The find bar of one tab: the query and its switches, the matches found so far, and the match the caret is on.
+pub struct FindBar {
+    pub tab: i64 = 0
+    pub query: str = ""
+    pub replacing: bool = false
+    pub replacement: str = ""
+    pub options: editor.Options = editor.Options {}
+    pub matcher: editor.Matcher? = none
+    pub problem: str? = none
+    pub matches: editor.Hit[] = []
+    pub current: i64? = none
+    pub complete: bool = true
+    pub follow: bool = true
+    pub elapsed: i64? = none
+    pub started: i64 = 0
+    pub revision: u64 = 0
+    pub generation: i64 = 0
+    pub running: atomic.Int? = none
+    pub replacing_all: bool = false
+}
+
+struct FindCompiled {
+    matcher: editor.Matcher?
+    problem: str?
+}
+
+pub fn with_find(shell: Shell, bar: FindBar) -> Shell {
+    var next = shell
+    next.find = bar
+    next
+}
+
+pub fn find_shown(shell: Shell, tab: Tab) -> bool {
+    shell.find.tab == tab.id
+}
+
+/// Words the progress of a search: the count so far while it runs, then the matches and how long finding them took.
+pub fn find_summary(bar: FindBar) -> str {
+    match bar.problem {
+        some(problem) => return problem
+        none => {}
+    }
+    let count = bar.matches.len
+    var progress = "{count} so far"
+    if bar.complete {
+        progress = "No matches"
+        if count > 0 {
+            progress = match bar.current {
+                some(current) => "{current + 1} of {count}"
+                none => "{count} matches"
+            }
+        }
+    }
+    match bar.elapsed {
+        some(elapsed) => "{progress} · {text.fixed(f64(elapsed) / 1000000.0, 1)} ms"
+        none => progress
+    }
+}
+
+fn find_matcher_present(compiled: FindCompiled) -> bool {
+    match compiled.matcher {
+        some(_) => true
+        none => false
+    }
+}
+
+fn find_cancelled(bar: FindBar) {
+    match bar.running {
+        some(token) => atomic.store_int(token, 1)
+        none => {}
+    }
+}
+
+fn find_site(state: ui.Signal[Shell], id: i64) -> EditorSite? {
+    let shell = ui.get(state)
+    let cx = shell.host.context ?? return none
+    let tab = tabs_find(shell.tabs, id) ?? return none
+    EditorSite { cx, tab }
+}
+
+fn find_site_active(state: ui.Signal[Shell]) -> EditorSite? {
+    let shell = ui.get(state)
+    let tab = tabs_active(shell.tabs) ?? return none
+    if shell.find.tab != tab.id {
+        return none
+    }
+    find_site(state, tab.id)
+}
+
+fn hit_selection(hit: editor.Hit) -> editor.Selection {
+    editor.Selection { anchor: hit.start, head: hit.end }
+}
+
+fn find_shown_at(state: ui.Signal[Shell], site: EditorSite, hit: editor.Hit) {
+    site_centred(state, site, hit.start)
+    site_selected(state, site, hit_selection(hit))
+}
+
+fn find_mark_colour(bar: FindBar, look: islands.Theme, index: i64) -> geometry.Color {
+    match bar.current {
+        some(current) => if current == index { look.find_current } else { look.find_match }
+        none => look.find_match
+    }
+}
+
+/// Returns a fill behind each match on line `line` of the tab, stronger behind the match the bar is on, and none while the matches are of an earlier text.
+pub fn find_marks(bar: FindBar, look: islands.Theme, tab: Tab, line: i64) -> ui.TextMark[] {
+    var marks: ui.TextMark[] = []
+    if bar.revision != tab.revision || line >= rope.len_lines(tab.text) {
+        return marks
+    }
+    let from = rope.line_to_char(tab.text, line)
+    let to = if line + 1 >= rope.len_lines(tab.text) { rope.len_chars(tab.text) } else { rope.line_to_char(tab.text, line + 1) }
+    let base = rope.line_to_byte(tab.text, line)
+    var index = editor.hits_from(bar.matches, from)
+    for index < bar.matches.len && bar.matches[index].start < to {
+        let hit = bar.matches[index]
+        marks.push(ui.TextMark { start: rope.char_to_byte(tab.text, hit.start) - base, end: rope.char_to_byte(tab.text, hit.end) - base, color: find_mark_colour(bar, look, index), style: ui.MarkStyle.Fill })
+        index += 1
+    }
+    marks
+}
+
+fn find_compiled(query: str, options: editor.Options) -> FindCompiled {
+    let made = editor.matcher_new(query, options) catch {
+        Invalid(message) => return FindCompiled { matcher: none, problem: some(message) }
+    }
+    FindCompiled { matcher: made, problem: none }
+}
+
+fn find_slice_text(document: rope.Rope, from: i64, to: i64) -> str {
+    let first = rope.line_to_char(document, from)
+    let last = if to >= rope.len_lines(document) { rope.len_chars(document) } else { rope.line_to_char(document, to) }
+    rope.slice_to_string(rope.slice(document, first, last))
+}
+
+fn find_job(post: ui.Handle, state: ui.Signal[Shell], generation: i64, token: atomic.Int, document: rope.Rope, matcher: editor.Matcher) {
+    let total = rope.len_lines(document)
+    let size = editor.matcher_slice_lines(matcher)
+    var from = 0
+    for from < total {
+        if atomic.load_int(token) != 0 {
+            return
+        }
+        let to = if from + size < total { from + size } else { total }
+        let hits = editor.matcher_hits(matcher, find_slice_text(document, from, to), rope.line_to_char(document, from))
+        let complete = to == total
+        ui.post(post, fn() { find_slice_found(state, generation, hits, complete) })
+        from = to
+    }
+}
+
+fn find_slice_found(state: ui.Signal[Shell], generation: i64, hits: editor.Hit[], complete: bool) {
+    let current = ui.get(state)
+    if current.find.generation != generation {
+        return
+    }
+    let site = find_site(state, current.find.tab) ?? return
+    let head = selection_start(site_selection(site))
+    var bar = current.find
+    let first = bar.matches.len
+    for hit in hits {
+        bar.matches.push(hit)
+    }
+    if complete {
+        bar.complete = true
+        bar.elapsed = some(time.monotonic() - bar.started)
+    }
+    var target: editor.Hit? = none
+    if bar.follow && bar.current == none {
+        bar.current = editor.hits_found_from(bar.matches, first, head)
+        if bar.current == none && complete && bar.matches.len > 0 {
+            bar.current = some(0)
+        }
+        match bar.current {
+            some(index) => {
+                target = some(bar.matches[index])
+            }
+            none => {}
+        }
+    }
+    ui.update(state, fn(shell: Shell) -> Shell { with_find(shell, bar) })
+    match target {
+        some(hit) => find_shown_at(state, site, hit)
+        none => {}
+    }
+}
+
+fn find_started(bar: FindBar, compiled: FindCompiled, token: atomic.Int, follow: bool, revision: u64) -> FindBar {
+    var next = bar
+    next.matcher = compiled.matcher
+    next.problem = compiled.problem
+    next.matches = []
+    next.current = none
+    next.complete = !find_matcher_present(compiled)
+    next.follow = follow
+    next.elapsed = none
+    next.started = time.monotonic()
+    next.revision = revision
+    next.generation = time.monotonic()
+    next.running = some(token)
+    next
+}
+
+fn find_search(state: ui.Signal[Shell], follow: bool) {
+    let current = ui.get(state)
+    let post = current.host.post ?? return
+    let tab = tabs_find(current.tabs, current.find.tab) ?? return
+    find_cancelled(current.find)
+    let compiled = find_compiled(current.find.query, current.find.options)
+    let token = atomic.int(0)
+    let started = find_started(current.find, compiled, token, follow, tab.revision)
+    ui.update(state, fn(shell: Shell) -> Shell { with_find(shell, started) })
+    match compiled.matcher {
+        some(matcher) => {
+            spawn find_job(post, state, started.generation, token, tab.text, matcher)
+        }
+        none => {}
+    }
+}
+
+fn find_refreshed(state: ui.Signal[Shell]) {
+    let shell = ui.get(state)
+    let tab = tabs_find(shell.tabs, shell.find.tab) ?? return
+    if shell.find.revision == tab.revision {
+        return
+    }
+    find_search(state, false)
+}
+
+fn find_refresh_wanted(state: ui.Signal[Shell], shell: Shell, tab: Tab) {
+    if shell.find.revision == tab.revision {
+        return
+    }
+    let post = shell.host.post ?? return
+    ui.post(post, fn() { find_refreshed(state) })
+}
+
+fn selected_in_one_line(site: EditorSite) -> str {
+    let chosen = site_selection(site)
+    let from = selection_start(chosen)
+    let to = selection_end(chosen)
+    if from == to || rope.char_to_line(site.tab.text, from) != rope.char_to_line(site.tab.text, to) {
+        return ""
+    }
+    rope.slice_to_string(rope.slice(site.tab.text, from, to))
+}
+
+fn find_opened_on(bar: FindBar, id: i64, seed: str, replacing: bool) -> FindBar {
+    var next = if bar.tab == id { bar } else { FindBar { tab: id } }
+    if seed != "" {
+        next.query = seed
+    }
+    if replacing {
+        next.replacing = true
+    }
+    next
+}
+
+fn find_open(state: ui.Signal[Shell], replacing: bool) {
+    let site = editor_site(state) ?? return
+    let seed = selected_in_one_line(site)
+    let before = ui.get(state).find
+    if before.tab != site.tab.id {
+        find_cancelled(before)
+    }
+    ui.update(state, fn(shell: Shell) -> Shell { with_find(shell, find_opened_on(shell.find, site.tab.id, seed, replacing)) })
+    ui.set_focus(site.cx, find_field_id)
+    find_search(state, true)
+}
+
+/// Opens the find bar on the active tab, seeded with the selection when it sits on one line, and finds as the query stands.
+pub fn find_opened(state: ui.Signal[Shell]) {
+    find_open(state, false)
+}
+
+/// Opens the find bar with its replace row.
+pub fn replace_opened(state: ui.Signal[Shell]) {
+    find_open(state, true)
+}
+
+fn find_closed(state: ui.Signal[Shell]) {
+    let current = ui.get(state)
+    find_cancelled(current.find)
+    let id = current.find.tab
+    ui.update(state, fn(shell: Shell) -> Shell { with_find(shell, FindBar {}) })
+    let cx = current.host.context ?? return
+    ui.set_focus(cx, editor_key(id))
+}
+
+fn match_stepped(state: ui.Signal[Shell], forward: bool) {
+    let site = find_site_active(state) ?? return
+    let matches = ui.get(state).find.matches
+    let at = selection_start(site_selection(site))
+    let index = (if forward { editor.hits_after(matches, at + 1) } else { editor.hits_before(matches, at) }) ?? return
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var bar = shell.find
+        bar.current = some(index)
+        with_find(shell, bar)
+    })
+    find_shown_at(state, site, matches[index])
+}
+
+/// Selects the next match after the selection, wrapping to the first, and brings it to the middle of the page when it lies in the outer quarters or out of view.
+pub fn find_next(state: ui.Signal[Shell]) {
+    match_stepped(state, true)
+}
+
+/// Selects the match before the selection, wrapping to the last.
+pub fn find_previous(state: ui.Signal[Shell]) {
+    match_stepped(state, false)
+}
+
+fn find_typed(state: ui.Signal[Shell]) -> fn(str) {
+    fn(query: str) {
+        ui.update(state, fn(shell: Shell) -> Shell {
+            var bar = shell.find
+            bar.query = query
+            with_find(shell, bar)
+        })
+        find_search(state, true)
+    }
+}
+
+fn replacement_typed(state: ui.Signal[Shell]) -> fn(str) {
+    fn(replacement: str) {
+        ui.update(state, fn(shell: Shell) -> Shell {
+            var bar = shell.find
+            bar.replacement = replacement
+            with_find(shell, bar)
+        })
+    }
+}
+
+fn find_option_changed(state: ui.Signal[Shell], change: fn(editor.Options) -> editor.Options) -> fn() {
+    fn() {
+        ui.update(state, fn(shell: Shell) -> Shell {
+            var bar = shell.find
+            bar.options = change(bar.options)
+            with_find(shell, bar)
+        })
+        find_search(state, true)
+    }
+}
+
+fn find_replace_toggled(state: ui.Signal[Shell]) {
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var bar = shell.find
+        bar.replacing = !bar.replacing
+        with_find(shell, bar)
+    })
+}
+
+fn replace_current(state: ui.Signal[Shell]) {
+    let shell = ui.get(state)
+    if !shell.find.replacing {
+        return
+    }
+    let site = find_site_active(state) ?? return
+    let chosen = site_selection(site)
+    let matcher = shell.find.matcher ?? {
+        match_stepped(state, true)
+        return
+    }
+    let index = shell.find.current ?? {
+        match_stepped(state, true)
+        return
+    }
+    if index >= shell.find.matches.len {
+        match_stepped(state, true)
+        return
+    }
+    let hit = shell.find.matches[index]
+    if hit.start != selection_start(chosen) || hit.end != selection_end(chosen) {
+        match_stepped(state, true)
+        return
+    }
+    let line = rope.char_to_line(site.tab.text, hit.start)
+    let column = rope.char_to_byte(site.tab.text, hit.start) - rope.line_to_byte(site.tab.text, line)
+    let inserted = editor.matcher_replacement(matcher, tab_line_text(site.tab, line), column, shell.find.replacement)
+    let caret = hit.start + text.char_count(inserted)
+    tab_swapped(state, site.tab.id, fn(current: Tab) -> Tab { current.tab_replaced(hit.start, hit.end, inserted, chosen) })
+    site_selected(state, site, editor.Selection { anchor: caret, head: caret })
+    find_search(state, true)
+}
+
+fn replace_plan(matcher: editor.Matcher, document: rope.Rope, with: str) -> Splice[] {
+    var planned: Splice[] = []
+    let total = rope.len_lines(document)
+    let size = editor.matcher_slice_lines(matcher)
+    var from = 0
+    for from < total {
+        let to = if from + size < total { from + size } else { total }
+        let body = find_slice_text(document, from, to)
+        for found in editor.matcher_replacements(matcher, body, rope.line_to_char(document, from), with) {
+            planned.push(Splice { start: found.start, end: found.end, text: found.text })
+        }
+        from = to
+    }
+    planned
+}
+
+fn replace_job(post: ui.Handle, state: ui.Signal[Shell], tab: Tab, matcher: editor.Matcher, with: str) {
+    let planned = replace_plan(matcher, tab.text, with)
+    let edits = edits_of(tab, planned)
+    let applied = tab_applied(tab, edits)
+    var caret = 0
+    if planned.len > 0 {
+        caret = planned[0].start + text.char_count(planned[0].text)
+    }
+    ui.post(post, fn() { replace_planned(state, tab.id, tab.revision, planned.len, edits, applied, caret) })
+}
+
+fn replaced_notice(count: i64) -> str {
+    if count == 1 {
+        return "Replaced 1 match"
+    }
+    "Replaced {count} matches"
+}
+
+fn replace_planned(state: ui.Signal[Shell], id: i64, revision: u64, count: i64, edits: editor.Edit[], applied: Tab, caret: i64) {
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var bar = shell.find
+        bar.replacing_all = false
+        with_find(shell, bar)
+    })
+    let site = find_site(state, id) ?? return
+    if site.tab.revision != revision {
+        noticed(state, script_changed_notice)
+        return
+    }
+    if count > 0 {
+        let before = site_selections(site)
+        let chosen = editor.Selection { anchor: caret, head: caret }
+        editor.record_replacement(mut *site.tab.history, edits, before, [chosen])
+        tab_swapped(state, id, fn(current: Tab) -> Tab { tab_marked(tab_transplanted(current, applied)) })
+        site_selected(state, site, chosen)
+    }
+    noticed(state, replaced_notice(count))
+}
+
+fn replace_all(state: ui.Signal[Shell]) {
+    let current = ui.get(state)
+    if !current.find.replacing || current.find.replacing_all {
+        return
+    }
+    let matcher = current.find.matcher ?? return
+    let site = find_site_active(state) ?? return
+    let post = current.host.post ?? return
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var bar = shell.find
+        bar.replacing_all = true
+        with_find(shell, bar)
+    })
+    noticed(state, replacing_notice)
+    spawn replace_job(post, state, site.tab, matcher, current.find.replacement)
+}
+
+fn replace_pressed(state: ui.Signal[Shell], run: fn(ui.Signal[Shell])) -> fn() {
+    fn() {
+        run(state)
+        let cx = ui.get(state).host.context ?? return
+        ui.set_focus(cx, replace_field_id)
+    }
+}
+
+fn find_matches_selected(state: ui.Signal[Shell]) {
+    let site = find_site_active(state) ?? return
+    let matches = ui.get(state).find.matches
+    var chosen: editor.Selection[] = []
+    for hit in matches {
+        if chosen.len >= editor.most_occurrences {
+            break
+        }
+        chosen.push(hit_selection(hit))
+    }
+    if chosen.len == 0 {
+        return
+    }
+    site_selected_all(state, site, chosen)
+    ui.set_focus(site.cx, editor_key(site.tab.id))
+    if matches.len > editor.most_occurrences {
+        noticed(state, "Selected the first {editor.most_occurrences} matches")
+    }
+}
+
+const find_options_label: str = "Match case, whole word, regular expression"
+const find_select_all_chord: str = "alt-enter"
+const find_close_chord: str = "escape"
+
+struct FindOptionKey {
+    letter: str
+    toggle: fn(editor.Options) -> editor.Options
+}
+
+fn find_option_keys() -> FindOptionKey[] {
+    [
+        FindOptionKey { letter: "c", toggle: options_case_toggled },
+        FindOptionKey { letter: "w", toggle: options_word_toggled },
+        FindOptionKey { letter: "r", toggle: options_regex_toggled }
+    ]
+}
+
+/// A key the find bar answers and what it does, in the words a shortcuts page uses.
+pub struct FindKey {
+    pub keys: str
+    pub label: str
+}
+
+/// Lists the keys the find bar answers beside Enter and Shift+Enter: Alt with a letter for each switch, Alt+Enter for every match, and Escape.
+pub fn find_keys() -> FindKey[] {
+    var found: FindKey[] = []
+    for option in find_option_keys() {
+        found.push(FindKey { keys: "alt-{option.letter}", label: find_options_label })
+    }
+    found.push(FindKey { keys: find_select_all_chord, label: "Select every match" })
+    found.push(FindKey { keys: find_close_chord, label: "Close the find bar" })
+    found
+}
+
+fn find_option_key(state: ui.Signal[Shell], event: platform.KeyEvent) -> bool {
+    if !event.modifiers.alt || event.modifiers.control || event.modifiers.shift {
+        return false
+    }
+    match event.key {
+        Character(letter) => {
+            for option in find_option_keys() {
+                if option.letter == letter {
+                    find_option_changed(state, option.toggle)()
+                    return true
+                }
+            }
+            false
+        }
+        Named(_) => false
+    }
+}
+
+fn find_key(state: ui.Signal[Shell]) -> fn(platform.KeyEvent) -> bool {
+    fn(event: platform.KeyEvent) -> bool {
+        if !event.pressed {
+            return false
+        }
+        match event.key {
+            Named(named) => {
+                if named != platform.NamedKey.Escape {
+                    return false
+                }
+                find_closed(state)
+                true
+            }
+            Character(_) => find_option_key(state, event)
+        }
+    }
+}
+
+fn find_field_key(state: ui.Signal[Shell]) -> fn(platform.KeyEvent) -> bool {
+    fn(event: platform.KeyEvent) -> bool {
+        if !event.pressed {
+            return false
+        }
+        match event.key {
+            Named(named) => {
+                if named != platform.NamedKey.Enter {
+                    return false
+                }
+                if event.modifiers.alt {
+                    find_matches_selected(state)
+                    return true
+                }
+                match_stepped(state, !event.modifiers.shift)
+                true
+            }
+            Character(_) => find_option_key(state, event)
+        }
+    }
+}
+
+/// Escape in the editor. Closes the list of completions showing, else the lines of HEAD showing above a run, else the find bar of the tab, and lets the key reach whatever is behind them when neither is open.
+pub fn editor_escaped(state: ui.Signal[Shell]) {
+    if completion_dismissed(state) || annotate_peek_dismissed(state) {
+        return
+    }
+    let shell = ui.get(state)
+    let tab = tabs_active(shell.tabs) ?? return
+    if find_shown(shell, tab) {
+        find_closed(state)
+        return
+    }
+    let cx = shell.host.context ?? return
+    ui.propagate(cx)
+}
+
+fn find_entry(look: islands.Theme, field: ui.Element) -> ui.Element {
+    ui.row(ui.div()).width(find_width).height(islands.control_height).shrink(0.0).items_center().padding_xy(islands.step(2.0), 0.0).rounded(islands.radius).background(look.control).border(1.0, look.border).child(field)
+}
+
+fn find_input(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let field = ui.field(shell.find.query).id(find_field_id).placeholder(find_hint).placeholder_color(look.faint).grow(1.0).on_change(find_typed(state)).on_key(find_field_key(state))
+    find_entry(look, field)
+}
+
+fn replace_input(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let field = ui.field(shell.find.replacement).id(replace_field_id).placeholder(replace_hint).placeholder_color(look.faint).grow(1.0).on_change(replacement_typed(state)).on_click(islands.click(fn() { replace_current(state) }))
+    find_entry(look, field)
+}
+
+fn options_case_toggled(options: editor.Options) -> editor.Options {
+    editor.Options { case: !options.case, word: options.word, regex: options.regex }
+}
+
+fn options_word_toggled(options: editor.Options) -> editor.Options {
+    editor.Options { case: options.case, word: !options.word, regex: options.regex }
+}
+
+fn options_regex_toggled(options: editor.Options) -> editor.Options {
+    editor.Options { case: options.case, word: options.word, regex: !options.regex }
+}
+
+fn find_switches(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let options = shell.find.options
+    let case = islands.segment(look, find_case_id, "Aa", options.case, find_option_changed(state, options_case_toggled))
+    let word = islands.segment(look, find_word_id, "ab|", options.word, find_option_changed(state, options_word_toggled))
+    let pattern = islands.segment(look, find_regex_id, ".*", options.regex, find_option_changed(state, options_regex_toggled))
+    islands.segmented(look, [case, word, pattern])
+}
+
+fn find_summary_view(shell: Shell, look: islands.Theme) -> ui.Element {
+    let colour = if shell.find.problem == none { look.muted } else { look.danger }
+    ui.row(ui.div()).min_width(0.0).overflow_hidden().text_size(islands.small_size).text_color(colour).child(ui.text(find_summary(shell.find)).nowrap().ellipsis())
+}
+
+fn find_row() -> ui.Element {
+    ui.row(ui.div()).height(islands.bar_height).shrink(0.0).items_center().gap(islands.step(2.0)).padding_xy(islands.step(2.0), 0.0)
+}
+
+fn find_search_row(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let chevron = if shell.find.replacing { "chevron-down" } else { "chevron-right" }
+    let expander = islands.tooltip(look, islands.icon_button(look, find_toggle_id, chevron, fn() { find_replace_toggled(state) }), find_toggle_tip)
+    let previous = islands.tooltip(look, islands.icon_button(look, find_previous_id, "chevron-up", fn() { find_previous(state) }), find_previous_tip)
+    let next = islands.tooltip(look, islands.icon_button(look, find_next_id, "chevron-down", fn() { find_next(state) }), find_next_tip)
+    let close = islands.tooltip(look, islands.icon_button(look, find_close_id, "x", fn() { find_closed(state) }), find_close_tip)
+    find_row().text_size(islands.small_size).child(expander).child(find_input(state, shell, look)).child(find_switches(state, shell, look)).child(find_summary_view(shell, look)).child(ui.div().grow(1.0)).child(previous).child(next).child(close)
+}
+
+fn find_replace_row(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let one = islands.button(look, replace_one_id, "Replace", islands.ButtonKind.Secondary, replace_pressed(state, replace_current))
+    let all = islands.button(look, replace_all_id, "Replace all", islands.ButtonKind.Secondary, replace_pressed(state, replace_all))
+    find_row().child(ui.div().width(islands.control_height - 4.0).shrink(0.0)).child(replace_input(state, shell, look)).child(one).child(all)
+}
+
+/// Draws the find bar of the tab, and its replace row, under the toolbar; nothing while the bar is closed.
+pub fn find_bar(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, tab: Tab) -> ui.Element[] {
+    if !find_shown(shell, tab) {
+        return []
+    }
+    find_refresh_wanted(state, shell, tab)
+    var rows: ui.Element[] = [find_search_row(state, shell, look)]
+    if shell.find.replacing {
+        rows.push(find_replace_row(state, shell, look))
+    }
+    rows.push(islands.line(look))
+    [ui.column(ui.div()).shrink(0.0).on_key(find_key(state)).children(rows)]
+}

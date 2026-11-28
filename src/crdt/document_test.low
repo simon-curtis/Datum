@@ -1,0 +1,210 @@
+import std/testing
+
+fn no_changes() -> TextChange[] {
+    []
+}
+
+fn applied(t: *testing.T, to: *Document, operation: Operation) -> TextChange[] {
+    apply(to, operation) catch { e => t.must(e, no_changes()) }
+}
+
+fn deliver(t: *testing.T, to: *Document, operations: Operation[]) {
+    for operation in operations {
+        applied(t, to, operation)
+    }
+}
+
+fn is_rejected(document: *Document, operation: Operation) -> bool {
+    apply(document, operation) catch { e => return true }
+    false
+}
+
+fn expect_one_of(t: *testing.T, got: str, options: str[]) {
+    for option in options {
+        if got == option {
+            return
+        }
+    }
+    t.error("{got} is not one of {options}")
+}
+
+fn test_a_remote_insert_lands_where_its_author_typed(t: *testing.T) {
+    let alice = new_document(1, "abc")
+    let bob = new_document(2, "abc")
+
+    let operations = edit(alice, 1, 1, "X", false)
+    deliver(t, bob, operations)
+
+    t.equal(text(bob), "aXbc")
+}
+
+fn test_concurrent_inserts_at_one_position_are_both_kept(t: *testing.T) {
+    let alice = new_document(1, "abc")
+    let bob = new_document(2, "abc")
+    let from_alice = edit(alice, 1, 1, "X", false)
+    let from_bob = edit(bob, 1, 1, "Y", false)
+
+    deliver(t, alice, from_bob)
+    deliver(t, bob, from_alice)
+
+    t.equal(text(bob), text(alice))
+    expect_one_of(t, text(alice), ["aXYbc", "aYXbc"])
+}
+
+fn test_an_insert_inside_a_concurrently_deleted_range_survives(t: *testing.T) {
+    let alice = new_document(1, "abcdef")
+    let bob = new_document(2, "abcdef")
+    let deletion = edit(alice, 1, 5, "", false)
+    let insertion = edit(bob, 3, 3, "X", false)
+
+    deliver(t, alice, insertion)
+    deliver(t, bob, deletion)
+
+    t.equal(text(alice), "aXf")
+    t.equal(text(bob), "aXf")
+}
+
+fn test_an_edit_outside_history_stays_out_of_undo(t: *testing.T) {
+    let alice = new_document(1, "plan")
+    edit(alice, 4, 4, " A", false)
+    edit_outside_history(alice, 0, 0, "the ")
+
+    t.is_some(undo(alice))
+
+    t.equal(text(alice), "the plan")
+    t.is_none(undo(alice))
+}
+
+fn test_any_replica_can_delete_another_replicas_insertions_by_id(t: *testing.T) {
+    let alice = new_document(1, "plan")
+    let bob = new_document(2, "plan")
+    let inserted = edit(alice, 4, 4, " for spring", false)
+    deliver(t, bob, inserted)
+    let typed = edit(bob, 4, 4, "!", false)
+    deliver(t, alice, typed)
+
+    var ids: OperationId[] = []
+    for operation in inserted {
+        ids.push(id(operation))
+    }
+    let removal = match delete_insertions(bob, ids) {
+        some(found) => found
+        none => {
+            t.fatal("the insertion is visible")
+            return
+        }
+    }
+    deliver(t, alice, [removal.operation])
+
+    t.equal(text(alice), "plan!")
+    t.equal(text(bob), "plan!")
+    t.is_none(delete_insertions(bob, ids))
+}
+
+fn test_undo_reverts_only_the_undoing_users_edits(t: *testing.T) {
+    let alice = new_document(1, "")
+    let bob = new_document(2, "")
+    let hello = edit(alice, 0, 0, "hello", false)
+    deliver(t, bob, hello)
+    let world = edit(bob, 5, 5, " world", false)
+    deliver(t, alice, world)
+
+    let step = match undo(alice) {
+        some(found) => found
+        none => {
+            t.fatal("an edit to undo")
+            return
+        }
+    }
+    deliver(t, bob, [step.operation])
+
+    t.equal(text(alice), " world")
+    t.equal(text(bob), " world")
+}
+
+fn test_undo_and_redo_step_through_local_edits_and_grouped_edits_undo_together(t: *testing.T) {
+    let document = new_document(1, "")
+    edit(document, 0, 0, "one", false)
+    edit(document, 3, 3, " t", false)
+    edit(document, 5, 5, "wo", true)
+
+    undo(document)
+    let after_first_undo = text(document)
+    undo(document)
+    let after_second_undo = text(document)
+    redo(document)
+
+    t.equal(after_first_undo, "one")
+    t.equal(after_second_undo, "")
+    t.equal(text(document), "one")
+}
+
+fn test_an_anchor_follows_its_character_and_collapses_when_it_is_deleted(t: *testing.T) {
+    let alice = new_document(1, "abc")
+    let bob = new_document(2, "abc")
+    let cursor = create_anchor(bob, 2, Right)
+
+    let insert = edit(alice, 0, 0, "XY", false)
+    deliver(t, bob, insert)
+    let after_insert = resolve(bob, cursor)
+    let removal = edit(alice, 4, 5, "", false)
+    deliver(t, bob, removal)
+
+    t.equal(after_insert ?? -1, 4)
+    t.equal(resolve(bob, cursor) ?? -1, 4)
+    t.equal(text(bob), "XYab")
+}
+
+fn test_anchor_bias_decides_which_side_of_an_insert_it_keeps(t: *testing.T) {
+    let alice = new_document(1, "abc")
+    let bob = new_document(2, "abc")
+    let left = create_anchor(bob, 2, Left)
+    let right = create_anchor(bob, 2, Right)
+
+    let insert = edit(alice, 2, 2, "Z", false)
+    deliver(t, bob, insert)
+
+    t.equal(resolve(bob, left) ?? -1, 2)
+    t.equal(resolve(bob, right) ?? -1, 3)
+}
+
+fn test_a_resent_operation_changes_nothing(t: *testing.T) {
+    let alice = new_document(1, "abc")
+    let bob = new_document(2, "abc")
+    let operations = edit(alice, 1, 1, "X", false)
+    deliver(t, bob, operations)
+
+    let changes = applied(t, bob, operations[0])
+
+    t.equal(changes.len, 0)
+    t.equal(text(bob), "aXbc")
+}
+
+fn test_multibyte_text_splits_on_characters(t: *testing.T) {
+    let alice = new_document(1, "héllo wörld")
+    let bob = new_document(2, "héllo wörld")
+
+    let operations = edit(alice, 2, 8, "✓", false)
+    deliver(t, bob, operations)
+
+    t.equal(text(bob), "hé✓rld")
+    t.equal(length(bob), 6)
+}
+
+fn test_an_invalid_operation_is_rejected_without_changing_the_document(t: *testing.T) {
+    let start_of_root = InsertionPoint { insertion: root(), offset: 0 }
+    let invalid: Operation[] = [
+        Operation.Insert(operation_id(2, 2), 1, start_of_root, "x"),
+        Operation.Insert(operation_id(2, 1), 1, InsertionPoint { insertion: operation_id(9, 1), offset: 1 }, "x"),
+        Operation.Delete(operation_id(2, 1), 1, [CharRange { insertion: root(), start: 2, end: 9 }]),
+        Operation.Undo(operation_id(2, 1), 5, [UndoCount { target: operation_id(1, 1), count: 1 }]),
+        Operation.Insert(operation_id(1, 9), 1, start_of_root, "x")
+    ]
+    for operation in invalid {
+        let document = new_document(1, "abc")
+        edit(document, 1, 1, "X", false)
+
+        t.is_true(is_rejected(document, operation))
+        t.equal(text(document), "aXbc")
+    }
+}

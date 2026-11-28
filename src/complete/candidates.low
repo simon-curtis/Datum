@@ -1,0 +1,276 @@
+import core
+import sql
+import std/text
+
+/// What completion has to hand for one tab: the objects of its database, the other databases and what each holds, the columns read so far by table, the columns of session tables, the tables its script defines, and whether a session can be asked for more.
+pub struct Known {
+    pub objects: core.Node[]? = none
+    pub database: str = ""
+    pub databases: str[] = []
+    pub others: [str: core.Node[]] = [:]
+    pub columns: [str: Column[]] = [:]
+    pub session: [str: Column[]] = [:]
+    pub defined: Defined[] = []
+    pub dialect: sql.Dialect = sql.Dialect.TSql
+    pub linked: bool = false
+}
+
+/// Something the catalog must be asked for before a list is complete: the objects of another database, the columns of a table, or the columns of a session table.
+pub enum Want {
+    Objects(database: str)
+    Columns(path: core.Path)
+    Session(table: str)
+}
+
+/// The suggestions for a word and what is still to be read for them.
+pub struct Found {
+    pub items: Item[]
+    pub wants: Want[]
+}
+
+/// The columns of a reference when they are known, or what to ask for to learn them.
+pub struct Looked {
+    pub columns: Column[]? = none
+    pub want: Want? = none
+}
+
+struct Opened {
+    database: str
+    nodes: core.Node[]?
+    want: Want?
+}
+
+/// The key the columns of a table are kept under: its database, schema and name, lowercased.
+pub fn column_key(path: core.Path) -> str {
+    let database = core.path_database(path) ?? ""
+    let schema = core.path_schema(path) ?? ""
+    text.lower("{database}|{schema}|{core.path_name(path)}")
+}
+
+/// The column a catalog node stands for, with the type the node carries.
+pub fn column_listed(node: core.Node) -> Column {
+    Column { name: core.path_name(node.path), detail: node.detail }
+}
+
+/// The key a want is told apart by.
+pub fn want_key(want: Want) -> str {
+    match want {
+        Objects(database) => "objects|{text.lower(database)}"
+        Columns(path) => "columns|{column_key(path)}"
+        Session(table) => "session|{text.lower(table)}"
+    }
+}
+
+fn want_noted(mut wants: Want[], want: Want?) {
+    let found = want ?? return
+    let key = want_key(found)
+    for held in wants {
+        if want_key(held) == key {
+            return
+        }
+    }
+    wants.push(found)
+}
+
+fn database_named(known: Known, name: str) -> str? {
+    for database in known.databases {
+        if text.equal_fold(database, name) {
+            return database
+        }
+    }
+    none
+}
+
+fn script_table(known: Known, reference: Reference) -> Defined? {
+    let unscoped = match reference.schema {
+        some(schema) => text.equal_fold(schema, session_schema)
+        none => true
+    }
+    if !unscoped {
+        return none
+    }
+    var at = known.defined.len - 1
+    for at >= 0 {
+        if text.equal_fold(known.defined[at].table, reference.table) {
+            return known.defined[at]
+        }
+        at -= 1
+    }
+    none
+}
+
+fn session_looked(known: Known, table: str) -> Looked {
+    let held = known.session[text.lower(table)]
+    match held {
+        some(columns) => Looked { columns: some(columns) }
+        none => {
+            if !known.linked {
+                return Looked {}
+            }
+            Looked { want: some(Want.Session(table)) }
+        }
+    }
+}
+
+fn objects_in(known: Known, database: str?) -> Opened {
+    var other: str? = none
+    match database {
+        some(named) => {
+            if !text.equal_fold(named, known.database) {
+                other = named
+            }
+        }
+        none => {}
+    }
+    let named = other ?? return Opened { database: known.database, nodes: known.objects, want: none }
+    let held = known.others[text.lower(named)]
+    match held {
+        some(nodes) => Opened { database: named, nodes: some(nodes), want: none }
+        none => Opened { database: named, nodes: none, want: some(Want.Objects(named)) }
+    }
+}
+
+/// The columns of a table a statement names, in the order a script table, then the session, then the catalog answers, and what to ask for when none has them yet.
+pub fn reference_columns(known: Known, reference: Reference) -> Looked {
+    let defined = script_table(known, reference)
+    match defined {
+        some(found) => {
+            return Looked { columns: some(found.columns) }
+        }
+        none => {}
+    }
+    let in_session = match reference.schema {
+        some(schema) => text.equal_fold(schema, session_schema)
+        none => false
+    }
+    if is_session_scoped(reference.table) || in_session {
+        return session_looked(known, reference.table)
+    }
+    let opened = objects_in(known, reference.database)
+    let nodes = opened.nodes ?? return Looked { want: opened.want }
+    let postgres = known.linked && known.dialect == sql.Dialect.Postgres
+    let path = find_object(nodes, opened.database, reference.schema, reference.table)
+    match path {
+        some(found) => {
+            let held = known.columns[column_key(found)]
+            match held {
+                some(columns) => Looked { columns: some(columns) }
+                none => Looked { want: some(Want.Columns(found)) }
+            }
+        }
+        none => {
+            if postgres && reference.schema == none {
+                return session_looked(known, reference.table)
+            }
+            Looked {}
+        }
+    }
+}
+
+fn statement_columns(known: Known, statement: str, mut wants: Want[]) -> Item[] {
+    var items: Item[] = []
+    let seen: [str: bool] = [:]
+    for reference in references(statement) {
+        let key = text.lower("{reference.database ?? ""}|{reference.schema ?? ""}|{reference.table}")
+        if seen[key] ?? false {
+            continue
+        }
+        seen[key] = true
+        let looked = reference_columns(known, reference)
+        wants.want_noted(looked.want)
+        match looked.columns {
+            some(listed) => {
+                for item in columns_of(reference.table, listed) {
+                    items.push(item)
+                }
+            }
+            none => {}
+        }
+    }
+    items
+}
+
+fn looked_items(known: Known, reference: Reference, mut wants: Want[]) -> Item[] {
+    let looked = reference_columns(known, reference)
+    wants.want_noted(looked.want)
+    let listed = looked.columns ?? return []
+    columns(listed)
+}
+
+fn unqualified_items(known: Known, statement: str, names: core.Node[], mut wants: Want[]) -> Item[] {
+    var items = statement_columns(known, statement, mut wants)
+    for defined in known.defined {
+        items.push(defined_item(defined))
+    }
+    for item in unqualified(names, sql.keywords(known.dialect)) {
+        items.push(item)
+    }
+    for database in known.databases {
+        items.push(named_item(database, Kind.Database, none))
+    }
+    items
+}
+
+fn one_part_items(known: Known, qualifier: str, statement: str, names: core.Node[], mut wants: Want[]) -> Item[] {
+    let owner = schema_named(names, qualifier)
+    match owner {
+        some(schema) => {
+            return in_schema(names, schema)
+        }
+        none => {}
+    }
+    let reference = resolve(statement, qualifier)
+    match reference {
+        some(found) => {
+            return looked_items(known, found, mut wants)
+        }
+        none => {}
+    }
+    let database = database_named(known, qualifier) ?? return []
+    let opened = objects_in(known, some(database))
+    wants.want_noted(opened.want)
+    let nodes = opened.nodes ?? return []
+    schemas(nodes)
+}
+
+fn two_part_items(known: Known, first: str, second: str, mut wants: Want[]) -> Item[] {
+    let database = database_named(known, first)
+    match database {
+        some(named) => {
+            var schema = second
+            if second.len == 0 {
+                schema = default_schema(sql.Dialect.TSql)
+            }
+            let opened = objects_in(known, some(named))
+            wants.want_noted(opened.want)
+            let nodes = opened.nodes ?? return []
+            in_schema(nodes, schema)
+        }
+        none => {
+            let reference = Reference { schema: some(first), table: second }
+            looked_items(known, reference, mut wants)
+        }
+    }
+}
+
+fn three_part_items(known: Known, qualifier: str[], mut wants: Want[]) -> Item[] {
+    var schema: str? = none
+    if qualifier[1].len > 0 {
+        schema = qualifier[1]
+    }
+    let reference = Reference { database: some(qualifier[0]), schema, table: qualifier[2] }
+    looked_items(known, reference, mut wants)
+}
+
+/// Lists what the word at the caret may be, in the order they were found and not yet ranked, and what the catalog must still be asked for. `statement` is the statement the word is in.
+pub fn candidates(known: Known, word: Word, statement: str) -> Found {
+    let names: core.Node[] = known.objects ?? []
+    var wants: Want[] = []
+    let items = match word.qualifier.len {
+        0 => unqualified_items(known, statement, names, mut wants)
+        1 => one_part_items(known, word.qualifier[0], statement, names, mut wants)
+        2 => two_part_items(known, word.qualifier[0], word.qualifier[1], mut wants)
+        _ => three_part_items(known, word.qualifier, mut wants)
+    }
+    Found { items, wants }
+}

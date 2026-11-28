@@ -1,0 +1,125 @@
+import core
+import profiles
+import std/testing
+import std/time
+import std/time/duration
+import std/ui
+
+fn engine_target() -> Target {
+    target_of(profiles.Profile { id: "one", name: "one", kind: profiles.Kind.SqlServer, server: "host", port: none, database: "sales", user: "reader" })
+}
+
+fn recording_runner(done: chan[bool]) -> Runner {
+    Runner {
+        start: fn(request: RunRequest, output: *core.Output) {
+            core.record(output, core.Entry.Batch(1, 1)) or {}
+            let results = core.begin(output, ["id"])
+            var rows = [cells_of(["1"]), cells_of(["2"])]
+            core.store_rows(output, results, mut rows) or {}
+            core.finish(results)
+            core.record(output, core.Entry.Rows(2)) or {}
+            core.record(output, core.Entry.Finished(core.Outcome.Completed)) or {}
+            done <- true
+        }
+    }
+}
+
+fn held_runner(hold: chan[bool]) -> Runner {
+    Runner {
+        start: fn(request: RunRequest, output: *core.Output) {
+            core.record(output, core.Entry.Batch(1, 1)) or {}
+            <-hold
+            core.record(output, core.Entry.Finished(core.Outcome.Completed)) or {}
+        }
+    }
+}
+
+fn hosted(runner: Runner?, targeted: bool) -> Rig {
+    var s = editing("select 1")
+    if targeted {
+        s.tabs = tabs_targeted(s.tabs, engine_target())
+    }
+    let r = rig(s)
+    ui.update(r.state, fn(current: Shell) -> Shell { with_host(current, Host { post: ui.handle(r.cx), runner }) })
+    r
+}
+
+fn settled(r: Rig) -> bool {
+    for _ in 0..600 {
+        shot(r)
+        let tab = tabs_active(ui.get(r.state).tabs) ?? return false
+        let run = tab.run ?? return false
+        if run.elapsed != none {
+            return true
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    false
+}
+
+fn active_tab(r: Rig) -> Tab {
+    ui.get(r.state).tabs.items[ui.get(r.state).tabs.active]
+}
+
+fn test_the_run_button_hands_the_script_and_target_to_the_runner_and_times_the_run(t: *testing.T) {
+    let done = chan[bool](1)
+    let r = hosted(recording_runner(done), true)
+    press(r, "run")
+    <-done
+    t.is_true(settled(r))
+    let tab = active_tab(r)
+    let summary = core.with_log(tab.output, core.log_summary)
+    t.equal(summary.rows, 2)
+    t.is_true((tab.run ?? Run { started: 0 }).elapsed != none)
+    t.equal(core.results_of(tab.output).len, 1)
+    t.is_none(tab.notice)
+    core.release_output(tab.output)
+}
+
+fn test_without_an_engine_the_run_says_so_and_runs_nothing(t: *testing.T) {
+    let r = hosted(none, true)
+    press(r, "run")
+    let tab = active_tab(r)
+    t.equal(tab.notice ?? "", no_engine_notice)
+    t.is_none(tab.run)
+}
+
+fn test_without_a_connection_the_run_asks_for_one(t: *testing.T) {
+    let done = chan[bool](1)
+    let r = hosted(recording_runner(done), false)
+    press(r, "run")
+    let tab = active_tab(r)
+    t.equal(tab.notice ?? "", no_target_notice)
+    t.is_none(tab.run)
+}
+
+fn test_a_run_in_progress_is_not_started_again(t: *testing.T) {
+    let hold = chan[bool](1)
+    let r = hosted(held_runner(hold), true)
+    press(r, "run")
+    let first = active_tab(r)
+    time.sleep_for(duration.milliseconds(20))
+    run_active(r.state)
+    let second = active_tab(r)
+    t.is_true(first.output == second.output)
+    t.equal(second.notice ?? "", running_notice)
+    hold <- true
+    t.is_true(settled(r))
+    core.release_output(active_tab(r).output)
+}
+
+fn test_running_again_after_a_finish_replaces_the_output(t: *testing.T) {
+    let done = chan[bool](2)
+    let r = hosted(recording_runner(done), true)
+    press(r, "run")
+    <-done
+    t.is_true(settled(r))
+    let first = active_tab(r)
+    press(r, "run")
+    <-done
+    t.is_true(settled(r))
+    let second = active_tab(r)
+    t.is_true(first.output != second.output)
+    t.equal(core.results_of(second.output).len, 1)
+    core.release_output(second.output)
+}

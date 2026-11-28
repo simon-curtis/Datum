@@ -1,0 +1,395 @@
+import app
+import islands = std/ui/islands
+import std/buildinfo
+import std/text
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+pub const new_query_label: str = "New query"
+pub const add_connection_label: str = "Add connection"
+pub const not_connected_label: str = "Not connected"
+pub const run_label: str = "Run"
+const run_statement_label: str = "Run statement"
+const default_database_label: str = "Default database"
+const ask_ai_label: str = "Ask AI"
+const share_label: str = "Share"
+const explain_trail: f32 = 6.0
+const bare_transactions_width: f32 = 40.0
+const connection_shrink: f32 = 4.0
+const full_connection_width: f32 = 160.0
+const narrow_connection_width: f32 = 72.0
+pub const no_query_title: str = "No query open"
+const title_width: f32 = 560.0
+const badge_size: f32 = 9.0
+const run_tip: str = "Run the script, or the selection (F5)"
+const run_statement_tip: str = "Run the statement at the caret, or the batch on SQL Server (Ctrl+Enter)"
+const explain_tip: str = "Show the plan for the statement at the caret (F7)"
+const explain_bare_tip: str = "Explain: show the plan for the statement at the caret (F7)"
+const run_statement_bare_tip: str = "Run statement: the statement at the caret, or the batch on SQL Server (Ctrl+Enter)"
+const explain_options_tip: str = "Explain analyze and options"
+const transactions_tip: str = "Auto commit and auto rollback for this tab"
+const history_tip: str = "Queries run on this connection"
+const macros_tip: str = "Run a macro (Ctrl+Alt+1 to 9)"
+const scratch_tip: str = "Scratch pad"
+const ask_ai_tip: str = "Ask AI about this script"
+const share_tip: str = "Edit this script live with others"
+const choose_connection_tip: str = "Choose the connection"
+const choose_database_tip: str = "Choose the database"
+
+pub struct Shortcut {
+    pub label: str
+    pub chord: str
+}
+
+pub fn shortcuts() -> Shortcut[] {
+    [
+        Shortcut { label: "New query", chord: "Ctrl+N" },
+        Shortcut { label: "Open a file", chord: "Ctrl+O" },
+        Shortcut { label: "Open a folder", chord: "Ctrl+K Ctrl+O" },
+        Shortcut { label: "Go to a file", chord: "Ctrl+P" },
+        Shortcut { label: "Run a command", chord: "Ctrl+Shift+P" },
+        Shortcut { label: "Settings", chord: "Ctrl+," },
+    ]
+}
+
+fn toggle(state: ui.Signal[Shell], panel: Panel) -> fn() {
+    fn() { ui.update(state, fn(shell: Shell) -> Shell { toggled(shell, panel) }) }
+}
+
+fn inspect(state: ui.Signal[Shell], aspect: Aspect) -> fn() {
+    fn() { details_inspect(state, aspect) }
+}
+
+fn colour_digits(hex: str) -> u32? {
+    let digits = text.parse_uint(hex[1..], 16) catch {
+        error => return none
+    }
+    u32(digits)
+}
+
+fn face_digits(identity: app.Identity) -> u32 {
+    colour_digits(identity.colour) ?? 0
+}
+
+fn rail_face(shell: Shell, identity: app.Identity) -> ui.Element {
+    islands.picture(shell.art, identity.picture, islands.mark_size) ?? islands.marble(shell.art, identity.device_id, face_digits(identity), islands.mark_size)
+}
+
+fn profile_button(look: islands.Theme, shell: Shell, identity: app.Identity) -> ui.Element {
+    let face = rail_face(shell, identity)
+    let button = ui.row(ui.div()).id("rail-profile").size(islands.rail_button_size, islands.rail_button_size).shrink(0.0).items_center().justify_center().cursor(platform.Cursor.Pointer).child(face)
+    islands.tooltip(look, button, identity.name)
+}
+
+fn left_rail(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    var buttons: ui.Element[] = []
+    for panel in panels() {
+        let button = islands.rail_button(look, "rail-{panel_name(panel)}", panel_glyph(panel), panel_shown(shell, panel), false, toggle(state, panel))
+        buttons.push(islands.tooltip(look, button, panel_tip(panel)))
+    }
+    buttons.push(ui.div().grow(1.0))
+    match shell.face {
+        some(identity) => buttons.push(ui.row(ui.div()).id("rail-profile-open").shrink(0.0).on_click(islands.click(settings_profile_opened(state))).child(profile_button(look, shell, identity)))
+        none => {}
+    }
+    buttons.push(ui.row(ui.div()).height(islands.status_height).shrink(0.0).items_center().child(settings_rail_button(state, shell, look)))
+    islands.rail(buttons)
+}
+
+fn right_rail(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let idle = details_idle(shell)
+    var buttons: ui.Element[] = []
+    for aspect in aspects() {
+        let button = islands.rail_button(look, "inspect-{aspect_name(aspect)}", aspect_glyph(aspect), shell.details_open && shell.aspect == aspect, idle, inspect(state, aspect))
+        let tip = if idle { idle_details_tip } else { aspect_tip(aspect) }
+        buttons.push(islands.tooltip(look, button, tip))
+    }
+    islands.rail(buttons)
+}
+
+fn side_panel(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let card = ui.column(islands.island(look)).id(side_panel_id).width(shell.widths.panel).shrink(0.0).overflow_hidden().child(panel_content(state, shell, look)).child(notice_view(look, shell))
+    ui.row(ui.div()).relative().shrink(0.0).child(card).child(spacer(island_gap)).child(panel_handle())
+}
+
+fn card_label(look: islands.Theme, label: str) -> ui.Element {
+    let content = ui.column(ui.div()).child(ui.div().height(islands.step(1.5))).child(islands.field_label(look, label)).child(ui.div().height(islands.step(1.0)))
+    ui.div().padding_xy(islands.step(3.0), 0.0).child(content)
+}
+
+fn shortcut_row(look: islands.Theme, shortcut: Shortcut) -> ui.Element {
+    ui.row(ui.div()).height(32.0).shrink(0.0).items_center().justify_between().gap(islands.step(6.0)).padding_xy(islands.step(3.0), 0.0).text_size(islands.small_size).text_color(look.text).child(ui.text(shortcut.label)).child(islands.keys(look, shortcut.chord))
+}
+
+fn shortcuts_card(look: islands.Theme) -> ui.Element {
+    var rows: ui.Element[] = [card_label(look, "Shortcuts")]
+    for shortcut in shortcuts() {
+        rows.push(shortcut_row(look, shortcut))
+    }
+    ui.column(islands.card(look)).width(340.0).shrink(0.0).padding_xy(0.0, islands.step(1.0)).children(rows)
+}
+
+fn add_connection_pressed(state: ui.Signal[Shell], shell: Shell) -> fn() {
+    match shell.chrome {
+        some(chrome) => profile_form_opened(state, chrome, "")
+        none => unavailable
+    }
+}
+
+fn no_query(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let new_query = islands.button(look, "start-new-query", new_query_label, islands.ButtonKind.Primary, tab_opened_blank(state))
+    let add_connection = islands.button(look, "start-add-connection", add_connection_label, islands.ButtonKind.Secondary, add_connection_pressed(state, shell))
+    let actions = ui.row(ui.div()).shrink(0.0).justify_center().gap(islands.step(2.0)).child(new_query).child(add_connection)
+    let shortcuts = ui.row(ui.div()).shrink(0.0).justify_center().child(shortcuts_card(look))
+    let header = islands.empty_state(look, "database", no_query_title, empty_detail(shell)).child(islands.margin_spacer(islands.step(3.0), islands.empty_state_gap)).child(actions)
+    let recents = recents_card(state, shell, look) ?? return header.child(islands.margin_spacer(islands.step(4.0), islands.empty_state_gap)).child(shortcuts)
+    header.child(islands.margin_spacer(islands.step(4.0), islands.empty_state_gap)).child(ui.row(ui.div()).shrink(0.0).justify_center().child(recents)).child(islands.margin_spacer(islands.step(4.0), islands.empty_state_gap)).child(shortcuts)
+}
+
+fn workspace_item(look: islands.Theme, title: str) -> ui.Element {
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(1.5)).child(islands.small_icon("folder-open")).child(ui.text(title))
+}
+
+pub fn idle_status_bar(shell: Shell, look: islands.Theme) -> ui.Element {
+    var items: ui.Element[] = []
+    for at, line in idle_status(shell) {
+        if at == 0 {
+            items.push(ui.text(line))
+        } else {
+            items.push(workspace_item(look, line))
+        }
+    }
+    islands.status_strip(look, items)
+}
+
+fn run_pressed(state: ui.Signal[Shell]) -> fn() {
+    fn() { run_active(state) }
+}
+
+fn statement_pressed(state: ui.Signal[Shell]) -> fn() {
+    fn() { run_statement_active(state) }
+}
+
+fn menu_chevron(look: islands.Theme, name: str, glyph: str, colour: geometry.Color, tip: str, clicked: fn(ui.ClickEvent)) -> ui.Element {
+    let button = ui.row(ui.div()).id(name).width(islands.control_height + 12.0).height(islands.control_height).shrink(0.0).items_center().justify_center().gap(1.0).rounded(islands.radius).cursor(platform.Cursor.Pointer).hover(fn(visual: ui.Visual) -> ui.Visual { visual.with_background(look.hover) }).on_click(clicked).child(islands.icon_in(glyph, islands.tool_icon_size, colour)).child(islands.small_icon_in("chevron-down", look.faint))
+    islands.tooltip(look, button, tip)
+}
+
+fn explain_pressed(state: ui.Signal[Shell]) -> fn() {
+    fn() { explain_active(state) }
+}
+
+fn explain_split(state: ui.Signal[Shell], look: islands.Theme, bare: bool) -> ui.Element {
+    let thin = ui.div().width(1.0).height(12.0).shrink(0.0).background(geometry.with_alpha(look.border, 0.6))
+    let options = islands.icon_button_at(look, "toolbar-explain-options", "chevron-down", explain_options_pressed(state)).width(islands.control_height - 12.0)
+    let explain = toolbar_tool(look, bare, "toolbar-explain", "list-tree", look.muted, "Explain", explain_pressed(state))
+    let tip = if bare { explain_bare_tip } else { explain_tip }
+    ui.row(ui.div()).shrink(0.0).items_center().margin_right(explain_trail).child(islands.tooltip(look, explain, tip)).child(thin).child(islands.tooltip(look, options, explain_options_tip))
+}
+
+fn transactions_button(state: ui.Signal[Shell], look: islands.Theme, tab: Tab, bare: bool) -> ui.Element {
+    let label = transactions_label(tab.transactions)
+    let colour = if tab.transactions.autocommit { look.ok } else { look.warn }
+    var button = islands.tool_button(look, transactions_anchor, "git-commit-horizontal", colour, label, transactions_pressed(state))
+    if bare {
+        button = islands.tool_icon(look, transactions_anchor, "git-commit-horizontal", colour, transactions_pressed(state)).width(bare_transactions_width).gap(1.0)
+    }
+    islands.tooltip(look, button.child(islands.small_icon_in("chevron-down", look.faint)), transactions_tip)
+}
+
+fn tipped(look: islands.Theme, owner: ui.Element, tip: str, chosen: str?) -> ui.Element {
+    match chosen {
+        some(name) => islands.tooltip(look, owner, "{tip} ({name})")
+        none => islands.tooltip(look, owner, tip)
+    }
+}
+
+fn action_bar(state: ui.Signal[Shell], look: islands.Theme, tab: Tab, work: f32) -> ui.Element {
+    let modes = toolbar_modes(work)
+    let connection_least = if modes.full_connection { full_connection_width } else { narrow_connection_width }
+    var connection_label: str? = none
+    var connection_glyph = "unplug"
+    var items: ui.Element[] = []
+    match tab.target {
+        some(target) => {
+            connection_label = some(target.label)
+            connection_glyph = "server"
+        }
+        none => {}
+    }
+    let connection = islands.dropdown(look, "connection", connection_glyph, connection_label, not_connected_label, connection_pressed(state)).shrink(connection_shrink).min_width(connection_least).max_width(modes.picker_widest)
+    items.push(tipped(look, connection, choose_connection_tip, connection_label))
+    match tab.target {
+        some(target) => {
+            let database = islands.dropdown(look, "database", "database", target.database, default_database_label, database_picker_pressed(state)).min_width(120.0).max_width(modes.picker_widest)
+            items.push(tipped(look, database, choose_database_tip, target.database))
+        }
+        none => {}
+    }
+    items.push(islands.divider(look))
+    let run = islands.tool_button(look, "run", "play", look.muted, run_label, run_pressed(state))
+    let idle = islands.tooltip(look, run, run_tip)
+    items.push(engine_run_or_cancel(state, look, tab, idle))
+    let run_statement = toolbar_tool(look, modes.bare_run, "toolbar-run-statement", "step-forward", look.muted, run_statement_label, statement_pressed(state))
+    let run_statement_tooltip = if modes.bare_run { run_statement_bare_tip } else { run_statement_tip }
+    var rest = ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(1.0))
+    if !tab.tab_running() {
+        rest = rest.child(islands.tooltip(look, run_statement, run_statement_tooltip)).child(islands.divider(look))
+    }
+    if !tab.tab_running() {
+        rest = rest.child(explain_split(state, look, modes.bare_explain))
+    }
+    items.push(rest.child(transactions_button(state, look, tab, modes.bare_transactions)))
+    items.push(islands.divider(look))
+    items.push(menu_chevron(look, "toolbar-history", "clock-arrow-up", look.muted, history_tip, history_pressed(state)))
+    items.push(menu_chevron(look, "toolbar-macros", "zap", look.muted, macros_tip, macros_pressed(state)))
+    let scratch = islands.toggle_button(look, "toolbar-scratch", "notebook-pen", scratch_shown(tab), islands.control_height, fn() { scratch_toggled(state) })
+    items.push(islands.tooltip(look, scratch, scratch_tip))
+    items.push(ui.div().grow(1.0))
+    items.push(islands.divider(look))
+    let ask = toolbar_tool(look, modes.bare_assist, "toolbar-ai", "sparkles", look.accent, ask_ai_label, unavailable)
+    items.push(islands.tooltip(look, ask, ask_ai_tip))
+    items.push(islands.divider(look))
+    let share = toolbar_tool(look, modes.bare_share, "toolbar-share", "users", look.muted, share_label, unavailable)
+    items.push(islands.tooltip(look, share, share_tip))
+    let content = ui.row(ui.div()).height(islands.info_height - 1.0).shrink(0.0).items_center().gap(islands.step(1.0)).padding_xy(islands.step(2.0), 0.0).text_size(islands.small_size).text_color(look.muted).children(items)
+    ui.column(ui.div()).height(islands.info_height).shrink(0.0).child(content).child(islands.line(look))
+}
+
+fn query_tab(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, tab: Tab) -> ui.Element {
+    let text = editor_view(state, shell, look, tab)
+    let head = ui.column(ui.div()).grow(1.0).overflow_hidden().child(action_bar(state, look, tab, shell.widths.work)).children(find_bar(state, shell, look, tab)).children(go_to_bar(state, shell, look, tab))
+    let pane = match tab.run {
+        some(run) => {
+            if tab.results_hidden {
+                head.child(text)
+            } else {
+                head.child(output_split(state, look, text, output_panel(state, look, tab, run), panes_share(shell.panes)))
+            }
+        }
+        none => head.child(text)
+    }
+    keys_pane(state, pane)
+}
+
+fn query_body(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    match tabs_active(shell.tabs) {
+        some(tab) => query_tab(state, shell, look, tab)
+        none => {
+            match changes_on_show(shell.tabs) {
+                some(held) => changes_view(state, shell, look, held)
+                none => no_query(state, shell, look)
+            }
+        }
+    }
+}
+
+fn status_bar(shell: Shell, look: islands.Theme) -> ui.Element {
+    match tabs_active(shell.tabs) {
+        some(tab) => tab_status_bar(look, tab, editor_caret_text(shell, tab), editor_caret_problem(shell, tab))
+        none => idle_status_bar(shell, look)
+    }
+}
+
+fn editor_island(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let body = ui.column(ui.div()).grow(1.0).overflow_hidden().child(query_body(state, shell, look))
+    let work = ui.column(ui.div()).grow(1.0).overflow_hidden().child(tab_band(state, shell, look)).child(body)
+    let accented = fn(visual: ui.Visual) -> ui.Visual { visual.with_border_color(look.accent) }
+    ui.column(islands.island(look)).grow(1.0).overflow_hidden().drag_over(ui.external_paths, accented).child(work).child(status_bar(shell, look))
+}
+
+fn main_area(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    var islands_row: ui.Element[] = []
+    if shell.panel_open {
+        islands_row.push(side_panel(state, shell, look))
+    }
+    islands_row.push(editor_island(state, shell, look))
+    if shell.details_open {
+        islands_row.push(details_panel(state, shell, look))
+    }
+    ui.row(ui.div()).relative().grow(1.0).overflow_hidden().children(islands_row)
+}
+
+fn title_parts(shell: Shell) -> str[] {
+    var parts: str[] = []
+    match tabs_active(shell.tabs) {
+        some(tab) => {
+            parts.push(tab.document.title)
+            match tab.target {
+                some(target) => parts.push(target_label(target))
+                none => {}
+            }
+        }
+        none => {
+            match changes_on_show(shell.tabs) {
+                some(held) => parts.push(held.title)
+                none => parts.push(app_title)
+            }
+        }
+    }
+    match shell.workspace {
+        some(workspace) => parts.push(workspace)
+        none => {}
+    }
+    parts
+}
+
+fn title_heading(look: islands.Theme, shell: Shell) -> ui.Element {
+    let parts = title_parts(shell)
+    let lead = ui.row(ui.div()).shrink(0.0).text_color(look.muted).child(ui.text(parts[0]).nowrap())
+    var items: ui.Element[] = [lead]
+    if parts.len > 1 {
+        var rest = "· {parts[1]}"
+        for index in 2..parts.len {
+            rest = "{rest} · {parts[index]}"
+        }
+        items.push(ui.row(ui.div()).min_width(0.0).overflow_hidden().text_color(look.faint).child(ui.text(rest).nowrap().ellipsis()))
+    }
+    let inner = ui.row(ui.div()).items_center().gap(islands.step(2.0)).max_width(title_width).overflow_hidden().text_size(islands.body_size).children(items)
+    ui.row(ui.div()).absolute().top(0.0).left(0.0).right(0.0).bottom(0.0).items_center().justify_center().child(inner)
+}
+
+pub fn brand(look: islands.Theme, shell: Shell) -> ui.Element {
+    var mark = ui.div().relative().size(islands.mark_size, islands.mark_size).shrink(0.0).child(islands.mark(shell.art, shell.scheme, islands.mark_size))
+    if buildinfo.debug {
+        mark = mark.child(ui.row(ui.div()).absolute().right(-7.0).bottom(-3.0).padding_xy(3.0, 0.0).rounded(6.0).background(look.text).text_color(look.on_accent).text_size(badge_size).font_weight(700).child(ui.line_height(ui.text("dev"), badge_size + 2.0)))
+    }
+    ui.row(ui.div()).width(islands.rail_width).shrink(0.0).items_center().justify_center().child(mark)
+}
+
+fn title_bar(cx: ui.Context, state: ui.Signal[Shell], look: islands.Theme, shell: Shell) -> ui.Element {
+    ui.row(ui.div()).relative().height(islands.title_height).shrink(0.0).items_center().gap(islands.step(2.0)).child(title_heading(look, shell)).child(brand(look, shell)).child(app_menu_bar(state, shell, look)).child(islands.drag_area()).children(update_buttons(cx, state, look, shell)).child(islands.caption_controls(look, cx))
+}
+
+pub fn screen(cx: ui.Context, state: ui.Signal[Shell], shell: Shell) -> ui.Element {
+    let look = islands.theme(shell.scheme)
+    let content = ui.row(ui.div()).grow(1.0).overflow_hidden().padding_bottom(island_gap).child(left_rail(state, shell, look)).child(main_area(state, shell, look)).child(right_rail(state, shell, look))
+    let frame = ui.column(ui.div()).relative().grow(1.0).overflow_hidden().child(title_bar(cx, state, look, shell)).child(content)
+    let root = ui.column(ui.div()).id(shell_root_id).relative().background(look.canvas).text_color(look.text).text_size(islands.body_size).font_family(islands.ui_font).child(islands.glow(shell.art, shell.scheme)).child(frame).child(islands.grain(shell.art)).child(connection_menu_view(state, shell, look)).child(transactions_menu_view(state, shell, look))
+    let menus = menus_added(state, shell, look, panes_resizable(state, root).on_drop(ui.external_paths, files_dropped(state)))
+    let jobs = jobs_popover_added(state, shell, look, menus)
+    let picker = database_picker_added(state, shell, look, jobs)
+    let palette = palette_added(cx, state, shell, look, picker)
+    let history = history_added(cx, state, shell, look, palette)
+    let macros = macros_added(state, shell, look, history)
+    let explain = explain_added(state, shell, look, macros)
+    shell_commands_handled(state, explain)
+}
+
+pub fn render(cx: ui.Context, state: ui.Signal[Shell]) -> fn() -> ui.Element {
+    let menu = islands.open_menu_below(cx, connection_menu_id, connection_anchor)
+    ui.update(state, fn(shell: Shell) -> Shell { with_connection_menu(shell, menu) })
+    chrome_installed(cx, state)
+    grid_installed(cx, state)
+    panel_menus_prepared(cx, state)
+    macros_menu_prepared(cx, state)
+    menu_bar_prepared(cx, state)
+    transactions_menu_prepared(cx, state)
+    explain_menu_prepared(cx, state)
+    fn() -> ui.Element {
+        scm_sync(state)
+        watching_sync(state)
+        screen(cx, state, layout_synced(cx, state))
+    }
+}

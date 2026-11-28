@@ -1,0 +1,133 @@
+import pg
+import profiles
+import std/testing
+import std/time
+import std/time/duration
+import std/ui
+import win32
+
+const engine_link_held_key: str = "server:held"
+
+struct HeldRig {
+    tr: TreeRig
+    ended: chan[bool]
+}
+
+fn engine_link_held_endpoint() -> profiles.Endpoint {
+    profiles.Endpoint.Postgres(pg.target_new(engine_lanes_unreachable), "held")
+}
+
+fn engine_link_held_serve(gate: chan[bool], ended: chan[bool]) -> fn(profiles.Endpoint, *EngineLink) {
+    fn(endpoint: profiles.Endpoint, link: *EngineLink) {
+        <-gate
+        engine_link_routed(link, endpoint)
+        engine_link_opened(link)
+        for job in engine_link_jobs(link) {
+            engine_lost(job.output, engine_closed_reason)
+        }
+        ended <- true
+    }
+}
+
+fn held_rig(id: str) -> HeldRig {
+    win32.write_credential(engine_test_service(), id, "secret") or {}
+    let gate = chan[bool](8)
+    let starts = chan[bool](8)
+    let ended = chan[bool](4)
+    let r = tree_rig_serving(engine_listing_shell([pg_profile_of(id)]), engine_link_held_serve(gate, ended))
+    HeldRig { tr: TreeRig { r, gate, starts, id }, ended }
+}
+
+fn held_link_of(h: HeldRig) -> *EngineLink {
+    tree_link(ui.get(h.tr.r.state), h.tr.id) ?? panic("the server has no link")
+}
+
+fn held_serving(ended: chan[bool]) -> bool {
+    time.sleep_for(duration.milliseconds(50))
+    select {
+        <-ended => return false
+        else => return true
+    }
+}
+
+fn held_ended(ended: chan[bool]) -> bool {
+    for _ in 0..600 {
+        select {
+            <-ended => return true
+            else => {}
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    false
+}
+
+fn held_started(opened: chan[bool], closed: chan[bool]) -> *EngineLink {
+    let engine = engine_new(engine_answering_serve(opened, closed), fn(e: *Engine) {})
+    let link = engine_link_for_endpoint(engine, engine_link_held_key, "held", engine_link_held_endpoint())
+    <-opened
+    link
+}
+
+fn test_engine_link_a_held_link_keeps_serving_after_release_until_the_last_hold_is_given_back(t: *testing.T) {
+    let opened = chan[bool](1)
+    let closed = chan[bool](1)
+    let link = held_started(opened, closed)
+    t.is_true(engine_link_hold(link))
+    t.is_true(engine_link_hold(link))
+    engine_link_release(link.owner, engine_link_held_key)
+    t.is_true(engine_link_closed(link))
+    t.is_true(held_serving(closed))
+    engine_link_unhold(link)
+    t.is_true(held_serving(closed))
+    engine_link_unhold(link)
+    t.is_true(held_ended(closed))
+}
+
+fn test_engine_link_giving_back_a_hold_on_a_link_nobody_closed_leaves_it_serving(t: *testing.T) {
+    let opened = chan[bool](1)
+    let closed = chan[bool](1)
+    let link = held_started(opened, closed)
+    t.is_true(engine_link_hold(link))
+    engine_link_unhold(link)
+    t.is_false(engine_link_closed(link))
+    t.is_true(held_serving(closed))
+    engine_link_release(link.owner, engine_link_held_key)
+    t.is_true(held_ended(closed))
+}
+
+fn test_engine_link_a_closed_link_refuses_a_hold_and_ends_at_once(t: *testing.T) {
+    let opened = chan[bool](1)
+    let closed = chan[bool](1)
+    let link = held_started(opened, closed)
+    engine_link_release(link.owner, engine_link_held_key)
+    t.is_false(engine_link_hold(link))
+    t.is_true(held_ended(closed))
+}
+
+fn test_engine_link_a_failed_link_refuses_a_hold(t: *testing.T) {
+    let engine = engine_new(engine_refusing_serve(), fn(e: *Engine) {})
+    let link = engine_link_for_endpoint(engine, engine_link_held_key, "held", engine_link_held_endpoint())
+    for _ in 0..600 {
+        if engine_link_closed(link) {
+            break
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    t.is_false(engine_link_hold(link))
+}
+
+fn test_engine_link_disconnecting_a_held_server_shows_it_disconnected_at_once_and_ends_it_with_the_last_hold(t: *testing.T) {
+    let id = "hold1"
+    defer tree_sql_forgotten(id)
+    let h = held_rig(id)
+    tree_connect_with(h.tr, pg_seeds())
+    let link = held_link_of(h)
+    t.is_true(engine_connected(ui.get(h.tr.r.state), id))
+    t.is_true(engine_link_hold(link))
+    engine_disconnect(h.tr.r.state, id)
+    t.is_false(engine_connected(ui.get(h.tr.r.state), id))
+    t.is_none(tree_link(ui.get(h.tr.r.state), id))
+    t.is_true(held_serving(h.ended))
+    engine_link_unhold(link)
+    t.is_true(held_ended(h.ended))
+}

@@ -1,0 +1,127 @@
+import editor
+import rope
+import std/ui
+
+pub const no_tabs_notice: str = "No tabs to convert"
+pub const untabifying_notice: str = "Converting tabs…"
+pub const untabify_changed_notice: str = "The script changed while its tabs were being converted, so it was left as it is"
+pub const no_trailing_notice: str = "No trailing blanks to trim"
+pub const trimming_notice: str = "Trimming trailing blanks…"
+pub const trim_changed_notice: str = "The script changed while its trailing blanks were being trimmed, so it was left as it is"
+const coalesce_gap: i64 = 64
+const coalesce_reach: i64 = 4096
+
+struct UntabifyPlan {
+    counted: Untabified
+    map: SpliceMap
+    edits: editor.Edit[]
+    applied: Tab
+    convert: bool
+}
+
+fn untabify_empty_notice(convert: bool) -> str {
+    if convert { no_tabs_notice } else { no_trailing_notice }
+}
+
+fn untabify_changed(convert: bool) -> str {
+    if convert { untabify_changed_notice } else { trim_changed_notice }
+}
+
+fn untabified_notice(tabs: i64, trimmed: i64) -> str {
+    if tabs == 0 && trimmed == 0 {
+        return no_tabs_notice
+    }
+    let lines = if trimmed == 1 { "1 line" } else { "{trimmed} lines" }
+    if tabs == 0 {
+        return "Trimmed {lines}"
+    }
+    let converted = if tabs == 1 { "Converted 1 tab" } else { "Converted {tabs} tabs" }
+    if trimmed == 0 {
+        return converted
+    }
+    "{converted} and trimmed {lines}"
+}
+
+fn untabify_scope(document: rope.Rope, all: editor.Selection[]) -> LineSpan[] {
+    for chosen in all {
+        if chosen.anchor != chosen.head {
+            return lines_touched_by(document, all)
+        }
+    }
+    [LineSpan { first: 0, end: rope.len_lines(document) }]
+}
+
+fn selections_landed_through(map: SpliceMap, before: editor.Selection[]) -> editor.Selection[] {
+    var moved: editor.Selection[] = []
+    for chosen in editor.selections_sorted(before) {
+        let next = editor.Selection { anchor: splice_map_moved(map, chosen.anchor), head: splice_map_moved(map, chosen.head) }
+        let last = moved.len - 1
+        if last < 0 || moved[last].anchor != next.anchor || moved[last].head != next.head {
+            moved.push(next)
+        }
+    }
+    moved
+}
+
+fn untabify_planned_for(tab: Tab, spans: LineSpan[], size: i64, convert: bool) -> UntabifyPlan {
+    let counted = if convert { lines_untabified(tab.text, spans, size) } else { lines_trimmed(tab.text, spans) }
+    let joined = splices_coalesced(tab.text, counted.planned, coalesce_gap, coalesce_reach)
+    let edits = edits_of(tab, joined)
+    let applied = tab_applied(tab, edits)
+    UntabifyPlan { counted, map: splices_mapped(counted.planned), edits, applied, convert }
+}
+
+fn untabify_job(post: ui.Handle, state: ui.Signal[Shell], tab: Tab, spans: LineSpan[], size: i64, convert: bool) {
+    let plan = untabify_planned_for(tab, spans, size, convert)
+    ui.post(post, fn() { untabify_planned(state, tab.id, tab.revision, plan) })
+}
+
+fn untabifying_set(state: ui.Signal[Shell], id: i64, running: bool) {
+    tab_swapped(state, id, fn(current: Tab) -> Tab {
+        var next = current
+        next.untabifying = running
+        next
+    })
+}
+
+fn untabify_planned(state: ui.Signal[Shell], id: i64, revision: u64, plan: UntabifyPlan) {
+    untabifying_set(state, id, false)
+    let site = find_site(state, id) ?? return
+    if site.tab.revision != revision {
+        noticed(state, untabify_changed(plan.convert))
+        return
+    }
+    if plan.edits.len == 0 {
+        noticed(state, untabify_empty_notice(plan.convert))
+        return
+    }
+    let before = site_selections(site)
+    let after = selections_landed_through(plan.map, before)
+    editor.record_replacement(mut *site.tab.history, plan.edits, before, after)
+    tab_swapped(state, id, fn(current: Tab) -> Tab { tab_marked(tab_transplanted(current, plan.applied)) })
+    site_selected_all(state, site, after)
+    noticed(state, untabified_notice(plan.counted.tabs, plan.counted.trimmed))
+}
+
+fn blanks_fixed(state: ui.Signal[Shell], convert: bool) {
+    let site = editor_site(state) ?? return
+    if site.tab.untabifying {
+        return
+    }
+    let post = ui.get(state).host.post ?? return
+    let size = ui.get(state).tab_size
+    let spans = untabify_scope(site.tab.text, site_selections(site))
+    untabifying_set(state, site.tab.id, true)
+    noticed(state, if convert { untabifying_notice } else { trimming_notice })
+    spawn untabify_job(post, state, site.tab, spans, size, convert)
+}
+
+/// Turns the tabs of the lines the selections touch, or of the whole script when nothing is selected, to spaces up to the next tab stop and trims the blanks off the ends of those lines, as one undo step. The edits are planned off the window thread and applied only if the script has not changed meanwhile.
+pub fn tabs_untabified(state: ui.Signal[Shell]) {
+    blanks_fixed(state, true)
+}
+
+/// Trims the blanks off the ends of the lines the selections touch, or of the whole script when nothing is selected, and leaves tabs as they are, as one undo step planned off the window thread.
+pub fn trailing_blanks_trimmed(state: ui.Signal[Shell]) {
+    blanks_fixed(state, false)
+}

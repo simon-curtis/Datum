@@ -1,0 +1,82 @@
+import std/os
+import std/testing
+import std/time
+import win32
+
+fn no_paths() -> str[] {
+    []
+}
+
+fn received(incoming: chan[str[]]) -> str[]? {
+    select {
+        v = <-incoming => v
+        after(5000) => none
+    }
+}
+
+fn forwarded(instance: Instance) -> bool {
+    match instance {
+        Forwarded => true
+        First(incoming) => false
+    }
+}
+
+fn serving(instance: Instance) -> chan[str[]]? {
+    match instance {
+        First(incoming) => incoming
+        Forwarded => none
+    }
+}
+
+fn ended(incoming: chan[str[]]) -> bool {
+    select {
+        v = <-incoming => true
+        after(200) => false
+    }
+}
+
+fn test_a_pipe_nobody_answers_leaves_this_instance_the_first_with_nothing_to_serve(t: *testing.T) {
+    let name = pipe_name("C:\\datum-tests\\silent-{os.pid()}")
+    let held = win32.pipe_listen(name, true) catch { e => t.unexpected("the pipe was not held", 0) }
+    defer win32.pipe_close(held)
+    let instance = claim(name, ["a.sql"], 0)
+    t.is_false(forwarded(instance))
+    let incoming = serving(instance) ?? t.unexpected("this instance should be the first", chan[str[]](1))
+    t.is_true(ended(incoming))
+}
+
+fn test_each_data_folder_has_its_own_pipe_whatever_the_case_of_its_path(t: *testing.T) {
+    t.equal(pipe_name("C:\\Data\\Datum"), pipe_name("c:\\data\\DATUM"))
+    t.is_true(pipe_name("C:\\datum-tests\\elsewhere") != pipe_name("C:\\datum-tests\\instance-1"))
+    t.equal(pipe_name("C:\\Users\\ÉMILE\\Ödegård\\Datum"), pipe_name("c:\\users\\émile\\ödegård\\datum"))
+    t.equal(pipe_name("C:\\Users\\ÉMILE\\Ödegård\\Datum"), "\\\\.\\pipe\\datum-4cb9ca24e716beb7")
+    t.equal(pipe_name("c:\\data\\datum"), "\\\\.\\pipe\\datum-5a441fd2b4cf60a3")
+    t.equal(pipe_name("C:\\datum-tests\\Elsewhere"), "\\\\.\\pipe\\datum-4d0a17486a01b54f")
+    t.equal(pipe_name(""), "\\\\.\\pipe\\datum-cbf29ce484222325")
+}
+
+fn test_a_second_instance_hands_its_paths_to_the_first(t: *testing.T) {
+    let name = pipe_name("C:\\datum-tests\\instance-{os.pid()}")
+    let incoming = serving(claim(name, [], 0)) ?? t.unexpected("the first claim serves the pipe", chan[str[]](1))
+    let paths = ["D:\\work\\shop\\Source\\Databases", "C:\\scripts\\a b.sql"]
+    t.is_true(forwarded(claim(name, paths, 0)))
+    let arrived = received(incoming) ?? t.unexpected("the paths never arrived", no_paths())
+    t.equal_slice(arrived, paths)
+    let waited = time.now_millis()
+    t.is_true(forwarded(claim(name, [], 300)))
+    t.is_true(time.now_millis() - waited >= 300)
+    let empty = received(incoming) ?? t.unexpected("the empty hand-off never arrived", ["missing"])
+    t.equal(empty.len, 0)
+}
+
+fn test_every_hand_off_is_answered_in_turn(t: *testing.T) {
+    let name = pipe_name("C:\\datum-tests\\turns-{os.pid()}")
+    let incoming = serving(claim(name, [], 0)) ?? t.unexpected("the first claim serves the pipe", chan[str[]](1))
+    for i in 0..5 {
+        t.is_true(forwarded(claim(name, ["{i}.sql"], 0)))
+    }
+    for i in 0..5 {
+        let arrived = received(incoming) ?? t.unexpected("a hand-off never arrived", no_paths())
+        t.equal_slice(arrived, ["{i}.sql"])
+    }
+}

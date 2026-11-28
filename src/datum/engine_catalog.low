@@ -1,0 +1,121 @@
+import core
+import mssql
+import pg
+import std/atomic
+
+pub const engine_sql_server_unavailable_reason: str = "This is not available for SQL Server yet."
+
+/// What the Servers tree and the completion list ask the catalog of a connection for.
+pub enum EngineLookup {
+    Children(path: core.Path)
+    Columns(object: core.Path)
+    Names
+    NamesIn(database: str)
+}
+
+/// What a query's rows can be edited through, or why they cannot be edited.
+pub struct EngineDescribed {
+    pub editable: core.Editable?
+    pub reason: str?
+}
+
+fn engine_sql_server_nodes(held: *mssql.Catalog, lookup: EngineLookup) -> core.Node[] ! mssql.SessionError {
+    match lookup {
+        Children(path) => mssql.catalog_children(held, path)?
+        Columns(object) => mssql.catalog_children(held, core.Path.Part(new(object), core.Part.Columns))?
+        Names => mssql.catalog_names(held)?
+        NamesIn(database) => mssql.catalog_names_in(held, database)?
+    }
+}
+
+fn engine_postgres_nodes(held: *pg.Catalog, lookup: EngineLookup) -> core.Answer[core.Node[]] {
+    let nodes = match lookup {
+        Children(path) => pg.catalog_children(held, path)
+        Columns(object) => pg.catalog_children(held, object)
+        Names => pg.catalog_names(held)
+        NamesIn(database) => return core.unanswered_by[core.Node[]]("Postgres reads {database}'s catalog only on a connection to it")
+    } catch {
+        error => return core.unanswered_by[core.Node[]](pg.describe_session_error(error))
+    }
+    core.answered(nodes)
+}
+
+fn engine_catalog_lookup(catalog: EngineCatalog, lookup: EngineLookup, system: bool) -> core.Answer[core.Node[]] {
+    match catalog {
+        SqlServer(held) => {
+            let nodes = held.engine_sql_server_nodes(lookup) catch {
+                error => return core.unanswered_by[core.Node[]](mssql.describe_session_error(error))
+            }
+            core.answered(nodes)
+        }
+        Postgres(held) => {
+            pg.catalog_show_system(held, system)
+            held.engine_postgres_nodes(lookup)
+        }
+    }
+}
+
+fn engine_catalog_searched(catalog: EngineCatalog, database: str, words: str, kind: core.Kind?, system: bool) -> core.Answer[core.Node[]] {
+    match catalog {
+        SqlServer(_) => core.unanswered_by[core.Node[]](engine_sql_server_unavailable_reason)
+        Postgres(held) => {
+            pg.catalog_show_system(held, system)
+            let nodes = pg.catalog_search(held, database, words, kind) catch {
+                error => return core.unanswered_by[core.Node[]](pg.describe_session_error(error))
+            }
+            core.answered(nodes)
+        }
+    }
+}
+
+fn engine_catalog_described(catalog: EngineCatalog, database: str, sql_text: str) -> core.Answer[EngineDescribed] {
+    match catalog {
+        SqlServer(held) => {
+            let editable = mssql.catalog_describe(held, database, sql_text) catch {
+                ReadOnly(reason) => return core.answered(EngineDescribed { editable: none, reason: some(reason) })
+            }
+            core.answered(EngineDescribed { editable: some(editable), reason: none })
+        }
+        Postgres(held) => {
+            let editable = pg.catalog_describe(held, database, sql_text) catch {
+                ReadOnly(reason) => return core.answered(EngineDescribed { editable: none, reason: some(reason) })
+                Failed(reason) => return core.unanswered_by[EngineDescribed](reason)
+            }
+            core.answered(EngineDescribed { editable: some(editable), reason: none })
+        }
+    }
+}
+
+/// Sets whether the server's own objects are listed by the lookups and searches that follow, on every lane of the link.
+pub fn engine_show_system(link: *EngineLink, shown: bool) {
+    atomic.store_bool(link.system, shown)
+}
+
+/// What sits under a path, the objects of a database, or the columns of an object, read on the tree lane so a slow tool window never holds it up.
+pub fn engine_lookup(link: *EngineLink, lookup: EngineLookup) -> core.Answer[core.Node[]] {
+    let ready = engine_ready(link) catch {
+        error => return core.unanswered_by[core.Node[]](describe_engine_error(error))
+    }
+    let system = atomic.load_bool(link.system)
+    let work = fn(catalog: EngineCatalog) -> core.Answer[core.Node[]] { engine_catalog_lookup(catalog, lookup, system) }
+    core.lanes_request(ready.lanes, core.Lane.Tree, core.lane_limit(core.Lane.Tree), work)
+}
+
+/// The objects of `database` whose name, or the name of a column, constraint, index, trigger, policy or rule on them, holds the words, read on the tools lane. `kind` narrows the hits to one kind. Only PostgreSQL searches.
+pub fn engine_search(link: *EngineLink, database: str, words: str, kind: core.Kind?) -> core.Answer[core.Node[]] {
+    let ready = engine_ready(link) catch {
+        error => return core.unanswered_by[core.Node[]](describe_engine_error(error))
+    }
+    let system = atomic.load_bool(link.system)
+    let work = fn(catalog: EngineCatalog) -> core.Answer[core.Node[]] { engine_catalog_searched(catalog, database, words, kind, system) }
+    core.lanes_request(ready.lanes, core.Lane.Tools, core.lane_limit(core.Lane.Tools), work)
+}
+
+/// Asks the server which table a query's rows come from. A query the server cannot describe answers a reason, not a failure. `database` is the one the query runs against, or empty for the connection's own.
+pub fn engine_describe(link: *EngineLink, database: str, sql_text: str) -> core.Answer[EngineDescribed] {
+    let ready = engine_ready(link) catch {
+        error => return core.unanswered_by[EngineDescribed](describe_engine_error(error))
+    }
+    let work = fn(catalog: EngineCatalog) -> core.Answer[EngineDescribed] { engine_catalog_described(catalog, database, sql_text) }
+    core.lanes_request(ready.lanes, core.Lane.Tools, core.lane_limit(core.Lane.Tools), work)
+}

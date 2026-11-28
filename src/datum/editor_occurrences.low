@@ -1,0 +1,116 @@
+import editor
+import rope
+import std/text
+
+struct OccurrenceScan {
+    found: editor.Hit[]
+    carry: str
+    since: i64
+}
+
+fn occurrence_hit(mut scan: OccurrenceScan, hit: editor.Hit, accept: fn(editor.Hit) -> bool) {
+    if accept(hit) {
+        scan.found.push(hit)
+    }
+}
+
+fn occurrence_carried(carry: str, chunk: str, kept: i64) -> str {
+    if kept <= 0 {
+        return ""
+    }
+    if chunk.len >= kept {
+        return chunk[chunk.len - kept..]
+    }
+    let joined = "{carry}{chunk}"
+    if joined.len > kept {
+        return joined[joined.len - kept..]
+    }
+    joined
+}
+
+fn occurrence_chunk_inside(mut scan: OccurrenceScan, folded: editor.Folded, chunk: str, start: i64, from: i64, ascii: bool, limit: i64, accept: fn(editor.Hit) -> bool) {
+    let length = editor.folded_len(folded)
+    let width = editor.folded_chars(folded)
+    var at = from
+    var counted = 0
+    var chars = 0
+    for scan.found.len < limit {
+        let found = editor.folded_index(folded, chunk, at)
+        if found < 0 {
+            break
+        }
+        if !ascii {
+            chars += text.char_count(chunk[counted..found])
+            counted = found
+        }
+        let first = if ascii { start + found } else { start + chars }
+        scan.occurrence_hit(editor.Hit { start: first, end: first + width }, accept)
+        at = found + length
+        scan.since = chunk.len - at
+    }
+}
+
+fn occurrence_chunk(mut scan: OccurrenceScan, folded: editor.Folded, chunk: str, start: i64, chars: i64, limit: i64, accept: fn(editor.Hit) -> bool) {
+    var from = 0
+    if scan.carry.len > 0 {
+        let taken = editor.folded_across(folded, scan.carry, chunk, scan.since)
+        if taken > 0 {
+            let first = start - editor.folded_chars_in(folded, taken)
+            scan.occurrence_hit(editor.Hit { start: first, end: first + editor.folded_chars(folded) }, accept)
+            from = editor.folded_len(folded) - taken
+            scan.since = 0
+        }
+    }
+    scan.since += chunk.len - from
+    scan.occurrence_chunk_inside(folded, chunk, start, from, chars == chunk.len, limit, accept)
+}
+
+fn occurrences_between(document: rope.Rope, needle: str, from: i64, to: i64, limit: i64, accept: fn(editor.Hit) -> bool) -> editor.Hit[] {
+    var scan = OccurrenceScan { found: [], carry: "", since: 0 }
+    if from >= to {
+        return scan.found
+    }
+    let folded = editor.folded_new(needle) ?? return scan.found
+    let kept = editor.folded_len(folded) - 1
+    var chunks = rope.chunks_between(document, from, to)
+    for scan.found.len < limit {
+        let start = rope.chunks_pos(chunks)
+        let chunk = rope.next_chunk(mut chunks) ?? break
+        let chars = rope.chunks_pos(chunks) - start
+        scan.occurrence_chunk(folded, chunk, start, chars, limit, accept)
+        scan.carry = occurrence_carried(scan.carry, chunk, kept)
+    }
+    scan.found
+}
+
+fn occurrence_eligible(document: rope.Rope, hit: editor.Hit, whole_words: bool) -> bool {
+    if !whole_words {
+        return true
+    }
+    if hit.start > 0 && is_word_at(document, hit.start - 1) {
+        return false
+    }
+    hit.end >= rope.len_chars(document) || !is_word_at(document, hit.end)
+}
+
+fn occurrence_found(document: rope.Rope, needle: str, after: i64, whole_words: bool, taken: editor.Selection[]) -> editor.Hit? {
+    let accept = fn(hit: editor.Hit) -> bool {
+        !editor.selections_cover(taken, hit.start, hit.end) && occurrence_eligible(document, hit, whole_words)
+    }
+    let ahead = occurrences_between(document, needle, after, rope.len_chars(document), 1, accept)
+    if ahead.len > 0 {
+        return some(ahead[0])
+    }
+    let line = rope.char_to_line(document, after)
+    let through = if line + 1 < rope.len_lines(document) { rope.line_to_char(document, line + 1) } else { rope.len_chars(document) }
+    let wrapped = occurrences_between(document, needle, 0, through, 1, accept)
+    if wrapped.len > 0 {
+        return some(wrapped[0])
+    }
+    none
+}
+
+fn occurrences_listed(document: rope.Rope, needle: str, whole_words: bool) -> editor.Hit[] {
+    let accept = fn(hit: editor.Hit) -> bool { occurrence_eligible(document, hit, whole_words) }
+    occurrences_between(document, needle, 0, rope.len_chars(document), editor.most_occurrences, accept)
+}

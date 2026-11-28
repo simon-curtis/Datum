@@ -1,0 +1,83 @@
+import islands = std/ui/islands
+import std/maps
+
+/// The page of rows a grid shows once the edits are laid over it: `base` is the stored rows read for the same range, `stored` is how many stored rows there are, and the rows after them come from the edits.
+pub fn edits_page(edits: Edits, stored: i64, base: islands.SheetPage, first: i64, end: i64, first_column: i64, end_column: i64) -> islands.SheetPage {
+    var rows: str?[][] = []
+    for offset, cells in base.rows {
+        var shown: str?[] = []
+        for at, cell in cells {
+            match edits_value(edits, base.first + offset, first_column + at, stored) {
+                some(edited) => shown.push(edited.value)
+                none => shown.push(cell)
+            }
+        }
+        rows.push(shown)
+    }
+    let total = stored + edits.added.len
+    let start = if first > stored { first } else { stored }
+    let stop = if end < total { end } else { total }
+    for row in start..stop {
+        var cells: str?[] = []
+        for column in first_column..end_column {
+            match edits_value(edits, row, column, stored) {
+                some(edited) => cells.push(edited.value)
+                none => cells.push(none)
+            }
+        }
+        rows.push(cells)
+    }
+    var page = base
+    page.rows = rows
+    if base.rows.len == 0 && rows.len > 0 {
+        page.first = start
+    }
+    page
+}
+
+fn edited_read(base: islands.SheetSource, edits: Edits, stored: i64) -> fn(i64, i64, i64, i64) -> islands.SheetPage {
+    fn(first: i64, end: i64, first_column: i64, end_column: i64) -> islands.SheetPage {
+        let stored_end = if end < stored { end } else { stored }
+        var page = islands.SheetPage { first, first_column, rows: [], failure: none }
+        if first < stored_end {
+            page = base.read(first, stored_end, first_column, end_column)
+        }
+        edits_page(edits, stored, page, first, end, first_column, end_column)
+    }
+}
+
+fn edited_row_mark(edits: Edits, stored: i64) -> fn(i64) -> islands.SheetRowMark {
+    fn(row: i64) -> islands.SheetRowMark {
+        if row >= stored {
+            return islands.SheetRowMark.Added
+        }
+        if edits_deletes(edits, row) {
+            return islands.SheetRowMark.Removed
+        }
+        islands.SheetRowMark.Plain
+    }
+}
+
+fn edited_cell_mark(edits: Edits, stored: i64) -> fn(i64, i64) -> bool {
+    fn(row: i64, column: i64) -> bool {
+        if row >= stored {
+            return false
+        }
+        let cells = edits.updates[row] ?? return false
+        maps.has(cells, column)
+    }
+}
+
+/// The source with the edits laid over it: edited values in place of the stored ones, the added rows after the stored ones, the rows and cells to mark, and the stored rows alone for a copy to take.
+pub fn edits_source(base: islands.SheetSource, edits: Edits) -> islands.SheetSource {
+    if edits_is_empty(edits) {
+        return base
+    }
+    let stored = base.total
+    var source = base
+    source.total = stored + edits.added.len
+    source.read = edited_read(base, edits, stored)
+    source.stored = some(islands.SheetStored { total: stored, read: base.read })
+    source.marks = some(islands.SheetMarks { row: edited_row_mark(edits, stored), changed: edited_cell_mark(edits, stored) })
+    source
+}

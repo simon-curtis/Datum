@@ -1,0 +1,247 @@
+import git
+import std/file
+import std/slices
+import std/testing
+import std/ui
+import std/ui/platform
+
+fn commits_fixture(t: *testing.T) -> ScmFixture {
+    let fixture = scm_fixture(t)
+    let root = fixture.repository.root
+    scm_write(t, fixture.repository, "Orders.sql", "select 1\n")
+    git.commit(fixture.repository, "First", true) catch { e => t.error(git.describe(e)) }
+    scm_git(t, root, ["switch", "--quiet", "-c", "dev"])
+    scm_write(t, fixture.repository, "Orders.sql", "select 2\n")
+    git.commit(fixture.repository, "Change on dev", true) catch { e => t.error(git.describe(e)) }
+    scm_git(t, root, ["switch", "--quiet", "main"])
+    scm_write(t, fixture.repository, "readme.md", "one\n")
+    git.commit(fixture.repository, "Readme on main", true) catch { e => t.error(git.describe(e)) }
+    fixture
+}
+
+fn commits_rig(t: *testing.T, fixture: ScmFixture) -> ScmRig {
+    let r = scm_rig(some(fixture.folder))
+    ui.update(r.state, fn(s: Shell) -> Shell { with_host(s, Host { post: some(ui.handle(r.cx)), context: some(r.cx) }) })
+    scm_settle(t, r)
+    r
+}
+
+fn commits_subjects(h: CommitsState) -> str[] {
+    var found: str[] = []
+    for c in h.commits {
+        found.push(c.subject)
+    }
+    found
+}
+
+fn commits_awaited(t: *testing.T, r: ScmRig, settled: fn(CommitsState) -> bool) -> CommitsState {
+    for _ in 0..400 {
+        scm_shot(r)
+        let h = scm_panel_state(r).log
+        if !h.reading && settled(h) {
+            return h
+        }
+        sleep(20)
+    }
+    t.fatal("the graph did not settle")
+    scm_panel_state(r).log
+}
+
+fn commits_showing(t: *testing.T, r: ScmRig, wanted: str[]) -> CommitsState {
+    commits_awaited(t, r, fn(h: CommitsState) -> bool { slices.equal(commits_subjects(h), wanted) })
+}
+
+fn commits_at(h: CommitsState, subject: str) -> i64 {
+    for at, c in h.commits {
+        if c.subject == subject {
+            return at
+        }
+    }
+    -1
+}
+
+fn test_the_graph_follows_the_current_branch_every_branch_or_the_branches_picked(t: *testing.T) {
+    let fixture = commits_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = commits_rig(t, fixture)
+    let current = commits_showing(t, r, ["Readme on main", "First"])
+    t.equal(commits_refs_at(current, current.commits[0].id)[0].short, "main")
+    commits_scope_chosen(r.state, fn(h: CommitsState) -> CommitsState { commits_scoped(h, CommitsScope.All) })
+    let all = commits_awaited(t, r, fn(h: CommitsState) -> bool { h.commits.len == 3 })
+    t.is_true(commits_at(all, "Change on dev") >= 0)
+    t.equal(all.graph[1].lane, 1)
+    commits_scope_chosen(r.state, fn(h: CommitsState) -> CommitsState { commits_toggled_branch(h, "refs/heads/dev") })
+    commits_showing(t, r, ["Change on dev", "First"])
+}
+
+fn test_a_file_a_commit_changed_shows_in_the_changes_tab_against_the_commit_before(t: *testing.T) {
+    let fixture = commits_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = commits_rig(t, fixture)
+    commits_showing(t, r, ["Readme on main", "First"])
+    commits_scope_chosen(r.state, fn(h: CommitsState) -> CommitsState { commits_toggled_branch(h, "refs/heads/dev") })
+    let dev = commits_showing(t, r, ["Change on dev", "First"])
+    commits_commit_toggled(r.state, 0)
+    commits_awaited(t, r, fn(h: CommitsState) -> bool { commits_file_at(h, 0, 0) != none })
+    commits_file_chosen(r.state, 0, 0, false)
+    let shown = ui.get(r.state).tabs.changes.open ?? return t.fatal("the Changes tab did not open")
+    t.equal(shown.left.note, some(git.short_id(dev.commits[1].id)))
+    t.equal(shown.right.note, some(git.short_id(dev.commits[0].id)))
+    for _ in 0..400 {
+        scm_shot(r)
+        let held = ui.get(r.state).tabs.changes.open ?? return t.fatal("the Changes tab closed")
+        match held.load {
+            Ready(found) => {
+                t.equal_slice(found.left, ["select 1"])
+                t.equal_slice(found.right, ["select 2"])
+                return
+            }
+            Failed(problem) => return t.fatal(problem)
+            Loading => sleep(20)
+        }
+    }
+    t.fatal("the comparison did not load")
+}
+
+fn test_a_commit_made_elsewhere_shows_once_the_status_refreshes_and_an_open_commit_keeps_its_files(t: *testing.T) {
+    let fixture = commits_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = commits_rig(t, fixture)
+    commits_showing(t, r, ["Readme on main", "First"])
+    commits_commit_toggled(r.state, 0)
+    commits_awaited(t, r, fn(h: CommitsState) -> bool { commits_file_at(h, 0, 0) != none })
+    scm_write(t, fixture.repository, "readme.md", "two\n")
+    git.commit(fixture.repository, "Second on main", true) catch { e => t.error(git.describe(e)) }
+    scm_refresh(r.state)
+    let h = commits_showing(t, r, ["Second on main", "Readme on main", "First"])
+    t.equal((commits_file_at(h, 1, 0) ?? git.CommitFile { status: git.Status.Modified, path: "" }).path, "readme.md")
+}
+
+fn test_revealing_a_commit_opens_source_control_with_the_graph_open_and_the_commit_open_in_it(t: *testing.T) {
+    let fixture = commits_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = commits_rig(t, fixture)
+    let h = commits_showing(t, r, ["Readme on main", "First"])
+    let first = h.commits[commits_at(h, "First")].id
+    ui.update(r.state, fn(s: Shell) -> Shell {
+        var next = s
+        next.panel_open = false
+        next.source_control.log.open = false
+        next
+    })
+    commits_revealed(r.state, fixture.repository, first)
+    let shown = commits_awaited(t, r, fn(log: CommitsState) -> bool { log.reveal == none && log.commits.len == 2 })
+    t.is_true(shown.open)
+    t.equal_slice(shown.expanded, [first])
+    t.is_true(panel_shown(ui.get(r.state), Panel.SourceControl))
+    t.is_true(ui.get(r.state).notice == none)
+}
+
+fn test_revealing_a_commit_the_graph_does_not_reach_leaves_a_notice(t: *testing.T) {
+    let fixture = commits_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = commits_rig(t, fixture)
+    commits_showing(t, r, ["Readme on main", "First"])
+    let absent = "0123456789012345678901234567890123456789"
+    commits_revealed(r.state, fixture.repository, absent)
+    let shown = commits_awaited(t, r, fn(log: CommitsState) -> bool { log.reveal == none })
+    t.equal(shown.expanded.len, 0)
+    t.equal(ui.get(r.state).notice ?? "", commits_reveal_missing_note(absent))
+}
+
+fn test_a_reveal_follows_the_current_branch_when_the_graph_follows_picked_ones_and_finds_the_row_under_open_commits(t: *testing.T) {
+    let picked = commits_reveal_begun(CommitsState { open: false, scope: CommitsScope.Picked, picked: ["feature"] }, "C:/work", "b")
+    t.is_true(picked.open)
+    t.is_true(picked.scope == CommitsScope.Current)
+    t.equal(picked.picked.len, 0)
+    t.equal(picked.reveal ?? "", "b")
+    t.equal(picked.reveal_root ?? "", "C:/work")
+    t.is_true(commits_reveal_begun(CommitsState { scope: CommitsScope.All }, "C:/work", "b").scope == CommitsScope.All)
+    let commits = [git.Commit { id: "a", parents: ["b"], author: "", email: "", time: 0, subject: "" }, git.Commit { id: "b", parents: [], author: "", email: "", time: 0, subject: "" }]
+    let files = [CommitsFiles { commit: "a", load: CommitsFilesLoad.Ready([git.CommitFile { status: git.Status.Modified, path: "x" }, git.CommitFile { status: git.Status.Modified, path: "y" }]) }]
+    let open = CommitsState { commits, load: CommitsLoad.Ready, expanded: ["a"], files }
+    t.equal(commits_line_of(open, 0), 0)
+    t.equal(commits_line_of(open, 1), 3)
+}
+
+fn commits_ref(name: str, short: str, kind: git.RefKind, upstream: str?, current: bool) -> git.Ref {
+    git.Ref { name, short, kind, commit: "c", upstream, current }
+}
+
+fn test_the_log_starts_from_head_and_its_upstream_or_the_picked_branches_that_still_exist(t: *testing.T) {
+    let refs = [commits_ref("refs/heads/main", "main", git.RefKind.Branch, some("refs/remotes/origin/main"), true), commits_ref("refs/remotes/origin/main", "origin/main", git.RefKind.Remote, none, false), commits_ref("refs/heads/dev", "dev", git.RefKind.Branch, some("refs/remotes/origin/dev"), false)]
+    t.equal_slice(commits_revisions(CommitsScope.Current, [], refs), ["HEAD", "refs/remotes/origin/main"])
+    t.equal_slice(commits_revisions(CommitsScope.All, [], refs), ["HEAD", "--branches", "--remotes"])
+    t.equal_slice(commits_revisions(CommitsScope.Picked, ["refs/heads/dev", "refs/heads/gone"], refs), ["refs/heads/dev"])
+    t.equal_slice(commits_revisions(CommitsScope.Picked, ["refs/heads/gone"], refs), ["HEAD", "refs/remotes/origin/main"])
+    t.equal_slice(commits_revisions(CommitsScope.Current, [], refs[2..]), ["HEAD"])
+}
+
+fn test_the_picker_lists_local_branches_then_only_the_remote_branches_followed_or_picked(t: *testing.T) {
+    let refs = [commits_ref("refs/heads/main", "main", git.RefKind.Branch, some("refs/remotes/origin/main"), true), commits_ref("refs/remotes/origin/main", "origin/main", git.RefKind.Remote, none, false), commits_ref("refs/remotes/origin/old", "origin/old", git.RefKind.Remote, none, false), commits_ref("refs/remotes/origin/spike", "origin/spike", git.RefKind.Remote, none, false), commits_ref("refs/tags/v1", "v1", git.RefKind.Tag, none, false)]
+    var names: str[] = []
+    for r in commits_offered(CommitsState { refs, scope: CommitsScope.Picked, picked: ["refs/remotes/origin/spike"] }) {
+        names.push(r.short)
+    }
+    t.equal_slice(names, ["main", "origin/main", "origin/spike"])
+}
+
+fn test_a_commit_age_is_a_few_characters(t: *testing.T) {
+    let now = 1000000000
+    t.equal(commits_age(now, now - 30), "now")
+    t.equal(commits_age(now, now - 300), "5m")
+    t.equal(commits_age(now, now - 3 * 3600), "3h")
+    t.equal(commits_age(now, now - 2 * 86400), "2d")
+    t.equal(commits_age(now, now - 21 * 86400), "3w")
+    t.equal(commits_age(now, now - 90 * 86400), "3mo")
+    t.equal(commits_age(now, now - 800 * 86400), "2y")
+}
+
+fn commits_file_row_pressed(t: *testing.T, r: ScmRig, position: i64) {
+    commits_commit_toggled(r.state, 0)
+    commits_awaited(t, r, fn(h: CommitsState) -> bool { commits_file_at(h, 0, 0) != none })
+    scm_shot(r)
+    let row = ui.bounds_of(r.cx, "git-graph-{position}") ?? return t.fatal("the graph has no row {position}")
+    scm_press_at(r, platform.Button.Right, row.x + row.width / 2.0, row.y + row.height / 2.0)
+}
+
+fn test_right_clicking_a_commits_file_offers_opening_comparing_reverting_restoring_and_the_paths(t: *testing.T) {
+    let fixture = commits_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = commits_rig(t, fixture)
+    commits_showing(t, r, ["Readme on main", "First"])
+    commits_file_row_pressed(t, r, 1)
+    t.is_true(scm_menu_shown(r))
+    t.equal(scm_panel_state(r).log.selected, some(CommitsPick { commit: scm_panel_state(r).log.commits[0].id, path: "readme.md" }))
+    t.equal_slice(scm_menu_labels(r), ["Open changes", "Open file", "Compare with working tree", "Revert changes in this commit", "Restore this version", "Reveal in File Explorer", "Copy path", "Copy relative path", "Copy commit ID"])
+    t.is_true(scm_menu_plain(r))
+}
+
+fn test_reverting_a_commits_file_from_its_menu_undoes_that_change_in_the_working_tree(t: *testing.T) {
+    let fixture = commits_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = commits_rig(t, fixture)
+    commits_showing(t, r, ["Readme on main", "First"])
+    commits_file_row_pressed(t, r, 1)
+    scm_pick(t, r, 3)
+    t.is_true(ui.overlay_open(r.cx, commits_revert_dialog_id))
+    scm_press(r, "dialog-confirm")
+    scm_settle(t, r)
+    t.is_false(file.exists(git.file_path(fixture.repository, "readme.md")))
+    t.is_none(scm_panel_state(r).problem)
+}
+
+fn test_opening_a_commits_file_closes_the_changes_tab_showing_it(t: *testing.T) {
+    let fixture = commits_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = commits_rig(t, fixture)
+    commits_showing(t, r, ["Readme on main", "First"])
+    commits_commit_toggled(r.state, 0)
+    commits_awaited(t, r, fn(h: CommitsState) -> bool { commits_file_at(h, 0, 0) != none })
+    commits_file_chosen(r.state, 0, 0, false)
+    t.is_some(ui.get(r.state).tabs.changes.open)
+    commits_file_chosen(r.state, 0, 0, true)
+    scm_await_tab(t, r)
+    t.is_none(ui.get(r.state).tabs.changes.open)
+    t.equal_slice(scm_tab_paths(r), [git.file_path(fixture.repository, "readme.md")])
+}

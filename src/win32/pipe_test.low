@@ -1,0 +1,105 @@
+import std/io
+import std/os
+import std/testing
+import std/time
+
+fn unique_pipe(label: str) -> str {
+    "\\\\.\\pipe\\datum-low-test-{label}-{os.pid()}-{time.now_nanos()}"
+}
+
+fn echo_once(server: i64, finished: chan[bool]) {
+    pipe_accept(server) or {
+        finished <- false
+        return
+    }
+    let buffer = io.buffer(64)
+    let count = pipe_read(server, buffer, -1) or 0
+    pipe_write(server, buffer[..count], -1) or {}
+    finished <- true
+}
+
+fn failure_of(error: PipeError?) -> str {
+    match error {
+        some(e) => describe_pipe(e)
+        none => ""
+    }
+}
+
+fn listen_failure(name: str, first: bool) -> PipeError? {
+    let handle = pipe_listen(name, first) catch { e => return e }
+    pipe_close(handle)
+    none
+}
+
+fn dial_failure(name: str) -> PipeError? {
+    let handle = pipe_dial(name) catch { e => return e }
+    pipe_close(handle)
+    none
+}
+
+fn test_a_client_reaches_a_parked_server_and_hears_it_echo(t: *testing.T) {
+    let name = unique_pipe("echo")
+    let server = pipe_listen(name, true) catch { e => t.unexpected(describe_pipe(e), 0) }
+    defer pipe_close(server)
+    let finished = chan[bool](1)
+    spawn echo_once(server, finished)
+    let client = pipe_dial(name) catch { e => t.unexpected(describe_pipe(e), 0) }
+    defer pipe_close(client)
+    pipe_write(client, bytes("hello\n"), 2000) catch { e => t.fatal(describe_pipe(e)) }
+    let buffer = io.buffer(64)
+    let count = pipe_read(client, buffer, 2000) catch { e => t.unexpected(describe_pipe(e), 0) }
+    t.equal(str(buffer[..count]), "hello\n")
+    t.equal(<-finished, true)
+}
+
+fn test_the_first_instance_of_a_name_is_served_once(t: *testing.T) {
+    let name = unique_pipe("first")
+    let server = pipe_listen(name, true) catch { e => t.unexpected(describe_pipe(e), 0) }
+    defer pipe_close(server)
+    t.equal(failure_of(listen_failure(name, true)), describe_pipe(PipeError.Taken))
+    t.equal(failure_of(listen_failure(name, false)), "")
+}
+
+fn test_a_missing_pipe_is_not_found(t: *testing.T) {
+    t.equal(failure_of(dial_failure(unique_pipe("missing"))), describe_pipe(PipeError.NotFound))
+}
+
+fn test_a_read_with_a_timeout_gives_up_on_a_silent_server(t: *testing.T) {
+    let name = unique_pipe("silent")
+    let server = pipe_listen(name, true) catch { e => t.unexpected(describe_pipe(e), 0) }
+    defer pipe_close(server)
+    let finished = chan[bool](1)
+    spawn echo_once(server, finished)
+    let client = pipe_dial(name) catch { e => t.unexpected(describe_pipe(e), 0) }
+    defer pipe_close(client)
+    let buffer = io.buffer(8)
+    let started = time.now_millis()
+    let outcome = pipe_read(client, buffer, 150) catch {
+        TimedOut => -1
+        e => t.unexpected(describe_pipe(e), 0)
+    }
+    t.equal(outcome, -1)
+    t.is_true(time.now_millis() - started >= 140)
+}
+
+fn test_a_closed_server_reads_as_the_end_of_input(t: *testing.T) {
+    let name = unique_pipe("closed")
+    let server = pipe_listen(name, true) catch { e => t.unexpected(describe_pipe(e), 0) }
+    let finished = chan[bool](1)
+    spawn accept_and_drop(server, finished)
+    let client = pipe_dial(name) catch { e => t.unexpected(describe_pipe(e), 0) }
+    defer pipe_close(client)
+    t.equal(<-finished, true)
+    let buffer = io.buffer(8)
+    let count = pipe_read(client, buffer, 2000) catch { e => t.unexpected(describe_pipe(e), -1) }
+    t.equal(count, 0)
+}
+
+fn accept_and_drop(server: i64, finished: chan[bool]) {
+    pipe_accept(server) or {
+        finished <- false
+        return
+    }
+    pipe_close(server)
+    finished <- true
+}

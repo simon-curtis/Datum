@@ -1,0 +1,210 @@
+import core
+import islands = std/ui/islands
+import profiles
+import std/testing
+import std/text
+import std/ui
+import win32
+
+fn picker_names(choices: islands.PickerChoice[]) -> str[] {
+    var names: str[] = []
+    for choice in choices {
+        names.push(choice.name)
+    }
+    names
+}
+
+fn picker_nodes() -> core.Node[] {
+    [tree_test_database("master"), tree_test_database("Sales"), tree_test_database("tempdb"), tree_test_database("Archive")]
+}
+
+fn picker_rig(id: str, serve: fn(profiles.Endpoint, *EngineLink)) -> Rig {
+    win32.write_credential(engine_test_service(), id, "secret") or {}
+    tree_rig_serving(engine_running_shell("select 1", tree_profile_of(id)), serve)
+}
+
+fn picker_open(r: Rig) -> bool {
+    shot(r)
+    click_centre(r, database_anchor)
+    ui.get(r.state).database_picker.open
+}
+
+fn picker_loading(r: Rig) -> bool {
+    ui.get(r.state).database_picker.status == some(tree_loading_note)
+}
+
+fn picker_tab_id(r: Rig) -> i64 {
+    (tabs_active(ui.get(r.state).tabs) ?? panic("no tab")).id
+}
+
+fn picker_tab_database(r: Rig) -> str? {
+    let tab = tabs_active(ui.get(r.state).tabs) ?? panic("no tab")
+    (tab.target ?? panic("no target")).database
+}
+
+fn picker_links(r: Rig, key: str) -> bool {
+    let engine = ui.get(r.state).host.engine ?? panic("no engine")
+    engine_link_find(engine, key) != none
+}
+
+fn picker_listing(r: Rig) {
+    ui.update(r.state, fn(s: Shell) -> Shell {
+        let source = tree_source(s.servers, s.database_picker.server) ?? panic("no source")
+        database_picker_loaded(s, s.database_picker.server, database_choices(picker_nodes(), source, ""), none)
+    })
+}
+
+fn picker_pulled(seen: chan[EngineWork]) -> EngineWork? {
+    select {
+        v = <-seen => v
+        else => none
+    }
+}
+
+fn picker_text(work: EngineWork?) -> str {
+    let found = work ?? return "no work"
+    match found {
+        Batches(batches) => batches[0].text
+        Script(body, _) => body
+        Ending(_) => "ending"
+    }
+}
+
+fn engine_erroring_serve(seen: chan[EngineWork], message: str) -> fn(profiles.Endpoint, *EngineLink) {
+    fn(endpoint: profiles.Endpoint, link: *EngineLink) {
+        engine_link_opened(link)
+        for job in engine_link_jobs(link) {
+            seen <- job.work
+            core.record(job.output, core.Entry.Message(none, none, "911", 16, message)) or {}
+            core.record(job.output, core.Entry.Finished(core.Outcome.Completed)) or {}
+            engine_job_ended(job, 0)
+        }
+    }
+}
+
+fn test_the_database_choices_list_the_visible_databases_then_the_system_ones_with_their_role(t: *testing.T) {
+    let source = TreeSource { kind: profiles.Kind.SqlServer, databases: [], colour: "" }
+    let choices = database_choices(picker_nodes(), source, "Sales")
+    t.equal_slice(picker_names(choices), ["Sales", "Archive", "master", "tempdb"])
+    t.equal(choices[0].detail, "ONLINE")
+    t.equal(choices[2].detail, "ONLINE · System database")
+    t.is_true(choices[0].current)
+    t.is_false(choices[1].current)
+}
+
+fn test_the_connection_filter_hides_the_databases_it_does_not_name(t: *testing.T) {
+    let source = TreeSource { kind: profiles.Kind.SqlServer, databases: ["archive"], colour: "" }
+    t.equal_slice(picker_names(database_choices(picker_nodes(), source, "")), ["Archive", "master", "tempdb"])
+}
+
+fn test_a_postgres_connection_has_no_system_databases_to_put_last(t: *testing.T) {
+    let source = TreeSource { kind: profiles.Kind.Postgres, databases: [], colour: "" }
+    t.equal_slice(picker_names(database_choices(picker_nodes(), source, "")), ["master", "Sales", "tempdb", "Archive"])
+}
+
+fn test_choosing_a_database_retargets_the_named_query_and_remembers_it(t: *testing.T) {
+    let profile = engine_profile_of("1", profiles.Kind.SqlServer)
+    let first = tabs_targeted(tabs_untitled(Tabs {}, "", none), target_of(profile))
+    let id = (tabs_active(first) ?? panic("no tab")).id
+    let tabs = database_chosen(first, id, "Sales")
+    let target = (tabs_active(tabs) ?? panic("no tab")).target ?? panic("no target")
+    t.equal(target.database, some("Sales"))
+    t.equal((tabs.recent ?? panic("nothing remembered")).database, some("Sales"))
+    t.equal(database_chosen(tabs, id + 1, "Other").items.len, tabs.items.len)
+    t.equal(((tabs_active(database_chosen(tabs, id + 1, "Other")) ?? panic("no tab")).target ?? panic("no target")).database, some("Sales"))
+}
+
+fn test_the_picker_lists_through_the_tabs_own_connection_and_waits_for_it_to_open(t: *testing.T) {
+    let id = "dp1"
+    defer tree_sql_forgotten(id)
+    let gate = chan[bool](4)
+    let starts = chan[bool](4)
+    let r = picker_rig(id, tree_gated_serve(gate, starts))
+    t.is_true(picker_open(r))
+    t.is_true(picker_links(r, engine_tab_key(picker_tab_id(r))))
+    t.is_false(picker_links(r, "server:{id}"))
+    for _ in 0..40 {
+        shot(r)
+        t.is_true(picker_loading(r))
+    }
+    gate <- true
+    let failed = fn() -> bool {
+        let status = ui.get(r.state).database_picker.status ?? return false
+        text.contains(status, "could not be reached")
+    }
+    t.is_true(engine_eventually(r, failed))
+    t.is_false(picker_links(r, "server:{id}"))
+}
+
+fn test_the_database_button_closes_the_picker_it_opened(t: *testing.T) {
+    let id = "dp2"
+    defer tree_sql_forgotten(id)
+    let r = picker_rig(id, engine_refusing_serve())
+    t.is_true(picker_open(r))
+    shot(r)
+    click_centre(r, database_anchor)
+    t.is_false(ui.get(r.state).database_picker.open)
+    shot(r)
+    click_centre(r, database_anchor)
+    t.is_true(ui.get(r.state).database_picker.open)
+}
+
+fn test_choosing_a_database_on_a_live_sql_server_session_enters_it_with_use_and_retargets(t: *testing.T) {
+    let id = "dp3"
+    defer tree_sql_forgotten(id)
+    let seen = chan[EngineWork](4)
+    let r = picker_rig(id, engine_recording_serve(seen))
+    t.is_true(picker_open(r))
+    t.is_true(engine_eventually(r, fn() -> bool { !picker_loading(r) }))
+    picker_listing(r)
+    shot(r)
+    click_centre(r, "database-picker-0")
+    t.is_false(ui.get(r.state).database_picker.open)
+    t.is_true(engine_eventually(r, fn() -> bool { picker_tab_database(r) == some("Sales") }))
+    t.equal(picker_text(picker_pulled(seen)), "USE [Sales]")
+    t.is_none(picker_pulled(seen))
+}
+
+fn test_a_database_the_server_refuses_leaves_the_target_and_says_why_at_once(t: *testing.T) {
+    let id = "dp4"
+    defer tree_sql_forgotten(id)
+    let seen = chan[EngineWork](4)
+    let r = picker_rig(id, engine_erroring_serve(seen, "Cannot open database requested by the login"))
+    let before = picker_tab_database(r)
+    t.is_true(picker_open(r))
+    t.is_true(engine_eventually(r, fn() -> bool { !picker_loading(r) }))
+    picker_listing(r)
+    shot(r)
+    click_centre(r, "database-picker-0")
+    let noticed = fn() -> bool {
+        let tab = tabs_active(ui.get(r.state).tabs) ?? return false
+        tab.notice == some("Cannot open database requested by the login")
+    }
+    t.is_true(engine_eventually(r, noticed))
+    t.equal(picker_tab_database(r), before)
+}
+
+fn test_a_sql_server_query_with_no_session_yet_is_retargeted_for_its_next_run(t: *testing.T) {
+    let id = "dp5"
+    defer tree_sql_forgotten(id)
+    let seen = chan[EngineWork](4)
+    let r = picker_rig(id, engine_recording_serve(seen))
+    database_entered(r.state, "Sales")
+    t.equal(picker_tab_database(r), some("Sales"))
+    t.is_false(picker_links(r, engine_tab_key(picker_tab_id(r))))
+    t.is_none(picker_pulled(seen))
+}
+
+fn test_a_postgres_query_is_retargeted_and_its_session_is_left_alone(t: *testing.T) {
+    let seen = chan[EngineWork](4)
+    let profile = engine_profile_of("pg", profiles.Kind.Postgres)
+    let r = tree_rig_serving(engine_running_shell("select 1", profile), engine_recording_serve(seen))
+    let s = ui.get(r.state)
+    let tab = tabs_active(s.tabs) ?? panic("no tab")
+    let link = engine_tab_link(s, tab.id, tab.target ?? panic("no target")) ?? panic("no link")
+    t.is_none(engine_awaited(link))
+    database_entered(r.state, "sales")
+    t.equal(picker_tab_database(r), some("sales"))
+    t.is_none(picker_pulled(seen))
+    t.is_false(engine_link_closed(link))
+}

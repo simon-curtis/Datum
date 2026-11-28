@@ -1,0 +1,110 @@
+import app
+import islands = std/ui/islands
+import std/text
+import std/ui
+
+const settings_macro_name_width: f32 = 160.0
+const settings_macro_key_width: f32 = 84.0
+const settings_macro_line_height: f32 = 20.0
+const settings_macro_lines_most: i64 = 6
+const settings_macro_sql_hint: str = "SQL; $SELECTION$ stands for the selected text"
+
+fn settings_macro_sql_of(shell: Shell, slot: i64) -> str {
+    if slot < 0 || slot >= shell.settings.macros.len {
+        return ""
+    }
+    shell.settings.macros[slot].sql
+}
+
+fn settings_macro_lines(sql: str) -> str[] {
+    text.split_str(sql, "\n")
+}
+
+fn settings_macro_replaced(shell: Shell, slot: i64, name: str?, sql: str?) -> Shell {
+    var form = shell.settings
+    var macros: app.Macro[] = []
+    for index, current in form.macros {
+        if index == slot {
+            macros.push(app.Macro { name: name ?? current.name, sql: sql ?? current.sql })
+        } else {
+            macros.push(current)
+        }
+    }
+    form.macros = macros
+    settings_with_form(shell, form)
+}
+
+fn settings_macro_source(state: ui.Signal[Shell], slot: i64) -> ui.LineSource {
+    let current = fn() -> str { settings_macro_sql_of(ui.get(state), slot) }
+    let edited = fn(value: str) { ui.update(state, fn(shell: Shell) -> Shell { settings_macro_replaced(shell, slot, none, some(value)) }) }
+    islands.form_area_source(current, edited)
+}
+
+fn settings_macro_named(state: ui.Signal[Shell], slot: i64) -> fn(str) {
+    fn(value: str) { ui.update(state, fn(shell: Shell) -> Shell { settings_macro_replaced(shell, slot, some(value), none) }) }
+}
+
+fn settings_macro_shown_lines(sql: str) -> i64 {
+    let count = settings_macro_lines(sql).len
+    if count > settings_macro_lines_most {
+        return settings_macro_lines_most
+    }
+    count
+}
+
+fn settings_macro_sql_box(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, slot: i64) -> ui.Element {
+    let sql = settings_macro_sql_of(shell, slot)
+    let shown = settings_macro_shown_lines(sql)
+    let height = settings_macro_line_height * f32(shown)
+    let area = ui.text_area(settings_macro_source(state, slot)).id("settings-macro-sql-{slot + 1}").grow(1.0).min_width(0.0).height(height).shrink(0.0).text_size(islands.body_size).line_height(settings_macro_line_height).text_color(look.text).font_family(settings_code_family(shell)).scrollbar(islands.scrollbars(look))
+    var layers: ui.Element[] = []
+    if sql.len == 0 {
+        layers.push(ui.text(settings_macro_sql_hint).absolute().top(islands.step(1.5)).left(islands.step(2.0)).line_height(settings_macro_line_height).text_color(look.faint).text_size(islands.body_size).nowrap())
+    }
+    layers.push(area)
+    ui.row(ui.div()).grow(1.0).min_width(0.0).relative().padding_xy(islands.step(2.0), islands.step(1.5)).rounded(islands.radius).background(look.control).children(layers)
+}
+
+fn settings_macro_row(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, slot: i64, current: app.Macro) -> ui.Element {
+    let key = ui.row(ui.div()).width(settings_macro_key_width).shrink(0.0).padding_top(islands.step(1.5)).child(islands.kbd(look, "Ctrl+Alt+{slot + 1}"))
+    let name = settings_input(look, "settings-macro-name-{slot + 1}", current.name, "Name", settings_macro_named(state, slot)).width(settings_macro_name_width).grow(0.0)
+    ui.row(ui.div()).shrink(0.0).items_start().gap(islands.step(3.0)).padding_xy(0.0, islands.step(1.0)).child(key).child(name).child(settings_macro_sql_box(state, shell, look, slot))
+}
+
+fn settings_macros_trimmed(macros: app.Macro[]) -> app.Macro[] {
+    var trimmed: app.Macro[] = []
+    for current in macros {
+        trimmed.push(app.Macro { name: text.trim(current.name), sql: text.trim(current.sql) })
+    }
+    trimmed
+}
+
+fn settings_macros_saved(shell: Shell) -> Shell {
+    match shell.settings.macros_problem {
+        some(problem) => return settings_failed(shell, some("{problem}, so it is left unchanged."))
+        none => {}
+    }
+    let edited = settings_macros_trimmed(shell.settings.macros)
+    if settings_has_directory(shell) {
+        app.save_macros(shell.host.directory, edited) catch {
+            error => return settings_failed(shell, some(failure_message(error)))
+        }
+    }
+    var form = shell.settings
+    form.macros = edited
+    settings_failed(settings_with_form(shell, form), some("Saved the macros."))
+}
+
+fn settings_macros_save_clicked(state: ui.Signal[Shell]) -> fn() {
+    fn() { ui.update(state, settings_macros_saved) }
+}
+
+pub fn settings_macros_body(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    var rows: ui.Element[] = []
+    for slot, current in shell.settings.macros {
+        rows.push(settings_macro_row(state, shell, look, slot, current))
+    }
+    let list = ui.column(ui.div()).shrink(0.0).children(rows)
+    let save = ui.row(ui.div()).shrink(0.0).child(settings_button(look, "settings-save-macros", "Save macros", settings_macros_save_clicked(state)))
+    ui.column(ui.div()).shrink(0.0).child(section(look, "Query macros", "Ctrl+Alt and a number runs that macro on the tab's connection, as does the lightning button above the editor. $SELECTION$ in a macro is replaced by the selected text, so SELECT count(*) FROM $SELECTION$ counts the rows of a selected table.", list, true)).child(save)
+}

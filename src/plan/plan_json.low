@@ -1,0 +1,219 @@
+import std/json
+import std/math
+import std/serde
+import std/text
+
+fn number_of(object: json.Value, key: str) -> f64? {
+    let value = json.get(object, key) ?? return none
+    match value {
+        Int(whole) => f64(whole)
+        Float(real) => real
+        _ => none
+    }
+}
+
+fn text_of(object: json.Value, key: str) -> str? {
+    let value = json.get(object, key) ?? return none
+    match value {
+        Str(shown) => shown
+        _ => none
+    }
+}
+
+fn keys_of(object: json.Value, key: str) -> str? {
+    let value = json.get(object, key) ?? return none
+    var names: str[] = []
+    match value {
+        Array(items) => {
+            for item in items {
+                match item {
+                    Str(name) => names.push(name)
+                    _ => {}
+                }
+            }
+        }
+        _ => return none
+    }
+    let joined = text.join(names, ", ")
+    if joined.len == 0 {
+        return none
+    }
+    joined
+}
+
+fn without_leading(value: str, mark: str) -> str {
+    var rest = value
+    for text.starts_with(rest, mark) {
+        rest = rest[mark.len..]
+    }
+    rest
+}
+
+fn without_trailing(value: str, mark: str) -> str {
+    var rest = value
+    for text.ends_with(rest, mark) {
+        rest = rest[..rest.len - mark.len]
+    }
+    rest
+}
+
+fn relation_detail(object: json.Value) -> str? {
+    let name = text_of(object, "Relation Name") ?? return none
+    let alias = text_of(object, "Alias") ?? return name
+    if alias == name {
+        return name
+    }
+    "{name} {alias}"
+}
+
+fn join_detail(object: json.Value) -> str? {
+    let join = text_of(object, "Join Type") ?? return none
+    let conditional = text_of(object, "Hash Cond") != none || text_of(object, "Merge Cond") != none
+    if join == "Inner" && conditional {
+        return none
+    }
+    "{join} join"
+}
+
+fn condition_detail(object: json.Value) -> str? {
+    let condition = text_of(object, "Hash Cond") ?? text_of(object, "Merge Cond") ?? return none
+    let inner = without_trailing(without_leading(condition, "("), ")")
+    "on {inner}"
+}
+
+fn detail_of(object: json.Value) -> str {
+    var parts: str[] = []
+    match keys_of(object, "Sort Key") {
+        some(keys) => parts.push("by {keys}")
+        none => {}
+    }
+    match keys_of(object, "Group Key") {
+        some(keys) => parts.push("grouped by {keys}")
+        none => {}
+    }
+    match join_detail(object) {
+        some(join) => parts.push(join)
+        none => {}
+    }
+    match condition_detail(object) {
+        some(condition) => parts.push(condition)
+        none => {}
+    }
+    match number_of(object, "Hash Buckets") {
+        some(buckets) => parts.push("{buckets:f0} buckets")
+        none => {}
+    }
+    match number_of(object, "Peak Memory Usage") {
+        some(memory) => parts.push("· {memory:f0} kB")
+        none => {}
+    }
+    match text_of(object, "Strategy") {
+        some(strategy) => parts.push(strategy)
+        none => {}
+    }
+    match text_of(object, "Index Name") {
+        some(index) => parts.push("using {index}")
+        none => {}
+    }
+    match relation_detail(object) {
+        some(relation) => parts.push("on {relation}")
+        none => {}
+    }
+    match text_of(object, "CTE Name") {
+        some(cte) => parts.push("CTE {cte}")
+        none => {}
+    }
+    match text_of(object, "Function Name") {
+        some(function) => parts.push(function)
+        none => {}
+    }
+    text.join(parts, " ")
+}
+
+fn children_of(object: json.Value) -> Node[] ! PlanError {
+    var children: Node[] = []
+    let plans = json.get(object, "Plans") ?? return children
+    match plans {
+        Array(items) => {
+            for item in items {
+                children.push(node_of(item)?)
+            }
+        }
+        _ => {}
+    }
+    children
+}
+
+fn node_of(value: json.Value) -> Node ! PlanError {
+    match value {
+        Object(_) => {}
+        _ => fail PlanError.Invalid("a plan node is not an object")
+    }
+    let children = children_of(value)?
+    let loops = number_of(value, "Actual Loops") ?? 1.0
+    var inclusive: f64? = none
+    match number_of(value, "Actual Total Time") {
+        some(total) => {
+            inclusive = some(total * loops)
+        }
+        none => {}
+    }
+    var exclusive: f64? = none
+    match inclusive {
+        some(whole) => {
+            let below = inclusive_sum(children) ?? 0.0
+            exclusive = some(math.max(whole - below, 0.0))
+        }
+        none => {}
+    }
+    var actual_rows: f64? = none
+    match number_of(value, "Actual Rows") {
+        some(rows) => {
+            actual_rows = some(rows * loops)
+        }
+        none => {}
+    }
+    let total_cost = number_of(value, "Total Cost") ?? 0.0
+    let exclusive_cost = math.max(total_cost - cost_sum(children), 0.0)
+    Node {
+        kind: text_of(value, "Node Type") ?? "Node"
+        detail: detail_of(value)
+        total_cost
+        plan_rows: number_of(value, "Plan Rows") ?? 0.0
+        actual_rows
+        loops
+        inclusive
+        exclusive
+        exclusive_cost
+        relation: text_of(value, "Relation Name")
+        children
+    }
+}
+
+fn json_failure(error: serde.Error) -> str {
+    match error {
+        Syntax(at, message) => message
+        Mismatch(expected, at) => "expected {expected}"
+        Missing(field) => "missing {field}"
+        UnknownVariant(name) => "unknown variant {name}"
+        Range(at) => "out of range"
+        TooDeep => "nested too deeply"
+        TooLarge => "too large"
+    }
+}
+
+/// Reads the JSON a Postgres EXPLAIN (FORMAT JSON) returns.
+pub fn parse_json(document: str) -> Plan ! PlanError {
+    let value = json.parse(bytes(document)) catch {
+        error => fail PlanError.Invalid("the plan is not JSON: {json_failure(error)}")
+    }
+    let first = json.at(value, 0) ?? fail PlanError.Invalid("the plan is empty")
+    match first {
+        Object(_) => {}
+        _ => fail PlanError.Invalid("the plan is empty")
+    }
+    let top = json.get(first, "Plan") ?? fail PlanError.Invalid("the plan has no root node")
+    let root = node_of(top)?
+    let analyzed = root.inclusive != none
+    Plan { root, planning: number_of(first, "Planning Time"), execution: number_of(first, "Execution Time"), analyzed }
+}

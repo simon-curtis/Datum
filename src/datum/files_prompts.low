@@ -1,0 +1,104 @@
+import app
+import std/filepath
+import std/ui
+
+const prompt_open_label: str = "Open"
+const prompt_open_folder_label: str = "Open folder"
+const prompt_add_folder_label: str = "Add to workspace"
+const prompt_open_workspace_label: str = "Open workspace"
+const prompt_workspace_name: str = "Workspace"
+
+fn files_prompt_failed(state: ui.Signal[Shell]) -> fn(str) {
+    fn(message: str) {
+        files_apply(state, fn(tree: FilesTree) -> FilesTree { files_reported(tree, message) })
+    }
+}
+
+fn files_roots_added(state: ui.Signal[Shell], paths: str[]) {
+    files_apply(state, fn(tree: FilesTree) -> FilesTree {
+        var next = tree
+        for path in paths {
+            next = files_added(next, path)
+        }
+        next
+    })
+    files_save_named(state)
+    files_remember(state)
+    files_follow_first_root(state)
+}
+
+/// Asks for a folder to open as the workspace, or, with `add`, for folders to add to it.
+pub fn files_choose_folder(state: ui.Signal[Shell], add: bool) {
+    let failed = files_prompt_failed(state)
+    if add {
+        let request = PathsRequest { label: prompt_add_folder_label, folders: true, multiple: true }
+        prompts_ask_paths(state, request, fn(paths: str[]) { files_roots_added(state, paths) }, failed)
+        return
+    }
+    let request = PathsRequest { label: prompt_open_folder_label, folders: true, multiple: false }
+    prompts_ask_paths(state, request, fn(paths: str[]) { files_open(state, paths[0]) }, failed)
+}
+
+/// Asks for a workspace file to open.
+pub fn files_choose_workspace(state: ui.Signal[Shell]) {
+    let request = PathsRequest { label: prompt_open_workspace_label, folders: false, multiple: false }
+    prompts_ask_paths(state, request, fn(paths: str[]) { files_open(state, paths[0]) }, files_prompt_failed(state))
+}
+
+/// Asks for files to open in tabs, or for the workspaces and folders among them to open in the Files panel.
+pub fn prompts_open_files(state: ui.Signal[Shell]) {
+    let request = PathsRequest { label: prompt_open_label, folders: false, multiple: true }
+    prompts_ask_paths(state, request, fn(paths: str[]) {
+        for path in paths {
+            files_visit(state, path)
+        }
+    }, files_prompt_failed(state))
+}
+
+/// Shows the Files panel and asks for a folder to open in it.
+pub fn prompts_open_folder(state: ui.Signal[Shell]) {
+    ui.update(state, files_shown)
+    files_choose_folder(state, false)
+}
+
+fn files_save_directory(workspace: app.Workspace) -> str {
+    match workspace.file {
+        some(file) => return filepath.dir(file)
+        none => {}
+    }
+    if workspace.roots.len > 0 {
+        return filepath.dir(workspace.roots[0].path)
+    }
+    ""
+}
+
+/// The path a workspace is saved to: `path` with the workspace extension, which replaces any other extension.
+pub fn files_workspace_path(path: str) -> str {
+    let extension = filepath.ext(path)
+    if extension == ".{app.workspace_extension}" {
+        return path
+    }
+    "{path[..path.len - extension.len]}.{app.workspace_extension}"
+}
+
+fn files_saved_as(state: ui.Signal[Shell], chosen: str) {
+    let location = files_workspace_path(chosen)
+    var workspace = ui.get(state).files.tree.workspace
+    app.save_workspace(mut workspace, location) catch {
+        error => {
+            let message = files_failure(error)
+            files_apply(state, fn(tree: FilesTree) -> FilesTree { files_reported(tree, message) })
+            return
+        }
+    }
+    files_apply(state, fn(tree: FilesTree) -> FilesTree { files_with_workspace(tree, workspace) })
+    files_remember(state)
+}
+
+/// Asks where to save the workspace as a `.code-workspace` file, suggesting its title.
+pub fn files_save_workspace_as(state: ui.Signal[Shell]) {
+    let workspace = ui.get(state).files.tree.workspace
+    let title = app.workspace_title(workspace) ?? prompt_workspace_name
+    let request = NewPathRequest { directory: files_save_directory(workspace), name: "{title}.{app.workspace_extension}" }
+    prompts_ask_new_path(state, request, fn(chosen: str) { files_saved_as(state, chosen) }, files_prompt_failed(state))
+}

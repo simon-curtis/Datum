@@ -1,0 +1,466 @@
+import app
+import std/file
+import std/filepath
+import std/maps
+import std/slices
+import std/text
+import std/unicode
+
+pub const files_indent: f32 = 14.0
+pub const files_loading_note: str = "Loading…"
+pub const files_empty_note: str = "Empty"
+const files_hidden_folder: str = ".git"
+
+pub struct FileEntry {
+    pub path: str
+    pub name: str
+    pub folder: bool
+}
+
+pub enum FileLoad {
+    Loading
+    Loaded(entries: FileEntry[])
+    Failed(message: str)
+}
+
+pub enum FileLine {
+    Root(entry: FileEntry)
+    Item(entry: FileEntry)
+    Note(content: str, failed: bool)
+}
+
+pub struct FileRow {
+    pub depth: i64
+    pub expanded: bool
+    pub kind: FileLine
+}
+
+/// The file a reveal waits to show, and whether its folder has been read again for it.
+pub struct FilesReveal {
+    pub path: str
+    pub reread: bool = false
+}
+
+pub struct FilesTree {
+    pub workspace: app.Workspace = app.Workspace {}
+    pub cache: [str: FileLoad] = [:]
+    pub expanded: [str: bool] = [:]
+    pub selected: str? = none
+    pub status: str? = none
+    pub queued: str[] = []
+    pub compared: str? = none
+    pub revealing: FilesReveal? = none
+}
+
+fn files_before(file_entry: FileEntry, entry: FileEntry) -> bool {
+    if file_entry.folder != entry.folder {
+        return file_entry.folder
+    }
+    let left = unicode.lower(file_entry.name)
+    let right = unicode.lower(entry.name)
+    if left != right {
+        return left < right
+    }
+    file_entry.name < entry.name
+}
+
+pub fn files_arranged(entries: FileEntry[]) -> FileEntry[] {
+    var kept: FileEntry[] = []
+    for entry in entries {
+        if entry.name != files_hidden_folder {
+            kept.push(entry)
+        }
+    }
+    slices.sort_by(mut kept, files_before)
+    kept
+}
+
+pub fn files_listed(path: str) -> FileLoad {
+    let found = file.read_dir_info(path) catch {
+        error => return FileLoad.Failed("{path} cannot be read: {app.describe_io(error)}")
+    }
+    var entries: FileEntry[] = []
+    for item in found {
+        entries.push(FileEntry { path: filepath.join([path, item.name]), name: item.name, folder: item.dir })
+    }
+    FileLoad.Loaded(files_arranged(entries))
+}
+
+fn files_marked(set: [str: bool], path: str) -> [str: bool] {
+    let next = maps.clone(set)
+    next[path] = true
+    next
+}
+
+fn files_unmarked(set: [str: bool], path: str) -> [str: bool] {
+    var next = maps.clone(set)
+    next.delete(path)
+    next
+}
+
+fn files_cached(cache: [str: FileLoad], path: str, load: FileLoad) -> [str: FileLoad] {
+    let next = maps.clone(cache)
+    next[path] = load
+    next
+}
+
+fn files_queued(queue: str[], path: str) -> str[] {
+    var next: str[] = []
+    for waiting in queue {
+        next.push(waiting)
+    }
+    next.push(path)
+    next
+}
+
+fn files_in_flight(load: FileLoad) -> bool {
+    match load {
+        Failed(_) => false
+        _ => true
+    }
+}
+
+fn files_needs_load(tree: FilesTree, path: str) -> bool {
+    match tree.cache[path] {
+        some(load) => !files_in_flight(load)
+        none => true
+    }
+}
+
+fn files_begun(tree: FilesTree, path: str) -> FilesTree {
+    var next = tree
+    next.cache = files_cached(tree.cache, path, FileLoad.Loading)
+    next.queued = files_queued(tree.queued, path)
+    next
+}
+
+pub fn files_expanded(tree: FilesTree, path: str) -> FilesTree {
+    var next = tree
+    if files_needs_load(tree, path) {
+        next = files_begun(tree, path)
+    }
+    next.expanded = files_marked(tree.expanded, path)
+    next
+}
+
+pub fn files_opened(workspace: app.Workspace) -> FilesTree {
+    var tree = FilesTree { workspace }
+    for root in workspace.roots {
+        tree = files_expanded(tree, root.path)
+    }
+    tree
+}
+
+pub fn files_is_open(tree: FilesTree, path: str) -> bool {
+    tree.expanded[path] ?? false
+}
+
+pub fn files_toggled(tree: FilesTree, path: str) -> FilesTree {
+    if files_is_open(tree, path) {
+        var next = tree
+        next.expanded = files_unmarked(tree.expanded, path)
+        return next
+    }
+    files_expanded(tree, path)
+}
+
+pub fn files_refreshed(tree: FilesTree) -> FilesTree {
+    var next = tree
+    next.cache = [:]
+    next.queued = []
+    for path in maps.keys(tree.expanded) {
+        next = files_begun(next, path)
+    }
+    next
+}
+
+pub fn files_collapsed(tree: FilesTree) -> FilesTree {
+    let kept: [str: bool] = [:]
+    for root in tree.workspace.roots {
+        if files_is_open(tree, root.path) {
+            kept[root.path] = true
+        }
+    }
+    var next = tree
+    next.expanded = kept
+    next
+}
+
+pub fn files_activated(tree: FilesTree, path: str, folder: bool) -> FilesTree {
+    var next = tree
+    next.selected = path
+    if folder {
+        return files_toggled(next, path)
+    }
+    next
+}
+
+pub fn files_selected(tree: FilesTree, path: str) -> FilesTree {
+    var next = tree
+    next.selected = path
+    next
+}
+
+pub fn files_loaded(tree: FilesTree, path: str, load: FileLoad) -> FilesTree {
+    if !maps.has(tree.cache, path) {
+        return tree
+    }
+    var next = tree
+    next.cache = files_cached(tree.cache, path, load)
+    next
+}
+
+pub fn files_same_path(left: str, right: str) -> bool {
+    text.equal_fold(filepath.clean(left), filepath.clean(right))
+}
+
+fn files_within(path: str, base: str) -> bool {
+    let inner = unicode.lower(filepath.clean(path))
+    let outer = unicode.lower(filepath.clean(base))
+    if inner == outer {
+        return true
+    }
+    let prefix = if text.ends_with(outer, "\\") { outer } else { "{outer}\\" }
+    text.starts_with(inner, prefix)
+}
+
+pub fn files_root_holding(tree: FilesTree, path: str) -> str? {
+    for root in tree.workspace.roots {
+        if files_within(path, root.path) {
+            return root.path
+        }
+    }
+    none
+}
+
+fn files_listed_entry(tree: FilesTree, folder: str, path: str) -> FileEntry? {
+    let load = tree.cache[folder] ?? return none
+    match load {
+        Loaded(entries) => {
+            for entry in entries {
+                if files_within(path, entry.path) {
+                    return entry
+                }
+            }
+            none
+        }
+        _ => none
+    }
+}
+
+/// The folders from the root holding `path` down to its own folder, as far as the listings read so far reach, spelled as the listings spell them.
+fn files_reveal_folders(tree: FilesTree, path: str) -> str[] {
+    var folder = files_root_holding(tree, path) ?? return []
+    var folders: str[] = [folder]
+    for {
+        let entry = files_listed_entry(tree, folder, path) ?? break
+        if !entry.folder || files_same_path(entry.path, path) {
+            break
+        }
+        folders.push(entry.path)
+        folder = entry.path
+    }
+    folders
+}
+
+pub fn files_reveal_began(tree: FilesTree, path: str) -> FilesTree {
+    var next = tree
+    next.revealing = some(FilesReveal { path })
+    next
+}
+
+pub fn files_reveal_ended(tree: FilesTree) -> FilesTree {
+    var next = tree
+    next.revealing = none
+    next
+}
+
+/// Opens every folder above the file a reveal waits for, reading those not yet read.
+pub fn files_reveal_opened(tree: FilesTree) -> FilesTree {
+    let wanted = tree.revealing ?? return tree
+    var next = tree
+    for folder in files_reveal_folders(tree, wanted.path) {
+        next = files_expanded(next, folder)
+    }
+    next
+}
+
+/// Reads again the deepest folder a reveal reached, for a file added since that folder was read.
+pub fn files_reveal_reread(tree: FilesTree) -> FilesTree {
+    let wanted = tree.revealing ?? return tree
+    let folders = files_reveal_folders(tree, wanted.path)
+    if folders.len == 0 {
+        return tree
+    }
+    var next = files_begun(tree, folders[folders.len - 1])
+    next.revealing = some(FilesReveal { path: wanted.path, reread: true })
+    next
+}
+
+pub fn files_reading(tree: FilesTree) -> bool {
+    if tree.queued.len > 0 {
+        return true
+    }
+    for _, load in tree.cache {
+        match load {
+            Loading => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Remembers `path` as the file the next Compare with is against.
+pub fn files_compare_selected(tree: FilesTree, path: str) -> FilesTree {
+    var next = tree
+    next.compared = some(path)
+    next
+}
+
+pub fn files_reported(tree: FilesTree, message: str) -> FilesTree {
+    var next = tree
+    next.status = message
+    next
+}
+
+pub fn files_drained(tree: FilesTree) -> FilesTree {
+    var next = tree
+    next.queued = []
+    next
+}
+
+pub fn files_added(tree: FilesTree, path: str) -> FilesTree {
+    var workspace = tree.workspace
+    if !app.add_root(mut workspace, path) {
+        return tree
+    }
+    var next = tree
+    next.workspace = workspace
+    files_expanded(next, path)
+}
+
+pub fn files_with_workspace(tree: FilesTree, workspace: app.Workspace) -> FilesTree {
+    var next = tree
+    next.workspace = workspace
+    next
+}
+
+pub fn files_pruned(tree: FilesTree, path: str) -> FilesTree {
+    let cache: [str: FileLoad] = [:]
+    for cached, load in tree.cache {
+        if !app.path_starts_with(cached, path) {
+            cache[cached] = load
+        }
+    }
+    let expanded: [str: bool] = [:]
+    for open, _ in tree.expanded {
+        if !app.path_starts_with(open, path) {
+            expanded[open] = true
+        }
+    }
+    var queued: str[] = []
+    for waiting in tree.queued {
+        if !app.path_starts_with(waiting, path) {
+            queued.push(waiting)
+        }
+    }
+    var next = tree
+    next.cache = cache
+    next.expanded = expanded
+    next.queued = queued
+    next
+}
+
+pub fn files_removed(tree: FilesTree, path: str) -> FilesTree {
+    var workspace = tree.workspace
+    app.remove_root(mut workspace, path)
+    var next = files_pruned(tree, path)
+    next.workspace = workspace
+    next
+}
+
+pub fn files_closed() -> FilesTree {
+    files_opened(app.Workspace {})
+}
+
+pub fn files_title(tree: FilesTree) -> str? {
+    app.workspace_title(tree.workspace)
+}
+
+pub fn files_has_folders(tree: FilesTree) -> bool {
+    !app.workspace_is_empty(tree.workspace)
+}
+
+fn files_note(depth: i64, content: str, failed: bool) -> FileRow {
+    FileRow { depth, expanded: false, kind: FileLine.Note(content, failed) }
+}
+
+fn files_entry_rows(tree: FilesTree, entries: FileEntry[], depth: i64) -> FileRow[] {
+    var rows: FileRow[] = []
+    for entry in entries {
+        let open = entry.folder && files_is_open(tree, entry.path)
+        rows.push(FileRow { depth, expanded: open, kind: FileLine.Item(entry) })
+        if open {
+            for nested in files_child_rows(tree, entry.path, depth + 1) {
+                rows.push(nested)
+            }
+        }
+    }
+    rows
+}
+
+fn files_child_rows(tree: FilesTree, path: str, depth: i64) -> FileRow[] {
+    let load = tree.cache[path] ?? FileLoad.Loading
+    match load {
+        Loading => [files_note(depth, files_loading_note, false)]
+        Failed(message) => [files_note(depth, message, true)]
+        Loaded(entries) => {
+            if entries.len == 0 {
+                return [files_note(depth, files_empty_note, false)]
+            }
+            files_entry_rows(tree, entries, depth)
+        }
+    }
+}
+
+pub fn files_rows(tree: FilesTree) -> FileRow[] {
+    var rows: FileRow[] = []
+    let single = tree.workspace.roots.len == 1 && tree.workspace.file == none
+    for root in tree.workspace.roots {
+        if single {
+            for nested in files_child_rows(tree, root.path, 0) {
+                rows.push(nested)
+            }
+            continue
+        }
+        let open = files_is_open(tree, root.path)
+        let entry = FileEntry { path: root.path, name: root.name, folder: true }
+        rows.push(FileRow { depth: 0, expanded: open, kind: FileLine.Root(entry) })
+        if open {
+            for nested in files_child_rows(tree, root.path, 1) {
+                rows.push(nested)
+            }
+        }
+    }
+    rows
+}
+
+pub fn files_glyph(shown: FileRow) -> str {
+    match shown.kind {
+        Root(_) => "folder-tree"
+        Note(_, _) => ""
+        Item(entry) => {
+            if entry.folder {
+                return if shown.expanded { "folder-open" } else { "folder" }
+            }
+            if text.ends_with(text.lower(entry.name), ".sql") {
+                return "file-code"
+            }
+            "file"
+        }
+    }
+}
+
+pub fn files_is_workspace_file(path: str) -> bool {
+    text.equal_fold(filepath.ext(path), ".{app.workspace_extension}")
+}

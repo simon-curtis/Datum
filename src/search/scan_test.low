@@ -1,0 +1,231 @@
+import std/atomic
+import std/file
+import std/filepath
+import std/regex
+import std/testing
+import std/text
+import std/unicode
+import std/unicode/utf16
+
+fn scan_scratch(t: *testing.T) -> str {
+    file.temp_dir("datum-scan-") catch { e => t.unexpected(e, "") }
+}
+
+fn scan_put(t: *testing.T, location: str, content: str) {
+    file.write_text(location, content) catch { e => t.unexpected(e, "") }
+}
+
+fn scan_matcher(t: *testing.T, query: Query) -> Matcher {
+    matcher_new(query) catch { e => t.unexpected(e, Matcher.Plain("", false, false)) }
+}
+
+fn scan_hit(t: *testing.T, number: i64, line: str, found: Span[]) -> Hit {
+    var made = Hit { line: 0, start: 0, end: 0, shown: "", marks: [] }
+    match hit_new(number, line, found) {
+        some(hit) => {
+            made = hit
+        }
+        none => t.fatal("no hit")
+    }
+    made
+}
+
+fn scan_nul() -> str {
+    text.from_char(0)
+}
+
+fn scan_lines(t: *testing.T, query: Query, content: str) -> i64[] {
+    let top = scan_scratch(t)
+    defer file.remove_all(top) or {}
+    let location = filepath.join([top, "sample.txt"])
+    scan_put(t, location, content)
+    let matcher = scan_matcher(t, query)
+    let none_found: Hit[] = []
+    let hits = file_hits(location, matcher, atomic.int(0)) catch { e => t.unexpected(e, none_found) }
+    var lines: i64[] = []
+    for hit in hits {
+        lines.push(hit.line)
+    }
+    lines
+}
+
+fn test_a_plain_query_ignores_case_and_reports_each_matching_line_once(t: *testing.T) {
+    let lines = scan_lines(t, Query { text: "orders" }, "CREATE TABLE dbo.Orders\r\n(\r\n    OrderId INT -- orders orders\r\n);\r\nORDERS\n")
+    t.equal_slice(lines, [1, 3, 5])
+}
+
+fn test_match_case_keeps_only_the_exact_letters(t: *testing.T) {
+    let lines = scan_lines(t, Query { text: "Orders", case: true }, "Orders\norders\nORDERS\nreOrders\n")
+    t.equal_slice(lines, [1, 4])
+}
+
+fn test_whole_word_rejects_matches_touching_a_word_character(t: *testing.T) {
+    let lines = scan_lines(t, Query { text: "id", word: true }, "id\nuser_id\nid2\nan id here\n(id)\nidid id\n")
+    t.equal_slice(lines, [1, 4, 5, 6])
+}
+
+fn test_whole_word_judges_the_edges_of_a_query_that_starts_with_a_symbol(t: *testing.T) {
+    let lines = scan_lines(t, Query { text: "#tmp", word: true }, "select * from #tmp\nx#tmp\n#tmp\n")
+    t.equal_slice(lines, [1, 3])
+}
+
+fn test_a_regular_expression_matches_per_line_with_the_case_switch(t: *testing.T) {
+    let lines = scan_lines(t, Query { text: "Order\\w+ INT", regex: true }, "CREATE TABLE dbo.Orders\n    OrderId INT -- orders\norderid int\n")
+    t.equal_slice(lines, [2, 3])
+    let exact = scan_lines(t, Query { text: "Order\\w+ INT", regex: true, case: true }, "CREATE TABLE dbo.Orders\n    OrderId INT -- orders\norderid int\n")
+    t.equal_slice(exact, [2])
+}
+
+fn test_an_invalid_regular_expression_is_refused_with_a_reason(t: *testing.T) {
+    var reason = ""
+    let _ = matcher_new(Query { text: "(", regex: true }) catch {
+        Invalid(message) => {
+            reason = message
+            Matcher.Plain("", false, false)
+        }
+    }
+    t.is_true(reason != "")
+}
+
+fn test_a_nul_byte_drops_the_whole_read_piece_holding_it(t: *testing.T) {
+    let lines = scan_lines(t, Query { text: "orders" }, "orders\nmore orders\nblob orders{scan_nul()}tail\nafter orders\n")
+    t.equal_slice(lines, [])
+    let only = scan_lines(t, Query { text: "orders" }, "Orders{scan_nul()}x")
+    t.equal_slice(only, [])
+}
+
+fn test_pieces_read_before_the_one_holding_a_nul_byte_are_searched(t: *testing.T) {
+    var rows: str[] = ["needle first"]
+    for number in 0..4000 {
+        rows.push("filler line number {number}")
+    }
+    let early = text.join(rows, "\n")
+    let lines = scan_lines(t, Query { text: "needle" }, "{early}\nneedle late{scan_nul()}\nneedle after\n")
+    t.equal_slice(lines, [1])
+}
+
+fn test_a_utf_16_file_with_a_byte_order_mark_is_searched_as_text(t: *testing.T) {
+    let body = "CREATE TABLE dbo.Orders\r\n(\r\n    OrderId INT -- orders 𝄞\r\n);\r\n"
+    let little = str(utf16.encode_bytes(body, unicode.Order.Little, true))
+    let big = str(utf16.encode_bytes(body, unicode.Order.Big, true))
+    t.equal_slice(scan_lines(t, Query { text: "orders" }, little), [1, 3])
+    t.equal_slice(scan_lines(t, Query { text: "orders" }, big), [1, 3])
+    t.equal_slice(scan_lines(t, Query { text: "𝄞" }, little), [3])
+}
+
+fn test_a_utf_16_file_keeps_surrogate_pairs_whole_across_read_pieces(t: *testing.T) {
+    var rows: str[] = []
+    for number in 0..9000 {
+        rows.push("row {number} 𝄞 marker")
+    }
+    let body = text.join(rows, "\n")
+    let little = str(utf16.encode_bytes(body, unicode.Order.Little, true))
+    t.equal_slice(scan_lines(t, Query { text: "row 8999 𝄞 marker" }, little), [9000])
+    t.equal(scan_lines(t, Query { text: "𝄞 marker" }, little).len, 9000)
+}
+
+fn test_a_line_far_longer_than_a_read_piece_is_searched_without_losing_the_lines_after_it(t: *testing.T) {
+    let long = "{text.repeat("x", 3000000)} needle"
+    let lines = scan_lines(t, Query { text: "needle" }, "{long}\nshort needle\n")
+    t.equal_slice(lines, [1, 2])
+}
+
+fn test_a_line_beyond_the_longest_carried_is_searched_up_to_that_point_and_the_rest_skipped(t: *testing.T) {
+    let long = "needle {text.repeat("x", 34000000)} needle"
+    let lines = scan_lines(t, Query { text: "needle" }, "{long}\nshort needle\n")
+    t.equal_slice(lines, [1, 2])
+}
+
+fn test_whole_word_with_a_pattern_finds_the_longer_alternative(t: *testing.T) {
+    let lines = scan_lines(t, Query { text: "ab|abc", regex: true, word: true }, "abc\nabcd\nxab\nab abc\n")
+    t.equal_slice(lines, [1, 4])
+}
+
+fn test_a_pattern_with_a_required_literal_finds_the_lines_a_pattern_without_one_finds(t: *testing.T) {
+    let content = "Orders 1\nnothing\nORDERS 22\nxOrders\nOrder 3\nOrders\n"
+    let with = scan_lines(t, Query { text: "Orders [0-9]+", regex: true }, content)
+    let without = scan_lines(t, Query { text: "(?:Orders) [0-9]+", regex: true }, content)
+    t.equal_slice(with, [1, 3])
+    t.equal_slice(without, with)
+}
+
+fn test_a_pattern_that_ignores_case_finds_other_cases_of_its_literal(t: *testing.T) {
+    t.equal_slice(scan_lines(t, Query { text: "select [a-z]+", regex: true }, "SELECT abc\nSelect x\nselect 1\n"), [1, 2])
+    t.equal_slice(scan_lines(t, Query { text: "select [a-z]+", regex: true, case: true }, "SELECT abc\nSelect x\nselect q\n"), [3])
+}
+
+fn test_a_pattern_finds_what_the_regex_engine_folds_in_a_character_outside_ascii(t: *testing.T) {
+    let line = "{text.from_char(8490)}elvin"
+    let query = Query { text: "kelvin", regex: true }
+    var expected = false
+    match scan_matcher(t, query) {
+        Pattern(expression, literal, fold) => {
+            expected = regex.is_match(expression, line)
+        }
+        Plain(needle, fold, word) => {}
+    }
+    t.equal(scan_lines(t, query, "{line}\n").len, if expected { 1 } else { 0 })
+}
+
+fn test_a_pattern_never_matches_across_lines(t: *testing.T) {
+    let lines = scan_lines(t, Query { text: "foo\\sbar", regex: true }, "foo\nbar\nfoo bar\nx\nfoo\n")
+    t.equal_slice(lines, [3])
+}
+
+fn test_a_pattern_numbers_its_lines_across_a_large_file(t: *testing.T) {
+    let body = builder_lines(70000)
+    let lines = scan_lines(t, Query { text: "a needle in line \\d+", regex: true }, body)
+    t.equal_slice(lines, [1, 35000, 70000])
+}
+
+fn test_a_snippet_drops_leading_unicode_whitespace(t: *testing.T) {
+    let hit = scan_hit(t, 1, "{text.from_char(12288)}{text.from_char(160)}SELECT 1", [Span { start: 5, end: 11 }])
+    t.equal(hit.shown, "SELECT 1")
+}
+
+fn test_the_last_line_without_a_newline_is_searched(t: *testing.T) {
+    let lines = scan_lines(t, Query { text: "end" }, "start\nthe end")
+    t.equal_slice(lines, [2])
+}
+
+fn test_lines_keep_their_numbers_across_read_chunks(t: *testing.T) {
+    let body = builder_lines(70000)
+    let lines = scan_lines(t, Query { text: "needle" }, body)
+    t.equal_slice(lines, [1, 35000, 70000])
+}
+
+fn builder_lines(count: i64) -> str {
+    var parts: str[] = []
+    for number in 1..count + 1 {
+        if number == 1 || number == 35000 || number == count {
+            parts.push("a needle in line {number}")
+        } else {
+            parts.push("filler text on line {number}")
+        }
+    }
+    text.join(parts, "\n")
+}
+
+fn test_a_long_line_is_shown_from_just_before_its_first_match_with_columns_in_characters(t: *testing.T) {
+    let line = "    {text.repeat("x", 60)}é TARGET rest"
+    let start = text.index(line, "TARGET")
+    let found = [Span { start, end: start + 6 }]
+    let hit = scan_hit(t, 7, line, found)
+    t.equal(hit.start, 66)
+    t.equal(hit.end, 72)
+    t.is_true(text.starts_with(hit.shown, "…"))
+    let mark = hit.marks[0]
+    t.equal(hit.shown[mark.start..mark.end], "TARGET")
+}
+
+fn test_a_short_line_drops_its_indent_and_marks_every_match(t: *testing.T) {
+    let hit = scan_hit(t, 1, "\tSELECT 1", [Span { start: 1, end: 7 }, Span { start: 8, end: 9 }])
+    t.equal(hit.shown, "SELECT 1")
+    t.equal(hit.start, 1)
+    t.equal(hit.end, 7)
+    t.equal(hit.marks.len, 2)
+    t.equal(hit.marks[0].start, 0)
+    t.equal(hit.marks[0].end, 6)
+    t.equal(hit.marks[1].start, 7)
+    t.equal(hit.marks[1].end, 8)
+}

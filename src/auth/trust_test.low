@@ -1,0 +1,110 @@
+import std/crypto
+import std/crypto/x509
+import std/file
+import std/ssh/key
+import std/testing
+import std/text
+
+fn recorded_hosts(t: *testing.T, location: str) -> str {
+    file.read_text(location) catch { e => t.unexpected(e, "") }
+}
+
+fn stranger_key_line(host: str, port: i64) -> str {
+    let private = x509.PrivateKey.Ed25519(crypto.random(32))
+    let public = key.public_of(private) or panic("public key")
+    key.known_hosts_line(host, port, public, [])
+}
+
+fn test_the_first_connection_records_the_host_key_and_later_ones_trust_it(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let login = make_credentials(t, folder)
+    using h = harness(login.authorized)
+    let jump = jump_to(h, folder, Sign.Key(login.key_path, none))
+    let known_hosts = jump.known_hosts
+    t.is_false(file.exists(known_hosts))
+    for attempt in 0..2 {
+        using tunnel = open_tunnel(t, jump, "127.0.0.1", target_port(h))
+        exchange(t, tunnel.port())
+    }
+    let expected = "{key.known_hosts_line("127.0.0.1", ssh_port(h), h.host_key, [])}\n"
+    t.equal(recorded_hosts(t, known_hosts), expected)
+}
+
+fn test_the_known_hosts_directory_is_created(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let login = make_credentials(t, folder)
+    using h = harness(login.authorized)
+    let nested = "{folder}/home/.ssh/known_hosts"
+    let jump = Jump { host: "127.0.0.1", port: ssh_port(h), user: test_user, sign: Sign.Key(login.key_path, none), known_hosts: nested }
+    using tunnel = open_tunnel(t, jump, "127.0.0.1", target_port(h))
+    exchange(t, tunnel.port())
+    t.equal(text.lines(recorded_hosts(t, nested)).len, 1)
+}
+
+fn test_existing_lines_are_kept_and_a_missing_final_newline_is_added(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let login = make_credentials(t, folder)
+    using h = harness(login.authorized)
+    let jump = jump_to(h, folder, Sign.Key(login.key_path, none))
+    let other = stranger_key_line("other.example", 22)
+    file.write_text(jump.known_hosts, "# kept\n{other}") catch { e => t.fatal("{jump.known_hosts} was not written: {e}") }
+    using tunnel = open_tunnel(t, jump, "127.0.0.1", target_port(h))
+    exchange(t, tunnel.port())
+    let lines = text.lines(recorded_hosts(t, jump.known_hosts))
+    t.equal(lines.len, 3)
+    t.equal(lines[0], "# kept")
+    t.equal(lines[1], other)
+    t.equal(lines[2], key.known_hosts_line("127.0.0.1", ssh_port(h), h.host_key, []))
+}
+
+fn test_a_malformed_known_hosts_refuses_the_connection(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let login = make_credentials(t, folder)
+    using h = harness(login.authorized)
+    let jump = jump_to(h, folder, Sign.Key(login.key_path, none))
+    file.write_text(jump.known_hosts, "broken line\n") catch { e => t.fatal("{jump.known_hosts} was not written: {e}") }
+    let refused = failure_text(jump, "127.0.0.1", target_port(h))
+    t.is_true(text.starts_with(refused, "known_hosts could not be read: "))
+    t.equal(h.sessions.started, 0)
+}
+
+fn test_a_changed_host_key_is_refused_with_the_line_it_differs_from(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let login = make_credentials(t, folder)
+    using h = harness(login.authorized)
+    let jump = jump_to(h, folder, Sign.Key(login.key_path, none))
+    let earlier = "# the hosts Datum knows\n{stranger_key_line("127.0.0.1", ssh_port(h))}\n"
+    file.write_text(jump.known_hosts, earlier) catch { e => t.fatal("{jump.known_hosts} was not written: {e}") }
+    let refused = failure_text(jump, "127.0.0.1", target_port(h))
+    t.equal(refused, "127.0.0.1's host key differs from the one on line 2 of known_hosts, so the connection was refused")
+    t.equal(recorded_hosts(t, jump.known_hosts), earlier)
+    t.equal(h.sessions.started, 0)
+}
+
+fn test_an_unreadable_known_hosts_refuses_the_connection(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let login = make_credentials(t, folder)
+    using h = harness(login.authorized)
+    let jump = jump_to(h, folder, Sign.Key(login.key_path, none))
+    file.mkdir_all(jump.known_hosts) catch { e => t.fatal("{jump.known_hosts} was not made: {e}") }
+    let refused = failure_text(jump, "127.0.0.1", target_port(h))
+    t.is_true(text.starts_with(refused, "known_hosts could not be read: "))
+}
+
+fn test_a_known_hosts_that_cannot_be_written_refuses_the_connection(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let login = make_credentials(t, folder)
+    using h = harness(login.authorized)
+    let blocker = "{folder}/blocker"
+    file.write_text(blocker, "a file where a directory is needed") catch { e => t.fatal("{blocker} was not written: {e}") }
+    let jump = Jump { host: "127.0.0.1", port: ssh_port(h), user: test_user, sign: Sign.Key(login.key_path, none), known_hosts: "{blocker}/known_hosts" }
+    let refused = failure_text(jump, "127.0.0.1", target_port(h))
+    t.is_true(text.starts_with(refused, "127.0.0.1's host key could not be recorded in known_hosts: "))
+}

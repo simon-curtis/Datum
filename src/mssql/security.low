@@ -1,0 +1,78 @@
+import std/slices
+import std/text
+
+/// What replaces a password in everything the person reads.
+pub const security_mask: str = "********"
+
+pub const security_name_limit: i64 = 128
+
+/// One statement of a security change: the text that runs and the text that is shown for it, which differ where the statement holds a password or runs in another database.
+pub struct SecurityStep {
+    pub run: str
+    pub shown: str
+}
+
+/// A statement with nothing to hide.
+pub fn security_step(sql: str) -> SecurityStep {
+    SecurityStep { run: sql, shown: sql }
+}
+
+/// A statement that holds a password: `run` carries it and `shown` carries the mask.
+pub fn security_secret_step(run: str, shown: str) -> SecurityStep {
+    SecurityStep { run, shown }
+}
+
+/// The statement run in `database` without changing the connection's current database, which the catalog connection keeps between requests. It is shown as a `USE` line above the statement.
+pub fn security_in_database(database: str, step: SecurityStep) -> SecurityStep {
+    let scope = identifier(database)
+    SecurityStep { run: "EXEC {scope}.sys.sp_executesql {literal(step.run)}", shown: "USE {scope};\n{step.shown}" }
+}
+
+/// The statement run in `master`, where server-level permissions are granted.
+pub fn security_in_master(step: SecurityStep) -> SecurityStep {
+    security_in_database("master", step)
+}
+
+/// The steps as one statement text that applies all of them or none: a transaction that rolls back on the first error. A single step is left alone.
+pub fn security_script(steps: SecurityStep[]) -> SecurityStep {
+    if steps.len == 1 {
+        return SecurityStep { run: "{steps[0].run};", shown: "{steps[0].shown};" }
+    }
+    var runs: str[] = []
+    var shown: str[] = []
+    for step in steps {
+        runs.push("{step.run};")
+        shown.push("{step.shown};")
+    }
+    let opening = "SET XACT_ABORT ON;\nBEGIN TRANSACTION;"
+    let closing = "COMMIT TRANSACTION;"
+    SecurityStep { run: "{opening}\n{text.join(runs, "\n")}\n{closing}", shown: "{opening}\n{text.join(shown, "\n")}\n{closing}" }
+}
+
+/// The names in `after` that `before` lacks.
+pub fn security_added(before: str[], after: str[]) -> str[] {
+    var found: str[] = []
+    for name in after {
+        if !slices.contains(before, name) && !slices.contains(found, name) {
+            found.push(name)
+        }
+    }
+    found
+}
+
+/// The names in `before` that `after` lacks.
+pub fn security_removed(before: str[], after: str[]) -> str[] {
+    security_added(after, before)
+}
+
+/// Why `name` cannot name a login, user or role, or none when it can.
+pub fn security_name_error(name: str, what: str) -> str? {
+    let trimmed = text.trim(name)
+    if trimmed == "" {
+        return some("The {what} needs a name")
+    }
+    if trimmed.len > security_name_limit {
+        return some("A {what} name holds at most {security_name_limit} characters")
+    }
+    none
+}

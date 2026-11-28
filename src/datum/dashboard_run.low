@@ -1,0 +1,141 @@
+import core
+import islands = std/ui/islands
+import std/ui
+
+pub const dashboard_confirm_id: str = "dashboard-confirm"
+
+fn dashboard_unreached(dashboard: Dashboard) -> Dashboard {
+    var next = dashboard
+    next.waiting = false
+    next.stalled = true
+    dashboard_noticed(next, "{engine_closed_reason}; refreshing has stopped until a page is chosen", true)
+}
+
+fn dashboard_released(dashboard: Dashboard) -> Dashboard {
+    var next = dashboard
+    next.requested = false
+    next
+}
+
+fn dashboard_menus_settled(dash: ui.Signal[Dashboard]) {
+    let dashboard = ui.get(dash)
+    for index, menu in dashboard.menus {
+        if !islands.menu_is_open(menu) {
+            continue
+        }
+        if index < dashboard.sections.len && dashboard.sections[index].sheet.menu != none {
+            continue
+        }
+        islands.dismiss_menu(menu)
+    }
+}
+
+fn dashboard_polled_to(state: ui.Signal[Shell], dash: ui.Signal[Dashboard]) -> fn(DashboardPolled) {
+    fn(polled: DashboardPolled) {
+        ui.update(dash, fn(dashboard: Dashboard) -> Dashboard { dashboard_applied(dashboard, polled) })
+        dashboard_menus_settled(dash)
+        let held = ui.get(dash)
+        if polled.chosen != held.chosen && !held.stalled && !dashboard_detached(polled.page) {
+            dashboard_tick_now(state, dash)
+        }
+    }
+}
+
+/// Begins a tick of the dashboard: asks the server for what its page reads, unless the previous poll has not answered, the server stopped answering, or the page has nothing to read.
+pub fn dashboard_tick_now(state: ui.Signal[Shell], dash: ui.Signal[Dashboard]) {
+    let ticked = dashboard_ticked(ui.get(dash))
+    ui.set(dash, ticked.next)
+    let plan = ticked.plan ?? return
+    let began = dashboard_polling(state, ticked.next.server, plan, dashboard_polled_to(state, dash))
+    if !began {
+        ui.update(dash, dashboard_unreached)
+    }
+}
+
+fn dashboard_forgotten(state: ui.Signal[Shell], key: str) {
+    ui.update(state, fn(shell: Shell) -> Shell {
+        if tool_shown(shell, key) != none {
+            return shell
+        }
+        var next = shell
+        next.dashboards.delete(key)
+        next
+    })
+}
+
+fn dashboard_waited() -> bool {
+    sleep(dashboard_tick_ms)
+    true
+}
+
+/// Ticks the dashboard of window `w` every two seconds until the window closes.
+pub fn dashboard_looped(state: ui.Signal[Shell], dash: ui.Signal[Dashboard], key: str, window: ui.Window) {
+    let cx = ui.window_context(window)
+    ui.background_spawn(cx, dashboard_waited, fn(waited: bool) {
+        if !ui.is_open(window) {
+            dashboard_forgotten(state, key)
+            return
+        }
+        dashboard_tick_now(state, dash)
+        dashboard_looped(state, dash, key, window)
+    })
+}
+
+/// Shows `page`, reading it at once.
+pub fn dashboard_page_chosen(state: ui.Signal[Shell], dash: ui.Signal[Dashboard], page: DashboardPage) {
+    ui.update(dash, fn(dashboard: Dashboard) -> Dashboard { dashboard_chosen(dashboard, page) })
+    dashboard_tick_now(state, dash)
+}
+
+/// Shows the expensive queries ordered by `order`, reading them at once.
+pub fn dashboard_order_chosen(state: ui.Signal[Shell], dash: ui.Signal[Dashboard], order: DashboardOrder) {
+    ui.update(dash, fn(dashboard: Dashboard) -> Dashboard { dashboard_ordered(dashboard, order) })
+    dashboard_tick_now(state, dash)
+}
+
+fn dashboard_signal_answered(dash: ui.Signal[Dashboard], function: str, pid: str) -> fn(core.Answer[EngineScalar]) {
+    fn(answer: core.Answer[EngineScalar]) {
+        ui.update(dash, fn(dashboard: Dashboard) -> Dashboard {
+            let status = dashboard_signalled(dashboard.kind, function, pid, answer)
+            dashboard_released(dashboard_noticed(dashboard, status.text, status.failed))
+        })
+    }
+}
+
+fn dashboard_signal_sent(state: ui.Signal[Shell], dash: ui.Signal[Dashboard], function: str, pid: str) {
+    let dashboard = ui.get(dash)
+    let sql = dashboard_signal_statement(dashboard.kind, function, pid) ?? return
+    let work = fn(link: *EngineLink) -> core.Answer[EngineScalar] { engine_execute(link, "", sql) }
+    let began = tree_sql(state, dashboard.server, work, dashboard_signal_answered(dash, function, pid))
+    if !began {
+        ui.update(dash, dashboard_unreached)
+    }
+}
+
+fn dashboard_signal_asked(state: ui.Signal[Shell], dash: ui.Signal[Dashboard], cx: ui.Context, function: str, pid: str) {
+    let dashboard = ui.get(dash)
+    let asked = dashboard_confirm(dashboard.kind, function, pid)
+    let look = islands.theme(ui.get(state).scheme)
+    let confirmed = fn() { dashboard_signal_sent(state, dash, function, pid) }
+    let dismissed = fn() {}
+    islands.open_confirm_dialog(cx, look, dashboard_confirm_id, asked.title, asked.detail, asked.verb, confirmed, dismissed)
+}
+
+fn dashboard_query_opened(state: ui.Signal[Shell], dash: ui.Signal[Dashboard], body: str, run: bool) {
+    let dashboard = ui.get(dash)
+    let chrome = ui.get(state).chrome
+    match chrome {
+        some(held) => ui.activate_window(ui.main_window(held.cx))
+        none => {}
+    }
+    tree_query_opened_with(state, dashboard.server, dashboard.database, body, run)
+}
+
+/// Does what a row action does: opens its query in the main window, signals a session, or asks before it does.
+pub fn dashboard_effect_run(state: ui.Signal[Shell], dash: ui.Signal[Dashboard], cx: ui.Context, effect: DashboardEffect) {
+    match effect {
+        Open(body, run) => dashboard_query_opened(state, dash, body, run)
+        Signal(function, pid) => dashboard_signal_sent(state, dash, function, pid)
+        Confirm(function, pid) => dashboard_signal_asked(state, dash, cx, function, pid)
+    }
+}

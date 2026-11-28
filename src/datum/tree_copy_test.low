@@ -1,0 +1,76 @@
+import backup
+import std/slices
+import std/testing
+import std/text
+import std/ui
+
+const copy_table: str = "\"public\".\"orders\""
+
+fn copy_form() -> TreeCopy {
+    var form = tree_copy_new("server", "sales", copy_table, "D:\\Docs")
+    form.file = "/tmp/orders.csv"
+    form
+}
+
+fn test_tree_copy_an_export_names_the_table_the_direction_the_file_and_the_csv_header(t: *testing.T) {
+    t.equal(tree_copy_command(copy_form()), "\\copy \"public\".\"orders\" TO '/tmp/orders.csv' WITH (FORMAT csv, HEADER)")
+}
+
+fn test_tree_copy_an_import_lists_its_columns_and_quotes_each_mark_it_is_given(t: *testing.T) {
+    var form = copy_form()
+    form.importing = true
+    form.columns = "id, name"
+    form.delimiter = ";"
+    form.null = "NA"
+    form.quote = "'"
+    form.encoding = "UTF8"
+    t.equal(tree_copy_command(form), "\\copy \"public\".\"orders\" (id, name) FROM '/tmp/orders.csv' WITH (FORMAT csv, HEADER, DELIMITER ';', NULL 'NA', QUOTE '''', ENCODING 'UTF8')")
+}
+
+fn test_tree_copy_text_and_binary_drop_the_options_their_format_does_not_have(t: *testing.T) {
+    var form = copy_form()
+    form.delimiter = ";"
+    form.quote = "'"
+    form.escape = "\\"
+    form.format = "text"
+    t.equal(tree_copy_command(form), "\\copy \"public\".\"orders\" TO '/tmp/orders.csv' WITH (FORMAT text, DELIMITER ';')")
+    form.format = "binary"
+    t.equal(tree_copy_command(form), "\\copy \"public\".\"orders\" TO '/tmp/orders.csv' WITH (FORMAT binary)")
+}
+
+fn test_tree_copy_the_plan_runs_psql_on_the_tables_database_and_stops_at_the_first_error(t: *testing.T) {
+    let plan = tree_copy_plan(copy_form())
+    t.equal(plan.title, "Copy of {copy_table}")
+    t.equal(plan.steps.len, 1)
+    let step = plan.steps[0]
+    t.equal(step.program, "psql")
+    t.equal(step.database ?? "", "sales")
+    t.equal_slice(step.arguments, ["--set=ON_ERROR_STOP=1", "--command={tree_copy_command(copy_form())}"])
+    t.is_true(plan.refresh == backup.Refresh.Nothing)
+    t.is_true(plan.output == none)
+}
+
+fn test_tree_copy_saving_the_form_starts_psql_with_the_password_kept_out_of_the_arguments(t: *testing.T) {
+    let id = "cp1"
+    defer tree_sql_forgotten(id)
+    let b = backup_rig(t, id, FakeProcess { hangs: true })
+    defer jobs_cancelled_all(b.tr.r.state)
+    let subject = TreeSubject { key: "orders", server: id, kind: RowKind.Node, path: some(pg_orders()) }
+    tree_copy_opened(b.tr.r.state, subject, pg_orders())
+    shot(b.tr.r)
+    t.is_true(ui.bounds_of(b.tr.r.cx, "{tree_copy_dialog_id}-card") != none)
+    click_centre(b.tr.r, "copy-import")
+    click_centre(b.tr.r, "dialog-save")
+    let started = backup_taken(b)
+    t.equal(started.program, "psql")
+    t.equal(started.password ?? "", "secret")
+    t.is_true(text.contains(backup_argument(started, "--dbname="), "sales"))
+    t.is_true(slices.contains(started.arguments, "--set=ON_ERROR_STOP=1"))
+    let command = backup_argument(started, "--command=")
+    t.is_true(text.starts_with(command, "--command=\\copy \"public\".\"orders\" FROM '"))
+    for argument in started.arguments {
+        t.is_false(text.contains(argument, "secret"))
+    }
+    shot(b.tr.r)
+    t.is_true(ui.bounds_of(b.tr.r.cx, "{tree_copy_dialog_id}-card") == none)
+}

@@ -1,0 +1,85 @@
+import editor
+import rope
+import sql
+import std/ui
+
+fn expansion_top(tab: Tab) -> editor.Selection? {
+    if tab.expansion.len == 0 {
+        return none
+    }
+    some(tab.expansion[tab.expansion.len - 1])
+}
+
+fn expansion_ends_at(tab: Tab, current: editor.Selection) -> bool {
+    let top = expansion_top(tab) ?? return false
+    top.anchor == current.anchor && top.head == current.head
+}
+
+fn expansion_stack(tab: Tab, current: editor.Selection) -> editor.Selection[] {
+    var stack: editor.Selection[] = []
+    if !expansion_ends_at(tab, current) {
+        stack.push(current)
+        return stack
+    }
+    for step in tab.expansion {
+        stack.push(step)
+    }
+    stack
+}
+
+fn expansion_widened(tab: Tab, current: editor.Selection) -> editor.Selection? {
+    let body = tab_body(tab)
+    let source = sql.source_of(body)
+    let syntax = sql.pending(tab_dialect(tab))
+    let _ = sql.install(syntax, sql.version(syntax), tab.lines)
+    let base = sql.Range { start: rope.char_to_byte(tab.text, current.anchor), end: rope.char_to_byte(tab.text, current.head) }
+    let found = sql.wider(source, syntax, base) ?? return none
+    some(editor.Selection { anchor: rope.byte_to_char(tab.text, found.start), head: rope.byte_to_char(tab.text, found.end) })
+}
+
+fn expansion_kept(state: ui.Signal[Shell], site: EditorSite, stack: editor.Selection[], chosen: editor.Selection) {
+    tab_swapped(state, site.tab.id, fn(current: Tab) -> Tab {
+        var next = current
+        next.expansion = stack
+        next
+    })
+    site_selected(state, site, chosen)
+}
+
+fn expansion_job(post: ui.Handle, state: ui.Signal[Shell], tab: Tab, current: editor.Selection) {
+    let next = expansion_widened(tab, current) ?? return
+    ui.post(post, fn() { expansion_arrived(state, tab.id, tab.revision, current, next) })
+}
+
+fn expansion_arrived(state: ui.Signal[Shell], id: i64, revision: u64, current: editor.Selection, next: editor.Selection) {
+    let site = find_site(state, id) ?? return
+    let now = selection_normal(site_selection(site))
+    if site.tab.revision != revision || now.anchor != current.anchor || now.head != current.head {
+        return
+    }
+    var stack = expansion_stack(site.tab, current)
+    stack.push(next)
+    expansion_kept(state, site, stack, next)
+}
+
+/// Widens the selection off the frame to the smallest range that holds it: a word, then its name, its reference with an alias, its brackets, block and statement, the batch and the whole script; the range is dropped if the text or selection changed meanwhile.
+pub fn selection_widened(state: ui.Signal[Shell]) {
+    let site = editor_site(state) ?? return
+    let post = ui.get(state).host.post ?? return
+    let current = selection_normal(site_selection(site))
+    spawn expansion_job(post, state, site.tab, current)
+}
+
+/// Takes the selection back to the range it had before the last widening.
+pub fn selection_narrowed(state: ui.Signal[Shell]) {
+    let site = editor_site(state) ?? return
+    let current = selection_normal(site_selection(site))
+    if site.tab.expansion.len < 2 || !expansion_ends_at(site.tab, current) {
+        return
+    }
+    var stack: editor.Selection[] = []
+    for step in 0..site.tab.expansion.len - 1 {
+        stack.push(site.tab.expansion[step])
+    }
+    expansion_kept(state, site, stack, stack[stack.len - 1])
+}

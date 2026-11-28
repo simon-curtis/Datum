@@ -1,0 +1,168 @@
+import std/time
+import std/ui
+
+const jobs_beat_ms: i64 = 1000
+
+/// A job that runs through something other than a child process, such as a database session: `run` does the work on a thread of its own and returns how it ended, `poll` is asked for the percent done every second, and `cancel` stops the work.
+pub struct JobSession {
+    pub title: str
+    pub shown: str
+    pub refresh: JobRefresh?
+    pub run: fn(*JobFeed) -> JobState
+    pub poll: fn() -> i64?
+    pub cancel: fn()
+}
+
+fn jobs_added(jobs: JobsState, job: Job) -> JobsState {
+    var next = jobs
+    var entries: Job[] = [job]
+    for entry in jobs.entries {
+        entries.push(entry)
+    }
+    next.entries = entries
+    next.selected = job.id
+    next.next = job.id + 1
+    next.open = true
+    next
+}
+
+fn jobs_beaten(shell: Shell) -> Shell {
+    var jobs = shell.jobs
+    jobs.beat = jobs.beat + 1
+    jobs_with(shell, jobs)
+}
+
+fn jobs_marked_settled(jobs: JobsState, id: i64) -> JobsState {
+    var next = jobs
+    var entries: Job[] = []
+    for entry in jobs.entries {
+        var kept = entry
+        if entry.id == id {
+            kept.settled = true
+        }
+        entries.push(kept)
+    }
+    next.entries = entries
+    next
+}
+
+fn jobs_reloaded(shell: Shell, refresh: JobRefresh) -> Shell {
+    tree_with(shell, tree_reloaded(shell.servers.tree, refresh.server, refresh.path, tree_link(shell, refresh.server)))
+}
+
+fn jobs_finished_ok(state: JobState) -> bool {
+    match state {
+        Finished(_) => true
+        _ => false
+    }
+}
+
+fn jobs_settled(state: ui.Signal[Shell], id: i64) {
+    let current = ui.get(state)
+    let job = jobs_find(current.jobs, id) ?? return
+    if job.settled {
+        return
+    }
+    ui.update(state, fn(shell: Shell) -> Shell { jobs_with(shell, jobs_marked_settled(shell.jobs, id)) })
+    if !jobs_finished_ok(jobs_feed_state(job.feed)) {
+        return
+    }
+    let refresh = job.refresh ?? return
+    ui.update(state, fn(shell: Shell) -> Shell { jobs_reloaded(shell, refresh) })
+    tree_pump(state)
+    details_refresh(state)
+}
+
+fn jobs_worker(post: ui.Handle, state: ui.Signal[Shell], job: Job, run: fn(*JobFeed) -> JobState) {
+    let outcome = run(job.feed)
+    job.feed.jobs_feed_finish(outcome, time.monotonic() - job.started)
+    ui.post(post, fn() { jobs_settled(state, job.id) })
+}
+
+fn jobs_ticker(post: ui.Handle, state: ui.Signal[Shell], feed: *JobFeed, poll: fn() -> i64?) {
+    for {
+        select {
+            <-jobs_feed_ended(feed) => return
+            after(jobs_beat_ms) => {}
+        }
+        let percent = poll()
+        match percent {
+            some(value) => feed.jobs_feed_progress(value)
+            none => {}
+        }
+        ui.post(post, fn() { ui.update(state, jobs_beaten) })
+    }
+}
+
+/// Adds a job to the Jobs list, opens the list, and runs `session` on threads of its own. Returns the job's id, or -1 when there is no window to report to.
+pub fn jobs_session_started(state: ui.Signal[Shell], session: JobSession) -> i64 {
+    let current = ui.get(state)
+    let post = current.host.post ?? return -1
+    let feed = jobs_feed_new()
+    feed.jobs_feed_stop_with(session.cancel)
+    let id = current.jobs.next
+    let job = Job { id, title: session.title, shown: session.shown, started: time.monotonic(), feed, refresh: session.refresh, settled: false }
+    ui.update(state, fn(shell: Shell) -> Shell { jobs_with(shell, jobs_added(shell.jobs, job)) })
+    spawn jobs_worker(post, state, job, session.run)
+    spawn jobs_ticker(post, state, feed, session.poll)
+    id
+}
+
+fn jobs_none() -> i64? {
+    none
+}
+
+/// Starts a job that runs the steps of `work` as child processes, and returns its id.
+pub fn jobs_started(state: ui.Signal[Shell], title: str, work: JobWork, refresh: JobRefresh?) -> i64 {
+    jobs_started_releasing(state, title, work, refresh, fn() {})
+}
+
+/// Starts a job like `jobs_started` and calls `release` once the job's steps have ended however they ended: finished, failed, not started or cancelled. It is not called when the job cannot start, which is when the id is -1.
+pub fn jobs_started_releasing(state: ui.Signal[Shell], title: str, work: JobWork, refresh: JobRefresh?, release: fn()) -> i64 {
+    let tools = ui.get(state).jobs.tools
+    let run = fn(feed: *JobFeed) -> JobState {
+        let outcome = jobs_run(work, tools, feed)
+        release()
+        outcome
+    }
+    jobs_session_started(state, JobSession { title, shown: jobs_work_shown(work), refresh, run, poll: jobs_none, cancel: fn() {} })
+}
+
+/// Stops the job: its running process is killed and no further step starts.
+pub fn jobs_cancelled(state: ui.Signal[Shell], id: i64) {
+    let job = jobs_find(ui.get(state).jobs, id) ?? return
+    job.feed.jobs_feed_cancel()
+}
+
+/// Stops every running job, as quitting does.
+pub fn jobs_cancelled_all(state: ui.Signal[Shell]) {
+    for job in ui.get(state).jobs.entries {
+        job.feed.jobs_feed_cancel()
+    }
+}
+
+/// Picks which job's log the list shows.
+pub fn jobs_picked(state: ui.Signal[Shell], id: i64) {
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var jobs = shell.jobs
+        jobs.selected = id
+        jobs_with(shell, jobs)
+    })
+}
+
+/// Opens the Jobs list, or closes it when it is open.
+pub fn jobs_toggled(state: ui.Signal[Shell]) {
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var jobs = shell.jobs
+        jobs.open = !jobs.open
+        jobs_with(shell, jobs)
+    })
+}
+
+pub fn jobs_closed(state: ui.Signal[Shell]) {
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var jobs = shell.jobs
+        jobs.open = false
+        jobs_with(shell, jobs)
+    })
+}

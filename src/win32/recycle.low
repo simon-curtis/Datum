@@ -1,0 +1,85 @@
+import std/sync
+
+const fof_silent: u32 = 0x4
+const fof_allow_undo: u32 = 0x40
+const fof_no_error_ui: u32 = 0x400
+const fofx_recycle_on_delete: u32 = 0x80000
+const operation_set_flags = 5
+const operation_delete_item = 18
+const operation_perform = 21
+const operation_any_aborted = 22
+
+fn clsid_file_operation() -> u8[] {
+    [0x75, 0x55, 0xd0, 0x3a, 0x57, 0x88, 0x50, 0x48, 0x92, 0x77, 0x11, 0xb8, 0x5b, 0xdb, 0x8e, 0x09]
+}
+
+fn iid_file_operation() -> u8[] {
+    [0x5f, 0xab, 0x7a, 0x94, 0x5c, 0x0a, 0x13, 0x4c, 0xb4, 0xd6, 0x4b, 0xf7, 0x83, 0x6f, 0xc9, 0xf8]
+}
+
+const recycle_flags: u32 = fof_allow_undo | fofx_recycle_on_delete | fof_no_error_ui | fof_silent
+
+fn recycle_check(call: str, result: i32) ! RecycleError {
+    if result < 0 {
+        fail RecycleError.Failed(call, com_code(result))
+    }
+}
+
+fn recycle_failed(error: DialogError) -> RecycleError {
+    match error {
+        Failed(call, code) => RecycleError.Failed(call, code)
+    }
+}
+
+fn recycle_flags_set(operation: ptr) ! RecycleError {
+    let set = com_method[extern fn(ptr, u32) -> i32](operation, operation_set_flags)
+    recycle_check("SetOperationFlags", set(operation, recycle_flags))?
+}
+
+fn recycle_item(path: str) -> ptr ! RecycleError {
+    let units = wide(path)
+    let at = pin(units)
+    defer unpin(at)
+    let iid = iid_item()
+    let iid_at = pin(iid)
+    defer unpin(iid_at)
+    let cell = [i64(0)]
+    let cell_at = pin(cell)
+    defer unpin(cell_at)
+    recycle_check("SHCreateItemFromParsingName", SHCreateItemFromParsingName(at, null, iid_at, cell_at))?
+    ptr(cell[0])
+}
+
+fn recycle_queued(operation: ptr, item: ptr) ! RecycleError {
+    let queue = com_method[extern fn(ptr, ptr, ptr) -> i32](operation, operation_delete_item)
+    recycle_check("DeleteItem", queue(operation, item, null))?
+}
+
+fn recycle_performed(operation: ptr, path: str) ! RecycleError {
+    let perform = com_method[extern fn(ptr) -> i32](operation, operation_perform)
+    recycle_check("PerformOperations", perform(operation))?
+    let cell = [i64(0)]
+    let cell_at = pin(cell)
+    defer unpin(cell_at)
+    let aborted = com_method[extern fn(ptr, ptr) -> i32](operation, operation_any_aborted)
+    recycle_check("GetAnyOperationsAborted", aborted(operation, cell_at))?
+    let flag = cell[0] & 0xFFFFFFFF
+    if flag != 0 {
+        fail RecycleError.Aborted(path)
+    }
+}
+
+/// Moves the file or folder at `path` to the Recycle Bin through the shell. The shell itself asks before deleting for good an item that cannot be recycled, and fails with `Aborted` when that is refused. It blocks the calling green thread until the shell is done, so call it from one spawned for the purpose.
+pub fn recycle(path: str) ! RecycleError {
+    sync.lock_thread()
+    defer sync.unlock_thread()
+    let entered = apartment_entered() catch { error => fail recycle_failed(error) }
+    defer apartment_left(entered)
+    let operation = dialog_made(clsid_file_operation(), iid_file_operation()) catch { error => fail recycle_failed(error) }
+    defer com_release(operation)
+    recycle_flags_set(operation)?
+    let item = recycle_item(path)?
+    defer com_release(item)
+    recycle_queued(operation, item)?
+    recycle_performed(operation, path)?
+}

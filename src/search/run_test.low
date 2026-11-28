@@ -1,0 +1,237 @@
+import std/atomic
+import std/file
+import std/filepath
+import std/slices
+import std/testing
+import std/text
+
+struct Gathered {
+    files: str[] = []
+    lines: [str: i64[]] = [:]
+    done: bool = false
+    truncated: bool = false
+    failure: str = ""
+}
+
+fn run_scratch(t: *testing.T) -> str {
+    file.temp_dir("datum-run-") catch { e => t.unexpected(e, "") }
+}
+
+fn run_folder(t: *testing.T, location: str) {
+    file.mkdir_all(location) catch { e => t.fatal("{location} was not created") }
+}
+
+fn run_put(t: *testing.T, location: str, content: str) {
+    let folder = filepath.dir(location)
+    run_folder(t, folder)
+    file.write_text(location, content) catch { e => t.fatal("{location} was not written") }
+}
+
+fn run_sample(t: *testing.T) -> str {
+    let top = run_scratch(t)
+    run_folder(t, filepath.join([top, ".git"]))
+    run_put(t, filepath.join([top, ".gitignore"]), "bin/\n*.log\n!keep.log\n")
+    run_put(t, filepath.join([top, "Tables", "Orders.sql"]), "CREATE TABLE dbo.Orders\r\n(\r\n    OrderId INT -- orders\r\n);\r\n")
+    run_put(t, filepath.join([top, "notes.txt"]), "orders elsewhere\n")
+    run_put(t, filepath.join([top, "bin", "built.sql"]), "Orders\n")
+    run_put(t, filepath.join([top, "debug.log"]), "Orders\n")
+    run_put(t, filepath.join([top, "keep.log"]), "Orders\n")
+    run_put(t, filepath.join([top, ".hidden", "secret.sql"]), "Orders\n")
+    run_put(t, filepath.join([top, "blob.dat"]), "Orders{text.from_char(0)}x")
+    top
+}
+
+fn run_gather(t: *testing.T, roots: str[], query: Query) -> Gathered {
+    var gathered = Gathered {}
+    let cancel = atomic.int(0)
+    run(roots, query, cancel, fn(progress: Progress) {
+        match progress {
+            File(found) => {
+                var lines: i64[] = []
+                for hit in found.hits {
+                    lines.push(hit.line)
+                }
+                gathered.files.push(found.path)
+                gathered.lines[run_slashed(found.path)] = lines
+            }
+            Walking => {}
+            Done(truncated) => {
+                gathered.done = true
+                gathered.truncated = truncated
+            }
+            Failed(message) => {
+                gathered.failure = message
+            }
+        }
+    })
+    gathered
+}
+
+fn run_slashed(path: str) -> str {
+    text.replace(path, "\\", "/")
+}
+
+fn run_lines(gathered: Gathered, path: str) -> i64[] {
+    let none_found: i64[] = []
+    gathered.lines[run_slashed(path)] ?? none_found
+}
+
+fn run_relative(top: str, gathered: Gathered) -> str[] {
+    var names: str[] = []
+    for path in gathered.files {
+        let inside = text.trim_prefix(run_slashed(path), run_slashed(top))
+        names.push(text.trim_prefix(inside, "/"))
+    }
+    slices.sort(mut names)
+    names
+}
+
+fn test_a_search_reports_each_matching_line_honouring_gitignore_and_skipping_hidden_and_binary_files(t: *testing.T) {
+    let top = run_sample(t)
+    defer file.remove_all(top) or {}
+    let gathered = run_gather(t, [top], Query { text: "orders" })
+    t.is_true(gathered.done)
+    t.is_false(gathered.truncated)
+    t.equal_slice(run_relative(top, gathered), ["Tables/Orders.sql", "keep.log", "notes.txt"])
+    t.equal_slice(run_lines(gathered, filepath.join([top, "Tables", "Orders.sql"])), [1, 3])
+}
+
+fn test_include_globs_choose_files_and_override_the_ignore_rules(t: *testing.T) {
+    let top = run_sample(t)
+    defer file.remove_all(top) or {}
+    let sql = run_gather(t, [top], Query { text: "Orders", case: true, include: "*.sql" })
+    t.equal_slice(run_relative(top, sql), ["Tables/Orders.sql"])
+    let tables = run_gather(t, [top], Query { text: "orders", include: "Tables/**" })
+    t.equal_slice(run_relative(top, tables), ["Tables/Orders.sql"])
+    let logs = run_gather(t, [top], Query { text: "orders", include: "*.log, notes.txt" })
+    t.equal_slice(run_relative(top, logs), ["debug.log", "keep.log", "notes.txt"])
+    let without = run_gather(t, [top], Query { text: "orders", include: "*.txt,!notes.txt" })
+    t.equal_slice(run_relative(top, without), [])
+}
+
+fn test_an_include_glob_that_is_not_usable_fails_the_search_with_its_reason(t: *testing.T) {
+    let top = run_sample(t)
+    defer file.remove_all(top) or {}
+    let gathered = run_gather(t, [top], Query { text: "orders", include: "*.sql, [abc" })
+    t.is_false(gathered.done)
+    t.equal(gathered.failure, "[abc is not a usable pattern: error parsing glob '[abc': unclosed character class; missing ']'")
+}
+
+fn test_a_regular_expression_that_is_not_valid_fails_the_search(t: *testing.T) {
+    let top = run_sample(t)
+    defer file.remove_all(top) or {}
+    let gathered = run_gather(t, [top], Query { text: "(", regex: true })
+    t.is_false(gathered.done)
+    t.is_true(gathered.failure != "")
+}
+
+fn test_nested_ignore_files_and_negations_apply_below_their_folder(t: *testing.T) {
+    let top = run_scratch(t)
+    defer file.remove_all(top) or {}
+    run_folder(t, filepath.join([top, ".git"]))
+    run_put(t, filepath.join([top, "a", ".gitignore"]), "/only-here.txt\n*.tmp\n")
+    run_put(t, filepath.join([top, "a", "only-here.txt"]), "needle\n")
+    run_put(t, filepath.join([top, "a", "deep", "only-here.txt"]), "needle\n")
+    run_put(t, filepath.join([top, "a", "deep", "x.tmp"]), "needle\n")
+    run_put(t, filepath.join([top, "b", "only-here.txt"]), "needle\n")
+    run_put(t, filepath.join([top, ".ignore"]), "b/\n")
+    let gathered = run_gather(t, [top], Query { text: "needle" })
+    t.equal_slice(run_relative(top, gathered), ["a/deep/only-here.txt"])
+}
+
+fn test_ignore_rules_apply_from_a_folder_inside_a_repository_and_not_outside_one(t: *testing.T) {
+    let top = run_scratch(t)
+    defer file.remove_all(top) or {}
+    run_folder(t, filepath.join([top, "repo", ".git"]))
+    run_put(t, filepath.join([top, "repo", ".gitignore"]), "skipped/\n")
+    run_put(t, filepath.join([top, "repo", "skipped", "a.txt"]), "needle\n")
+    run_put(t, filepath.join([top, "repo", "sql", "a.txt"]), "needle\n")
+    run_put(t, filepath.join([top, "plain", ".gitignore"]), "skipped/\n")
+    run_put(t, filepath.join([top, "plain", "skipped", "a.txt"]), "needle\n")
+    let inside = run_gather(t, [filepath.join([top, "repo", "sql"])], Query { text: "needle" })
+    t.equal(inside.files.len, 1)
+    let whole = run_gather(t, [filepath.join([top, "repo"])], Query { text: "needle" })
+    t.equal_slice(run_relative(top, whole), ["repo/sql/a.txt"])
+    let outside = run_gather(t, [filepath.join([top, "plain"])], Query { text: "needle" })
+    t.equal_slice(run_relative(top, outside), ["plain/skipped/a.txt"])
+}
+
+fn test_several_roots_are_searched_in_turn(t: *testing.T) {
+    let top = run_sample(t)
+    defer file.remove_all(top) or {}
+    let gathered = run_gather(t, [filepath.join([top, "Tables"]), filepath.join([top, ".hidden"])], Query { text: "orders" })
+    t.equal_slice(run_relative(top, gathered), [".hidden/secret.sql", "Tables/Orders.sql"])
+}
+
+fn test_the_search_stops_at_the_result_limit_and_says_so(t: *testing.T) {
+    let top = run_scratch(t)
+    defer file.remove_all(top) or {}
+    var rows: str[] = []
+    for number in 0..600 {
+        rows.push("needle {number}")
+    }
+    let body = text.join(rows, "\n")
+    for name in 0..30 {
+        run_put(t, filepath.join([top, "f{name}.txt"]), body)
+    }
+    let gathered = run_gather(t, [top], Query { text: "needle" })
+    var total = 0
+    for path in gathered.files {
+        total += run_lines(gathered, path).len
+    }
+    t.equal(total, result_limit)
+    t.is_true(gathered.truncated)
+    t.is_true(gathered.done)
+}
+
+fn test_a_cancelled_search_reports_nothing_more(t: *testing.T) {
+    let top = run_sample(t)
+    defer file.remove_all(top) or {}
+    var reported = 0
+    let cancel = atomic.int(1)
+    run([top], Query { text: "orders" }, cancel, fn(progress: Progress) {
+        match progress {
+            File(found) => {
+                reported += 1
+            }
+            _ => {}
+        }
+    })
+    t.equal(reported, 0)
+}
+
+fn test_an_empty_query_finishes_at_once_without_reading_anything(t: *testing.T) {
+    let top = run_sample(t)
+    defer file.remove_all(top) or {}
+    let gathered = run_gather(t, [top], Query { text: "" })
+    t.is_true(gathered.done)
+    t.equal(gathered.files.len, 0)
+}
+
+fn test_setting_the_cancel_flag_stops_the_reports_at_once(t: *testing.T) {
+    let top = run_scratch(t)
+    defer file.remove_all(top) or {}
+    for folder in 0..20 {
+        for name in 0..5 {
+            run_put(t, filepath.join([top, "d{folder}", "f{name}.txt"]), "needle\n")
+        }
+    }
+    let cancel = atomic.int(0)
+    var reports = 0
+    var done = false
+    run([top], Query { text: "needle" }, cancel, fn(progress: Progress) {
+        match progress {
+            Done(_) => {
+                done = true
+            }
+            _ => {
+                reports += 1
+                if reports == 5 {
+                    atomic.store_int(cancel, 1)
+                }
+            }
+        }
+    })
+    t.equal(reports, 5)
+    t.is_true(done)
+}

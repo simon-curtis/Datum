@@ -1,0 +1,168 @@
+import app
+import std/io
+import std/os
+import std/os/signal
+import std/process
+import std/text
+
+/// A program to start with piped output, and the password it reads from its environment, never from its arguments.
+pub struct JobProcess {
+    pub program: str
+    pub arguments: str[]
+    pub password: str?
+}
+
+/// How a process ended: whether it succeeded, and the words that say how.
+pub struct JobExit {
+    pub ok: bool
+    pub text: str
+}
+
+/// A started process: the two streams it writes, a call that waits for it and a call that kills it.
+pub struct JobChild {
+    pub stdout: io.Stream
+    pub stderr: io.Stream
+    pub wait: fn() -> JobExit
+    pub kill: fn()
+}
+
+pub struct JobStarted {
+    pub child: JobChild?
+    pub failure: str?
+}
+
+pub struct JobFound {
+    pub path: str = ""
+    pub failure: str? = none
+}
+
+pub struct JobVersion {
+    pub major: i64 = 0
+    pub failure: str? = none
+}
+
+pub struct JobListing {
+    pub text: str = ""
+    pub failure: str? = none
+}
+
+/// Everything the Jobs runner and the backup dialog ask of the machine: where a PostgreSQL client tool is, which version it is, what an archive holds, and how to start a process. Tests hand in their own.
+pub struct JobTools {
+    pub locate: fn(str, str) -> JobFound
+    pub version: fn(str) -> JobVersion
+    pub list: fn(str, str) -> JobListing
+    pub start: fn(JobProcess) -> JobStarted
+}
+
+fn jobs_leading_number(word: str) -> i64? {
+    var digits = 0
+    for digits < word.len && word[digits] >= '0' && word[digits] <= '9' {
+        digits += 1
+    }
+    if digits == 0 {
+        return none
+    }
+    let value = text.parse_uint(word[..digits], 10) or return none
+    some(i64(value))
+}
+
+/// The major version a tool reports for `--version`, such as 18 from `pg_dump (PostgreSQL) 18.3`.
+pub fn jobs_major_of(report: str) -> i64? {
+    let words = text.fields(report)
+    if words.len == 0 {
+        return none
+    }
+    jobs_leading_number(words[words.len - 1])
+}
+
+fn jobs_last_line(report: str, fallback: str) -> str {
+    let lines = text.lines(text.trim(report))
+    if lines.len == 0 || lines[lines.len - 1].len == 0 {
+        return fallback
+    }
+    lines[lines.len - 1]
+}
+
+struct JobOutput {
+    text: str
+    failure: str?
+}
+
+fn jobs_run_output(program: str, arguments: str[]) -> JobOutput {
+    var command = process.command(program, arguments)
+    command.windowless = true
+    command.stdin = process.Stdio.Null
+    let output = process.run(command, []) catch {
+        error => return JobOutput { text: "", failure: some("{program} could not be started: {error}") }
+    }
+    if !process.success(output.status) {
+        return JobOutput { text: "", failure: some(jobs_last_line(str(output.stderr), "{program} did not succeed")) }
+    }
+    JobOutput { text: str(output.stdout), failure: none }
+}
+
+fn jobs_native_locate(directory: str, program: str) -> JobFound {
+    let found = app.tools_binary(program, directory) catch {
+        error => return JobFound { failure: some(failure_message(error)) }
+    }
+    JobFound { path: found }
+}
+
+fn jobs_native_version(path: str) -> JobVersion {
+    let report = jobs_run_output(path, ["--version"])
+    match report.failure {
+        some(reason) => return JobVersion { failure: some(reason) }
+        none => {}
+    }
+    let major = jobs_major_of(report.text) ?? return JobVersion { failure: some("{path} did not report a version") }
+    JobVersion { major }
+}
+
+fn jobs_native_list(path: str, archive: str) -> JobListing {
+    let listing = jobs_run_output(path, ["--list", text.trim(archive)])
+    JobListing { text: listing.text, failure: listing.failure }
+}
+
+fn jobs_exit_of(exit: process.Exit) -> JobExit {
+    match exit {
+        Exited(code) => JobExit { ok: code == 0, text: "status {code}" }
+        Signaled(_) => JobExit { ok: false, text: "a signal" }
+    }
+}
+
+fn jobs_native_start(request: JobProcess) -> JobStarted {
+    var command = process.command(request.program, request.arguments)
+    let environment = os.environment()
+    match request.password {
+        some(password) => {
+            environment["PGPASSWORD"] = password
+        }
+        none => {}
+    }
+    command.env = environment
+    command.windowless = true
+    command.group = true
+    command.stdin = process.Stdio.Null
+    command.stdout = process.Stdio.Piped
+    command.stderr = process.Stdio.Piped
+    let handle = process.start_handle(command) catch {
+        error => return JobStarted { child: none, failure: some("{request.program} could not be started: {error}") }
+    }
+    let out = handle.stdout ?? return JobStarted { child: none, failure: some("{request.program} gave no output to read") }
+    let err = handle.stderr ?? return JobStarted { child: none, failure: some("{request.program} gave no output to read") }
+    let wait = fn() -> JobExit {
+        let exit = process.wait_on(handle) catch {
+            error => return JobExit { ok: false, text: "{error}" }
+        }
+        jobs_exit_of(exit)
+    }
+    let kill = fn() {
+        process.kill_on(handle, signal.Signal.Kill) or {}
+    }
+    JobStarted { child: some(JobChild { stdout: out, stderr: err, wait, kill }), failure: none }
+}
+
+/// The tools of this machine: PostgreSQL's client programs found as the settings say, and real processes.
+pub fn jobs_native_tools() -> JobTools {
+    JobTools { locate: jobs_native_locate, version: jobs_native_version, list: jobs_native_list, start: jobs_native_start }
+}

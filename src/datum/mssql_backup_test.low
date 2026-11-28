@@ -1,0 +1,440 @@
+import core
+import islands = std/ui/islands
+import mssql
+import std/testing
+import std/text
+import std/ui
+
+const mbk_id: str = "mbk1"
+
+struct MbkRig {
+    tr: TreeRig
+    key: str
+    pane: MssqlBackupPane
+    r: Rig
+}
+
+fn mbk_rig_with(id: str, server: str) -> MbkRig {
+    let tr = tree_sql_rig(id)
+    tree_connected(tr)
+    let pane = mssql_backup_pane_made(tr.r.cx, server, mssql_backup_window_title("Sales"), "Sales")
+    let key = mssql_backup_key(server, "Sales")
+    if !mssql_backup_window_opened(tr.r.state, key, pane) {
+        panic("the Back up window did not open")
+    }
+    let w = tool_shown(ui.get(tr.r.state), key) ?? panic("the Back up window is not open")
+    let r = Rig { cx: ui.window_context(w), state: tr.r.state, paint: tool_painter(tr.r.state, key, mssql_backup_view(tr.r.state, pane)) }
+    shot(r)
+    MbkRig { tr, key, pane, r }
+}
+
+fn mbk_rig_on(server: str) -> MbkRig {
+    mbk_rig_with(mbk_id, server)
+}
+
+fn mbk_rig() -> MbkRig {
+    mbk_rig_on(mbk_id)
+}
+
+fn mbk_rig_alone(id: str) -> MbkRig {
+    mbk_rig_with(id, id)
+}
+
+fn mbk_window(g: MbkRig) -> ui.Window {
+    tool_shown(ui.get(g.tr.r.state), g.key) ?? panic("the Back up window is not open")
+}
+
+fn mbk_draft(g: MbkRig) -> MssqlBackupDraft {
+    ui.get(g.pane.draft)
+}
+
+fn mbk_note(g: MbkRig) -> str {
+    let note = ui.get(g.pane.note) ?? return ""
+    note.text
+}
+
+fn mbk_has(g: MbkRig, id: str) -> bool {
+    shot(g.r)
+    ui.bounds_of(g.r.cx, id) != none
+}
+
+fn mbk_click(g: MbkRig, id: str) {
+    shot(g.r)
+    let at = ui.bounds_of(g.r.cx, id) ?? panic("{id} is not on screen")
+    click(g.r, at.x + at.width / 2.0, at.y + at.height / 2.0)
+    shot(g.r)
+}
+
+fn mbk_columns(columns: str[], row: str[]) -> core.Table {
+    var table = mfiles_table([row])
+    table.columns = columns
+    table
+}
+
+fn mbk_server_table() -> core.Table {
+    mbk_columns(["DataPath", "LogPath", "BackupPath", "Major", "Compressed", "ServerName"], ["D:\\data\\", "D:\\log\\", "E:\\backups\\", "16", "1", "SQL1"])
+}
+
+fn mbk_facts_table(model: str) -> core.Table {
+    mfiles_table([["Sales", model, "ONLINE", "MULTI_USER", "2026-11-01 00:00:00.000", "", ""]])
+}
+
+fn mbk_answered(table: core.Table) -> core.Answer[core.Table] {
+    core.answered(table)
+}
+
+fn mbk_failed(reason: str) -> core.Answer[core.Table] {
+    core.unanswered_by[core.Table](reason)
+}
+
+fn mbk_shown(g: MbkRig) -> str[] {
+    var shown: str[] = []
+    for medium in mbk_draft(g).media {
+        shown.push(mssql.medium_shown(medium))
+    }
+    shown
+}
+
+fn test_mssql_backup_the_window_opens_under_its_key_with_four_menus_and_its_body_on_screen(t: *testing.T) {
+    defer tree_sql_forgotten(mbk_id)
+    let g = mbk_rig()
+    t.is_true(mbk_has(g, mssql_backup_body_id))
+    t.equal(ui.get(g.pane.menus).len, 4)
+    t.is_true(mbk_has(g, "mssql-backup-database"))
+    t.is_true(mbk_has(g, "mssql-backup-run"))
+    t.is_true(mbk_has(g, "mssql-backup-script"))
+    let first = mbk_window(g)
+    mssql_backup_opened(g.tr.r.state, mbk_id, "Sales")
+    t.is_true(mbk_window(g) == first)
+    ui.close_window(first)
+}
+
+fn test_mssql_backup_the_server_settings_decide_the_default_file_and_the_compression_choices(t: *testing.T) {
+    defer tree_sql_forgotten(mbk_id)
+    let g = mbk_rig()
+    mssql_backup_server_settled(g.pane, ui.get(g.pane.session), mbk_answered(mbk_server_table()))
+    t.equal_slice(mbk_shown(g), ["E:\\backups\\Sales.bak"])
+    t.is_true(mbk_has(g, "mssql-backup-page-options"))
+    mbk_click(g, "mssql-backup-page-options")
+    t.is_true(mbk_has(g, "mssql-backup-compression-qat"))
+    t.is_true(mbk_draft(g).server.compressed)
+}
+
+fn test_mssql_backup_a_server_that_cannot_be_read_is_reported_and_leaves_the_form_as_it_was(t: *testing.T) {
+    defer tree_sql_forgotten(mbk_id)
+    let g = mbk_rig()
+    mssql_backup_server_settled(g.pane, ui.get(g.pane.session), mbk_failed("login failed"))
+    t.equal(mbk_note(g), "The server's settings could not be read: login failed")
+    let note = ui.get(g.pane.note) ?? panic("no note")
+    t.is_true(note.failed)
+    t.equal(mbk_draft(g).server.backup_path, "")
+}
+
+fn test_mssql_backup_the_lists_the_server_holds_fill_the_dropdowns(t: *testing.T) {
+    defer tree_sql_forgotten(mbk_id)
+    let g = mbk_rig()
+    let session = ui.get(g.pane.session)
+    mssql_backup_databases_settled(g.pane, session, mbk_answered(mfiles_table([["Sales"], ["master"], [""]])))
+    mssql_backup_credentials_settled(g.pane, session, mbk_answered(mfiles_table([["https://a/c", "SHARED ACCESS SIGNATURE"]])))
+    mssql_backup_encryptors_settled(g.pane, session, mbk_answered(mfiles_table([["certificate", "Cert]1", "2027-01-01 00:00:00.000"], ["asymmetric key", "Key1", ""]])))
+    mssql_backup_devices_settled(g.pane, session, mbk_answered(mfiles_table([["Tape1", "DISK", "D:\\t.bak"]])))
+    let draft = mbk_draft(g)
+    t.equal_slice(draft.databases, ["Sales", "master"])
+    t.equal_slice(draft.credentials, ["https://a/c"])
+    t.equal(draft.encryptors.len, 2)
+    t.equal(mssql_backup_encryptor_label(draft.encryptors[0].encryptor), "Certificate Cert]1")
+    t.equal(mssql_backup_encryptor_label(draft.encryptors[1].encryptor), "Asymmetric key Key1")
+    t.equal(draft.devices[0].kind, "disk")
+}
+
+fn test_mssql_backup_a_reply_after_the_window_closed_is_dropped(t: *testing.T) {
+    defer tree_sql_forgotten(mbk_id)
+    let g = mbk_rig()
+    let session = ui.get(g.pane.session)
+    let ticket = ui.get(g.pane.ticket)
+    ui.close_window(mbk_window(g))
+    t.is_true(engine_eventually(g.tr.r, fn() -> bool { ui.get(g.pane.session) != session }))
+    mssql_backup_server_settled(g.pane, session, mbk_answered(mbk_server_table()))
+    mssql_backup_databases_settled(g.pane, session, mbk_answered(mfiles_table([["late"]])))
+    mssql_backup_facts_settled(g.pane, ticket, "Sales", mbk_answered(mbk_facts_table("SIMPLE")))
+    t.equal(mbk_draft(g).server.backup_path, "")
+    t.equal(mbk_draft(g).databases.len, 0)
+    t.equal(mbk_draft(g).facts.recovery_model, "")
+}
+
+fn test_mssql_backup_the_facts_of_a_database_the_person_has_left_are_dropped(t: *testing.T) {
+    defer tree_sql_forgotten(mbk_id)
+    let g = mbk_rig_on("ghost")
+    let stale = ui.get(g.pane.ticket)
+    mssql_backup_database_picked(g.tr.r.state, g.pane, "Quay")
+    t.equal(mbk_draft(g).database, "Quay")
+    t.is_true(ui.get(g.pane.ticket) != stale)
+    mssql_backup_facts_settled(g.pane, stale, "Sales", mbk_answered(mbk_facts_table("SIMPLE")))
+    mssql_backup_parts_settled(g.pane, stale, mbk_answered(mfiles_table([["G", "PRIMARY", "ROWS_FILEGROUP"]])))
+    t.equal(mbk_draft(g).facts.recovery_model, "")
+    t.equal(mbk_draft(g).parts.len, 0)
+}
+
+fn test_mssql_backup_a_missing_database_is_reported_and_a_simple_one_turns_a_log_back_into_full(t: *testing.T) {
+    defer tree_sql_forgotten(mbk_id)
+    let g = mbk_rig()
+    let ticket = ui.get(g.pane.ticket)
+    mssql_backup_facts_settled(g.pane, ticket, "Sales", mbk_answered(mfiles_table([])))
+    t.equal(mbk_note(g), "Sales was not found on the server")
+    mssql_backup_kind_picked(g.pane, mssql.BackupKind.Log)
+    t.equal(mbk_draft(g).kind, mssql.BackupKind.Log)
+    mssql_backup_facts_settled(g.pane, ticket, "Sales", mbk_answered(mbk_facts_table("SIMPLE")))
+    t.equal(mbk_draft(g).kind, mssql.BackupKind.Full)
+    mssql_backup_kind_picked(g.pane, mssql.BackupKind.Log)
+    t.equal(mbk_draft(g).kind, mssql.BackupKind.Full)
+    t.equal(mbk_note(g), "Sales uses the simple recovery model, which keeps no log to back up")
+}
+
+fn test_mssql_backup_the_files_and_filegroups_of_the_database_are_listed_when_the_whole_database_is_not_chosen(t: *testing.T) {
+    defer tree_sql_forgotten(mbk_id)
+    let g = mbk_rig()
+    mssql_backup_parts_settled(g.pane, ui.get(g.pane.ticket), mbk_answered(mfiles_table([["G", "PRIMARY", "ROWS_FILEGROUP"], ["F", "Sales_data", "PRIMARY"]])))
+    t.is_false(mbk_has(g, "mssql-backup-part-0"))
+    mbk_click(g, "mssql-backup-component-files")
+    t.is_true(mbk_has(g, "mssql-backup-part-0"))
+    mbk_click(g, "mssql-backup-part-1")
+    t.is_true(mbk_draft(g).parts[1].chosen)
+    t.is_false(mbk_draft(g).parts[0].chosen)
+}
+
+fn test_mssql_backup_the_preview_shows_the_statement_or_what_is_wrong(t: *testing.T) {
+    defer tree_sql_forgotten(mbk_id)
+    let g = mbk_rig()
+    t.is_true(mbk_has(g, "mssql-backup-preview"))
+    let built = mssql_backup_built(mbk_draft(g))
+    t.equal(built.problem, some("Add a destination for the backup"))
+    ui.update(g.pane.draft, fn(d: MssqlBackupDraft) -> MssqlBackupDraft {
+        var next = d
+        next.medium = "F:\\a.bak"
+        next
+    })
+    mbk_click(g, "mssql-backup-medium-add")
+    t.equal_slice(mbk_shown(g), ["F:\\a.bak"])
+    t.is_some(mssql_backup_built(mbk_draft(g)).backup)
+}
+
+fn test_mssql_backup_choosing_a_database_from_its_menu_switches_the_form_to_it(t: *testing.T) {
+    defer tree_sql_forgotten(mbk_id)
+    let g = mbk_rig_on("ghost")
+    mssql_backup_databases_settled(g.pane, ui.get(g.pane.session), mbk_answered(mfiles_table([["Sales"], ["Quay"]])))
+    mbk_click(g, "mssql-backup-database")
+    t.is_true(mbk_has(g, "mssql-backup-database-menu-1"))
+    mbk_click(g, "mssql-backup-database-menu-1")
+    t.equal(mbk_draft(g).database, "Quay")
+    t.equal(mbk_draft(g).name, "Quay-Full Database Backup")
+}
+
+fn test_mssql_backup_a_kind_the_database_cannot_take_is_refused_in_the_status_when_pressed(t: *testing.T) {
+    defer tree_sql_forgotten(mbk_id)
+    let g = mbk_rig()
+    mssql_backup_facts_settled(g.pane, ui.get(g.pane.ticket), "Sales", mbk_answered(mbk_facts_table("simple")))
+    mbk_click(g, "mssql-backup-kind-log")
+    t.equal(mbk_draft(g).kind, mssql.BackupKind.Full)
+    t.is_true(mbk_has(g, "mssql-backup-status"))
+    t.equal(mbk_note(g), "Sales uses the simple recovery model, which keeps no log to back up")
+    mbk_click(g, "mssql-backup-kind-differential")
+    t.equal(mbk_draft(g).kind, mssql.BackupKind.Differential)
+}
+
+fn test_mssql_backup_every_page_draws_its_own_controls(t: *testing.T) {
+    defer tree_sql_forgotten(mbk_id)
+    let g = mbk_rig()
+    t.is_true(mbk_has(g, "mssql-backup-copy-only"))
+    t.is_true(mbk_has(g, "mssql-backup-component-files"))
+    t.is_false(mbk_has(g, "mssql-backup-verify"))
+    mbk_click(g, "mssql-backup-page-media")
+    t.is_true(mbk_has(g, "mssql-backup-verify"))
+    t.is_false(mbk_has(g, "mssql-backup-media-name"))
+    mbk_click(g, "mssql-backup-media-format")
+    t.is_true(mbk_has(g, "mssql-backup-media-name"))
+    t.is_false(mbk_has(g, "mssql-backup-log-end-tail"))
+    mbk_click(g, "mssql-backup-page-general")
+    mbk_click(g, "mssql-backup-kind-log")
+    t.is_false(mbk_has(g, "mssql-backup-component-files"))
+    mbk_click(g, "mssql-backup-page-media")
+    t.is_true(mbk_has(g, "mssql-backup-log-end-tail"))
+    mbk_click(g, "mssql-backup-page-options")
+    t.is_true(mbk_has(g, "mssql-backup-name-entry"))
+    t.is_false(mbk_has(g, "mssql-backup-algorithm-0"))
+    mbk_click(g, "mssql-backup-encrypt")
+    t.is_true(mbk_has(g, "mssql-backup-algorithm-0"))
+    t.is_true(mbk_has(g, "mssql-backup-encryptor"))
+}
+
+fn test_mssql_backup_the_destination_controls_follow_the_place(t: *testing.T) {
+    defer tree_sql_forgotten(mbk_id)
+    let g = mbk_rig()
+    t.is_true(mbk_has(g, "mssql-backup-browse"))
+    t.is_false(mbk_has(g, "mssql-backup-credential"))
+    mbk_click(g, "mssql-backup-place-url")
+    t.is_false(mbk_has(g, "mssql-backup-browse"))
+    t.is_true(mbk_has(g, "mssql-backup-credential"))
+    mbk_click(g, "mssql-backup-place-device")
+    t.is_true(mbk_has(g, "mssql-backup-device"))
+    t.is_true(mbk_has(g, "mssql-backup-device-create"))
+}
+
+fn test_mssql_backup_a_credential_and_a_device_are_chosen_from_their_menus(t: *testing.T) {
+    defer tree_sql_forgotten(mbk_id)
+    let g = mbk_rig()
+    let session = ui.get(g.pane.session)
+    mssql_backup_credentials_settled(g.pane, session, mbk_answered(mfiles_table([["https://a/c"]])))
+    mssql_backup_devices_settled(g.pane, session, mbk_answered(mfiles_table([["Tape1", "DISK", "D:\\t.bak"]])))
+    mbk_click(g, "mssql-backup-place-url")
+    mbk_click(g, "mssql-backup-credential")
+    mbk_click(g, "mssql-backup-credential-menu-1")
+    t.equal(mbk_draft(g).credential, some("https://a/c"))
+    mbk_click(g, "mssql-backup-place-device")
+    mbk_click(g, "mssql-backup-device")
+    mbk_click(g, "mssql-backup-device-menu-0")
+    t.equal_slice(mbk_shown(g), ["Tape1"])
+}
+
+fn test_mssql_backup_the_encryptor_menu_lists_certificates_with_their_expiry(t: *testing.T) {
+    defer tree_sql_forgotten(mbk_id)
+    let g = mbk_rig()
+    mssql_backup_encryptors_settled(g.pane, ui.get(g.pane.session), mbk_answered(mfiles_table([["certificate", "Cert1", "2027-01-01 00:00:00.000"]])))
+    mbk_click(g, "mssql-backup-page-options")
+    mbk_click(g, "mssql-backup-encrypt")
+    mbk_click(g, "mssql-backup-encryptor")
+    t.is_true(mbk_has(g, "mssql-backup-encryptor-menu-0"))
+    mbk_click(g, "mssql-backup-encryptor-menu-0")
+    t.equal(mbk_draft(g).encryptor, 0)
+}
+
+fn test_mssql_backup_browse_opens_the_server_files_card_and_choosing_a_file_adds_it(t: *testing.T) {
+    defer tree_sql_forgotten(mbk_id)
+    let g = mbk_rig_on("ghost")
+    mbk_click(g, "mssql-backup-browse")
+    t.is_some(ui.bounds_of(g.r.cx, "server-files-card"))
+    mssql_files_settled(g.pane.files, ui.get(g.pane.files.ticket), false, mbk_answered(mfiles_table([["old.bak", "1", "1"]])))
+    shot(g.r)
+    mbk_click(g, islands.path_browser_row_id("server-files", 0))
+    mbk_click(g, "server-files-choose")
+    t.equal_slice(mbk_shown(g), ["old.bak"])
+    t.is_none(ui.bounds_of(g.r.cx, "server-files-card"))
+}
+
+fn test_mssql_backup_a_device_needs_a_name_and_a_place_and_is_added_once_the_server_made_it(t: *testing.T) {
+    defer tree_sql_forgotten(mbk_id)
+    let g = mbk_rig_on("ghost")
+    mssql_backup_device_created(g.tr.r.state, g.pane)
+    t.equal(mbk_note(g), "Name the device and the file or URL it stands for")
+    let session = ui.get(g.pane.session)
+    ui.update(g.pane.draft, fn(d: MssqlBackupDraft) -> MssqlBackupDraft {
+        var next = d
+        next.device_name = "Tape ]1"
+        next.device_path = "D:\\t.bak"
+        next
+    })
+    mssql_backup_device_settled(g.tr.r.state, g.pane, session, "Tape ]1", mbk_failed("already exists"))
+    t.equal(mbk_note(g), "already exists")
+    t.equal(mbk_draft(g).device_name, "Tape ]1")
+    mssql_backup_device_settled(g.tr.r.state, g.pane, session, "Tape ]1", mbk_answered(mfiles_table([])))
+    t.equal(mbk_note(g), "Created the backup device Tape ]1")
+    t.equal(mbk_draft(g).device_name, "")
+    t.equal(mbk_draft(g).device_path, "")
+    t.equal(mssql.medium_shown(mbk_draft(g).media[0]), "Tape ]1")
+}
+
+fn test_mssql_backup_running_a_draft_with_a_problem_keeps_the_window_open_and_says_what_is_wrong(t: *testing.T) {
+    defer tree_sql_forgotten(mbk_id)
+    let g = mbk_rig()
+    mbk_click(g, "mssql-backup-run")
+    t.equal(mbk_note(g), "Add a destination for the backup")
+    t.is_some(tool_shown(ui.get(g.tr.r.state), g.key))
+    t.equal(ui.get(g.tr.r.state).jobs.entries.len, 0)
+}
+
+fn test_mssql_backup_running_on_a_connection_that_is_gone_keeps_the_window_open_with_the_reason(t: *testing.T) {
+    defer tree_sql_forgotten(mbk_id)
+    let g = mbk_rig_on("ghost")
+    ui.update(g.pane.draft, fn(d: MssqlBackupDraft) -> MssqlBackupDraft { mssql_backup_with_server(d, mssql.read_server(mbk_server_table())) })
+    mbk_click(g, "mssql-backup-run")
+    t.equal(mbk_note(g), "the server is not connected")
+    t.is_some(tool_shown(ui.get(g.tr.r.state), g.key))
+    mbk_click(g, "mssql-backup-script")
+    t.equal(mbk_note(g), "the server is not connected")
+}
+
+fn test_mssql_backup_running_starts_a_job_that_refreshes_the_server_and_closes_the_window(t: *testing.T) {
+    defer tree_sql_forgotten("mbk-run")
+    let g = mbk_rig_alone("mbk-run")
+    ui.update(g.pane.draft, fn(d: MssqlBackupDraft) -> MssqlBackupDraft {
+        var next = mssql_backup_with_server(d, mssql.read_server(mbk_server_table()))
+        next.verify = true
+        next
+    })
+    mbk_click(g, "mssql-backup-run")
+    t.is_none(tool_shown(ui.get(g.tr.r.state), g.key))
+    let jobs = ui.get(g.tr.r.state).jobs.entries
+    t.equal(jobs.len, 1)
+    t.is_true(engine_eventually(g.tr.r, fn() -> bool { ui.get(g.tr.r.state).jobs.entries[0].settled }))
+    t.equal(jobs[0].title, "Full backup of Sales")
+    t.is_true(text.starts_with(jobs[0].shown, "BACKUP DATABASE [Sales] TO DISK = N'E:\\backups\\Sales.bak' WITH "))
+    t.is_true(text.contains(jobs[0].shown, "\nDECLARE @position int"))
+    let refresh = jobs[0].refresh ?? panic("the job refreshes nothing")
+    t.equal(refresh.server, "mbk-run")
+    t.is_true(core.paths_equal(refresh.path, core.Path.Server))
+}
+
+fn test_mssql_backup_script_opens_the_statements_in_a_new_query_tab_on_master(t: *testing.T) {
+    defer tree_sql_forgotten(mbk_id)
+    let g = mbk_rig()
+    ui.update(g.pane.draft, fn(d: MssqlBackupDraft) -> MssqlBackupDraft { mssql_backup_with_server(d, mssql.read_server(mbk_server_table())) })
+    mbk_click(g, "mssql-backup-script")
+    let body = tree_tab_text(g.tr.r)
+    t.is_true(text.starts_with(body, "BACKUP DATABASE [Sales] TO DISK = N'E:\\backups\\Sales.bak' WITH "))
+    t.is_true(text.ends_with(body, "\nGO\n"))
+    t.equal(tree_tab_database(g.tr.r), "master")
+    t.is_some(tool_shown(ui.get(g.tr.r.state), g.key))
+}
+
+fn test_mssql_backup_script_of_a_draft_with_a_problem_opens_no_tab(t: *testing.T) {
+    defer tree_sql_forgotten(mbk_id)
+    let g = mbk_rig()
+    let before = ui.get(g.tr.r.state).tabs.items.len
+    mbk_click(g, "mssql-backup-script")
+    t.equal(mbk_note(g), "Add a destination for the backup")
+    t.equal(ui.get(g.tr.r.state).tabs.items.len, before)
+}
+
+fn test_mssql_backup_escape_closes_the_window(t: *testing.T) {
+    defer tree_sql_forgotten(mbk_id)
+    let g = mbk_rig()
+    dashboard_escape(g.r)
+    t.is_none(tool_shown(ui.get(g.tr.r.state), g.key))
+}
+
+fn test_mssql_backup_escape_closes_the_server_files_card_and_keeps_the_window(t: *testing.T) {
+    defer tree_sql_forgotten(mbk_id)
+    let g = mbk_rig_on("ghost")
+    mbk_click(g, "mssql-backup-browse")
+    t.is_some(ui.bounds_of(g.r.cx, "server-files-card"))
+    dashboard_escape(g.r)
+    t.is_none(ui.bounds_of(g.r.cx, "server-files-card"))
+    t.is_some(tool_shown(ui.get(g.tr.r.state), g.key))
+    dashboard_escape(g.r)
+    t.is_none(tool_shown(ui.get(g.tr.r.state), g.key))
+}
+
+fn test_mssql_backup_escape_closes_an_open_menu_and_keeps_the_window(t: *testing.T) {
+    defer tree_sql_forgotten(mbk_id)
+    let g = mbk_rig_on("ghost")
+    mssql_backup_databases_settled(g.pane, ui.get(g.pane.session), mbk_answered(mfiles_table([["Sales"], ["Quay"]])))
+    mbk_click(g, "mssql-backup-database")
+    t.is_true(mbk_has(g, "mssql-backup-database-menu-1"))
+    dashboard_escape(g.r)
+    t.is_false(mbk_has(g, "mssql-backup-database-menu-1"))
+    t.is_some(tool_shown(ui.get(g.tr.r.state), g.key))
+}
+
+fn test_mssql_backup_the_facts_line_names_the_model_and_the_last_full_backup(t: *testing.T) {
+    t.equal(mssql_backup_facts_line(mssql.read_database(mbk_facts_table("FULL")) ?? panic("no facts")), "full recovery, last full backup 2026-11-01 00:00:00.000")
+    t.equal(mssql_backup_facts_line(mssql.BackupDatabase { name: "x", recovery_model: "SIMPLE", state: "", access: "", last_full: "", last_file: "", last_log_file: "" }), "simple recovery, never backed up in full")
+}

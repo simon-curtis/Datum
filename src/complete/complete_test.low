@@ -1,0 +1,441 @@
+import core
+import sql
+import std/testing
+import std/text
+
+fn table_node(schema: str, name: str) -> core.Node {
+    core.new_node(core.Path.Object("shop", core.Folder.Tables, schema, name), none)
+}
+
+fn labels_of(items: Item[]) -> str[] {
+    var out: str[] = []
+    for item in items {
+        out.push(item.label)
+    }
+    out
+}
+
+fn pair_text(items: Item[]) -> str {
+    var out: str[] = []
+    for item in items {
+        out.push("{item.label}:{kind_rank(item.kind)}")
+    }
+    text.join(out, ",")
+}
+
+fn test_words_carry_every_part_of_their_qualifier_plain_bracketed_quoted_or_empty(t: *testing.T) {
+    let plain = word_in("SELECT c.Na")
+    t.equal(plain.prefix, "Na")
+    t.equal(plain.start, 9)
+    t.equal(text.join(plain.qualifier, "|"), "c")
+    t.equal(text.join(word_in("SELECT c.Na, [dbo].Cl").qualifier, "|"), "dbo")
+    t.equal(text.join(word_in("x, \"public\".ac").qualifier, "|"), "public")
+    t.equal(text.join(word_in("Mailbox..Mail").qualifier, "|"), "Mailbox|")
+    t.equal(text.join(word_in("Warehouse.dbo.Aisle").qualifier, "|"), "Warehouse|dbo")
+    t.equal(word_in("SELECT c").qualifier.len, 0)
+    t.equal(word_in("x = .5").qualifier.len, 0)
+}
+
+fn test_words_after_non_ascii_text_start_at_a_byte_the_prefix_can_be_cut_from(t: *testing.T) {
+    let word = word_in("PRINT 'café'; SELECT naïve_col")
+    t.equal(word.prefix, "naïve_col")
+    t.equal(word_in("é.x").prefix, "x")
+    t.equal(text.join(word_in("é.x").qualifier, "|"), "é")
+}
+
+fn test_names_are_runs_of_letters_and_digits_of_any_script(t: *testing.T) {
+    t.equal(word_in("SELECT 名前").prefix, "名前")
+    t.equal(word_in("SELECT a§b").prefix, "b")
+    t.is_true(continues_word("é.x"))
+    t.is_false(continues_word("é x"))
+    t.is_false(continues_word(""))
+    t.equal(quoted("名前", sql.Dialect.TSql), "名前")
+    t.equal(quoted("a§b", sql.Dialect.TSql), "[a§b]")
+    t.equal(quoted("9é", sql.Dialect.TSql), "[9é]")
+    t.equal(quoted("£x", sql.Dialect.Postgres), "\"£x\"")
+    t.equal(last_select("éSELECT x"), none)
+    t.equal(last_select("§SELECT x"), some(2))
+    t.equal(last_select("SELECTé x"), none)
+}
+
+fn reference_text(found: Reference) -> str {
+    let database = found.database ?? "-"
+    let schema = found.schema ?? "-"
+    let alias = found.alias ?? "-"
+    "{database}.{schema}.{found.table} {alias}"
+}
+
+fn resolved_text(body: str, qualifier: str) -> str {
+    let found = resolve(body, qualifier) ?? return "none"
+    reference_text(found)
+}
+
+fn test_references_name_their_database_schema_table_and_alias(t: *testing.T) {
+    let body = "SELECT c. FROM dbo.Class AS c JOIN [lookup].[Status] s ON s.Id = c.StatusId JOIN Warehouse..Address a ON 1 = 1 JOIN Identity.dbo.Users WHERE x = 1"
+    t.equal(resolved_text(body, "c"), "-.dbo.Class c")
+    t.equal(resolved_text(body, "S"), "-.lookup.Status s")
+    t.equal(resolved_text(body, "a"), "Warehouse.-.Address a")
+    t.equal(resolved_text(body, "Users"), "Identity.dbo.Users -")
+    t.equal(resolved_text("SELECT * FROM Class WHERE", "WHERE"), "none")
+    t.equal(references("SELECT * FROM dbo.").len, 0)
+}
+
+fn test_the_statement_around_the_caret_stops_at_semicolons_and_go_lines(t: *testing.T) {
+    let body = "SELECT 1 FROM a;\nSELECT  FROM dbo.Class c JOIN lookup.Status s ON 1 = 1\nGO\nSELECT * FROM other"
+    let at = text.index(body, "SELECT  ") + 7
+    let statement = statement_around(body, at)
+    t.equal(statement, "\nSELECT  FROM dbo.Class c JOIN lookup.Status s ON 1 = 1\n")
+    let found = references(statement)
+    t.equal(found.len, 2)
+    t.equal(reference_text(found[0]), "-.dbo.Class c")
+    t.equal(reference_text(found[1]), "-.lookup.Status s")
+    let quoted_body = "PRINT 'a; b' -- don't; stop\nSELECT c. FROM dbo.Class c; SELECT 2"
+    let inside = text.index(quoted_body, "c. ") + 2
+    let kept = references(statement_around(quoted_body, inside))
+    t.equal(kept.len, 1)
+    t.equal(reference_text(kept[0]), "-.dbo.Class c")
+}
+
+fn table_items(labels: str[]) -> Item[] {
+    var items: Item[] = []
+    for label in labels {
+        items.push(named_item(label, Kind.Table, none))
+    }
+    items
+}
+
+fn answered(labels: str[], query: str) -> str {
+    text.join(labels_of(filter(table_items(labels), query)), ",")
+}
+
+fn test_matching_ranks_prefixes_then_word_starts_then_anywhere_then_in_order(t: *testing.T) {
+    let labels = ["Rebuilding", "Addr_BuildingName", "Addr_Postcode", "AddressBuildingName", "Building"]
+    t.equal(answered(labels, "building"), "Building,Addr_BuildingName,AddressBuildingName,Rebuilding")
+    t.equal(answered(["Addr_BuildingName"], "add"), "Addr_BuildingName")
+    t.equal(answered(["Addr_BuildingName"], "bdnm"), "Addr_BuildingName")
+    t.equal(answered(["Addr_BuildingName"], "bn"), "")
+    t.equal(answered(["Zed", "Abc"], ""), "Abc,Zed")
+}
+
+fn test_matching_ignores_case_and_finds_word_starts_in_any_script(t: *testing.T) {
+    t.equal(answered(["Étage", "Zéta"], "ÉTA"), "Étage,Zéta")
+    t.equal(answered(["Rebuilding", "NaïveBuilding"], "building"), "NaïveBuilding,Rebuilding")
+    t.equal(answered(["Naïve_Col"], "nve"), "Naïve_Col")
+    t.equal(answered(["Naïve_Col"], "nvx"), "")
+    t.equal(answered(["Straße", "Order"], "ORD"), "Order")
+    t.equal(answered(["Αθήνα_Πίνακας"], "πίν"), "Αθήνα_Πίνακας")
+}
+
+fn test_columns_keep_their_table_order_and_objects_sort_by_name(t: *testing.T) {
+    var listed: Column[] = []
+    for name in ["Addr_Id", "Addr_BuildingName", "Addr_Street", "Addr_Building"] {
+        listed.push(Column { name })
+    }
+    t.equal(text.join(labels_of(filter(columns(listed), "")), ","), "Addr_Id,Addr_BuildingName,Addr_Street,Addr_Building")
+    t.equal(text.join(labels_of(filter(columns(listed), "building")), ","), "Addr_BuildingName,Addr_Building")
+    let names = [table_node("dbo", "Class"), table_node("dbo", "Client"), table_node("lookup", "Class")]
+    let items = filter(unqualified(names, sql.keywords(sql.Dialect.TSql)), "cl")
+    let found = pair_text(items)
+    t.is_true(text.starts_with(found, "Class:1,Class:1,Client:1,CLOSE:7,CLUSTERED:7"))
+}
+
+fn inserted_labels(names: core.Node[], dialect: sql.Dialect) -> str {
+    var out: str[] = []
+    for item in unqualified(names, []) {
+        if item.kind == Kind.Table {
+            out.push(item_insertion(item, dialect))
+        }
+    }
+    text.join(out, "|")
+}
+
+fn test_objects_outside_the_default_schema_are_inserted_with_their_schema(t: *testing.T) {
+    let names = [table_node("dbo", "Class"), table_node("stock", "Status"), table_node("public", "orders"), table_node("lookup data", "Code")]
+    t.equal(inserted_labels(names, sql.Dialect.TSql), "Class|stock.Status|public.orders|[lookup data].Code")
+    t.equal(inserted_labels(names, sql.Dialect.Postgres), "dbo.Class|stock.Status|orders|\"lookup data\".Code")
+    for item in in_schema(names, "stock") {
+        t.equal(item_insertion(item, sql.Dialect.TSql), item.label)
+    }
+}
+
+fn defined_text(body: str) -> str {
+    var out: str[] = []
+    for defined in defined_tables(body) {
+        var columns: str[] = []
+        for column in defined.columns {
+            let detail = column.detail ?? "-"
+            columns.push("{column.name}={detail}")
+        }
+        let joined = text.join(columns, ";")
+        out.push("{defined.table}({joined})")
+    }
+    text.join(out, " ")
+}
+
+fn test_scripts_define_temporary_tables_and_table_variables_with_their_columns(t: *testing.T) {
+    let script = "-- CREATE TABLE #Commented (Gone INT)\nDROP TABLE IF EXISTS #IndexUsage\nCREATE TABLE #IndexUsage (\n    [DatabaseName] SYSNAME NOT NULL,\n    [Type] NVARCHAR(60) NULL,\n    Size DECIMAL(18, 2),\n    Total AS Size * 2,\n    CONSTRAINT PK_IU PRIMARY KEY (DatabaseName)\n);\nDECLARE @Seen TABLE (Id INT);\nCREATE TABLE dbo.Kept (Id INT);\nSELECT TOP (10) c.Id, [Label] = 'a,b', CAST(c.Total AS INT) AS Amount, CASE WHEN 1 = 1 THEN 1 END INTO ##Copy FROM dbo.Class c;\nINSERT INTO #IndexUsage SELECT * FROM x;\nSELECT @x = 1\nINSERT INTO #IndexUsage (DatabaseName) VALUES ('a');\nCREATE TEMP TABLE scratch AS SELECT id, name AS label FROM people;"
+    let want = "#IndexUsage(DatabaseName=sysname, not null;Type=nvarchar(60), null;Size=decimal(18,2);Total=-) @Seen(Id=int) ##Copy(Id=-;Label=-;Amount=-) scratch(id=-;label=-)"
+    t.equal(defined_text(script), want)
+    let defined = defined_tables("CREATE TABLE #IndexUsage (Id INT)")
+    let item = defined_item(defined[0])
+    t.equal(item_insertion(item, sql.Dialect.TSql), "#IndexUsage")
+    t.equal(item_insertion(item, sql.Dialect.Postgres), "\"#IndexUsage\"")
+}
+
+fn path_text(path: core.Path?) -> str {
+    let found = path ?? return "none"
+    match found {
+        Object(database, _, schema, name) => "{database}.{schema}.{name}"
+        _ => "other"
+    }
+}
+
+fn test_objects_are_found_by_schema_or_assumed_when_named_in_full(t: *testing.T) {
+    let names = [table_node("dbo", "Class"), table_node("lookup", "Class")]
+    t.equal(path_text(find_object(names, "shop", some("LOOKUP"), "class")), "shop.lookup.Class")
+    t.equal(path_text(find_object(names, "shop", none, "class")), "shop.dbo.Class")
+    t.equal(path_text(find_object(names, "Identity", some("sys"), "objects")), "Identity.sys.objects")
+    t.equal(path_text(find_object(names, "shop", none, "objects")), "none")
+}
+
+fn test_a_star_expands_where_a_column_list_is_expected(t: *testing.T) {
+    t.is_true(lists_columns("SELECT "))
+    t.is_true(lists_columns("select distinct "))
+    t.is_true(lists_columns("SELECT TOP (10) "))
+    t.is_true(lists_columns("SELECT a.Id, "))
+    t.is_true(!lists_columns("SELECT Price "))
+    t.is_true(!lists_columns("WHERE 2 "))
+    let listed = [StarColumn { prefix: some("a"), column: "Addr_Id" }, StarColumn { prefix: some("a"), column: "Addr_Street" }]
+    t.equal(star_list(listed, false, "       ", "\r\n"), "a.Addr_Id\r\n     , a.Addr_Street")
+    t.equal(star_list(listed, true, "  ", "\n"), "Addr_Id\n, a.Addr_Street")
+    t.equal(last_select("  select a, b "), some(2))
+    t.equal(last_select("SELECT 1; SELECT x."), some(10))
+    t.equal(last_select("SELECTED, @select"), none)
+}
+
+fn test_names_are_quoted_for_the_dialect_only_when_they_are_not_plain_words(t: *testing.T) {
+    t.equal(quoted("Class", sql.Dialect.TSql), "Class")
+    t.equal(quoted("My Table", sql.Dialect.TSql), "[My Table]")
+    t.equal(quoted("a]b", sql.Dialect.TSql), "[a]]b]")
+    t.equal(quoted("My Table", sql.Dialect.Postgres), "\"My Table\"")
+    t.equal(quoted("#Temp", sql.Dialect.TSql), "#Temp")
+    t.equal(quoted("1st", sql.Dialect.TSql), "[1st]")
+}
+
+fn test_the_same_item_is_listed_once(t: *testing.T) {
+    let twice = [named_item("Id", Kind.Column, none), named_item("Id", Kind.Column, none), named_item("Id", Kind.Column, some("Class"))]
+    t.equal(filter(twice, "").len, 2)
+}
+
+fn view_node(schema: str, name: str) -> core.Node {
+    core.new_node(core.Path.Object("shop", core.Folder.Views, schema, name), none)
+}
+
+fn other_node(database: str, schema: str, name: str) -> core.Node {
+    core.new_node(core.Path.Object(database, core.Folder.Tables, schema, name), none)
+}
+
+fn class_path() -> core.Path {
+    core.Path.Object("shop", core.Folder.Tables, "dbo", "Class")
+}
+
+fn shop_known() -> Known {
+    var columns: [str: Column[]] = [:]
+    columns[column_key(class_path())] = [Column { name: "Grade", detail: some("int") }, Column { name: "Label" }]
+    Known { objects: some([table_node("dbo", "Class"), table_node("dbo", "Client"), table_node("lookup", "Status"), view_node("dbo", "Summary")]), database: "shop", databases: ["Warehouse", "Identity"], columns, linked: true }
+}
+
+fn with_others(k: Known, database: str, nodes: core.Node[]) -> Known {
+    var next = k
+    next.others[text.lower(database)] = nodes
+    next
+}
+
+fn found_with(items: Item[], label: str, kind: Kind) -> bool {
+    for item in items {
+        if item.label == label && item.kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+fn wants_text(wants: Want[]) -> str {
+    var out: str[] = []
+    for want in wants {
+        out.push(want_key(want))
+    }
+    text.join(out, ";")
+}
+
+fn qualified(qualifier: str[]) -> Word {
+    Word { start: 0, prefix: "", qualifier }
+}
+
+fn test_an_unqualified_word_offers_statement_columns_script_tables_objects_schemas_keywords_and_databases(t: *testing.T) {
+    var k = shop_known()
+    k.defined = [Defined { table: "#Work", columns: [Column { name: "W_Id" }] }]
+    let statement = "SELECT  FROM dbo.Class c"
+    let found = candidates(k, Word { start: 7, prefix: "", qualifier: [] }, statement)
+    t.is_true(found_with(found.items, "Grade", Kind.Column))
+    t.is_true(found_with(found.items, "#Work", Kind.Table))
+    t.is_true(found_with(found.items, "Class", Kind.Table))
+    t.is_true(found_with(found.items, "Summary", Kind.View))
+    t.is_true(found_with(found.items, "lookup", Kind.Schema))
+    t.is_true(found_with(found.items, "SELECT", Kind.Keyword))
+    t.is_true(found_with(found.items, "Warehouse", Kind.Database))
+    t.is_false(found_with(found.items, "W_Id", Kind.Column))
+    t.equal(found.items[0].label, "Grade")
+    t.equal(found.items[0].detail, some("Class · int"))
+    t.equal(found.items[1].detail, some("Class"))
+    t.equal(found.wants.len, 0)
+    let bare = candidates(Known { dialect: sql.Dialect.Postgres }, Word { start: 0, prefix: "", qualifier: [] }, "")
+    t.is_true(found_with(bare.items, "select", Kind.Keyword) || found_with(bare.items, "SELECT", Kind.Keyword))
+    t.equal(bare.wants.len, 0)
+}
+
+fn test_a_table_named_again_in_a_statement_lists_its_columns_once(t: *testing.T) {
+    let k = shop_known()
+    let once = candidates(k, Word { start: 7, prefix: "", qualifier: [] }, "SELECT  FROM dbo.Class c")
+    let again = candidates(k, Word { start: 7, prefix: "", qualifier: [] }, "SELECT  FROM dbo.Class c JOIN dbo.CLASS d ON 1 = 1 JOIN dbo.Class e ON 1 = 1")
+    t.equal(again.items.len, once.items.len)
+}
+
+fn test_a_schema_qualifier_offers_its_objects_written_without_the_schema(t: *testing.T) {
+    let found = candidates(shop_known(), qualified(["LOOKUP"]), "SELECT lookup.")
+    t.equal(text.join(labels_of(found.items), ","), "Status")
+    t.equal(item_insertion(found.items[0], sql.Dialect.TSql), "Status")
+    t.equal(text.join(labels_of(candidates(shop_known(), qualified(["dbo"]), "").items), ","), "Class,Client,Summary")
+}
+
+fn test_an_alias_qualifier_offers_the_columns_of_the_table_it_names(t: *testing.T) {
+    let found = candidates(shop_known(), qualified(["c"]), "SELECT c. FROM dbo.Class c")
+    t.equal(text.join(labels_of(found.items), ","), "Grade,Label")
+    t.equal(found.items[0].detail, some("int"))
+    t.equal(found.items[1].detail, none)
+    t.equal(found.wants.len, 0)
+    var cold = shop_known()
+    cold.columns = [:]
+    let wanted = candidates(cold, qualified(["c"]), "SELECT c. FROM dbo.Class c")
+    t.equal(wanted.items.len, 0)
+    t.equal(wants_text(wanted.wants), "columns|shop|dbo|class")
+    t.equal(candidates(shop_known(), qualified(["nothing"]), "SELECT nothing. FROM dbo.Class c").items.len, 0)
+}
+
+fn test_a_database_qualifier_offers_its_schemas_and_wants_its_objects(t: *testing.T) {
+    let cold = candidates(shop_known(), qualified(["warehouse"]), "")
+    t.equal(cold.items.len, 0)
+    t.equal(wants_text(cold.wants), "objects|warehouse")
+    let k = with_others(shop_known(), "Warehouse", [other_node("Warehouse", "dbo", "Aisle"), other_node("Warehouse", "stock", "Bin"), other_node("Warehouse", "dbo", "Crate")])
+    let warm = candidates(k, qualified(["warehouse"]), "")
+    t.equal(text.join(labels_of(warm.items), ","), "dbo,stock")
+    t.equal(warm.wants.len, 0)
+}
+
+fn test_two_part_qualifiers_read_database_dot_schema_or_schema_dot_table(t: *testing.T) {
+    let k = with_others(shop_known(), "Warehouse", [other_node("Warehouse", "dbo", "Aisle"), other_node("Warehouse", "stock", "Bin")])
+    t.equal(text.join(labels_of(candidates(k, qualified(["Warehouse", ""]), "").items), ","), "Aisle")
+    t.equal(text.join(labels_of(candidates(k, qualified(["Warehouse", "stock"]), "").items), ","), "Bin")
+    t.equal(text.join(labels_of(candidates(k, qualified(["dbo", "Class"]), "").items), ","), "Grade,Label")
+    let cold = candidates(shop_known(), qualified(["Identity", "dbo"]), "")
+    t.equal(wants_text(cold.wants), "objects|identity")
+}
+
+fn test_three_part_qualifiers_name_database_schema_and_table(t: *testing.T) {
+    t.equal(text.join(labels_of(candidates(shop_known(), qualified(["shop", "dbo", "Class"]), "").items), ","), "Grade,Label")
+    let k = with_others(shop_known(), "Warehouse", [other_node("Warehouse", "dbo", "Aisle")])
+    let found = candidates(k, qualified(["Warehouse", "dbo", "Aisle"]), "")
+    t.equal(found.items.len, 0)
+    t.equal(wants_text(found.wants), "columns|warehouse|dbo|aisle")
+    let unnamed = candidates(k, qualified(["Warehouse", "", "Aisle"]), "")
+    t.equal(wants_text(unnamed.wants), "columns|warehouse|dbo|aisle")
+}
+
+fn test_script_tables_answer_before_the_session_and_the_catalog(t: *testing.T) {
+    var k = shop_known()
+    k.defined = [Defined { table: "#Work", columns: [Column { name: "Mine" }] }, Defined { table: "Class", columns: [Column { name: "Shadow" }] }]
+    k.session["#work"] = [Column { name: "Theirs" }]
+    let work = reference_columns(k, Reference { table: "#work" })
+    t.equal(text.join(labels_of(columns(work.columns ?? [])), ","), "Mine")
+    let shadow = reference_columns(k, Reference { table: "class" })
+    t.equal(text.join(labels_of(columns(shadow.columns ?? [])), ","), "Shadow")
+    let scoped = reference_columns(k, Reference { schema: some("dbo"), table: "Class" })
+    t.equal(text.join(labels_of(columns(scoped.columns ?? [])), ","), "Grade,Label")
+}
+
+fn test_hash_at_and_pg_temp_names_want_the_session_columns(t: *testing.T) {
+    var k = shop_known()
+    t.equal(wants_text([reference_columns(k, Reference { table: "#Temp" }).want ?? Want.Objects("")]), "session|#temp")
+    t.equal(wants_text([reference_columns(k, Reference { table: "@Seen" }).want ?? Want.Objects("")]), "session|@seen")
+    t.equal(wants_text([reference_columns(k, Reference { schema: some("PG_TEMP"), table: "t" }).want ?? Want.Objects("")]), "session|t")
+    var unlinked = k
+    unlinked.linked = false
+    t.is_true(reference_columns(unlinked, Reference { table: "#Temp" }).want == none)
+    k.session["#temp"] = [Column { name: "Id", detail: some("int") }]
+    let held = reference_columns(k, Reference { table: "#TEMP" })
+    t.equal(text.join(labels_of(columns(held.columns ?? [])), ","), "Id")
+    t.is_true(held.want == none)
+}
+
+fn test_postgres_unlisted_unqualified_tables_want_the_session(t: *testing.T) {
+    var k = shop_known()
+    k.dialect = sql.Dialect.Postgres
+    t.equal(wants_text([reference_columns(k, Reference { table: "scratch" }).want ?? Want.Objects("")]), "session|scratch")
+    t.equal(wants_text([reference_columns(k, Reference { schema: some("x"), table: "scratch" }).want ?? Want.Objects("")]), "columns|shop|x|scratch")
+    k.linked = false
+    t.is_true(reference_columns(k, Reference { table: "scratch" }).want == none)
+    var sql_server = shop_known()
+    sql_server.dialect = sql.Dialect.TSql
+    t.is_true(reference_columns(sql_server, Reference { table: "scratch" }).want == none)
+}
+
+fn test_columns_not_loaded_are_wanted_and_loaded_ones_are_not(t: *testing.T) {
+    let loaded = reference_columns(shop_known(), Reference { table: "Class" })
+    t.equal((loaded.columns ?? []).len, 2)
+    t.is_true(loaded.want == none)
+    let status = reference_columns(shop_known(), Reference { table: "Status" })
+    t.is_true(status.columns == none)
+    t.equal(wants_text([status.want ?? Want.Objects("")]), "columns|shop|lookup|status")
+    var unread = shop_known()
+    unread.objects = none
+    let before = reference_columns(unread, Reference { table: "Class" })
+    t.is_true(before.columns == none && before.want == none)
+    let elsewhere = reference_columns(shop_known(), Reference { database: some("Warehouse"), table: "Aisle" })
+    t.equal(wants_text([elsewhere.want ?? Want.Columns(class_path())]), "objects|warehouse")
+    let same_database = reference_columns(shop_known(), Reference { database: some("SHOP"), table: "Class" })
+    t.equal((same_database.columns ?? []).len, 2)
+}
+
+fn test_the_star_target_reads_a_qualifier_or_the_tables_of_a_select_list(t: *testing.T) {
+    let statement = "SELECT a.* FROM dbo.Class a JOIN lookup.Status s ON 1 = 1"
+    let qualifier = star_in("SELECT a.*", statement) ?? return
+    t.equal(qualifier.star, 9)
+    t.equal(qualifier.token_start, 7)
+    t.equal(qualifier.qualifier, some("a"))
+    t.equal(qualifier.references.len, 1)
+    t.equal(star_tables(qualifier), "a")
+    let every = star_in("SELECT *", statement) ?? return
+    t.equal(every.star, 7)
+    t.equal(every.token_start, 7)
+    t.equal(every.qualifier, none)
+    t.equal(every.references.len, 2)
+    t.equal(star_tables(every), "a, s")
+    let bare = star_in("SELECT 1, *", "SELECT 1, * FROM dbo.Class") ?? return
+    t.equal(star_tables(bare), "Class")
+    t.is_true(star_in("SELECT Price *", statement) == none)
+    t.is_true(star_in("SELECT a.", statement) == none)
+    t.is_true(star_in("SELECT *", "SELECT * ") == none)
+    t.is_true(star_in("SELECT nothing.*", statement) == none)
+    t.is_true(star_in("", statement) == none)
+}
+
+fn test_clause_after_finds_a_keyword_past_blanks_and_blank_keeps_tabs(t: *testing.T) {
+    t.equal(clause_after("  FROM x"), some(2))
+    t.equal(clause_after("\t from x"), some(2))
+    t.equal(clause_after("FROM"), some(0))
+    t.equal(clause_after("x FROM"), none)
+    t.equal(clause_after("   "), none)
+    t.equal(clause_after(""), none)
+    t.equal(blank("\tab é"), "\t    ")
+    t.equal(blank(""), "")
+}

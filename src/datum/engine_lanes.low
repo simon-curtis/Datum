@@ -1,0 +1,276 @@
+import core
+import mssql
+import pg
+import profiles
+import std/sync
+import std/time/duration
+
+pub const engine_opening_reason: str = "The connection is still opening"
+pub const engine_session_busy_reason: str = "the session is running a script"
+const engine_free_seconds = 30
+
+pub enum EngineCatalog {
+    SqlServer(catalog: *mssql.Catalog)
+    Postgres(catalog: *pg.Catalog)
+}
+
+pub struct EngineColumns {
+    pub read: fn(str) -> core.Answer[core.TemporaryColumn[]]
+}
+
+pub struct EngineScalar {
+    pub value: str?
+}
+
+struct EngineReady {
+    endpoint: profiles.Endpoint
+    lanes: *core.Lanes[EngineCatalog]
+}
+
+fn engine_catalog_opened(endpoint: profiles.Endpoint) -> core.Answer[EngineCatalog] {
+    match endpoint {
+        SqlServer(target) => {
+            let catalog = mssql.catalog_new(target)
+            core.answered(EngineCatalog.SqlServer(catalog))
+        }
+        Postgres(target, _) => {
+            let catalog = pg.catalog_new(target) catch {
+                error => return core.unanswered_by[EngineCatalog](pg.describe_endpoint_error(error))
+            }
+            core.answered(EngineCatalog.Postgres(catalog))
+        }
+    }
+}
+
+fn engine_catalog_bound(catalog: EngineCatalog, lane: core.Lane) {
+    let statements = core.lane_statement_limit(lane)
+    match catalog {
+        SqlServer(held) => mssql.catalog_bound(held, statements)
+        Postgres(held) => pg.catalog_bound(held, core.lane_databases(lane), statements)
+    }
+}
+
+fn engine_catalog_abandoned(catalog: EngineCatalog) {
+    match catalog {
+        SqlServer(held) => mssql.catalog_abandon(held)
+        Postgres(held) => pg.catalog_abandon(held)
+    }
+}
+
+fn engine_catalog_discarded(catalog: EngineCatalog) {
+    match catalog {
+        SqlServer(held) => mssql.catalog_close(held)
+        Postgres(held) => pg.catalog_close(held)
+    }
+}
+
+fn engine_catalog_table(catalog: EngineCatalog, database: str, sql_text: str) -> core.Answer[core.Table] {
+    match catalog {
+        SqlServer(held) => {
+            let table = mssql.catalog_table(held, sql_text) catch {
+                error => return core.unanswered_by[core.Table](mssql.describe_session_error(error))
+            }
+            core.answered(table)
+        }
+        Postgres(held) => {
+            let table = pg.catalog_table(held, database, sql_text) catch {
+                error => return core.unanswered_by[core.Table](pg.describe_session_error(error))
+            }
+            core.answered(table)
+        }
+    }
+}
+
+fn engine_first_cell(table: core.Table) -> EngineScalar {
+    if table.rows.len == 0 || table.rows[0].len == 0 {
+        return EngineScalar { value: none }
+    }
+    EngineScalar { value: table.rows[0][0].value }
+}
+
+fn engine_catalog_scalar(catalog: EngineCatalog, database: str, sql_text: str) -> core.Answer[EngineScalar] {
+    match catalog {
+        SqlServer(held) => {
+            let table = mssql.catalog_table(held, sql_text) catch {
+                error => return core.unanswered_by[EngineScalar](mssql.describe_session_error(error))
+            }
+            core.answered(engine_first_cell(table))
+        }
+        Postgres(held) => {
+            let value = pg.catalog_execute(held, database, sql_text) catch {
+                error => return core.unanswered_by[EngineScalar](pg.describe_session_error(error))
+            }
+            core.answered(EngineScalar { value })
+        }
+    }
+}
+
+/// Gives the link its endpoint and its request lanes. Requests are answered once the connection has opened.
+pub fn engine_link_routed(link: *EngineLink, endpoint: profiles.Endpoint) {
+    let opened = fn() -> core.Answer[EngineCatalog] { engine_catalog_opened(endpoint) }
+    let hooks = core.Hooks[EngineCatalog] { open: opened, bind: engine_catalog_bound, abandon: engine_catalog_abandoned, discard: engine_catalog_discarded }
+    let lanes = core.lanes_new(hooks)
+    sync.lock(link.lock)
+    link.endpoint = some(endpoint)
+    link.lanes = some(lanes)
+    sync.unlock(link.lock)
+}
+
+/// Gives the link the lookup of temporary table columns on its session.
+pub fn engine_link_columns(link: *EngineLink, columns: EngineColumns) {
+    sync.lock(link.lock)
+    link.columns = some(columns)
+    sync.unlock(link.lock)
+}
+
+/// Invalidates every request begun before now and closes the catalogs the lanes hold.
+pub fn engine_link_lanes_closed(link: *EngineLink) {
+    sync.lock(link.lock)
+    let lanes = link.lanes
+    sync.unlock(link.lock)
+    match lanes {
+        some(held) => core.lanes_close(held)
+        none => {}
+    }
+}
+
+fn engine_ready(link: *EngineLink) -> EngineReady ! EngineError {
+    sync.lock(link.lock)
+    defer sync.unlock(link.lock)
+    if link.closed {
+        if link.failure.len > 0 {
+            fail EngineError.Failed(link.failure)
+        }
+        fail EngineError.Failed(engine_closed_reason)
+    }
+    if link.phase != EnginePhase.Open {
+        fail EngineError.Failed(engine_opening_reason)
+    }
+    let endpoint = link.endpoint ?? fail EngineError.Failed(engine_opening_reason)
+    let lanes = link.lanes ?? fail EngineError.Failed(engine_opening_reason)
+    EngineReady { endpoint, lanes }
+}
+
+fn engine_table_on(link: *EngineLink, lane: core.Lane, database: str, sql_text: str) -> core.Answer[core.Table] {
+    let ready = engine_ready(link) catch {
+        error => return core.unanswered_by[core.Table](describe_engine_error(error))
+    }
+    let work = fn(catalog: EngineCatalog) -> core.Answer[core.Table] { engine_catalog_table(catalog, database, sql_text) }
+    core.lanes_request(ready.lanes, lane, core.lane_limit(lane), work)
+}
+
+/// Every row `sql_text` produced for a tool window, under the columns of its last result set. SQL Server ignores `database`; PostgreSQL answers it from the client it keeps for that database.
+pub fn engine_table(link: *EngineLink, database: str, sql_text: str) -> core.Answer[core.Table] {
+    engine_table_on(link, core.Lane.Tools, database, sql_text)
+}
+
+/// The same as `engine_table`, for a query that repeats, so it never waits behind a tool window.
+pub fn engine_poll(link: *EngineLink, database: str, sql_text: str) -> core.Answer[core.Table] {
+    engine_table_on(link, core.Lane.Polls, database, sql_text)
+}
+
+/// Runs an action and answers its first value, waiting as long as the server takes.
+pub fn engine_execute(link: *EngineLink, database: str, sql_text: str) -> core.Answer[EngineScalar] {
+    let ready = engine_ready(link) catch {
+        error => return core.unanswered_by[EngineScalar](describe_engine_error(error))
+    }
+    let work = fn(catalog: EngineCatalog) -> core.Answer[EngineScalar] { engine_catalog_scalar(catalog, database, sql_text) }
+    core.lanes_request(ready.lanes, core.Lane.Actions, core.lane_limit(core.Lane.Actions), work)
+}
+
+fn engine_free_limit() -> duration.Duration {
+    duration.seconds(engine_free_seconds)
+}
+
+fn engine_free_read(endpoint: profiles.Endpoint, sql_text: str, limit: i64, cancel: *core.Cancel) -> core.Answer[core.Table] {
+    match endpoint {
+        SqlServer(target) => {
+            let table = mssql.read(target, sql_text, limit, cancel) catch {
+                error => return core.unanswered_by[core.Table](mssql.describe_session_error(error))
+            }
+            core.answered(table)
+        }
+        Postgres(target, _) => {
+            let table = pg.read(target, sql_text, limit, engine_free_limit(), cancel) catch {
+                error => return core.unanswered_by[core.Table](pg.describe_session_error(error))
+            }
+            core.answered(table)
+        }
+    }
+}
+
+fn engine_free_explain(endpoint: profiles.Endpoint, sql_text: str, cancel: *core.Cancel) -> core.Answer[str] {
+    match endpoint {
+        SqlServer(target) => {
+            let plan = mssql.explain(target, sql_text, cancel) catch {
+                error => return core.unanswered_by[str](mssql.describe_session_error(error))
+            }
+            core.answered(plan)
+        }
+        Postgres(target, _) => {
+            let plan = pg.explain(target, sql_text, engine_free_limit(), cancel) catch {
+                error => return core.unanswered_by[str](pg.describe_session_error(error))
+            }
+            core.answered(plan)
+        }
+    }
+}
+
+fn engine_free[T](work: fn(*core.Cancel) -> core.Answer[T]) -> core.Answer[T] {
+    let cancel = core.new_cancel()
+    let limit = engine_free_limit()
+    let stop = fn() { core.cancel_request(cancel) }
+    let finish = fn() {}
+    let run = fn() -> core.Answer[T] { work(cancel) }
+    let ran = core.limited(some(limit), stop, finish, run)
+    if ran.expired {
+        return core.unanswered_by[T](core.stopped_text(limit))
+    }
+    ran.answer
+}
+
+/// Reads up to `limit` rows of one query on a connection of its own, stopped after 30 seconds.
+pub fn engine_read(link: *EngineLink, sql_text: str, limit: i64) -> core.Answer[core.Table] {
+    let ready = engine_ready(link) catch {
+        error => return core.unanswered_by[core.Table](describe_engine_error(error))
+    }
+    let work = fn(cancel: *core.Cancel) -> core.Answer[core.Table] { engine_free_read(ready.endpoint, sql_text, limit, cancel) }
+    engine_free(work)
+}
+
+/// The plan of one query on a connection of its own, stopped after 30 seconds.
+pub fn engine_explain(link: *EngineLink, sql_text: str) -> core.Answer[str] {
+    let ready = engine_ready(link) catch {
+        error => return core.unanswered_by[str](describe_engine_error(error))
+    }
+    let work = fn(cancel: *core.Cancel) -> core.Answer[str] { engine_free_explain(ready.endpoint, sql_text, cancel) }
+    engine_free(work)
+}
+
+/// The columns of a temporary table of the session, or the reason there are none to give. A session that is running a script is not interrupted.
+pub fn engine_session_columns(link: *EngineLink, table: str) -> core.Answer[core.TemporaryColumn[]] {
+    let _ = engine_ready(link) catch {
+        error => return core.unanswered_by[core.TemporaryColumn[]](describe_engine_error(error))
+    }
+    sync.lock(link.lock)
+    let columns = link.columns
+    sync.unlock(link.lock)
+    let held = columns ?? return core.unanswered_by[core.TemporaryColumn[]](engine_opening_reason)
+    if !sync.try_lock(link.session_lock) {
+        return core.unanswered_by[core.TemporaryColumn[]](engine_session_busy_reason)
+    }
+    defer sync.unlock(link.session_lock)
+    held.read(table)
+}
+
+/// The connection string a PostgreSQL link opened with, routed through its tunnel, or none while the link is not open or holds another engine.
+pub fn engine_link_conninfo(link: *EngineLink) -> str? {
+    sync.lock(link.lock)
+    let endpoint = link.endpoint
+    sync.unlock(link.lock)
+    let held = endpoint ?? return none
+    match held {
+        Postgres(target, _) => some(target.conninfo)
+        SqlServer(_) => none
+    }
+}

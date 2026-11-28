@@ -1,0 +1,457 @@
+import islands = std/ui/islands
+import std/file
+import std/filepath
+import std/testing
+import std/text
+import std/time
+import std/time/duration
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+import std/ui/scene
+
+struct PaletteRig {
+    cx: ui.Context
+    state: ui.Signal[Shell]
+    paint: fn() -> ui.Element
+}
+
+fn palette_rig_of(initial_state: Shell) -> PaletteRig {
+    let r = rig(initial_state)
+    PaletteRig { cx: r.cx, state: r.state, paint: r.paint }
+}
+
+fn palette_hosted(top: str) -> PaletteRig {
+    let r = hosted_files(top)
+    keys_install(r.cx)
+    PaletteRig { cx: r.cx, state: r.state, paint: r.paint }
+}
+
+fn palette_frame_of(r: PaletteRig) -> scene.Scene {
+    ui.frame(r.cx, r.paint, geometry.size(window_w, window_h), 1.0)
+}
+
+fn palette_press(r: PaletteRig, key: platform.Key, modifiers: platform.Modifiers) {
+    palette_frame_of(r)
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key, modifiers }))
+}
+
+fn palette_chord(r: PaletteRig, letter: str, modifiers: platform.Modifiers) {
+    palette_press(r, platform.Key.Character(letter), modifiers)
+}
+
+fn palette_named(r: PaletteRig, named: platform.NamedKey) {
+    palette_press(r, platform.Key.Named(named), platform.Modifiers {})
+}
+
+fn palette_type(r: PaletteRig, content: str) {
+    palette_frame_of(r)
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Character(content), text: content }))
+}
+
+fn palette_open_commands(r: PaletteRig) {
+    palette_chord(r, "p", chrome_ctrl_shift())
+    palette_frame_of(r)
+    palette_frame_of(r)
+}
+
+fn palette_open_files(r: PaletteRig) {
+    palette_chord(r, "p", chrome_ctrl())
+    palette_frame_of(r)
+    palette_frame_of(r)
+}
+
+fn palette_query(r: PaletteRig) -> str {
+    ui.get(r.state).palette.query
+}
+
+fn palette_is_open(r: PaletteRig) -> bool {
+    ui.get(r.state).palette.open
+}
+
+fn palette_rows(r: PaletteRig) -> i64 {
+    var found = 0
+    for index in 0..40 {
+        if ui.bounds_of(r.cx, "{palette_id}-{index}") != none {
+            found += 1
+        }
+    }
+    found
+}
+
+fn palette_active_notice(r: PaletteRig) -> str {
+    let tab = tabs_active(ui.get(r.state).tabs) ?? return "no tab"
+    tab.notice ?? ""
+}
+
+fn test_ctrl_shift_p_and_f1_open_the_palette_on_commands_with_the_query_field_focused(t: *testing.T) {
+    let r = palette_rig_of(initial())
+    palette_chord(r, "p", chrome_ctrl_shift())
+    t.is_true(palette_is_open(r))
+    t.equal(palette_query(r), ">")
+    t.equal(ui.focused(r.cx), islands.picker_field_of(palette_id))
+    palette_frame_of(r)
+    palette_named(r, platform.NamedKey.Escape)
+    t.is_false(palette_is_open(r))
+    palette_press(r, platform.Key.Named(platform.NamedKey.Function(1)), platform.Modifiers {})
+    t.is_true(palette_is_open(r))
+    t.equal(palette_query(r), ">")
+}
+
+fn test_ctrl_p_opens_the_palette_on_files_with_an_empty_query(t: *testing.T) {
+    let r = palette_rig_of(initial())
+    palette_chord(r, "p", chrome_ctrl())
+    t.is_true(palette_is_open(r))
+    t.equal(palette_query(r), "")
+}
+
+fn test_typing_after_the_prefilled_prefix_lands_after_it(t: *testing.T) {
+    let r = palette_rig_of(initial())
+    palette_open_commands(r)
+    palette_type(r, "r")
+    palette_type(r, "u")
+    palette_frame_of(r)
+    t.equal(palette_query(r), ">ru")
+}
+
+fn test_the_palette_is_a_six_hundred_wide_card_centred_under_the_title_bar(t: *testing.T) {
+    let r = palette_rig_of(initial())
+    palette_open_commands(r)
+    let panel = ui.bounds_of(r.cx, palette_id) ?? geometry.Rect {}
+    same_number(t, panel.width, 600.0)
+    same_number(t, panel.x, (window_w - 600.0) / 2.0)
+    same_number(t, panel.y, islands.title_height + island_gap)
+}
+
+fn test_the_commands_are_listed_with_their_chords_and_filtered_as_the_query_changes(t: *testing.T) {
+    let r = palette_rig_of(initial())
+    palette_open_commands(r)
+    let all = palette_rows(r)
+    t.is_true(all >= 12)
+    palette_type(r, "s")
+    palette_type(r, "e")
+    palette_type(r, "r")
+    palette_type(r, "v")
+    palette_frame_of(r)
+    t.equal(palette_query(r), ">serv")
+    t.equal(palette_rows(r), 1)
+}
+
+fn test_a_filter_matching_no_command_lists_none(t: *testing.T) {
+    let r = palette_rig_of(initial())
+    palette_open_commands(r)
+    palette_type(r, "q")
+    palette_type(r, "q")
+    palette_type(r, "q")
+    palette_frame_of(r)
+    t.equal(palette_rows(r), 0)
+    palette_named(r, platform.NamedKey.Enter)
+    t.is_true(palette_is_open(r))
+}
+
+fn test_enter_runs_the_selected_command_and_closes_the_palette(t: *testing.T) {
+    let r = palette_rig_of(initial())
+    palette_open_commands(r)
+    for letter in ["f", "i", "l", "e", "s"] {
+        palette_type(r, letter)
+    }
+    palette_frame_of(r)
+    palette_named(r, platform.NamedKey.Enter)
+    t.is_false(palette_is_open(r))
+    t.equal(ui.get(r.state).panel, Panel.Files)
+    t.is_true(ui.get(r.state).panel_open)
+}
+
+fn test_the_arrow_keys_move_the_selection_and_enter_runs_that_command(t: *testing.T) {
+    let r = palette_rig_of(initial())
+    palette_open_commands(r)
+    palette_type(r, "v")
+    palette_type(r, "i")
+    palette_type(r, "e")
+    palette_type(r, "w")
+    palette_type(r, ":")
+    palette_frame_of(r)
+    t.is_true(palette_rows(r) >= 3)
+    palette_named(r, platform.NamedKey.Down)
+    palette_frame_of(r)
+    t.equal(ui.get(r.state).palette.selected, 1)
+    palette_named(r, platform.NamedKey.Up)
+    palette_frame_of(r)
+    palette_named(r, platform.NamedKey.Up)
+    palette_frame_of(r)
+    t.is_true(ui.get(r.state).palette.selected > 1)
+}
+
+fn test_clicking_a_command_runs_it(t: *testing.T) {
+    let r = palette_rig_of(initial())
+    palette_open_commands(r)
+    for letter in ["s", "e", "t", "t", "i", "n", "g", "s"] {
+        palette_type(r, letter)
+    }
+    palette_frame_of(r)
+    t.equal(palette_rows(r), 1)
+    let row = ui.bounds_of(r.cx, "{palette_id}-0") ?? geometry.Rect {}
+    ui.dispatch(r.cx, platform.Event.PointerMoved(row.x + 20.0, row.y + 10.0))
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Left, x: row.x + 20.0, y: row.y + 10.0 }))
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Left, x: row.x + 20.0, y: row.y + 10.0 }))
+    t.is_false(palette_is_open(r))
+    t.is_true(settings_open(ui.get(r.state)))
+}
+
+fn test_escape_closes_the_palette_and_gives_the_focus_back_to_the_editor(t: *testing.T) {
+    let r = palette_rig_of(editing("select 1"))
+    palette_frame_of(r)
+    palette_open_commands(r)
+    palette_named(r, platform.NamedKey.Escape)
+    t.is_false(palette_is_open(r))
+    let tab = tabs_active(ui.get(r.state).tabs) ?? panic("no tab")
+    t.equal(ui.focused(r.cx), editor_key(tab.id))
+}
+
+fn test_pressing_outside_the_palette_closes_it(t: *testing.T) {
+    let r = palette_rig_of(initial())
+    palette_open_commands(r)
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Left, x: 40.0, y: 700.0 }))
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Left, x: 40.0, y: 700.0 }))
+    t.is_false(palette_is_open(r))
+}
+
+fn test_run_is_listed_with_a_tab_open_and_runs_through_the_palette(t: *testing.T) {
+    let r = palette_rig_of(editing("select 1"))
+    palette_open_commands(r)
+    for letter in ["q", "u", "e", "r", "y", " ", "r", "u", "n"] {
+        palette_type(r, letter)
+    }
+    palette_frame_of(r)
+    t.equal(palette_query(r), ">query run")
+    palette_named(r, platform.NamedKey.Enter)
+    t.is_false(palette_is_open(r))
+    t.equal(palette_active_notice(r), no_engine_notice)
+}
+
+fn test_choosing_new_query_opens_a_tab(t: *testing.T) {
+    let r = palette_rig_of(initial())
+    palette_open_commands(r)
+    for letter in ["n", "e", "w", " ", "q"] {
+        palette_type(r, letter)
+    }
+    palette_frame_of(r)
+    palette_named(r, platform.NamedKey.Enter)
+    t.equal(ui.get(r.state).tabs.items.len, 1)
+}
+
+fn test_the_palette_command_reopens_the_palette_on_commands(t: *testing.T) {
+    let r = palette_rig_of(initial())
+    palette_open_files(r)
+    palette_type(r, ">")
+    palette_frame_of(r)
+    t.equal(palette_query(r), ">")
+    for letter in ["g", "o"] {
+        palette_type(r, letter)
+    }
+    palette_frame_of(r)
+    palette_named(r, platform.NamedKey.Enter)
+    t.is_true(palette_is_open(r))
+    t.equal(palette_query(r), "")
+}
+
+fn test_files_mode_without_a_workspace_says_how_to_open_one(t: *testing.T) {
+    let r = palette_rig_of(initial())
+    palette_open_files(r)
+    t.equal(palette_rows(r), 0)
+    t.equal(ui.get(r.state).palette.ranked.len, 0)
+}
+
+fn test_the_colon_prefix_goes_to_a_line_and_column_of_the_open_query(t: *testing.T) {
+    let r = palette_rig_of(editing("select 1\r\nselect 22\r\nselect 333"))
+    palette_frame_of(r)
+    palette_open_files(r)
+    for letter in [":", "2", ":", "4"] {
+        palette_type(r, letter)
+    }
+    palette_frame_of(r)
+    t.equal(palette_query(r), ":2:4")
+    palette_named(r, platform.NamedKey.Enter)
+    t.is_false(palette_is_open(r))
+    let tab = tabs_active(ui.get(r.state).tabs) ?? panic("no tab")
+    let caret = ui.text_area_selection(r.cx, editor_key(tab.id)).caret
+    t.equal(caret.line, 1)
+    t.equal(caret.column, 3)
+}
+
+fn test_a_line_that_is_not_a_number_keeps_the_palette_open(t: *testing.T) {
+    let r = palette_rig_of(editing("select 1"))
+    palette_frame_of(r)
+    palette_open_files(r)
+    for letter in [":", "x"] {
+        palette_type(r, letter)
+    }
+    palette_frame_of(r)
+    palette_named(r, platform.NamedKey.Enter)
+    t.is_true(palette_is_open(r))
+}
+
+fn palette_indexed_names(r: PaletteRig) -> str[] {
+    var names: str[] = []
+    for candidate in ui.get(r.state).palette.index.candidates {
+        names.push(candidate.name)
+    }
+    names
+}
+
+fn palette_listed(r: PaletteRig) -> bool {
+    for _ in 0..600 {
+        palette_frame_of(r)
+        if ui.get(r.state).palette.index.listing == PaletteListing.Ready {
+            palette_frame_of(r)
+            return true
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    false
+}
+
+fn test_files_mode_lists_the_workspace_files_without_hidden_ones_and_opens_the_chosen_one(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = palette_hosted(top)
+    for _ in 0..400 {
+        palette_frame_of(r)
+        if ui.get(r.state).files.tree.workspace.roots.len > 0 {
+            break
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    palette_open_files(r)
+    t.is_true(palette_listed(r))
+    t.equal(palette_indexed_names(r).len, 4)
+    t.equal(palette_rows(r), 4)
+    for letter in ["i", "n", "n", "e", "r"] {
+        palette_type(r, letter)
+    }
+    palette_frame_of(r)
+    t.equal(palette_rows(r), 1)
+    palette_named(r, platform.NamedKey.Enter)
+    t.is_false(palette_is_open(r))
+    for {
+        palette_frame_of(r)
+        if ui.get(r.state).tabs.items.len == 1 {
+            break
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    t.equal(ui.get(r.state).tabs.items[0].document.title, "inner.sql")
+}
+
+fn test_enter_pressed_while_the_files_are_listed_opens_the_first_file_when_they_arrive(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = palette_hosted(top)
+    for _ in 0..400 {
+        palette_frame_of(r)
+        if ui.get(r.state).files.tree.workspace.roots.len > 0 {
+            break
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    let roots = ui.get(r.state).files.tree.workspace.roots
+    let paths = palette_root_paths(roots)
+    ui.update(r.state, fn(s: Shell) -> Shell {
+        let opened = palette_opened_with(s.palette, "inner", "", [])
+        palette_with(s, palette_listing_started(opened, paths))
+    })
+    palette_frame_of(r)
+    palette_frame_of(r)
+    ui.set_focus(r.cx, islands.picker_field_of(palette_id))
+    palette_named(r, platform.NamedKey.Enter)
+    t.is_true(palette_is_open(r))
+    t.is_true(ui.get(r.state).palette.entered)
+    let found = palette_walk(roots)
+    ui.update(r.state, fn(s: Shell) -> Shell { palette_with(s, palette_indexed(s.palette, paths, found)) })
+    palette_frame_of(r)
+    palette_frame_of(r)
+    t.is_false(palette_is_open(r))
+    for _ in 0..600 {
+        palette_frame_of(r)
+        if ui.get(r.state).tabs.items.len == 1 {
+            break
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    t.equal(ui.get(r.state).tabs.items.len, 1)
+    t.equal(ui.get(r.state).tabs.items[0].document.title, "inner.sql")
+}
+
+fn test_opening_the_palette_again_while_its_files_are_being_listed_starts_no_second_walk(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = palette_hosted(top)
+    for _ in 0..400 {
+        palette_frame_of(r)
+        if ui.get(r.state).files.tree.workspace.roots.len > 0 {
+            break
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    palette_index_started(r.state)
+    let first = ui.get(r.state).palette.index.generation
+    palette_index_started(r.state)
+    palette_index_started(r.state)
+    t.equal(ui.get(r.state).palette.index.generation, first)
+    t.is_true(ui.get(r.state).palette.index.walking)
+    t.is_true(palette_listed(r))
+    t.is_false(ui.get(r.state).palette.index.walking)
+    palette_index_started(r.state)
+    t.equal(ui.get(r.state).palette.index.generation, first + 1)
+    for _ in 0..600 {
+        palette_frame_of(r)
+        if !ui.get(r.state).palette.index.walking {
+            break
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    t.is_false(ui.get(r.state).palette.index.walking)
+    t.equal(palette_indexed_names(r).len, 4)
+}
+
+fn test_recent_files_the_walk_missed_are_added_while_they_are_on_disk(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let inner = files_at(files_at(top, "zeta"), "inner.sql")
+    let found = [palette_candidate(inner, "inner.sql", "zeta")]
+    let outside = files_at(top, "readme.md")
+    let joined = palette_with_recent(found, [text.replace(inner, "\\", "/"), outside, files_at(top, "gone.sql"), outside])
+    t.equal(joined.len, 2)
+    t.equal(joined[1].name, "readme.md")
+    t.equal(joined[1].folder, filepath.clean(top))
+}
+
+fn test_files_mode_lists_a_recent_file_outside_the_workspace_first(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let elsewhere = files_scratch(t)
+    defer file.remove_all(elsewhere) or {}
+    let outside = files_at(elsewhere, "outside.sql")
+    files_put(t, outside, "select 2")
+    let r = palette_hosted(top)
+    for _ in 0..400 {
+        palette_frame_of(r)
+        if ui.get(r.state).files.tree.workspace.roots.len > 0 {
+            break
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, tabs_file_recorded(s.tabs, outside)) })
+    palette_open_files(r)
+    t.is_true(palette_listed(r))
+    t.equal(palette_rows(r), 5)
+    let p = ui.get(r.state).palette
+    t.equal(p.index.candidates[p.ranked[0]].path, outside)
+}
+
+fn test_without_a_workspace_the_files_list_says_to_open_one_until_a_recent_file_is_listed(t: *testing.T) {
+    var s = initial()
+    t.equal(palette_files_status(s) ?? "", palette_no_workspace)
+    s.palette = palette_indexed(palette_listing_started(PaletteState {}, []), [], [palette_candidate("C:\\a.sql", "a.sql", "C:\\")])
+    t.is_none(palette_files_status(s))
+}

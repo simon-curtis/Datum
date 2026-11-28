@@ -1,0 +1,683 @@
+import core
+import islands = std/ui/islands
+import pg
+import profiles
+import std/testing
+import std/time
+import std/time/duration
+import std/ui
+import win32
+
+const pg_db: str = "sales"
+
+fn pg_profile_of(id: str) -> profiles.Profile {
+    var profile = engine_profile_of(id, profiles.Kind.Postgres)
+    profile.server = "127.0.0.1"
+    profile.port = some(1)
+    profile
+}
+
+fn pg_rig(id: str) -> TreeRig {
+    win32.write_credential(engine_test_service(), id, "secret") or {}
+    let gate = chan[bool](8)
+    let starts = chan[bool](8)
+    let r = tree_rig_serving(engine_listing_shell([pg_profile_of(id)]), tree_gated_serve(gate, starts))
+    TreeRig { r, gate, starts, id }
+}
+
+fn pg_schema() -> core.Path {
+    let schemas = core.path_group(core.Path.Database(pg_db), core.Kind.Schema)
+    core.Path.Entry(new(schemas), core.Kind.Schema, 2200, "public", "")
+}
+
+fn pg_orders() -> core.Path {
+    core.Path.Entry(new(core.path_group(pg_schema(), core.Kind.Table)), core.Kind.Table, 16385, "orders", "")
+}
+
+fn pg_policy() -> core.Path {
+    core.Path.Entry(new(core.path_group(pg_orders(), core.Kind.Policy)), core.Kind.Policy, 9100, "tenant_isolation", "")
+}
+
+fn pg_groups(parent: core.Path, kinds: core.Kind[]) -> core.Node[] {
+    var nodes: core.Node[] = []
+    for kind in kinds {
+        nodes.push(core.new_node(core.path_group(parent, kind), none))
+    }
+    nodes
+}
+
+fn pg_seeds() -> TreeSeed[] {
+    pg_seeds_with([core.new_node(pg_orders(), none)])
+}
+
+fn pg_seeds_with(listed: core.Node[]) -> TreeSeed[] {
+    let db = core.Path.Database(pg_db)
+    let schemas = core.path_group(db, core.Kind.Schema)
+    let tables = core.path_group(pg_schema(), core.Kind.Table)
+    let policies = core.path_group(pg_orders(), core.Kind.Policy)
+    [
+        TreeSeed { path: core.Path.Server, nodes: [core.new_node(db, none)] }
+        TreeSeed { path: db, nodes: pg_groups(db, core.database_kinds()) }
+        TreeSeed { path: schemas, nodes: [core.new_node(pg_schema(), none)] }
+        TreeSeed { path: pg_schema(), nodes: pg_groups(pg_schema(), core.schema_kinds()) }
+        TreeSeed { path: tables, nodes: listed }
+        TreeSeed { path: pg_orders(), nodes: pg_groups(pg_orders(), core.kind_collections(core.Kind.Table)) }
+        TreeSeed { path: policies, nodes: [core.new_node(pg_policy(), none)] }
+    ]
+}
+
+fn pg_ready(tr: TreeRig) -> bool {
+    tree_connect_with(tr, pg_seeds())
+    tree_has(tr.r, pg_db)
+}
+
+fn pg_menu(tr: TreeRig, label: str) -> islands.MenuItem[] {
+    shot(tr.r)
+    let row = tree_shown(tr.r)[tree_index(tr.r, label)]
+    ui.update(tr.r.state, fn(s: Shell) -> Shell { with_servers(s, list_menu_for(s.servers, row.key)) })
+    tree_row_menu_prepared(tr.r.state, row)
+    server_menu_items(tr.r.state, chrome_of(tr.r), ui.get(tr.r.state).servers)
+}
+
+fn pg_loading(r: Rig, server: str, path: core.Path) -> TreeRequest[] {
+    let s = ui.get(r.state)
+    let link = tree_link(s, server) ?? panic("no link")
+    var found: TreeRequest[] = []
+    for ancestor in tree_reveal_chain(path) {
+        let load = tree_load_of(s.servers.tree, server, ancestor) ?? continue
+        match load {
+            Loading(ticket) => found.push(TreeRequest { server, path: ancestor, link, connects: false, ticket })
+            _ => {}
+        }
+    }
+    found
+}
+
+fn pg_answered_while_revealing(r: Rig, server: str, path: core.Path, answer: fn(TreeRequest) -> TreeLoad) {
+    for _ in 0..12 {
+        if ui.get(r.state).servers.tree.revealing == none {
+            return
+        }
+        let pending = pg_loading(r, server, path)
+        if pending.len == 0 {
+            return
+        }
+        for request in pending {
+            ui.update(r.state, fn(c: Shell) -> Shell { tree_answered_in(c, request, answer(request)) })
+            tree_reveal_checked(r.state)
+        }
+    }
+}
+
+fn pg_choose(items: islands.MenuItem[], label: str) {
+    for item in items {
+        if item.label == label {
+            let act = item.action
+            act()
+            return
+        }
+    }
+    panic("no menu item called {label}")
+}
+
+fn pg_selected_path(r: Rig) -> core.Path {
+    let subject = ui.get(r.state).servers.tree.selected ?? panic("nothing is selected")
+    subject.path ?? panic("the selection has no path")
+}
+
+fn pg_status(r: Rig) -> TreeStatus {
+    ui.get(r.state).servers.tree.status ?? TreeStatus { text: "", failed: false }
+}
+
+fn pg_queued_paths(r: Rig) -> core.Path[] {
+    var found: core.Path[] = []
+    for request in ui.get(r.state).servers.tree.queued {
+        found.push(request.path)
+    }
+    found
+}
+
+fn pg_queued(r: Rig, path: core.Path) -> bool {
+    for queued in pg_queued_paths(r) {
+        if core.paths_equal(queued, path) {
+            return true
+        }
+    }
+    false
+}
+
+fn pg_dropped(id: str, path: core.Path, after: TreeAfter) -> TreeStatement {
+    TreeStatement { server: id, path, sql: "DROP TABLE \"public\".\"orders\";", after }
+}
+
+fn pg_done() -> core.Answer[EngineScalar] {
+    core.answered(EngineScalar { value: none })
+}
+
+fn pg_settled(r: Rig, statement: TreeStatement, answer: core.Answer[EngineScalar]) {
+    ui.update(r.state, fn(s: Shell) -> Shell { tree_statement_settled(s, statement, answer) })
+}
+
+fn test_a_connected_postgres_server_menu_lists_the_server_statements_and_a_sql_server_does_not(t: *testing.T) {
+    let id = "pg1"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.equal_slice(engine_labels(engine_menu(tr.r, "connection:{id}")), ["Connect", "Edit", "Remove"])
+    t.is_true(pg_ready(tr))
+    t.equal_slice(engine_labels(engine_menu(tr.r, "connection:{id}")), ["Disconnect", "Edit", "Remove", "Dashboard", "pgAgent jobs", "Reload configuration", "Add named restore point…", "Pause WAL replay", "Resume WAL replay", "Backup server…", "Backup globals…", "Restore…"])
+    let sql = "tw30"
+    defer tree_sql_forgotten(sql)
+    let other = tree_sql_rig(sql)
+    tree_connected(other)
+    t.equal_slice(engine_labels(engine_menu(other.r, "connection:{sql}")), ["Disconnect", "Edit", "Remove", "Dashboard", "Health check", "Agent jobs", "Restore database…"])
+}
+
+fn test_a_database_row_menu_ends_with_refresh_and_a_group_row_offers_its_template(t: *testing.T) {
+    let id = "pg2"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    t.equal_slice(engine_labels(pg_menu(tr, pg_db)), ["New query", "CREATE script", "Maintenance…", "PSQL tool", "Dashboard", "Search objects…", "Backup…", "Grant…", "Restore…", "Properties…", "Settings…", "Security label…", "Drop…", "Drop cascade…", "Refresh"])
+    tree_chevron(tr.r, pg_db)
+    t.is_true(tree_has(tr.r, "Extensions"))
+    t.equal_slice(engine_labels(pg_menu(tr, "Extensions")), ["Create extension…", "New extension script", "Refresh"])
+}
+
+fn test_the_new_query_item_opens_a_query_on_the_database(t: *testing.T) {
+    let id = "pg3"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    let before = ui.get(tr.r.state).tabs.items.len
+    let items = pg_menu(tr, pg_db)
+    pg_choose(items, "New query")
+    t.equal(ui.get(tr.r.state).tabs.items.len, before + 1)
+    t.equal(tree_tab_database(tr.r), pg_db)
+    t.equal(tree_tab_text(tr.r), "")
+}
+
+fn test_a_template_item_opens_the_template_for_its_kind_in_a_new_tab_on_the_database(t: *testing.T) {
+    let id = "pg4"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    tree_chevron(tr.r, pg_db)
+    pg_choose(pg_menu(tr, "Extensions"), "New extension script")
+    t.equal(tree_tab_text(tr.r), pg.template(core.Kind.Extension, core.path_group(core.Path.Database(pg_db), core.Kind.Extension)))
+    t.equal(tree_tab_database(tr.r), pg_db)
+}
+
+fn test_revealing_an_object_opens_every_row_above_it_selects_it(t: *testing.T) {
+    let id = "pg5"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    tree_reveal(tr.r.state, id, pg_orders())
+    shot(tr.r)
+    t.is_true(core.paths_equal(pg_selected_path(tr.r), pg_orders()))
+    t.is_true(ui.get(tr.r.state).servers.tree.revealing == none)
+    for label in [pg_db, "Schemas", "public", "Tables", "orders"] {
+        t.is_true(tree_has(tr.r, label))
+    }
+    t.is_true(ui.get(tr.r.state).panel_open)
+}
+
+fn test_revealing_an_object_under_a_folded_group_opens_the_fold_too(t: *testing.T) {
+    let id = "pg6"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    tree_reveal(tr.r.state, id, pg_policy())
+    shot(tr.r)
+    t.is_true(core.paths_equal(pg_selected_path(tr.r), pg_policy()))
+    t.is_true(tree_has(tr.r, "tenant_isolation"))
+    t.is_true(tree_has(tr.r, "RLS Policies"))
+    t.is_true(tree_index(tr.r, "RLS Policies") < tree_index(tr.r, "tenant_isolation"))
+}
+
+fn pg_seeded_answer(request: TreeRequest) -> TreeLoad {
+    for seed in pg_seeds() {
+        if core.paths_equal(seed.path, request.path) {
+            return TreeLoad.Loaded(seed.nodes)
+        }
+    }
+    TreeLoad.Loaded([])
+}
+
+fn pg_unread() -> TreeRig {
+    let id = "pg7"
+    let tr = pg_rig(id)
+    let seeds = pg_seeds()
+    tree_connect_with(tr, [seeds[0]])
+    tr
+}
+
+fn test_a_reveal_reads_what_is_not_read_yet_and_selects_the_row_when_the_last_read_arrives(t: *testing.T) {
+    defer tree_sql_forgotten("pg7")
+    let tr = pg_unread()
+    t.is_true(tree_has(tr.r, pg_db))
+    let s = ui.get(tr.r.state)
+    let link = tree_link(s, tr.id)
+    let revealed = tree_revealed_in(s.servers.tree, tr.id, pg_orders(), link)
+    ui.update(tr.r.state, fn(c: Shell) -> Shell { tree_with(c, revealed) })
+    var pending = revealed.queued
+    t.equal(pending.len, 4)
+    ui.update(tr.r.state, fn(c: Shell) -> Shell { tree_with(c, tree_drained(c.servers.tree)) })
+    for at, request in pending {
+        t.is_true(ui.get(tr.r.state).servers.tree.revealing != none)
+        ui.update(tr.r.state, fn(c: Shell) -> Shell { tree_answered_in(c, request, pg_seeded_answer(request)) })
+        tree_reveal_checked(tr.r.state)
+    }
+    t.is_true(ui.get(tr.r.state).servers.tree.revealing == none)
+    t.is_true(core.paths_equal(pg_selected_path(tr.r), pg_orders()))
+}
+
+fn test_a_reveal_whose_reads_fail_reads_the_group_once_more_then_notes_it_and_selects_nothing(t: *testing.T) {
+    defer tree_sql_forgotten("pg7")
+    let tr = pg_unread()
+    let s = ui.get(tr.r.state)
+    let link = tree_link(s, tr.id)
+    let revealed = tree_revealed_in(s.servers.tree, tr.id, pg_orders(), link)
+    ui.update(tr.r.state, fn(c: Shell) -> Shell { tree_with(c, tree_drained(revealed)) })
+    pg_answered_while_revealing(tr.r, tr.id, pg_orders(), fn(request: TreeRequest) -> TreeLoad { TreeLoad.Failed("no route") })
+    let tree = ui.get(tr.r.state).servers.tree
+    t.is_true(tree.revealing == none)
+    t.is_true(tree.selected == none)
+    let note = tree.status ?? panic("no note")
+    t.equal(note.text, tree_reveal_missing_note("orders"))
+    t.is_true(note.failed)
+}
+
+fn pg_listed_without_orders(id: str) -> TreeRig {
+    let tr = pg_rig(id)
+    tree_connect_with(tr, pg_seeds_with([]))
+    tr
+}
+
+fn test_a_searched_object_missing_from_a_loaded_group_reads_the_group_again_and_selects_it_when_it_appears(t: *testing.T) {
+    let id = "pg27"
+    defer tree_sql_forgotten(id)
+    let tr = pg_listed_without_orders(id)
+    t.is_true(tree_has(tr.r, pg_db))
+    tree_reveal(tr.r.state, id, pg_orders())
+    let waiting = ui.get(tr.r.state).servers.tree.revealing ?? panic("the reveal ended")
+    t.is_true(waiting.reloaded)
+    t.is_true(ui.get(tr.r.state).servers.tree.selected == none)
+    let tables = core.path_group(pg_schema(), core.Kind.Table)
+    let request = pg_loading(tr.r, id, pg_orders())[0]
+    t.is_true(core.paths_equal(request.path, tables))
+    ui.update(tr.r.state, fn(c: Shell) -> Shell { tree_answered_in(c, request, TreeLoad.Loaded([core.new_node(pg_orders(), none)])) })
+    tree_reveal_checked(tr.r.state)
+    let tree = ui.get(tr.r.state).servers.tree
+    t.is_true(tree.revealing == none)
+    t.is_true(tree.status == none)
+    t.is_true(core.paths_equal(pg_selected_path(tr.r), pg_orders()))
+}
+
+fn test_a_searched_object_still_missing_after_the_group_is_read_again_is_noted_and_the_group_is_not_read_a_third_time(t: *testing.T) {
+    let id = "pg28"
+    defer tree_sql_forgotten(id)
+    let tr = pg_listed_without_orders(id)
+    tree_reveal(tr.r.state, id, pg_orders())
+    let request = pg_loading(tr.r, id, pg_orders())[0]
+    ui.update(tr.r.state, fn(c: Shell) -> Shell { tree_answered_in(c, request, TreeLoad.Loaded([])) })
+    tree_reveal_checked(tr.r.state)
+    let tree = ui.get(tr.r.state).servers.tree
+    t.is_true(tree.revealing == none)
+    t.is_true(tree.selected == none)
+    t.equal(pg_loading(tr.r, id, pg_orders()).len, 0)
+    let note = tree.status ?? panic("no note")
+    t.equal(note.text, tree_reveal_missing_note("orders"))
+    t.is_true(note.failed)
+}
+
+fn test_a_dropped_object_that_was_selected_moves_the_selection_to_its_connection_and_reloads_its_group(t: *testing.T) {
+    let id = "pg8"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    tree_reveal(tr.r.state, id, pg_orders())
+    t.is_true(ui.get(tr.r.state).details.subject != none)
+    pg_settled(tr.r, TreeStatement { server: id, path: pg_orders(), sql: "DROP TABLE \"public\".\"orders\";", after: TreeAfter.Removed }, pg_done())
+    let subject = ui.get(tr.r.state).servers.tree.selected ?? panic("nothing is selected")
+    t.equal(subject.kind, RowKind.Connection)
+    t.equal(subject.key, connection_key(id))
+    t.equal(ui.get(tr.r.state).servers.selected, connection_key(id))
+    t.is_true(ui.get(tr.r.state).details.subject == none)
+    t.is_true(pg_queued(tr.r, core.path_group(pg_schema(), core.Kind.Table)))
+    t.equal(pg_status(tr.r).text, "Done: DROP TABLE \"public\".\"orders\";")
+    t.is_false(pg_status(tr.r).failed)
+}
+
+fn test_a_drop_of_another_object_keeps_the_selection_and_a_failed_drop_keeps_it_and_reports_the_reason(t: *testing.T) {
+    let id = "pg9"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    tree_reveal(tr.r.state, id, pg_orders())
+    let other = core.Path.Entry(new(core.path_group(pg_schema(), core.Kind.Table)), core.Kind.Table, 16390, "customers", "")
+    pg_settled(tr.r, TreeStatement { server: id, path: other, sql: "DROP TABLE x;", after: TreeAfter.Removed }, pg_done())
+    t.is_true(core.paths_equal(pg_selected_path(tr.r), pg_orders()))
+    pg_settled(tr.r, TreeStatement { server: id, path: pg_orders(), sql: "DROP TABLE x;", after: TreeAfter.Removed }, core.unanswered_by[EngineScalar]("cannot drop table orders because other objects depend on it"))
+    t.is_true(core.paths_equal(pg_selected_path(tr.r), pg_orders()))
+    t.equal(pg_status(tr.r).text, "cannot drop table orders because other objects depend on it")
+    t.is_true(pg_status(tr.r).failed)
+}
+
+fn test_a_changed_object_reloads_its_parent_group_and_a_server_statement_reloads_the_server(t: *testing.T) {
+    let id = "pg10"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    let tables = core.path_group(pg_schema(), core.Kind.Table)
+    pg_settled(tr.r, pg_dropped(id, pg_orders(), TreeAfter.Changed), pg_done())
+    t.is_true(pg_queued(tr.r, tables))
+    t.is_false(pg_queued(tr.r, pg_orders()))
+    ui.update(tr.r.state, fn(s: Shell) -> Shell { tree_with(s, tree_drained(s.servers.tree)) })
+    pg_settled(tr.r, TreeStatement { server: id, path: core.Path.Server, sql: "SELECT pg_reload_conf()", after: TreeAfter.Changed }, pg_done())
+    t.is_true(pg_queued(tr.r, core.Path.Server))
+}
+
+fn test_an_added_object_reloads_the_group_it_was_added_to_and_not_its_parent(t: *testing.T) {
+    let id = "pg35"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    let tables = core.path_group(pg_schema(), core.Kind.Table)
+    pg_settled(tr.r, TreeStatement { server: id, path: tables, sql: "CREATE TABLE \"public\".\"items\" ();", after: TreeAfter.Added }, pg_done())
+    t.is_true(pg_queued(tr.r, tables))
+    t.is_false(pg_queued(tr.r, pg_schema()))
+    t.equal(pg_status(tr.r).text, "Done: CREATE TABLE \"public\".\"items\" ();")
+}
+
+fn test_a_statement_reports_its_shown_text_in_place_of_the_text_it_ran(t: *testing.T) {
+    let id = "pg36"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    let statement = TreeStatement { server: id, path: core.Path.Server, sql: "ALTER ROLE \"app\" WITH PASSWORD 'hunter2';", after: TreeAfter.Added, shown: some("ALTER ROLE \"app\" WITH PASSWORD '********';") }
+    pg_settled(tr.r, statement, pg_done())
+    t.equal(pg_status(tr.r).text, "Done: ALTER ROLE \"app\" WITH PASSWORD '********';")
+}
+
+fn test_counting_rows_reports_the_count_under_the_name(t: *testing.T) {
+    let id = "pg11"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    let statement = TreeStatement { server: id, path: pg_orders(), sql: "SELECT count(*) FROM \"public\".\"orders\"", after: TreeAfter.Changed }
+    pg_settled(tr.r, statement, core.answered(EngineScalar { value: some("42") }))
+    t.equal(pg_status(tr.r).text, "orders has 42 rows")
+    t.is_false(pg_status(tr.r).failed)
+}
+
+fn pg_inert_statement(id: str, sql: str) -> TreeStatement {
+    let holder = core.Path.Item(new(core.Path.Server), "holder")
+    TreeStatement { server: id, path: core.Path.Item(new(holder), "inert"), sql, after: TreeAfter.Changed }
+}
+
+fn pg_reported(r: Rig) -> bool {
+    ui.get(r.state).servers.tree.status != none
+}
+
+fn pg_rounds_to_report(r: Rig, id: str) -> i64 {
+    tree_statement_run(r.state, pg_inert_statement(id, "SELECT 1"))
+    var rounds = 0
+    for rounds < 600 {
+        shot(r)
+        if pg_reported(r) {
+            break
+        }
+        rounds += 1
+        time.sleep_for(duration.milliseconds(5))
+    }
+    tree_status_dismissed(r.state)
+    rounds
+}
+
+fn pg_reports_within(r: Rig, rounds: i64) -> bool {
+    for _ in 0..rounds {
+        shot(r)
+        if pg_reported(r) {
+            return true
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    false
+}
+
+fn pg_revealed_orders(id: str) -> TreeRig {
+    let tr = pg_rig(id)
+    tree_connect_with(tr, pg_seeds())
+    tree_reveal(tr.r.state, id, pg_orders())
+    tr
+}
+
+struct PgAsk {
+    label: str
+    sql: str
+}
+
+fn pg_confirmation(r: Rig) -> TreeConfirmation {
+    ui.get(r.state).servers.tree.confirming ?? panic("nothing waits for a confirmation")
+}
+
+fn test_the_truncate_items_of_a_table_ask_with_their_exact_statement_and_run_nothing_until_confirmed(t: *testing.T) {
+    let id = "pg12"
+    defer tree_sql_forgotten(id)
+    let tr = pg_revealed_orders(id)
+    let waited = pg_rounds_to_report(tr.r, id) * 3 + 30
+    let asked = [
+        PgAsk { label: "Truncate…", sql: "TRUNCATE TABLE \"public\".\"orders\"" },
+        PgAsk { label: "Truncate cascade…", sql: "TRUNCATE TABLE \"public\".\"orders\" CASCADE" },
+        PgAsk { label: "Truncate and restart identity…", sql: "TRUNCATE TABLE \"public\".\"orders\" RESTART IDENTITY" },
+    ]
+    for item in asked {
+        pg_choose(pg_menu(tr, "orders"), item.label)
+        shot(tr.r)
+        t.is_true(ui.overlay_open(tr.r.cx, tree_confirm_dialog_id))
+        let waiting = pg_confirmation(tr.r)
+        t.equal(waiting.statement.sql, item.sql)
+        t.equal(waiting.verb, "Truncate")
+        t.equal(waiting.statement.server, id)
+        t.is_true(core.paths_equal(waiting.statement.path, pg_orders()))
+        t.is_false(pg_reports_within(tr.r, waited))
+        click_centre(tr.r, "dialog-cancel")
+    }
+}
+
+fn test_cancelling_a_confirmation_never_runs_the_statement_even_after_a_run_would_have_reported(t: *testing.T) {
+    let id = "pg29"
+    defer tree_sql_forgotten(id)
+    let tr = pg_revealed_orders(id)
+    let waited = pg_rounds_to_report(tr.r, id) * 3 + 30
+    pg_choose(pg_menu(tr, "orders"), "Truncate…")
+    shot(tr.r)
+    click_centre(tr.r, "dialog-cancel")
+    t.is_false(ui.overlay_open(tr.r.cx, tree_confirm_dialog_id))
+    t.is_true(ui.get(tr.r.state).servers.tree.confirming == none)
+    t.is_false(pg_reports_within(tr.r, waited))
+}
+
+fn test_confirming_runs_the_statement_that_was_asked_and_closes_the_dialog(t: *testing.T) {
+    let id = "pg30"
+    defer tree_sql_forgotten(id)
+    let tr = pg_revealed_orders(id)
+    pg_choose(pg_menu(tr, "orders"), "Truncate…")
+    shot(tr.r)
+    click_centre(tr.r, "dialog-confirm")
+    t.is_false(ui.overlay_open(tr.r.cx, tree_confirm_dialog_id))
+    t.is_true(ui.get(tr.r.state).servers.tree.confirming == none)
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_reported(tr.r) }))
+}
+
+fn test_a_drop_asks_after_the_catalog_has_written_the_statement_and_shows_that_statement(t: *testing.T) {
+    let id = "pg31"
+    defer tree_sql_forgotten(id)
+    let tr = pg_revealed_orders(id)
+    let waited = pg_rounds_to_report(tr.r, id) * 3 + 30
+    let sql = "DROP TABLE public.orders;"
+    tree_drop_scripted(tr.r.state, id, pg_orders(), core.answered(sql))
+    shot(tr.r)
+    t.is_true(ui.overlay_open(tr.r.cx, tree_confirm_dialog_id))
+    let waiting = pg_confirmation(tr.r)
+    t.equal(waiting.statement.sql, sql)
+    t.equal(waiting.verb, "Drop")
+    t.is_true(waiting.statement.after == TreeAfter.Removed)
+    t.is_true(core.paths_equal(waiting.statement.path, pg_orders()))
+    t.is_false(pg_reports_within(tr.r, waited))
+}
+
+fn test_a_drop_whose_statement_cannot_be_written_reports_the_reason_and_asks_nothing(t: *testing.T) {
+    let id = "pg32"
+    defer tree_sql_forgotten(id)
+    let tr = pg_revealed_orders(id)
+    tree_drop_scripted(tr.r.state, id, pg_orders(), core.unanswered_by[str]("no script"))
+    shot(tr.r)
+    t.is_false(ui.overlay_open(tr.r.cx, tree_confirm_dialog_id))
+    t.is_true(ui.get(tr.r.state).servers.tree.confirming == none)
+    t.equal(pg_status(tr.r).text, "no script")
+}
+
+fn test_the_drop_items_request_the_drop_script_and_run_nothing_themselves(t: *testing.T) {
+    let id = "pg33"
+    defer tree_sql_forgotten(id)
+    let tr = pg_revealed_orders(id)
+    pg_choose(pg_menu(tr, "orders"), "Drop…")
+    shot(tr.r)
+    t.is_false(ui.overlay_open(tr.r.cx, tree_confirm_dialog_id))
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_reported(tr.r) }))
+    t.is_true(pg_status(tr.r).failed)
+    t.is_true(ui.get(tr.r.state).servers.tree.confirming == none)
+}
+
+fn test_a_statement_with_no_verb_runs_without_asking(t: *testing.T) {
+    let id = "pg13"
+    defer tree_sql_forgotten(id)
+    let tr = pg_revealed_orders(id)
+    pg_choose(pg_menu(tr, "orders"), "Reset statistics")
+    shot(tr.r)
+    t.is_false(ui.overlay_open(tr.r.cx, tree_confirm_dialog_id))
+    t.is_true(ui.get(tr.r.state).servers.tree.confirming == none)
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_reported(tr.r) }))
+}
+
+fn test_the_server_statements_run_without_asking(t: *testing.T) {
+    let id = "pg34"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    pg_choose(engine_menu(tr.r, "connection:{id}"), "Reload configuration")
+    shot(tr.r)
+    t.is_false(ui.overlay_open(tr.r.cx, tree_confirm_dialog_id))
+    t.is_true(ui.get(tr.r.state).servers.tree.confirming == none)
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_reported(tr.r) }))
+}
+
+fn test_a_statement_that_finds_no_connection_says_the_connection_was_closed(t: *testing.T) {
+    let id = "pg35"
+    let r = pg_runner_rig(id, chan[bool](1))
+    tree_statement_run(r.state, pg_dropped(id, pg_orders(), TreeAfter.Changed))
+    t.equal(pg_status(r).text, engine_closed_reason)
+    t.is_true(pg_status(r).failed)
+}
+
+fn test_a_script_request_that_finds_no_connection_says_the_connection_was_closed(t: *testing.T) {
+    let id = "pg36"
+    let r = pg_runner_rig(id, chan[bool](1))
+    tree_script_requested(r.state, TreeScript { server: id, path: pg_orders(), script: none, run: false })
+    t.equal(pg_status(r).text, engine_closed_reason)
+}
+
+fn pg_run_not_started(r: Rig, done: chan[bool]) -> bool {
+    for _ in 0..40 {
+        shot(r)
+        select {
+            _ = <-done => return false
+            after(5) => {}
+        }
+        let tab = tabs_active(ui.get(r.state).tabs) ?? return true
+        if tab.run != none {
+            return false
+        }
+    }
+    true
+}
+
+fn test_a_script_for_a_connection_that_is_gone_opens_nothing_and_runs_nothing(t: *testing.T) {
+    let id = "pg37"
+    let done = chan[bool](2)
+    let r = pg_runner_rig(id, done)
+    let base = tree_target(ui.get(r.state), id) ?? panic("the rig has no connection")
+    ui.update(r.state, fn(s: Shell) -> Shell { tree_query_added(s, base, none, "select 1") })
+    let active = ui.get(r.state).tabs.active
+    let before = ui.get(r.state).tabs.items.len
+    tree_script_settled(r.state, TreeScript { server: "gone", path: pg_orders(), script: some(core.Script.Rows(none, false)), run: true }, core.answered("SELECT 1;"))
+    t.equal(ui.get(r.state).tabs.items.len, before)
+    t.equal(ui.get(r.state).tabs.active, active)
+    t.is_true(pg_run_not_started(r, done))
+}
+
+fn test_the_filter_form_builds_the_query_from_its_fields_and_runs_it_in_a_new_tab(t: *testing.T) {
+    let id = "pg14"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    let before = ui.get(tr.r.state).tabs.items.len
+    tree_filter_opened(tr.r.state, id, pg_orders(), tree_qualified(pg_orders()))
+    shot(tr.r)
+    t.is_true(ui.overlay_open(tr.r.cx, tree_filter_dialog_id))
+    t.equal(ui.focused(tr.r.cx), "{tree_filter_where_id}-entry")
+    typed(tr.r, "total > 10")
+    click_centre(tr.r, "dialog-save")
+    t.is_false(ui.overlay_open(tr.r.cx, tree_filter_dialog_id))
+    t.equal(ui.get(tr.r.state).tabs.items.len, before + 1)
+    t.equal(tree_tab_text(tr.r), "SELECT *\nFROM \"public\".\"orders\"\nWHERE total > 10;")
+    t.equal(tree_tab_database(tr.r), pg_db)
+}
+
+fn test_cancelling_the_filter_form_opens_nothing(t: *testing.T) {
+    let id = "pg15"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    let before = ui.get(tr.r.state).tabs.items.len
+    tree_filter_opened(tr.r.state, id, pg_orders(), tree_qualified(pg_orders()))
+    shot(tr.r)
+    click_centre(tr.r, "dialog-cancel")
+    t.is_false(ui.overlay_open(tr.r.cx, tree_filter_dialog_id))
+    t.equal(ui.get(tr.r.state).tabs.items.len, before)
+}
+
+fn pg_runner_rig(id: str, done: chan[bool]) -> Rig {
+    let r = rig(engine_listing_shell([pg_profile_of(id)]))
+    ui.update(r.state, fn(s: Shell) -> Shell { with_host(s, Host { post: ui.handle(r.cx), context: some(r.cx), runner: recording_runner(done) }) })
+    r
+}
+
+fn test_a_script_answer_opens_a_new_tab_with_the_text_on_the_objects_database_and_a_run_script_runs_it(t: *testing.T) {
+    let id = "pg16"
+    let done = chan[bool](2)
+    let r = pg_runner_rig(id, done)
+    let opened = TreeScript { server: id, path: pg_orders(), script: none, run: false }
+    tree_script_settled(r.state, opened, core.answered("CREATE TABLE orders ();"))
+    t.equal(tree_tab_text(r), "CREATE TABLE orders ();")
+    t.equal(tree_tab_database(r), pg_db)
+    let before = ui.get(r.state).tabs.items.len
+    let running = TreeScript { server: id, path: pg_orders(), script: some(core.Script.Rows(some(100), true)), run: true }
+    tree_script_settled(r.state, running, core.answered("SELECT * FROM orders ORDER BY 1 DESC LIMIT 100;"))
+    t.equal(ui.get(r.state).tabs.items.len, before + 1)
+    <-done
+    t.equal(tree_tab_text(r), "SELECT * FROM orders ORDER BY 1 DESC LIMIT 100;")
+}
+
+fn test_a_script_that_cannot_be_made_reports_the_reason_and_opens_no_tab(t: *testing.T) {
+    let id = "pg17"
+    let r = pg_runner_rig(id, chan[bool](1))
+    let before = ui.get(r.state).tabs.items.len
+    let request = TreeScript { server: id, path: pg_orders(), script: some(core.Script.Alter), run: false }
+    tree_script_settled(r.state, request, core.unanswered_by[str]("Alter scripts are not available"))
+    t.equal(ui.get(r.state).tabs.items.len, before)
+    t.equal(pg_status(r).text, "Alter scripts are not available")
+    t.is_true(pg_status(r).failed)
+}

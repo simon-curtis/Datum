@@ -1,0 +1,860 @@
+import mssql
+import std/big
+import std/slices
+import std/text
+import std/unicode
+
+pub const mssql_restore_no_target: str = "Name the database to restore into"
+pub const mssql_restore_no_sets: str = "Choose the backup sets to restore"
+pub const mssql_restore_no_pieces: str = "Choose the files or filegroups to restore"
+pub const mssql_restore_no_standby: str = "Name the standby file"
+pub const mssql_restore_no_tail: str = "Name the file for the tail-log backup"
+pub const mssql_restore_bad_time: str = "Give the point in time as 2026-11-10 14:30:00"
+pub const mssql_restore_no_mark: str = "Choose the marked transaction to stop at"
+pub const mssql_restore_no_media: str = "Add the backup files, URLs or devices to read"
+pub const mssql_restore_no_verify: str = "Choose the backup sets to verify"
+pub const mssql_restore_no_recover: str = "Name the database to recover"
+
+/// What a restore covers: the whole database, some of its files and filegroups, or its transaction log.
+pub enum MssqlRestoreMode {
+    Database
+    Files
+    Log
+}
+
+/// The pages of the Restore window.
+pub enum MssqlRestorePage {
+    General
+    Files
+    Options
+}
+
+/// Where the backups to restore are found: the server's backup history or media the person names.
+pub enum MssqlRestoreOrigin {
+    History
+    Media
+}
+
+/// How far a restore goes: to the latest backup, to a point in time or to a marked transaction.
+pub enum MssqlRestoreStop {
+    Latest
+    Time
+    Mark
+}
+
+/// What the database is left as when the restore ends.
+pub enum MssqlRestoreRecovery {
+    Recover
+    NoRecovery
+    Standby
+}
+
+/// A marked transaction of the database's log.
+pub struct MssqlRestoreMark {
+    pub name: str
+    pub time: str
+    pub lsn: big.Int
+}
+
+/// A database that exists on the server, with its state.
+pub struct MssqlRestoreDatabase {
+    pub name: str
+    pub state: str
+}
+
+/// A file of the backup, where it was and where it is restored to.
+pub struct MssqlRestoreMove {
+    pub logical: str
+    pub kind: mssql.FileKind
+    pub original: str
+    pub to: str
+}
+
+/// A file or filegroup of the target database that a files restore can name.
+pub struct MssqlRestorePart {
+    pub piece: mssql.Piece
+    pub chosen: bool
+}
+
+/// A backup medium with its media label.
+pub struct MssqlRestoreLabelled {
+    pub medium: mssql.Medium
+    pub label: mssql.MediaLabel
+}
+
+/// The media grouped into the media sets they belong to, and what stopped a set from being used.
+pub struct MssqlRestoreGroups {
+    pub groups: mssql.Medium[][]
+    pub problem: str?
+}
+
+/// Everything the Restore window holds: what the server told it and what the person has chosen or typed.
+pub struct MssqlRestoreDraft {
+    pub server: mssql.BackupServer
+    pub mode: MssqlRestoreMode
+    pub origin: MssqlRestoreOrigin
+    pub source: str?
+    pub sources: str[]
+    pub databases: MssqlRestoreDatabase[]
+    pub place: MssqlBackupPlace
+    pub media: mssql.Medium[]
+    pub medium: str
+    pub credential: str?
+    pub credentials: str[]
+    pub devices: str[]
+    pub target: str
+    pub facts: mssql.BackupDatabase?
+    pub sets: mssql.BackupSet[]
+    pub chosen: bool[]
+    pub plan_problem: str?
+    pub stop: MssqlRestoreStop
+    pub stop_time: str
+    pub marks: MssqlRestoreMark[]
+    pub mark: i64
+    pub mark_inclusive: bool
+    pub redo: big.Int?
+    pub files: mssql.DataFile[]
+    pub moves: MssqlRestoreMove[]
+    pub existing: mssql.DataFile[]
+    pub relocate: bool
+    pub data_folder: str
+    pub log_folder: str
+    pub parts: MssqlRestorePart[]
+    pub replace: bool
+    pub keep_replication: bool
+    pub keep_cdc: bool
+    pub restricted: bool
+    pub recovery: MssqlRestoreRecovery
+    pub standby: str
+    pub tail: bool
+    pub tail_file: str
+    pub tail_stamp: str
+    pub close_connections: bool
+    pub checksum: bool
+    pub continue_after_error: bool
+    pub reading: bool
+    pub page: MssqlRestorePage
+}
+
+/// What building a restore from a draft came to: the restore, or what the person must put right first.
+pub struct MssqlRestoreBuilt {
+    pub restore: mssql.Restore?
+    pub problem: str?
+}
+
+/// Why a draft describes no restore.
+pub enum MssqlRestoreInvalid {
+    Problem(reason: str)
+}
+
+fn mssql_restore_no_server() -> mssql.BackupServer {
+    mssql.BackupServer { data_path: "", log_path: "", backup_path: "", major: 0, compressed: false, name: "" }
+}
+
+fn mssql_restore_nobody() -> str? {
+    none
+}
+
+fn mssql_restore_no_facts() -> mssql.BackupDatabase? {
+    none
+}
+
+fn mssql_restore_no_lsn() -> big.Int? {
+    none
+}
+
+/// A draft for a restore of `mode` into `database`, whose history is the source when a database is named. `now` is the current time and `stamp` the current time as it is written into a file name.
+pub fn mssql_restore_draft(mode: MssqlRestoreMode, database: str?, now: str, stamp: str) -> MssqlRestoreDraft {
+    MssqlRestoreDraft {
+        server: mssql_restore_no_server()
+        mode
+        origin: MssqlRestoreOrigin.History
+        source: database
+        sources: []
+        databases: []
+        place: MssqlBackupPlace.Disk
+        media: []
+        medium: ""
+        credential: mssql_restore_nobody()
+        credentials: []
+        devices: []
+        target: database ?? ""
+        facts: mssql_restore_no_facts()
+        sets: []
+        chosen: []
+        plan_problem: mssql_restore_nobody()
+        stop: MssqlRestoreStop.Latest
+        stop_time: now
+        marks: []
+        mark: -1
+        mark_inclusive: true
+        redo: mssql_restore_no_lsn()
+        files: []
+        moves: []
+        existing: []
+        relocate: true
+        data_folder: ""
+        log_folder: ""
+        parts: []
+        replace: false
+        keep_replication: false
+        keep_cdc: false
+        restricted: false
+        recovery: MssqlRestoreRecovery.Recover
+        standby: ""
+        tail: false
+        tail_file: ""
+        tail_stamp: stamp
+        close_connections: false
+        checksum: false
+        continue_after_error: false
+        reading: false
+        page: MssqlRestorePage.General
+    }
+}
+
+fn mssql_restore_is_log(kind: mssql.SetKind) -> bool {
+    match kind {
+        Log => true
+        _ => false
+    }
+}
+
+/// Whether `value` is a moment written as 2026-11-10 14:30:00, with a month, day, hour, minute and second that exist.
+pub fn mssql_restore_valid_time(value: str) -> bool {
+    if value.len != 19 {
+        return false
+    }
+    for index in 0..19 {
+        let byte = value[index]
+        if index == 4 || index == 7 {
+            if byte != '-' {
+                return false
+            }
+        } else if index == 10 {
+            if byte != ' ' {
+                return false
+            }
+        } else if index == 13 || index == 16 {
+            if byte != ':' {
+                return false
+            }
+        } else if byte < '0' || byte > '9' {
+            return false
+        }
+    }
+    let year = mssql_restore_digits(value, 0, 4)
+    let month = mssql_restore_digits(value, 5, 7)
+    let day = mssql_restore_digits(value, 8, 10)
+    let hour = mssql_restore_digits(value, 11, 13)
+    let minute = mssql_restore_digits(value, 14, 16)
+    let second = mssql_restore_digits(value, 17, 19)
+    if month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59 {
+        return false
+    }
+    day <= mssql_restore_month_days(year, month)
+}
+
+fn mssql_restore_digits(value: str, from: i64, to: i64) -> i64 {
+    var number = 0
+    for index in from..to {
+        number = number * 10 + i64(value[index]) - 48
+    }
+    number
+}
+
+fn mssql_restore_month_days(year: i64, month: i64) -> i64 {
+    if month == 2 {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        return if leap { 29 } else { 28 }
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return 30
+    }
+    31
+}
+
+fn mssql_restore_lsn_of(value: str) -> big.Int {
+    let trimmed = text.trim(value)
+    let parsed = big.parse(trimmed, 10) catch {
+        _ => return big.zero()
+    }
+    parsed
+}
+
+/// The marked transactions in a read of the mark history: a name and description, the time, and the log sequence number.
+pub fn mssql_restore_mark_of(name: str, description: str, time: str, lsn: str) -> MssqlRestoreMark {
+    MssqlRestoreMark { name: text.trim("{name} {description}"), time, lsn: mssql_restore_lsn_of(lsn) }
+}
+
+/// The media in groups by the media set their labels name, each group in the order of its sequence numbers. A set striped across more files than were added is left out and named in the problem.
+pub fn mssql_restore_grouped(labelled: MssqlRestoreLabelled[]) -> MssqlRestoreGroups {
+    var names: str[] = []
+    for held in labelled {
+        if !slices.contains(names, held.label.media_set) {
+            names.push(held.label.media_set)
+        }
+    }
+    slices.sort(mut names)
+    var groups: mssql.Medium[][] = []
+    var problem: str? = none
+    for name in names {
+        var members: MssqlRestoreLabelled[] = []
+        var families: u32 = 1
+        for held in labelled {
+            if held.label.media_set == name {
+                members.push(held)
+                families = held.label.families
+            }
+        }
+        slices.sort_by(mut members, mssql_restore_sequenced)
+        if members.len < i64(families) {
+            var shown: str[] = []
+            for held in members {
+                shown.push(mssql.medium_shown(held.medium))
+            }
+            problem = some("{text.join(shown, ", ")} belong to a media set striped across {families} files; add the rest to restore from it")
+            continue
+        }
+        var group: mssql.Medium[] = []
+        for held in members {
+            group.push(held.medium)
+        }
+        groups.push(group)
+    }
+    MssqlRestoreGroups { groups, problem }
+}
+
+fn mssql_restore_sequenced(mssql_restore_labelled: MssqlRestoreLabelled, labelled: MssqlRestoreLabelled) -> bool {
+    mssql_restore_labelled.label.sequence < labelled.label.sequence
+}
+
+fn mssql_restore_before(backup_set: mssql.BackupSet, set: mssql.BackupSet) -> bool {
+    let order = big.cmp(backup_set.last_lsn, set.last_lsn)
+    if order != 0 {
+        return order < 0
+    }
+    backup_set.finish < set.finish
+}
+
+fn mssql_restore_stop_of(draft: MssqlRestoreDraft) -> mssql.Stop ! MssqlRestoreInvalid {
+    match draft.stop {
+        Latest => mssql.Stop.Latest
+        Time => {
+            let time = text.trim(draft.stop_time)
+            if !mssql_restore_valid_time(time) {
+                fail MssqlRestoreInvalid.Problem(mssql_restore_bad_time)
+            }
+            mssql.Stop.At(time)
+        }
+        Mark => {
+            if draft.mark < 0 || draft.mark >= draft.marks.len {
+                fail MssqlRestoreInvalid.Problem(mssql_restore_no_mark)
+            }
+            mssql.Stop.Mark(draft.marks[draft.mark].lsn, draft.mark_inclusive)
+        }
+    }
+}
+
+fn mssql_restore_unchosen(count: i64) -> bool[] {
+    var flags: bool[] = []
+    for index in 0..count {
+        flags.push(false)
+    }
+    flags
+}
+
+fn mssql_restore_plan_of(draft: MssqlRestoreDraft) -> i64[] ! MssqlRestoreInvalid {
+    let stop = mssql_restore_stop_of(draft)?
+    match draft.mode {
+        Database => {
+            let planned = mssql.plan(draft.sets, stop) catch {
+                Unreachable(reason) => fail MssqlRestoreInvalid.Problem(reason)
+            }
+            planned
+        }
+        Log => {
+            let redo = draft.redo ?? fail MssqlRestoreInvalid.Problem("{draft.target} is not waiting for a log restore")
+            let planned = mssql.plan_logs(draft.sets, redo, stop) catch {
+                Unreachable(reason) => fail MssqlRestoreInvalid.Problem(reason)
+            }
+            planned
+        }
+        Files => mssql.plan_files(draft.sets)
+    }
+}
+
+/// The draft with the backup sets chosen that restore to the point asked for, or the reason none can: its plan problem.
+pub fn mssql_restore_planned(draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+    var next = draft
+    next.chosen = mssql_restore_unchosen(draft.sets.len)
+    next.plan_problem = none
+    let planned = mssql_restore_plan_of(draft) catch {
+        Problem(reason) => {
+            next.plan_problem = some(reason)
+            return next
+        }
+    }
+    for index in planned {
+        next.chosen[index] = true
+    }
+    next
+}
+
+/// The draft with the sets the history or the media held, oldest log position first.
+pub fn mssql_restore_with_sets(draft: MssqlRestoreDraft, sets: mssql.BackupSet[]) -> MssqlRestoreDraft {
+    var held = sets
+    slices.sort_by(mut held, mssql_restore_before)
+    var next = draft
+    next.sets = held
+    next.chosen = mssql_restore_unchosen(held.len)
+    next
+}
+
+fn mssql_restore_first_chosen(draft: MssqlRestoreDraft) -> mssql.BackupSet? {
+    for index, set in draft.sets {
+        if index < draft.chosen.len && draft.chosen[index] {
+            return some(set)
+        }
+    }
+    none
+}
+
+/// The first chosen set that is not a log backup, whose file list says which files the restore writes; none when there is not one.
+pub fn mssql_restore_files_source(draft: MssqlRestoreDraft) -> mssql.BackupSet? {
+    for index, set in draft.sets {
+        if index < draft.chosen.len && draft.chosen[index] && !mssql_restore_is_log(set.kind) {
+            return some(set)
+        }
+    }
+    none
+}
+
+fn mssql_restore_placement_of(draft: MssqlRestoreDraft) -> mssql.Placement {
+    let chosen = mssql_restore_first_chosen(draft)
+    var source = draft.source ?? ""
+    match chosen {
+        some(set) => { source = set.database }
+        none => {}
+    }
+    let data = text.trim(draft.data_folder)
+    let log = text.trim(draft.log_folder)
+    var data_folder: str? = none
+    var log_folder: str? = none
+    if draft.relocate && data != "" {
+        data_folder = some(data)
+    }
+    if draft.relocate && log != "" {
+        log_folder = some(log)
+    }
+    mssql.Placement { source, target: text.trim(draft.target), data_folder, log_folder, existing: draft.existing }
+}
+
+/// The draft with the backup's files placed: each where a restore into the target would write it.
+pub fn mssql_restore_placed(draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+    let placed = mssql.relocate(draft.files, mssql_restore_placement_of(draft))
+    var moves: MssqlRestoreMove[] = []
+    for index, file in draft.files {
+        if index < placed.len {
+            moves.push(MssqlRestoreMove { logical: placed[index].logical, kind: file.kind, original: file.physical, to: placed[index].physical })
+        }
+    }
+    var next = draft
+    next.moves = moves
+    next
+}
+
+/// The draft with the files of the first chosen set read.
+pub fn mssql_restore_with_files(draft: MssqlRestoreDraft, files: mssql.DataFile[]) -> MssqlRestoreDraft {
+    var next = draft
+    next.files = files
+    mssql_restore_placed(next)
+}
+
+/// The draft with no files, for when no set that holds files is chosen.
+pub fn mssql_restore_without_files(draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+    var next = draft
+    next.files = []
+    next.moves = []
+    next
+}
+
+/// The draft with the target changed: what is known about the old one is forgotten and the tail-log file starts from the new name.
+pub fn mssql_restore_target_changed(draft: MssqlRestoreDraft, target: str, stamp: str) -> MssqlRestoreDraft {
+    var next = draft
+    next.target = target
+    next.existing = []
+    next.facts = mssql_restore_no_facts()
+    next.redo = mssql_restore_no_lsn()
+    next.tail_stamp = stamp
+    next.tail_file = mssql.default_file(draft.server.backup_path, "{text.trim(target)}_LogBackup_{stamp}", mssql.BackupKind.Full)
+    next.tail = false
+    next
+}
+
+/// Whether the target names a database the server holds, or the server's databases are not known yet.
+pub fn mssql_restore_target_exists(draft: MssqlRestoreDraft) -> bool {
+    if draft.databases.len == 0 {
+        return true
+    }
+    let target = text.trim(draft.target)
+    for held in draft.databases {
+        if text.equal_fold(held.name, target) {
+            return true
+        }
+    }
+    false
+}
+
+/// The draft with what the server says about the target database: whether it is online, and so whether a tail-log backup is offered first.
+pub fn mssql_restore_with_facts(draft: MssqlRestoreDraft, facts: mssql.BackupDatabase?) -> MssqlRestoreDraft {
+    var next = draft
+    next.facts = facts
+    var online = false
+    match facts {
+        some(held) => { online = text.equal_fold(held.state, "ONLINE") && !mssql.database_simple(held) }
+        none => {}
+    }
+    next.tail = online && draft.mode == MssqlRestoreMode.Database
+    next
+}
+
+/// The line under the target: what the server holds under that name.
+pub fn mssql_restore_facts_line(draft: MssqlRestoreDraft) -> str {
+    match draft.facts {
+        some(facts) => "Exists: {unicode.lower(facts.state)}, {unicode.lower(facts.recovery_model)} recovery"
+        none => {
+            if text.trim(draft.target) == "" {
+                return ""
+            }
+            "A new database"
+        }
+    }
+}
+
+/// The draft with the history source chosen; in a database restore the target follows it unless the person named another.
+pub fn mssql_restore_source_chosen(draft: MssqlRestoreDraft, source: str) -> MssqlRestoreDraft {
+    var next = draft
+    let previous = draft.source ?? ""
+    let follows = text.trim(draft.target) == "" || text.trim(draft.target) == previous
+    if draft.mode == MssqlRestoreMode.Database && follows {
+        next.target = source
+    }
+    next.source = some(source)
+    next
+}
+
+fn mssql_restore_same_medium(left: mssql.Medium, medium: mssql.Medium) -> bool {
+    mssql_restore_tag(left) == mssql_restore_tag(medium) && mssql.medium_shown(left) == mssql.medium_shown(medium)
+}
+
+fn mssql_restore_tag(medium: mssql.Medium) -> str {
+    match medium {
+        Disk(path) => "disk"
+        Url(url) => "url"
+        Device(name) => "device"
+    }
+}
+
+/// The draft with `medium` added to the media to read, unless it is already there.
+pub fn mssql_restore_medium_pushed(draft: MssqlRestoreDraft, medium: mssql.Medium) -> MssqlRestoreDraft {
+    for held in draft.media {
+        if mssql_restore_same_medium(held, medium) {
+            return draft
+        }
+    }
+    var next = draft
+    next.media.push(medium)
+    next
+}
+
+/// The draft with the medium typed in the field added, as a file, URL or device by the place chosen.
+pub fn mssql_restore_medium_added(draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+    let typed = text.trim(draft.medium)
+    if typed == "" {
+        return draft
+    }
+    var medium = mssql.Medium.Disk(typed)
+    match draft.place {
+        Disk => {}
+        Url => { medium = mssql.Medium.Url(typed) }
+        Device => { medium = mssql.Medium.Device(typed) }
+    }
+    var next = mssql_restore_medium_pushed(draft, medium)
+    next.medium = ""
+    next
+}
+
+/// The draft without the medium at `index`.
+pub fn mssql_restore_medium_removed(draft: MssqlRestoreDraft, index: i64) -> MssqlRestoreDraft {
+    if index < 0 || index >= draft.media.len {
+        return draft
+    }
+    var kept: mssql.Medium[] = []
+    for at, medium in draft.media {
+        if at != index {
+            kept.push(medium)
+        }
+    }
+    var next = draft
+    next.media = kept
+    next
+}
+
+/// The draft with the set at `index` ticked or unticked.
+pub fn mssql_restore_set_flipped(draft: MssqlRestoreDraft, index: i64) -> MssqlRestoreDraft {
+    if index < 0 || index >= draft.chosen.len {
+        return draft
+    }
+    var flags: bool[] = []
+    for at, held in draft.chosen {
+        flags.push(if at == index { !held } else { held })
+    }
+    var next = draft
+    next.chosen = flags
+    next
+}
+
+/// The draft with the file or filegroup at `index` ticked or unticked.
+pub fn mssql_restore_part_flipped(draft: MssqlRestoreDraft, index: i64) -> MssqlRestoreDraft {
+    if index < 0 || index >= draft.parts.len {
+        return draft
+    }
+    var parts: MssqlRestorePart[] = []
+    for at, part in draft.parts {
+        if at == index {
+            parts.push(MssqlRestorePart { piece: part.piece, chosen: !part.chosen })
+        } else {
+            parts.push(part)
+        }
+    }
+    var next = draft
+    next.parts = parts
+    next
+}
+
+/// The draft with the file at `index` restored to `to`.
+pub fn mssql_restore_move_set(draft: MssqlRestoreDraft, index: i64, to: str) -> MssqlRestoreDraft {
+    if index < 0 || index >= draft.moves.len {
+        return draft
+    }
+    var moves: MssqlRestoreMove[] = []
+    for at, held in draft.moves {
+        if at == index {
+            moves.push(MssqlRestoreMove { logical: held.logical, kind: held.kind, original: held.original, to })
+        } else {
+            moves.push(held)
+        }
+    }
+    var next = draft
+    next.moves = moves
+    next
+}
+
+fn mssql_restore_set_name(set: mssql.BackupSet) -> str {
+    if set.name == "" {
+        return mssql.set_kind_label(set.kind)
+    }
+    set.name
+}
+
+fn mssql_restore_scope_of(draft: MssqlRestoreDraft) -> mssql.Scope ! MssqlRestoreInvalid {
+    match draft.mode {
+        Database => mssql.Scope.Database
+        Log => mssql.Scope.Log
+        Files => {
+            var pieces: mssql.Piece[] = []
+            for part in draft.parts {
+                if part.chosen {
+                    pieces.push(part.piece)
+                }
+            }
+            if pieces.len == 0 {
+                fail MssqlRestoreInvalid.Problem(mssql_restore_no_pieces)
+            }
+            mssql.Scope.Files(pieces)
+        }
+    }
+}
+
+fn mssql_restore_recovery_of(draft: MssqlRestoreDraft) -> mssql.Recovery ! MssqlRestoreInvalid {
+    match draft.recovery {
+        Recover => mssql.Recovery.Recover
+        NoRecovery => mssql.Recovery.NoRecovery
+        Standby => {
+            let file = text.trim(draft.standby)
+            if file == "" {
+                fail MssqlRestoreInvalid.Problem(mssql_restore_no_standby)
+            }
+            mssql.Recovery.Standby(file)
+        }
+    }
+}
+
+fn mssql_restore_chosen_sets(draft: MssqlRestoreDraft) -> mssql.BackupSet[] {
+    var sets: mssql.BackupSet[] = []
+    for index, set in draft.sets {
+        if index < draft.chosen.len && draft.chosen[index] {
+            sets.push(set)
+        }
+    }
+    sets
+}
+
+fn mssql_restore_moves_of(draft: MssqlRestoreDraft) -> mssql.FileMove[] ! MssqlRestoreInvalid {
+    var moves: mssql.FileMove[] = []
+    for held in draft.moves {
+        let to = text.trim(held.to)
+        if to == "" {
+            fail MssqlRestoreInvalid.Problem("Give {held.logical} a file to restore into")
+        }
+        moves.push(mssql.FileMove { logical: held.logical, physical: to })
+    }
+    moves
+}
+
+fn mssql_restore_reaches_url(sets: mssql.BackupSet[]) -> bool {
+    for set in sets {
+        for medium in set.media {
+            match medium {
+                Url(url) => return true
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn mssql_restore_assembled(draft: MssqlRestoreDraft) -> mssql.Restore ! MssqlRestoreInvalid {
+    let target = text.trim(draft.target)
+    if target == "" {
+        fail MssqlRestoreInvalid.Problem(mssql_restore_no_target)
+    }
+    let sets = mssql_restore_chosen_sets(draft)
+    if sets.len == 0 {
+        fail MssqlRestoreInvalid.Problem(draft.plan_problem ?? mssql_restore_no_sets)
+    }
+    for set in sets {
+        if !mssql.set_usable(set) {
+            fail MssqlRestoreInvalid.Problem("{mssql_restore_set_name(set)} cannot be restored: {set.unusable ?? ""}")
+        }
+    }
+    let scope = mssql_restore_scope_of(draft)?
+    var restore = mssql.restore_new(target, scope)
+    if draft.mode != MssqlRestoreMode.Log {
+        restore.moves = mssql_restore_moves_of(draft)?
+    }
+    restore.sets = sets
+    restore.replace = draft.replace
+    restore.keep_replication = draft.keep_replication
+    restore.keep_cdc = draft.keep_cdc
+    restore.restricted = draft.restricted
+    restore.recovery = mssql_restore_recovery_of(draft)?
+    restore.stop = mssql_restore_stop_of(draft)?
+    if draft.tail && draft.mode == MssqlRestoreMode.Database {
+        let file = text.trim(draft.tail_file)
+        if file == "" {
+            fail MssqlRestoreInvalid.Problem(mssql_restore_no_tail)
+        }
+        restore.tail = some(mssql.Tail { medium: mssql.Medium.Disk(file), stamp: draft.tail_stamp })
+    }
+    restore.close_connections = draft.close_connections
+    restore.checksum = draft.checksum
+    restore.continue_after_error = draft.continue_after_error
+    if mssql_restore_reaches_url(sets) {
+        restore.credential = draft.credential
+    }
+    restore
+}
+
+/// The restore the draft describes, or the first thing wrong with it: no target, no sets chosen, a set that cannot be restored, no files chosen, a file with nowhere to go, no standby or tail file, or a stop that cannot be read.
+pub fn mssql_restore_built(draft: MssqlRestoreDraft) -> MssqlRestoreBuilt {
+    let restore = mssql_restore_assembled(draft) catch {
+        Problem(reason) => return MssqlRestoreBuilt { restore: none, problem: some(reason) }
+    }
+    MssqlRestoreBuilt { restore: some(restore), problem: none }
+}
+
+/// The title of the job a restore runs as.
+pub fn mssql_restore_title(mode: MssqlRestoreMode, database: str) -> str {
+    match mode {
+        Database => "Restore of {database}"
+        Files => "Restore of files in {database}"
+        Log => "Log restore of {database}"
+    }
+}
+
+/// A VERIFYONLY statement for each chosen set that can be restored.
+pub fn mssql_restore_verifications(draft: MssqlRestoreDraft) -> str[] {
+    var statements: str[] = []
+    for set in mssql_restore_chosen_sets(draft) {
+        if mssql.set_usable(set) {
+            statements.push(mssql.verify(set, draft.checksum, draft.credential))
+        }
+    }
+    statements
+}
+
+/// How big a backup is, in megabytes to one decimal place.
+pub fn mssql_restore_megabytes(bytes: u64) -> str {
+    let tenths = (bytes * 10 + 524288) / 1048576
+    "{tenths / 10}.{tenths % 10} MB"
+}
+
+/// The draft with the server's folders and version known; the tail-log file moves to the server's backup folder unless the person has already named another.
+pub fn mssql_restore_with_server(draft: MssqlRestoreDraft, server: mssql.BackupServer) -> MssqlRestoreDraft {
+    let stem = "{text.trim(draft.target)}_LogBackup_{draft.tail_stamp}"
+    let untouched = draft.tail_file == "" || draft.tail_file == mssql.default_file(draft.server.backup_path, stem, mssql.BackupKind.Full)
+    var next = draft
+    next.server = server
+    next.data_folder = server.data_path
+    next.log_folder = server.log_path
+    if untouched {
+        next.tail_file = mssql.default_file(server.backup_path, stem, mssql.BackupKind.Full)
+    }
+    mssql_restore_placed(next)
+}
+
+/// The draft with the backup sets a history or the media held, planned to the stop that is set.
+pub fn mssql_restore_with_history(draft: MssqlRestoreDraft, sets: mssql.BackupSet[]) -> MssqlRestoreDraft {
+    var next = mssql_restore_planned(mssql_restore_with_sets(draft, sets))
+    next.reading = false
+    next
+}
+
+/// The draft with no marked transactions and none chosen, for a source or media whose marks are not read yet.
+pub fn mssql_restore_marks_forgotten(draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+    var next = draft
+    next.marks = []
+    next.mark = -1
+    next
+}
+
+/// The draft with the marked transactions the log history held; none is chosen and the plan is made again.
+pub fn mssql_restore_with_marks(draft: MssqlRestoreDraft, marks: MssqlRestoreMark[]) -> MssqlRestoreDraft {
+    var next = draft
+    next.marks = marks
+    next.mark = -1
+    mssql_restore_planned(next)
+}
+
+/// The draft with the files the target database holds and the log position it waits to restore from; the backup's files are placed against them, and a log restore plans its sets again from that position.
+pub fn mssql_restore_with_existing(draft: MssqlRestoreDraft, files: mssql.DataFile[], redo: big.Int?) -> MssqlRestoreDraft {
+    var next = draft
+    next.existing = files
+    next.redo = redo
+    if next.mode == MssqlRestoreMode.Log {
+        next = mssql_restore_planned(next)
+    }
+    mssql_restore_placed(next)
+}
+
+/// A name for the files the draft would list: the first chosen set that is not a log backup and where it is kept, or nothing when there is none.
+pub fn mssql_restore_files_key(draft: MssqlRestoreDraft) -> str {
+    let set = mssql_restore_files_source(draft) ?? return ""
+    var shown: str[] = []
+    for medium in set.media {
+        shown.push(mssql.medium_shown(medium))
+    }
+    "{set.database}:{set.position}:{text.join(shown, "|")}"
+}

@@ -1,0 +1,85 @@
+import core
+import std/testing
+import std/text
+
+fn module(kind: core.Kind, name: str, body: str) -> Definition {
+    Definition { kind, name, qualified: "[dbo].[{text.trim_prefix(name, "dbo.")}]", body: Body.Module(body, true, true) }
+}
+
+fn table_definition(table: Table) -> Definition {
+    Definition { kind: core.Kind.Table, name: table.name, qualified: table.qualified, body: Body.Table(table) }
+}
+
+fn default_options() -> core.DiffOptions {
+    core.DiffOptions { ignore_owner: false, ignore_grants: false, ignore_whitespace: false }
+}
+
+fn whitespace_options() -> core.DiffOptions {
+    core.DiffOptions { ignore_owner: false, ignore_grants: false, ignore_whitespace: true }
+}
+
+fn statuses_of(differences: core.Difference[]) -> core.DiffStatus[] {
+    var statuses: core.DiffStatus[] = []
+    for difference in differences {
+        statuses.push(difference.status)
+    }
+    statuses
+}
+
+fn test_tables_alter_in_place_ignoring_generated_names_and_scripts_run_in_phases(t: *testing.T) {
+    let wanted = orders()
+    var existing = orders()
+    existing.keys[0].name = "PK__Orders__99AA"
+    existing.columns[2].data_type = "smallint"
+    let legacy = Column { name: "Legacy", data_type: "int", nullable: true, identity: none, default_value: Constraint { name: "DF__Orders__Legacy__1A", system_named: true, body: "DEFAULT ((0))" }, computed: none }
+    existing.columns.push(legacy)
+    existing.indexes = [Index { name: "IX_Old", head: "NONCLUSTERED", columns: "([Legacy])" }]
+    existing.foreign_keys = []
+    let source = Snapshot { definitions: [table_definition(wanted), module(core.Kind.View, "dbo.Recent", "CREATE VIEW dbo.Recent AS SELECT 1 AS One")] }
+    let target = Snapshot { definitions: [table_definition(existing), module(core.Kind.Procedure, "dbo.Old", "CREATE PROCEDURE dbo.Old AS SELECT 1")] }
+
+    let differences = snapshot_compare(source, target, default_options())
+
+    t.equal(differences.len, 3)
+    t.equal(differences[0].name, "dbo.Orders")
+    t.equal(differences[1].name, "dbo.Recent")
+    t.equal(differences[2].name, "dbo.Old")
+    t.equal_slice(statuses_of(differences), [core.DiffStatus.Different, core.DiffStatus.SourceOnly, core.DiffStatus.TargetOnly])
+    let statements = [
+        "DROP PROCEDURE [dbo].[Old];",
+        "DROP INDEX [IX_Old] ON [dbo].[Orders];",
+        "ALTER TABLE [dbo].[Orders] DROP CONSTRAINT [DF__Orders__Legacy__1A];",
+        "ALTER TABLE [dbo].[Orders] DROP COLUMN [Legacy];",
+        "ALTER TABLE [dbo].[Orders] ALTER COLUMN [Customer] int NULL;",
+        "CREATE NONCLUSTERED INDEX [IX_Orders_Placed] ON [dbo].[Orders] ([Placed] DESC) INCLUDE ([Customer]) WHERE ([Customer] IS NOT NULL);",
+        "ALTER TABLE [dbo].[Orders] ADD CONSTRAINT [FK_Orders_Customers] FOREIGN KEY ([Customer]) REFERENCES [dbo].[Customers] ([Id]) ON DELETE CASCADE;",
+        "SET ANSI_NULLS ON;\nSET QUOTED_IDENTIFIER ON;",
+        "CREATE VIEW dbo.Recent AS SELECT 1 AS One"
+    ]
+    var blocks: str[] = []
+    for statement in statements {
+        blocks.push("{statement}\nGO")
+    }
+    t.equal(snapshot_script(source, target, differences, default_options()), text.join(blocks, "\n\n"))
+}
+
+fn test_identical_definitions_match_despite_generated_names_and_whitespace_when_asked(t: *testing.T) {
+    var renamed = orders()
+    renamed.keys[0].name = "PK__Orders__0000"
+    let source = Snapshot { definitions: [table_definition(orders()), module(core.Kind.Function, "dbo.Total", "CREATE FUNCTION dbo.Total() RETURNS int AS BEGIN RETURN 1 END")] }
+    let target = Snapshot { definitions: [table_definition(renamed), module(core.Kind.Function, "dbo.Total", "CREATE FUNCTION dbo.Total()\r\n  RETURNS int AS BEGIN RETURN 1 END")] }
+    t.equal_slice(statuses_of(snapshot_compare(source, target, default_options())), [core.DiffStatus.Identical, core.DiffStatus.Different])
+    t.equal_slice(statuses_of(snapshot_compare(source, target, whitespace_options())), [core.DiffStatus.Identical, core.DiffStatus.Identical])
+    let altered_script = snapshot_compare(source, target, default_options())[1].script
+    t.is_true(text.ends_with(altered_script, "ALTER FUNCTION dbo.Total() RETURNS int AS BEGIN RETURN 1 END\nGO"))
+}
+
+fn test_catalog_rows_become_a_snapshot_of_schemas_tables_and_modules(t: *testing.T) {
+    let schemas = [row_of(["sales", "dbo"])]
+    let modules = [row_of(["V ", "dbo.Recent", "[dbo].[Recent]", "CREATE VIEW dbo.Recent AS SELECT 1", "1", "0"]), row_of(["U", "dbo.Skipped", "[dbo].[Skipped]", "", "1", "1"])]
+    let snapshot = snapshot_of(schemas, [orders()], modules)
+    t.equal(snapshot.definitions.len, 3)
+    t.equal(snapshot.definitions[0].qualified, "[sales]")
+    t.equal(snapshot.definitions[2].qualified, "[dbo].[Recent]")
+    t.is_none(module_kind("U"))
+}

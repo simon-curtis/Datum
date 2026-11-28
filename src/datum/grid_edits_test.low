@@ -1,0 +1,203 @@
+import core
+import islands = std/ui/islands
+import sql
+import std/testing
+import std/text
+
+fn edits_orders() -> core.Editable {
+    core.Editable { table: "shop.orders", columns: ["id", "customer", ""], keys: [0] }
+}
+
+fn edits_rows() -> str?[][] {
+    [["7", "a", "x"], ["8", "b", none], ["9", "c", none]]
+}
+
+fn edits_stored(row: i64) -> str?[]? {
+    let rows = edits_rows()
+    if row < rows.len {
+        return rows[row]
+    }
+    none
+}
+
+fn edits_lines(statements: str[]) -> str {
+    text.join(statements, "\n")
+}
+
+fn edits_shown(rows: str?[][]) -> str {
+    var lines: str[] = []
+    for row in rows {
+        var cells: str[] = []
+        for cell in row {
+            cells.push(cell ?? "<null>")
+        }
+        lines.push(text.join(cells, "|"))
+    }
+    text.join(lines, "\n")
+}
+
+fn edits_made() -> Edits {
+    var edits = Edits {}
+    edits = edits_updated(edits, 0, 1, some("O'Brien"))
+    edits = edits_updated(edits, 0, 2, some("ignored"))
+    edits = edits_updated(edits, 1, 1, none)
+    edits = edits_rows_deleted(edits, 3, 1, 3)
+    edits = edits_added_with(edits, [[none, "new", none], [none, none, none]])
+    edits
+}
+
+fn test_grid_edits_edits_become_updates_deletes_and_inserts_keyed_on_the_primary_key(t: *testing.T) {
+    let edits = edits_made()
+    t.equal(edits_lines(edits_statements(edits_orders(), edits, false, edits_stored)), "UPDATE shop.orders SET \"customer\" = 'O''Brien' WHERE \"id\" = '7';\nDELETE FROM shop.orders WHERE \"id\" = '8';\nDELETE FROM shop.orders WHERE \"id\" = '9';\nINSERT INTO shop.orders (\"customer\") VALUES ('new');\nINSERT INTO shop.orders DEFAULT VALUES;")
+    t.equal(edits_count(edits), 5)
+}
+
+fn test_grid_edits_edits_are_read_back_as_edited_null_added_or_untouched(t: *testing.T) {
+    let edits = edits_made()
+    t.equal(edits_value(edits, 0, 1, 3), some(EditedValue { value: some("O'Brien") }))
+    t.equal(edits_value(edits, 1, 1, 3), some(EditedValue { value: none }))
+    t.equal(edits_value(edits, 3, 1, 3), some(EditedValue { value: some("new") }))
+    t.is_none(edits_value(edits, 2, 1, 3))
+    t.is_none(edits_value(edits, 5, 0, 3))
+}
+
+fn test_grid_edits_values_go_in_as_national_literals_and_bracketed_names_on_sql_server(t: *testing.T) {
+    let editable = core.Editable { table: "[db].[dbo].[t]", columns: ["id", "na]me"], keys: [0] }
+    var edits = edits_updated(Edits {}, 0, 1, some("it's"))
+    edits = edits_added_with(edits, [[none, "x"]])
+    t.equal(edits_lines(edits_statements(editable, edits, true, edits_stored)), "UPDATE [db].[dbo].[t] SET [na]]me] = N'it''s' WHERE [id] = N'7';\nINSERT INTO [db].[dbo].[t] ([na]]me]) VALUES (N'x');")
+}
+
+fn test_grid_edits_a_row_that_is_edited_and_then_deleted_is_only_deleted(t: *testing.T) {
+    var edits = edits_updated(Edits {}, 0, 1, some("z"))
+    edits = edits_rows_deleted(edits, 3, 0, 1)
+    t.equal(edits_lines(edits_statements(edits_orders(), edits, false, edits_stored)), "DELETE FROM shop.orders WHERE \"id\" = '7';")
+    t.equal(edits_count(edits), 1)
+}
+
+fn test_grid_edits_reverting_the_last_edited_cell_of_a_row_leaves_no_edits(t: *testing.T) {
+    var edits = edits_updated(Edits {}, 0, 1, some("z"))
+    edits = edits_updated(edits, 0, 2, none)
+    edits = edits_reverted(edits, 0, 1)
+    t.is_false(edits_is_empty(edits))
+    edits = edits_reverted(edits, 0, 2)
+    t.is_true(edits_is_empty(edits))
+}
+
+fn test_grid_edits_an_added_row_can_be_filled_cell_by_cell(t: *testing.T) {
+    var edits = edits_added_blank(Edits {}, 2)
+    edits = edits_added_set(edits, 0, 1, some("v"))
+    t.equal(edits_value(edits, 3, 1, 3), some(EditedValue { value: some("v") }))
+    t.equal(edits_value(edits, 3, 0, 3), some(EditedValue { value: none }))
+    t.equal(edits_added_set(edits, 4, 1, some("w")).added.len, 1)
+}
+
+fn test_grid_edits_only_single_statements_can_be_edited(t: *testing.T) {
+    t.is_true(single_statement("SELECT * FROM t WHERE a = ';';\n", sql.Dialect.Postgres))
+    t.is_false(single_statement("SELECT 1; SELECT 2", sql.Dialect.Postgres))
+    t.is_true(single_statement("SELECT [a;b] FROM t", sql.Dialect.TSql))
+}
+
+fn test_grid_edits_pasted_lines_become_rows_skipping_the_header_and_columns_outside_the_table(t: *testing.T) {
+    let columns = ["id", "name", ""]
+    let rows = pasted_rows("id\tname\ttotal\r\n91\tPasted one\t5\r\n92\tNULL\r\n93\tthird\t7\textra", some("id\tname\ttotal"), columns)
+    t.equal(edits_shown(rows), "91|Pasted one|<null>\n92|<null>|<null>\n93|third|<null>")
+    t.equal(pasted_rows("id\tname", none, columns).len, 1)
+}
+
+fn edits_unseen_page(first: i64, end: i64) -> islands.SheetPage {
+    var rows: str?[][] = []
+    for row in first..end {
+        rows.push(["{row}", "s"])
+    }
+    islands.SheetPage { first, first_column: 0, rows }
+}
+
+fn test_grid_edits_a_page_over_the_stored_rows_carries_edits_and_continues_into_the_added_rows(t: *testing.T) {
+    var edits = edits_updated(Edits {}, 1, 1, none)
+    edits = edits_added_with(edits, [[none, "n1"], ["x", none]])
+    let across = edits_page(edits, 3, edits_unseen_page(2, 3), 2, 5, 0, 2)
+    t.equal(across.first, 2)
+    t.equal(edits_shown(across.rows), "2|s\n<null>|n1\nx|<null>")
+    let within = edits_page(edits, 3, edits_unseen_page(0, 3), 0, 3, 0, 2)
+    t.equal(edits_shown(within.rows), "0|s\n1|<null>\n2|s")
+    let beyond = edits_page(edits, 3, edits_unseen_page(3, 3), 4, 9, 0, 2)
+    t.equal(beyond.first, 4)
+    t.equal(edits_shown(beyond.rows), "x|<null>")
+}
+
+fn test_grid_edits_set_null_reaches_added_rows_and_ignores_a_selection_without_table_columns(t: *testing.T) {
+    var edits = edits_added_with(Edits {}, [["1", "a"]])
+    edits = edits_nulled(edits, 3, 3, 4, [1])
+    t.equal(edits_shown(edits.added), "1|<null>")
+    t.is_true(edits_is_empty(edits_nulled(Edits {}, 3, 0, 3, [])))
+    let stored = edits_nulled(Edits {}, 3, 0, 2, [0, 1])
+    t.equal(edits_count(stored), 2)
+    t.equal(edits_value(stored, 1, 1, 3), some(EditedValue { value: none }))
+}
+
+fn test_grid_edits_deleting_rows_switches_stored_rows_and_drops_the_added_rows_among_them(t: *testing.T) {
+    var edits = edits_added_with(Edits {}, [["a"], ["b"], ["c"]])
+    edits = edits_rows_deleted(edits, 3, 2, 5)
+    t.is_true(edits_deletes(edits, 2))
+    t.equal(edits_shown(edits.added), "c")
+    edits = edits_rows_deleted(edits, 3, 2, 3)
+    t.is_false(edits_deletes(edits, 2))
+}
+
+fn edits_query_shown(script: str, dialect: sql.Dialect) -> str {
+    match editable_query(script, dialect) {
+        Single(batch) => "batch: {batch}"
+        Refused(reason) => "refused: {reason}"
+    }
+}
+
+fn test_grid_edits_only_a_select_or_with_query_without_a_writing_keyword_can_be_edited_on_sql_server(t: *testing.T) {
+    let tsql = sql.Dialect.TSql
+    t.equal(edits_query_shown("SELECT * FROM t", tsql), "batch: SELECT * FROM t")
+    t.equal(edits_query_shown("-- note\n/* c */ select a from t where x = 'delete from y'", tsql), "batch: -- note\n/* c */ select a from t where x = 'delete from y'")
+    t.equal(edits_query_shown("select [update], \"delete\" from t", tsql), "batch: select [update], \"delete\" from t")
+    t.equal(edits_query_shown("WITH c AS (SELECT 1 a) SELECT * FROM c", tsql), "batch: WITH c AS (SELECT 1 a) SELECT * FROM c")
+    t.equal(edits_query_shown("UPDATE t SET x = 1\nSELECT * FROM t", tsql), "refused: only a SELECT query can be edited")
+    t.equal(edits_query_shown("SELECT * INTO #copy FROM t", tsql), "refused: only a SELECT query can be edited")
+    t.equal(edits_query_shown("EXEC reports.orders", tsql), "refused: only a SELECT query can be edited")
+    t.equal(edits_query_shown("-- only a comment", tsql), "refused: only a SELECT query can be edited")
+}
+
+fn test_grid_edits_only_a_select_or_with_query_without_a_writing_keyword_can_be_edited_on_postgres(t: *testing.T) {
+    let postgres = sql.Dialect.Postgres
+    t.equal(edits_query_shown("SELECT 'insert', \"update\" FROM t -- drop", postgres), "batch: SELECT 'insert', \"update\" FROM t -- drop")
+    t.equal(edits_query_shown("INSERT INTO t (a) VALUES (1) RETURNING *", postgres), "refused: only a SELECT query can be edited")
+    t.equal(edits_query_shown("WITH gone AS (DELETE FROM t RETURNING *) SELECT * FROM gone", postgres), "refused: only a SELECT query can be edited")
+    t.equal(edits_query_shown("SELECT * FROM t FOR UPDATE", postgres), "refused: only a SELECT query can be edited")
+}
+
+fn test_grid_edits_a_sql_server_query_is_edited_as_its_one_batch_without_the_go_line(t: *testing.T) {
+    let tsql = sql.Dialect.TSql
+    t.equal(edits_query_shown("SELECT 1\nGO\n", tsql), "batch: SELECT 1")
+    t.equal(edits_query_shown("SELECT 1\nGO\nSELECT 2", tsql), "refused: only a single statement can be edited")
+    t.equal(edits_query_shown("USE shop\nGO\nSELECT 2", tsql), "refused: only a single statement can be edited")
+}
+
+fn test_grid_edits_changing_edits_leaves_the_edits_they_were_made_from_as_they_were(t: *testing.T) {
+    let before = edits_added_with(Edits {}, [["x", "y"], ["p", "q"]])
+    let set = edits_added_set(before, 0, 1, some("z"))
+    t.equal(edits_shown(before.added), "x|y\np|q")
+    t.equal(edits_shown(set.added), "x|z\np|q")
+    let nulled = edits_nulled(before, 2, 2, 3, [0, 1])
+    t.equal(edits_shown(before.added), "x|y\np|q")
+    t.equal(edits_shown(nulled.added), "<null>|<null>\np|q")
+    let grown = edits_added_with(before, [["m", "n"]])
+    let other = edits_added_with(before, [["r", "s"]])
+    t.equal(edits_shown(grown.added), "x|y\np|q\nm|n")
+    t.equal(edits_shown(other.added), "x|y\np|q\nr|s")
+    t.equal(edits_shown(before.added), "x|y\np|q")
+}
+
+fn test_grid_edits_a_row_whose_key_has_a_column_without_a_name_gets_no_statement_instead_of_a_wider_match(t: *testing.T) {
+    let unkeyed = core.Editable { table: "shop.orders", columns: ["id", "customer", ""], keys: [0, 2] }
+    var edits = edits_updated(Edits {}, 0, 1, some("z"))
+    edits = edits_rows_deleted(edits, 3, 1, 2)
+    edits = edits_added_with(edits, [[none, "new", none]])
+    t.equal(edits_lines(edits_statements(unkeyed, edits, false, edits_stored)), "INSERT INTO shop.orders (\"customer\") VALUES ('new');")
+}

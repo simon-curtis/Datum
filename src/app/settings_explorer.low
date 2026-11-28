@@ -1,0 +1,274 @@
+import std/file
+import std/filepath
+import std/os
+import std/slices
+import std/text
+import win32
+
+const explorer_classes: str = "Software\\Classes"
+const explorer_application: str = "Applications\\datum.exe"
+fn explorer_folder_menus() -> str[] {
+    ["Directory\\shell\\Datum", "Directory\\Background\\shell\\Datum"]
+}
+
+/// Where the File Explorer entries live: the registry key under HKEY_CURRENT_USER that holds the classes, and the folder that holds the icons they name.
+pub struct ExplorerPlace {
+    pub classes: str
+    pub icons: str
+}
+
+/// The classes File Explorer reads and `%LOCALAPPDATA%\Datum\icons`.
+pub fn explorer_live() -> ExplorerPlace {
+    ExplorerPlace { classes: explorer_classes, icons: filepath.join([os.cache_dir() ?? "", "Datum", "icons"]) }
+}
+
+/// A colour scheme's icons as `.ico` bytes: the app icon and the script icon a `.sql` file shows.
+pub struct ExplorerArt {
+    pub scheme: str
+    pub app: u8[]
+    pub script: u8[]
+}
+
+/// The icon files a scheme's entries name.
+pub struct ExplorerIcons {
+    pub app: str
+    pub script: str
+}
+
+pub struct ExplorerWritten {
+    pub icons: ExplorerIcons
+    pub rewritten: bool
+}
+
+enum ExplorerPicture {
+    App
+    Script
+}
+
+struct ExplorerType {
+    extension: str
+    program: str
+    description: str
+    picture: ExplorerPicture
+}
+
+fn explorer_types() -> ExplorerType[] {
+    [
+        ExplorerType { extension: ".sql", program: "Datum.SqlScript", description: "SQL script", picture: ExplorerPicture.Script },
+        ExplorerType { extension: ".code-workspace", program: "Datum.Workspace", description: "Code workspace", picture: ExplorerPicture.App },
+    ]
+}
+
+struct ExplorerEntry {
+    path: str
+    name: str
+    value: str
+}
+
+pub fn explorer_icons_in(folder: str, scheme: str) -> ExplorerIcons {
+    ExplorerIcons { app: filepath.join([folder, "{scheme}.ico"]), script: filepath.join([folder, "{scheme}-script.ico"]) }
+}
+
+fn explorer_icon_of(icons: ExplorerIcons, picture: ExplorerPicture) -> str {
+    match picture {
+        App => icons.app
+        Script => icons.script
+    }
+}
+
+fn explorer_failed(action: str, path: str, error: win32.RegistryError) -> SettingsError {
+    SettingsError.Message("{action} HKEY_CURRENT_USER\\{path} failed: {win32.describe_registry(error)}")
+}
+
+fn explorer_set(base: str, path: str, name: str, value: str) ! SettingsError {
+    let full = "{base}\\{path}"
+    win32.write_user_text(full, name, value) catch { error => fail explorer_failed("Writing", full, error) }
+}
+
+fn explorer_tree_removed(base: str, path: str) ! SettingsError {
+    let full = "{base}\\{path}"
+    win32.remove_user_tree(full) catch { error => fail explorer_failed("Removing", full, error) }
+}
+
+fn explorer_command(program: str, placeholder: str) -> str {
+    "\"{program}\" \"{placeholder}\""
+}
+
+fn explorer_icon(icon: str) -> str {
+    "\"{icon}\",0"
+}
+
+fn explorer_icon_entries(icons: ExplorerIcons) -> ExplorerEntry[] {
+    var entries: ExplorerEntry[] = []
+    for kind in explorer_types() {
+        entries.push(ExplorerEntry { path: "{kind.program}\\DefaultIcon", name: "", value: explorer_icon(explorer_icon_of(icons, kind.picture)) })
+    }
+    for menu in explorer_folder_menus() {
+        entries.push(ExplorerEntry { path: menu, name: "Icon", value: explorer_icon(icons.app) })
+    }
+    entries
+}
+
+fn explorer_icons_set(base: str, icons: ExplorerIcons) ! SettingsError {
+    for entry in explorer_icon_entries(icons) {
+        explorer_set(base, entry.path, entry.name, entry.value)?
+    }
+}
+
+fn explorer_shows_icons(base: str, icons: ExplorerIcons) -> bool {
+    for entry in explorer_icon_entries(icons) {
+        if win32.user_text("{base}\\{entry.path}", entry.name) != some(entry.value) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn explorer_register(base: str, program: str, icons: ExplorerIcons) ! SettingsError {
+    let opened = explorer_command(program, "%1")
+    explorer_set(base, explorer_application, "FriendlyAppName", "Datum")?
+    explorer_set(base, "{explorer_application}\\shell\\open\\command", "", opened)?
+    for kind in explorer_types() {
+        explorer_set(base, "{explorer_application}\\SupportedTypes", kind.extension, "")?
+        explorer_set(base, kind.program, "", kind.description)?
+        explorer_set(base, "{kind.program}\\shell\\open\\command", "", opened)?
+        explorer_set(base, "{kind.extension}\\OpenWithProgids", kind.program, "")?
+    }
+    for menu in explorer_folder_menus() {
+        explorer_set(base, menu, "", "Open with Datum")?
+        explorer_set(base, "{menu}\\command", "", explorer_command(program, "%V"))?
+    }
+    explorer_icons_set(base, icons)?
+}
+
+pub fn explorer_unregister(base: str) ! SettingsError {
+    explorer_tree_removed(base, explorer_application)?
+    for kind in explorer_types() {
+        explorer_tree_removed(base, kind.program)?
+        let progids = "{base}\\{kind.extension}\\OpenWithProgids"
+        win32.remove_user_value(progids, kind.program) catch { error => fail explorer_failed("Removing", progids, error) }
+    }
+    for menu in explorer_folder_menus() {
+        explorer_tree_removed(base, menu)?
+    }
+}
+
+fn explorer_opened_by(base: str, path: str) -> str? {
+    let command = win32.user_text("{base}\\{path}\\shell\\open\\command", "") ?? return none
+    if !text.starts_with(command, "\"") {
+        return none
+    }
+    let parts = text.split_str(text.trim_prefix(command, "\""), "\"")
+    if parts.len == 0 || parts[0].len == 0 {
+        return none
+    }
+    some(parts[0])
+}
+
+/// Every program the entries open, the application entry's first and each named once.
+pub fn explorer_named(base: str) -> str[] {
+    var named: str[] = []
+    var paths = [explorer_application]
+    for kind in explorer_types() {
+        paths.push(kind.program)
+    }
+    for path in paths {
+        let program = explorer_opened_by(base, path) ?? continue
+        if !slices.contains(named, program) {
+            named.push(program)
+        }
+    }
+    named
+}
+
+/// The program the entries open when every one of them opens the same program.
+pub fn explorer_registered(base: str) -> str? {
+    let named = explorer_named(base)
+    if named.len != 1 {
+        return none
+    }
+    some(named[0])
+}
+
+fn explorer_icon_written(path: str, data: u8[]) -> bool ! SettingsError {
+    let existing = file.read_file(path) catch { error => [] }
+    if str(existing) == str(data) {
+        return false
+    }
+    file.write_file(path, data) catch { error => fail SettingsError.Message("{path} cannot be written: {describe_io(error)}") }
+    true
+}
+
+fn explorer_others_removed(folder: str, kept: ExplorerIcons) {
+    let names = file.list(folder) catch { error => return }
+    for name in names {
+        let path = filepath.join([folder, name])
+        if path != kept.app && path != kept.script && text.ends_with(name, ".ico") {
+            file.remove(path) or {}
+        }
+    }
+}
+
+/// Writes the scheme's icons into `folder`, removes every other `.ico` there, and reports the files and whether either was rewritten.
+pub fn explorer_icons_written(folder: str, art: ExplorerArt) -> ExplorerWritten ! SettingsError {
+    file.mkdir_all(folder) catch { error => fail SettingsError.Message("{folder} cannot be created: {describe_io(error)}") }
+    let icons = explorer_icons_in(folder, art.scheme)
+    let app = explorer_icon_written(icons.app, art.app)?
+    let script = explorer_icon_written(icons.script, art.script)?
+    explorer_others_removed(folder, icons)
+    ExplorerWritten { icons, rewritten: app || script }
+}
+
+pub fn explorer_program() -> str ! SettingsError {
+    os.executable() catch { error => fail SettingsError.Message("Datum could not find its own program file: {describe_io(error)}") }
+}
+
+pub fn explorer_add(place: ExplorerPlace, art: ExplorerArt) -> str ! SettingsError {
+    let program = explorer_program()?
+    let written = explorer_icons_written(place.icons, art)?
+    explorer_register(place.classes, program, written.icons)?
+    win32.associations_changed()
+    program
+}
+
+pub fn explorer_remove(place: ExplorerPlace) ! SettingsError {
+    explorer_unregister(place.classes)?
+    file.remove_all(place.icons) catch { error => fail SettingsError.Message("{place.icons} cannot be removed: {describe_io(error)}") }
+    win32.associations_changed()
+}
+
+/// Points the entries at the scheme's icons when they name `program`, and reports whether anything changed.
+pub fn explorer_followed_by(place: ExplorerPlace, program: str, art: ExplorerArt) -> bool ! SettingsError {
+    if explorer_registered(place.classes) != some(program) {
+        return false
+    }
+    let written = explorer_icons_written(place.icons, art)?
+    if explorer_shows_icons(place.classes, written.icons) {
+        return written.rewritten
+    }
+    explorer_icons_set(place.classes, written.icons)?
+    true
+}
+
+/// Points the entries at the scheme's icons when they name the running copy of Datum, and has File Explorer redraw them when anything changed.
+pub fn explorer_followed(place: ExplorerPlace, art: ExplorerArt) ! SettingsError {
+    let program = explorer_program()?
+    if explorer_followed_by(place, program, art)? {
+        win32.associations_changed()
+    }
+}
+
+pub fn explorer_state(named: str[], program: str?) -> str {
+    if named.len == 0 {
+        return "Not offered."
+    }
+    if named.len > 1 {
+        let copies = text.join(named, ", ")
+        return "The entries open different copies of Datum: {copies}. Add it again to offer this one."
+    }
+    let found = named[0]
+    if program == some(found) {
+        return "Offered as {found}."
+    }
+    "Offered as another copy of Datum, {found}. Add it again to offer this one."
+}

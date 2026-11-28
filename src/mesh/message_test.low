@@ -1,0 +1,170 @@
+import std/testing
+import std/text
+import crdt
+
+const fixture_join = "{{\"Join\":{{\"protocol\":1,\"profile\":{{\"name\":\"Ada\",\"colour\":\"#e5484d\",\"seed\":\"ada\",\"picture\":\"iVBORw==\"}}}}}}"
+const fixture_welcome = "{{\"Welcome\":{{\"replica\":2,\"title\":\"orders.sql\",\"base\":\"SELECT 1;\",\"operations\":[{{\"Insert\":{{\"id\":{{\"replica\":2,\"counter\":1}},\"lamport\":3,\"after\":{{\"insertion\":{{\"replica\":0,\"counter\":0}},\"offset\":4}},\"text\":\"xé😀\"}}}},{{\"Delete\":{{\"id\":{{\"replica\":2,\"counter\":2}},\"lamport\":4,\"ranges\":[{{\"insertion\":{{\"replica\":1,\"counter\":1}},\"start\":0,\"end\":2}},{{\"insertion\":{{\"replica\":0,\"counter\":0}},\"start\":5,\"end\":9}}]}}}},{{\"Undo\":{{\"id\":{{\"replica\":3,\"counter\":1}},\"lamport\":5,\"counts\":[{{\"target\":{{\"replica\":2,\"counter\":1}},\"count\":1}}]}}}}],\"people\":[{{\"replica\":1,\"profile\":{{\"name\":\"Ada\",\"colour\":\"#e5484d\",\"seed\":\"ada\",\"picture\":\"\"}},\"selection\":null}},{{\"replica\":3,\"profile\":{{\"name\":\"Bo\",\"colour\":\"#e5484d\",\"seed\":\"bo\",\"picture\":\"iVBORw0=\"}},\"selection\":[\"Start\",{{\"Char\":{{\"insertion\":{{\"replica\":1,\"counter\":1}},\"offset\":0,\"bias\":\"Left\"}}}}]}}]}}}}"
+const fixture_operations = "{{\"Operations\":[{{\"Insert\":{{\"id\":{{\"replica\":2,\"counter\":1}},\"lamport\":3,\"after\":{{\"insertion\":{{\"replica\":0,\"counter\":0}},\"offset\":4}},\"text\":\"xé😀\"}}}},{{\"Delete\":{{\"id\":{{\"replica\":2,\"counter\":2}},\"lamport\":4,\"ranges\":[{{\"insertion\":{{\"replica\":1,\"counter\":1}},\"start\":0,\"end\":2}},{{\"insertion\":{{\"replica\":0,\"counter\":0}},\"start\":5,\"end\":9}}]}}}},{{\"Undo\":{{\"id\":{{\"replica\":3,\"counter\":1}},\"lamport\":5,\"counts\":[{{\"target\":{{\"replica\":2,\"counter\":1}},\"count\":1}}]}}}}]}}"
+const fixture_arrived = "{{\"Arrived\":{{\"replica\":4,\"profile\":{{\"name\":\"Cy\",\"colour\":\"#e5484d\",\"seed\":\"cy\",\"picture\":\"/w==\"}},\"selection\":[\"End\",{{\"Char\":{{\"insertion\":{{\"replica\":2,\"counter\":1}},\"offset\":3,\"bias\":\"Right\"}}}}]}}}}"
+const fixture_profile = "{{\"Profile\":{{\"replica\":3,\"profile\":{{\"name\":\"Bo Peep\",\"colour\":\"#e5484d\",\"seed\":\"bo peep\",\"picture\":\"AQI=\"}}}}}}"
+const fixture_presence_some = "{{\"Presence\":{{\"replica\":2,\"selection\":[\"Start\",\"End\"]}}}}"
+const fixture_presence_none = "{{\"Presence\":{{\"replica\":2,\"selection\":null}}}}"
+const fixture_left = "{{\"Left\":7}}"
+const fixture_refused = "{{\"Refused\":\"full\"}}"
+const fixture_refused_escapes_hex = "7b2252656675736564223a22715c22756f74655c5c206261636b5c725c6e5c747461625c625c665c75303031667f20c3a9f09f9880203c2f7363726970743e20e280a8227d"
+
+struct Fixture {
+    name: str
+    message: Message
+    expected: str
+}
+
+fn profile_of(name: str, picture: u8[]) -> Profile {
+    Profile { name, colour: "#e5484d", seed: text.lower(name), picture }
+}
+
+fn id_of(replica: i64, counter: i64) -> crdt.OperationId {
+    crdt.operation_id(replica, counter)
+}
+
+fn insert_operation() -> crdt.Operation {
+    crdt.Operation.Insert(id_of(2, 1), 3, crdt.InsertionPoint { insertion: crdt.root(), offset: 4 }, "xé😀")
+}
+
+fn delete_operation() -> crdt.Operation {
+    let ranges = [crdt.CharRange { insertion: id_of(1, 1), start: 0, end: 2 }, crdt.CharRange { insertion: crdt.root(), start: 5, end: 9 }]
+    crdt.Operation.Delete(id_of(2, 2), 4, ranges)
+}
+
+fn undo_operation() -> crdt.Operation {
+    crdt.Operation.Undo(id_of(3, 1), 5, [crdt.UndoCount { target: id_of(2, 1), count: 1 }])
+}
+
+fn all_operations() -> crdt.Operation[] {
+    [insert_operation(), delete_operation(), undo_operation()]
+}
+
+fn fixtures() -> Fixture[] {
+    let no_picture: u8[] = []
+    let ada = Person { replica: 1, profile: profile_of("Ada", no_picture), selection: none }
+    let bo_selection = AnchorPair { anchor: crdt.Anchor.Start, head: crdt.Anchor.Char(id_of(1, 1), 0, crdt.Bias.Left) }
+    let bo = Person { replica: 3, profile: profile_of("Bo", [137, 80, 78, 71, 13]), selection: bo_selection }
+    let cy_selection = AnchorPair { anchor: crdt.Anchor.End, head: crdt.Anchor.Char(id_of(2, 1), 3, crdt.Bias.Right) }
+    let cy = Person { replica: 4, profile: profile_of("Cy", [255]), selection: cy_selection }
+    [
+        Fixture { name: "join", message: Message.Join(1, profile_of("Ada", [137, 80, 78, 71])), expected: fixture_join }
+        Fixture { name: "welcome", message: Message.Welcome(2, "orders.sql", "SELECT 1;", all_operations(), [ada, bo]), expected: fixture_welcome }
+        Fixture { name: "operations", message: Message.Operations(all_operations()), expected: fixture_operations }
+        Fixture { name: "arrived", message: Message.Arrived(cy), expected: fixture_arrived }
+        Fixture { name: "profile", message: Message.Profile(3, profile_of("Bo Peep", [1, 2])), expected: fixture_profile }
+        Fixture { name: "presence_some", message: Message.Presence(2, AnchorPair { anchor: crdt.Anchor.Start, head: crdt.Anchor.End }), expected: fixture_presence_some }
+        Fixture { name: "presence_none", message: Message.Presence(2, none), expected: fixture_presence_none }
+        Fixture { name: "left", message: Message.Left(7), expected: fixture_left }
+        Fixture { name: "refused", message: Message.Refused("full"), expected: fixture_refused }
+    ]
+}
+
+fn decoded(t: *testing.T, encoded: u8[]) -> Message {
+    decode_message(encoded) catch {
+        Unreadable(reason) => {
+            t.fatal(reason)
+            Message.Left(0)
+        }
+    }
+}
+
+fn refused_escapes_reason() -> str {
+    var out = bytes("q\"uote\\ back\r\n\ttab")
+    out.push(8)
+    out.push(12)
+    out.push(0x1f)
+    out.push(0x7f)
+    text.append(mut out, " é😀 </script> ")
+    text.append_char(mut out, 0x2028)
+    str(out)
+}
+
+fn failure_of(encoded: str) -> str {
+    decode_message(bytes(encoded)) catch {
+        Unreadable(reason) => return reason
+    }
+    ""
+}
+
+fn is_unreadable(encoded: str) -> bool {
+    decode_message(bytes(encoded)) catch {
+        e => return true
+    }
+    false
+}
+
+fn test_messages_encode_to_the_bytes_the_rust_crate_writes(t: *testing.T) {
+    for fixture in fixtures() {
+        let encoded = encode_message(fixture.message)
+        if !t.equal(str(encoded), fixture.expected) {
+            t.log(fixture.name)
+        }
+    }
+}
+
+fn test_messages_the_rust_crate_wrote_decode_and_encode_back_to_the_same_bytes(t: *testing.T) {
+    for fixture in fixtures() {
+        let encoded = encode_message(decoded(t, bytes(fixture.expected)))
+        if !t.equal(str(encoded), fixture.expected) {
+            t.log(fixture.name)
+        }
+    }
+}
+
+fn test_text_escapes_match_the_rust_crate_and_survive_a_round_trip(t: *testing.T) {
+    let expected = text.decode_hex(fixture_refused_escapes_hex) catch {
+        e => {
+            t.fatal("bad hex")
+            return
+        }
+    }
+
+    t.equal_slice(encode_message(Message.Refused(refused_escapes_reason())), expected)
+    match decoded(t, expected) {
+        Refused(reason) => t.equal(reason, refused_escapes_reason())
+        _ => t.error("expected a refusal")
+    }
+}
+
+fn test_a_message_without_a_selection_member_or_with_reordered_members_still_decodes(t: *testing.T) {
+    match decoded(t, bytes("{{\"Presence\":{{\"selection\":null,\"replica\":5}}}}")) {
+        Presence(replica, selection) => {
+            t.equal(replica, 5)
+            t.is_none(selection)
+        }
+        _ => t.error("expected presence")
+    }
+    match decoded(t, bytes("{{\"Presence\":{{\"replica\":6,\"extra\":true}}}}")) {
+        Presence(replica, selection) => {
+            t.equal(replica, 6)
+            t.is_none(selection)
+        }
+        _ => t.error("expected presence")
+    }
+}
+
+fn test_unreadable_messages_are_refused(t: *testing.T) {
+    t.is_true(is_unreadable(""))
+    t.is_true(is_unreadable("not json"))
+    t.is_true(is_unreadable("{{}}"))
+    t.is_true(is_unreadable("{{\"Left\":-1}}"))
+    t.is_true(is_unreadable("{{\"Left\":4294967296}}"))
+    t.is_true(is_unreadable("{{\"Left\":1.5}}"))
+    t.is_true(is_unreadable("{{\"Nobody\":1}}"))
+    t.is_true(is_unreadable("{{\"Left\":1,\"Refused\":\"x\"}}"))
+    t.is_true(is_unreadable("{{\"Refused\":7}}"))
+    t.is_true(is_unreadable("{{\"Presence\":{{\"replica\":1,\"selection\":[\"Start\"]}}}}"))
+    t.is_true(is_unreadable("{{\"Presence\":{{\"replica\":1,\"selection\":[\"Start\",\"Middle\"]}}}}"))
+    t.is_true(is_unreadable("{{\"Join\":{{\"protocol\":1,\"profile\":{{\"name\":\"a\",\"colour\":\"b\",\"seed\":\"c\",\"picture\":\"***\"}}}}}}"))
+    t.is_true(is_unreadable("{{\"Join\":{{\"protocol\":1}}}}"))
+    t.is_true(is_unreadable("{{\"Operations\":[{{\"Insert\":{{\"id\":{{\"replica\":1,\"counter\":1}}}}}}]}}"))
+}
+
+fn test_the_reason_for_an_unreadable_message_says_what_failed(t: *testing.T) {
+    t.contains(failure_of("{{\"Left\":-1}}"), "a message could not be read")
+}

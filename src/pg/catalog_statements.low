@@ -1,0 +1,113 @@
+import core
+import std/sql
+
+const databases = "SELECT datname::text FROM pg_database WHERE datallowconn AND NOT datistemplate AND has_database_privilege(datname, 'CONNECT') ORDER BY 1"
+const every_database = "SELECT datname::text FROM pg_database WHERE datallowconn AND has_database_privilege(datname, 'CONNECT') ORDER BY 1"
+const relations_in_folder = "SELECT current_database()::text, n.nspname::text, c.relname::text, $2::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = ANY($1::text::\"char\"[]) AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' AND has_schema_privilege(n.oid, 'USAGE') ORDER BY 2, 3"
+const routines_in_folder = "SELECT current_database()::text, n.nspname::text, p.proname::text, $2::text, pg_get_function_identity_arguments(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE p.prokind = ANY($1::text::\"char\"[]) AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' AND has_schema_privilege(n.oid, 'USAGE') ORDER BY 2, 3, 5"
+const columns_of_object = "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod) || CASE WHEN a.attnotnull THEN ', not null' ELSE ', null' END FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
+const names_statement = "SELECT current_database()::text, n.nspname::text, c.relname::text, CASE WHEN c.relkind IN ('v', 'm') THEN 'V' ELSE 'T' END FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm') AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' UNION ALL SELECT current_database()::text, n.nspname::text, p.proname::text, CASE WHEN p.prokind = 'p' THEN 'P' ELSE 'F' END FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE p.prokind IN ('f', 'w', 'p') AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' ORDER BY 2, 3"
+
+const system_schema: str = "nspname !~ '^pg_' AND nspname <> 'information_schema'"
+const internal_schema: str = "nspname !~ '^pg_(toast|temp)'"
+const relkind_name: str = "CASE c.relkind WHEN 'p' THEN 'partitioned-table' WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized-view' WHEN 'f' THEN 'foreign-table' ELSE 'sequence' END"
+
+struct Query {
+    database: str
+    sql: str
+    values: sql.Value[]
+}
+
+fn relations_statement(relkinds: str) -> str {
+    "SELECT {relkind_name}, c.oid::text, c.relname::text, '' FROM pg_class c WHERE c.relnamespace = $1 AND c.relkind IN ({relkinds}) AND NOT c.relispartition ORDER BY 3"
+}
+
+fn routines_statement(filter: str, code: str) -> str {
+    "SELECT '{code}', p.oid::text, p.proname::text, pg_get_function_identity_arguments(p.oid) FROM pg_proc p WHERE p.pronamespace = $1 AND {filter} ORDER BY 3, 4"
+}
+
+fn role_filter(system: bool) -> str {
+    if system { "true" } else { "rolname !~ '^pg_'" }
+}
+
+fn truth(shown: bool) -> str {
+    if shown { "true" } else { "false" }
+}
+
+fn schema_filter(system: bool) -> str {
+    if system { internal_schema } else { system_schema }
+}
+
+fn entries_statement(kind: core.Kind, system: bool) -> str {
+    match kind {
+        Role => "SELECT 'role', oid::text, rolname::text, CASE WHEN rolcanlogin THEN 'login' ELSE 'group' END FROM pg_roles WHERE {role_filter(system)} ORDER BY 3"
+        Tablespace => "SELECT 'tablespace', oid::text, spcname::text, pg_get_userbyid(spcowner)::text FROM pg_tablespace ORDER BY 3"
+        Cast => "SELECT 'cast', oid::text, format_type(castsource, NULL) || ' AS ' || format_type(casttarget, NULL), CASE castcontext WHEN 'i' THEN 'implicit' WHEN 'a' THEN 'assignment' ELSE 'explicit' END FROM pg_cast WHERE oid >= 16384 OR {truth(system)} ORDER BY 3"
+        EventTrigger => "SELECT 'event-trigger', oid::text, evtname::text, evtevent::text FROM pg_event_trigger ORDER BY 3"
+        Extension => "SELECT 'extension', oid::text, extname::text, extversion FROM pg_extension ORDER BY 3"
+        ForeignDataWrapper => "SELECT 'fdw', oid::text, fdwname::text, '' FROM pg_foreign_data_wrapper ORDER BY 3"
+        ForeignServer => "SELECT 'foreign-server', oid::text, srvname::text, coalesce(srvtype, '') FROM pg_foreign_server WHERE srvfdw = $1 ORDER BY 3"
+        UserMapping => "SELECT 'user-mapping', umid::text, usename::text, '' FROM pg_user_mappings WHERE srvid = $1 ORDER BY 3"
+        Language => "SELECT 'language', oid::text, lanname::text, CASE WHEN lanpltrusted THEN 'trusted' ELSE '' END FROM pg_language WHERE lanispl ORDER BY 3"
+        Publication => "SELECT 'publication', oid::text, pubname::text, CASE WHEN puballtables THEN 'all tables' ELSE '' END FROM pg_publication ORDER BY 3"
+        Subscription => "SELECT 'subscription', oid::text, subname::text, CASE WHEN subenabled THEN '' ELSE 'disabled' END FROM pg_subscription WHERE subdbid = (SELECT oid FROM pg_database WHERE datname = current_database()) ORDER BY 3"
+        Schema => "SELECT 'schema', oid::text, nspname::text, pg_get_userbyid(nspowner)::text FROM pg_namespace WHERE {schema_filter(system)} ORDER BY 3"
+        Aggregate => routines_statement("p.prokind = 'a'", "aggregate")
+        Function => routines_statement("p.prokind IN ('f', 'w') AND p.prorettype NOT IN ('trigger'::regtype, 'event_trigger'::regtype)", "function")
+        TriggerFunction => routines_statement("p.prokind = 'f' AND p.prorettype IN ('trigger'::regtype, 'event_trigger'::regtype)", "trigger-function")
+        Procedure => routines_statement("p.prokind = 'p'", "procedure")
+        Collation => "SELECT 'collation', oid::text, collname::text, '' FROM pg_collation WHERE collnamespace = $1 ORDER BY 3"
+        Domain => "SELECT 'domain', oid::text, typname::text, format_type(typbasetype, typtypmod) FROM pg_type WHERE typnamespace = $1 AND typtype = 'd' ORDER BY 3"
+        FtsConfiguration => "SELECT 'fts-configuration', oid::text, cfgname::text, '' FROM pg_ts_config WHERE cfgnamespace = $1 ORDER BY 3"
+        FtsDictionary => "SELECT 'fts-dictionary', oid::text, dictname::text, '' FROM pg_ts_dict WHERE dictnamespace = $1 ORDER BY 3"
+        FtsParser => "SELECT 'fts-parser', oid::text, prsname::text, '' FROM pg_ts_parser WHERE prsnamespace = $1 ORDER BY 3"
+        FtsTemplate => "SELECT 'fts-template', oid::text, tmplname::text, '' FROM pg_ts_template WHERE tmplnamespace = $1 ORDER BY 3"
+        Operator => "SELECT 'operator', oid::text, oprname::text, coalesce(format_type(nullif(oprleft, 0), NULL), 'none') || ', ' || coalesce(format_type(nullif(oprright, 0), NULL), 'none') FROM pg_operator WHERE oprnamespace = $1 ORDER BY 3, 4"
+        Type => "SELECT 'type', t.oid::text, t.typname::text, CASE t.typtype WHEN 'c' THEN 'composite' WHEN 'e' THEN 'enum' WHEN 'r' THEN 'range' WHEN 'm' THEN 'multirange' ELSE 'base' END FROM pg_type t WHERE t.typnamespace = $1 AND t.typtype IN ('b', 'c', 'e', 'r', 'm') AND t.typcategory <> 'A' AND (t.typrelid = 0 OR (SELECT relkind FROM pg_class WHERE oid = t.typrelid) = 'c') ORDER BY 3"
+        Table => relations_statement("'r', 'p'")
+        PartitionedTable => relations_statement("'r', 'p'")
+        View => relations_statement("'v'")
+        MaterializedView => relations_statement("'m'")
+        ForeignTable => relations_statement("'f'")
+        Sequence => relations_statement("'S'")
+        Column => "SELECT 'column', attnum::text, attname::text, format_type(atttypid, atttypmod) || CASE WHEN attnotnull THEN ', not null' ELSE ', null' END FROM pg_attribute WHERE attrelid = $1 AND attnum > 0 AND NOT attisdropped ORDER BY attnum"
+        Constraint => "SELECT 'constraint', oid::text, conname::text, CASE contype WHEN 'p' THEN 'primary key' WHEN 'f' THEN 'foreign key' WHEN 'u' THEN 'unique' WHEN 'c' THEN 'check' WHEN 'x' THEN 'exclusion' ELSE contype::text END FROM pg_constraint WHERE conrelid = $1 AND contype <> 'n' ORDER BY 3"
+        Index => "SELECT 'index', i.indexrelid::text, c.relname::text, CASE WHEN i.indisprimary THEN 'primary key' WHEN i.indisunique THEN 'unique' ELSE '' END FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = $1 ORDER BY 3"
+        Policy => "SELECT 'policy', oid::text, polname::text, CASE polcmd WHEN 'r' THEN 'select' WHEN 'a' THEN 'insert' WHEN 'w' THEN 'update' WHEN 'd' THEN 'delete' ELSE 'all' END FROM pg_policy WHERE polrelid = $1 ORDER BY 3"
+        Rule => "SELECT 'rule', oid::text, rulename::text, '' FROM pg_rewrite WHERE ev_class = $1 AND rulename <> '_RETURN' ORDER BY 3"
+        Trigger => "SELECT 'trigger', oid::text, tgname::text, CASE WHEN tgenabled = 'D' THEN 'disabled' ELSE '' END FROM pg_trigger WHERE tgrelid = $1 AND NOT tgisinternal ORDER BY 3"
+        Partition => "SELECT CASE c.relkind WHEN 'p' THEN 'partitioned-table' ELSE 'table' END, c.oid::text, c.relname::text, pg_get_expr(c.relpartbound, c.oid), n.nspname::text FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE i.inhparent = $1 ORDER BY 3"
+    }
+}
+
+fn folder_statement(folder: core.Folder) -> str {
+    match folder {
+        Tables => relations_in_folder
+        Views => relations_in_folder
+        Functions => routines_in_folder
+        Procedures => routines_in_folder
+    }
+}
+
+fn folder_relkinds(folder: core.Folder) -> str {
+    match folder {
+        Tables => "{{r,p,f}}"
+        Views => "{{v,m}}"
+        Functions => "{{f,w}}"
+        Procedures => "{{p}}"
+    }
+}
+
+fn path_query(path: core.Path, system: bool) -> Query? {
+    match path {
+        Server => {
+            if system {
+                return Query { database: "", sql: every_database, values: [] }
+            }
+            Query { database: "", sql: databases, values: [] }
+        }
+        Folder(database, folder) => Query { database, sql: folder_statement(folder), values: [sql.Value.Text(folder_relkinds(folder)), sql.Value.Text(core.folder_code(folder))] }
+        Object(database, _, schema, name) => Query { database, sql: columns_of_object, values: [sql.Value.Text(schema), sql.Value.Text(name)] }
+        _ => none
+    }
+}

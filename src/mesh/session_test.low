@@ -1,0 +1,321 @@
+import std/testing
+import std/text
+import crdt
+
+struct Guest {
+    link: i64
+    session: *Session
+}
+
+fn named_profile(name: str, colour: str) -> Profile {
+    let no_picture: u8[] = []
+    Profile { name, colour, seed: text.lower(name), picture: no_picture }
+}
+
+fn with_picture(profile: Profile, picture: u8[]) -> Profile {
+    Profile { name: profile.name, colour: profile.colour, seed: profile.seed, picture }
+}
+
+fn accepted(t: *testing.T, s: *Session, link: i64, message: Message) -> Received {
+    session_receive(s, link, message) catch {
+        Failed(reason) => {
+            t.fatal("the message was refused: {reason}")
+            Received { changes: [], outgoing: [] }
+        }
+    }
+}
+
+fn rejection(s: *Session, link: i64, message: Message) -> str {
+    session_receive(s, link, message) catch {
+        Failed(reason) => return reason
+    }
+    ""
+}
+
+fn rebuilt(t: *testing.T, welcome: Message, profile: Profile) -> *Session {
+    join_session(welcome, profile) catch {
+        Failed(reason) => {
+            t.fatal("the session was not rebuilt: {reason}")
+            host_session("", "", profile)
+        }
+    }
+}
+
+fn only(t: *testing.T, outgoing: Outgoing[], link: i64) -> Message {
+    for sent in outgoing {
+        if sent.to == Target.Only(link) {
+            return sent.message
+        }
+    }
+    t.fatal("no message for link {link}")
+    Message.Left(0)
+}
+
+fn edit_of(start: i64, end: i64, text: str, step: i64) -> Edit {
+    Edit { start, end, text, step }
+}
+
+fn feed_guests(t: *testing.T, outgoing: Outgoing[], guests: Guest[]) {
+    for sent in outgoing {
+        for guest in guests {
+            if sent.to == Target.Only(guest.link) {
+                accepted(t, guest.session, 0, sent.message)
+            }
+        }
+    }
+}
+
+fn relay_to_host(t: *testing.T, host: *Session, link: i64, outgoing: Outgoing[]) {
+    for sent in outgoing {
+        accepted(t, host, link, sent.message)
+    }
+}
+
+fn code_points(s: str) -> u32[] {
+    var points: u32[] = []
+    for c in s {
+        points.push(c)
+    }
+    points
+}
+
+fn string_of(points: u32[]) -> str {
+    var out: u8[] = []
+    for point in points {
+        text.append_char(mut out, point)
+    }
+    str(out)
+}
+
+fn splice_points(points: u32[], from: i64, to: i64, insert: str) -> u32[] {
+    var out: u32[] = []
+    for point in points[..from] {
+        out.push(point)
+    }
+    for point in code_points(insert) {
+        out.push(point)
+    }
+    for point in points[to..] {
+        out.push(point)
+    }
+    out
+}
+
+fn apply_batches(points: u32[], batches: crdt.TextChange[][]) -> u32[] {
+    var current = points
+    for batch in batches {
+        var index = batch.len - 1
+        for index >= 0 {
+            let change = batch[index]
+            current = splice_points(current, change.from, change.to, change.insert)
+            index -= 1
+        }
+    }
+    current
+}
+
+fn profiles_match(t: *testing.T, got: Seen[], want: Profile[]) {
+    t.equal(got.len, want.len)
+    if got.len != want.len {
+        return
+    }
+    for i in 0..want.len {
+        t.is_true(same_profile(got[i].profile, want[i]))
+    }
+}
+
+fn expected_undo(t: *testing.T, s: *Session, redo: bool) -> UndoOutcome {
+    match session_undo(s, redo) {
+        some(outcome) => outcome
+        none => {
+            t.fatal("an own step to undo")
+            UndoOutcome { changes: [], outgoing: [] }
+        }
+    }
+}
+
+fn expected_selection(t: *testing.T, seen: Seen) -> Selection {
+    match seen.selection {
+        some(selection) => selection
+        none => {
+            t.fatal("the cursor is known")
+            Selection { anchor: 0, head: 0 }
+        }
+    }
+}
+
+fn join_failure(welcome: Message, profile: Profile) -> str {
+    join_session(welcome, profile) catch {
+        Failed(reason) => return reason
+    }
+    ""
+}
+
+fn is_refusal(message: Message) -> bool {
+    match message {
+        Refused(_) => true
+        _ => false
+    }
+}
+
+fn test_pictures_and_profile_changes_reach_everyone_already_there_and_everyone_after(t: *testing.T) {
+    let ada = named_profile("Ada", "#e5484d")
+    let host = host_session("q.sql", "", ada)
+    let welcome = only(t, accepted(t, host, 1, join_message(named_profile("Bo", "#0090ff"))).outgoing, 1)
+    let bo = rebuilt(t, welcome, named_profile("Bo", "#0090ff"))
+    let pictured = with_picture(named_profile("Cy", "#46a758"), [137, 80, 78, 71])
+    let joined = accepted(t, host, 2, join_message(pictured)).outgoing
+    let cy = rebuilt(t, only(t, joined, 2), pictured)
+    feed_guests(t, joined, [Guest { link: 1, session: bo }])
+    profiles_match(t, session_people(bo), [ada, pictured])
+
+    let renamed = Profile { name: "Bo Peep", colour: "#d6409f", seed: "bo", picture: [] }
+    var relayed: Outgoing[] = []
+    for sent in session_set_profile(bo, renamed) {
+        for forwarded in accepted(t, host, 1, sent.message).outgoing {
+            relayed.push(forwarded)
+        }
+    }
+    feed_guests(t, relayed, [Guest { link: 2, session: cy }])
+
+    t.equal(session_set_profile(bo, renamed).len, 0)
+    t.is_true(same_profile(session_people(host)[0].profile, renamed))
+    profiles_match(t, session_people(cy), [ada, renamed])
+}
+
+fn test_guests_join_through_the_host_and_every_copy_converges(t: *testing.T) {
+    let host = host_session("orders.sql", "SELECT 1;", named_profile("Ada", "#e5484d"))
+    session_edit(host, [edit_of(7, 8, "2", 1)])
+    let welcome = only(t, accepted(t, host, 10, join_message(named_profile("Bo", "#0090ff"))).outgoing, 10)
+    let first = rebuilt(t, welcome, named_profile("Bo", "#0090ff"))
+    t.equal(session_text(first), "SELECT 2;")
+    t.equal(session_title(first), "orders.sql")
+    let joined = accepted(t, host, 11, join_message(named_profile("Cy", "#46a758")))
+    let second = rebuilt(t, only(t, joined.outgoing, 11), named_profile("Cy", "#46a758"))
+    var seen = code_points(session_text(second))
+
+    let from_first = session_edit(first, [edit_of(0, 0, "-- Bo\r\n", 1)])
+    var from_host = session_edit(host, [edit_of(9, 9, " -- Ada", 2)])
+    for sent in from_first {
+        for forwarded in accepted(t, host, 10, sent.message).outgoing {
+            from_host.push(forwarded)
+        }
+    }
+    for sent in from_host {
+        t.is_true(sent.to == Target.Only(10) || sent.to == Target.Only(11))
+    }
+    for sent in from_host {
+        if sent.to == Target.Only(11) {
+            let received = accepted(t, second, 0, sent.message)
+            seen = apply_batches(seen, received.changes)
+        } else {
+            accepted(t, first, 0, sent.message)
+        }
+    }
+
+    let expected = "-- Bo\r\nSELECT 2; -- Ada"
+    t.equal(session_text(host), expected)
+    t.equal(session_text(first), expected)
+    t.equal(session_text(second), expected)
+    t.equal(string_of(seen), expected)
+}
+
+fn test_undo_reverts_only_the_participants_own_step_and_cursors_follow_edits(t: *testing.T) {
+    let host = host_session("q.sql", "abc", named_profile("Ada", "#e5484d"))
+    let welcome = only(t, accepted(t, host, 1, join_message(named_profile("Bo", "#0090ff"))).outgoing, 1)
+    let guest = rebuilt(t, welcome, named_profile("Bo", "#0090ff"))
+    relay_to_host(t, host, 1, session_edit(guest, [edit_of(3, 3, "x", 4), edit_of(4, 4, "y", 4)]))
+    for sent in session_edit(host, [edit_of(0, 0, "Z", 1)]) {
+        accepted(t, guest, 0, sent.message)
+    }
+
+    let undone = expected_undo(t, guest, false)
+    t.equal(undone.changes.len, 1)
+    t.equal(undone.changes[0].from, 4)
+    t.equal(undone.changes[0].to, 6)
+    t.equal(undone.changes[0].insert, "")
+    relay_to_host(t, host, 1, undone.outgoing)
+    t.equal(session_text(host), "Zabc")
+    t.equal(session_text(guest), "Zabc")
+
+    relay_to_host(t, host, 1, session_select(guest, 2, 4))
+    relay_to_host(t, host, 1, session_edit(guest, [edit_of(0, 0, ">>", 9)]))
+    let people = session_people(host)
+    t.equal(people[0].profile.name, "Bo")
+    let selection = expected_selection(t, people[0])
+    t.equal(selection.anchor, 4)
+    t.equal(selection.head, 6)
+}
+
+fn test_a_guest_cannot_speak_for_another_and_leaving_is_announced(t: *testing.T) {
+    let host = host_session("q.sql", "", named_profile("Ada", "#e5484d"))
+    let welcome = only(t, accepted(t, host, 1, join_message(named_profile("Bo", "#0090ff"))).outgoing, 1)
+    let guest = rebuilt(t, welcome, named_profile("Bo", "#0090ff"))
+    let waiting = session_edit(host, [edit_of(0, 0, "y", 1)])
+    for sent in waiting {
+        t.is_true(sent.to == Target.Only(1))
+    }
+    let forged = session_edit(guest, [edit_of(0, 0, "x", 1)])
+    t.is_true(rejection(host, 2, forged[0].message).len > 0)
+    accepted(t, host, 4, join_message(named_profile("Cy", "#46a758")))
+    let renamed = session_set_profile(guest, named_profile("Eve", "#000000"))
+    t.is_true(rejection(host, 4, renamed[0].message).len > 0)
+
+    let left = session_disconnected(host, 1)
+
+    t.equal(left.len, 1)
+    t.is_true(left[0].to == Target.Only(4))
+    t.equal_slice(encode_message(left[0].message), encode_message(Message.Left(2)))
+    t.equal(session_people(host).len, 1)
+    let refused = accepted(t, host, 3, Message.Join(999, named_profile("Old", "#000000")))
+    t.is_true(is_refusal(only(t, refused.outgoing, 3)))
+}
+
+fn test_a_host_refuses_a_guest_running_another_protocol_and_says_which(t: *testing.T) {
+    let host = host_session("q.sql", "", named_profile("Ada", "#e5484d"))
+
+    let refused = accepted(t, host, 3, Message.Join(999, named_profile("Old", "#000000")))
+
+    match only(t, refused.outgoing, 3) {
+        Refused(reason) => t.equal(reason, "The host runs share protocol 1 and this Datum runs 999; update both to the same build")
+        _ => t.error("expected a refusal")
+    }
+    t.equal(session_people(host).len, 0)
+}
+
+fn test_a_refused_join_reports_the_reason_and_other_replies_are_out_of_turn(t: *testing.T) {
+    let guest_profile = named_profile("Bo", "#0090ff")
+
+    t.equal(join_failure(Message.Refused("full"), guest_profile), "full")
+    t.equal(join_failure(Message.Left(1), guest_profile), "The host answered out of turn")
+}
+
+fn test_messages_that_do_not_belong_to_a_role_are_refused(t: *testing.T) {
+    let host = host_session("q.sql", "", named_profile("Ada", "#e5484d"))
+    let welcome = only(t, accepted(t, host, 1, join_message(named_profile("Bo", "#0090ff"))).outgoing, 1)
+    let guest = rebuilt(t, welcome, named_profile("Bo", "#0090ff"))
+    let person = Person { replica: 9, profile: named_profile("Di", "#111111"), selection: none }
+
+    t.equal(rejection(host, 1, Message.Left(2)), "A message arrived out of turn")
+    t.equal(rejection(host, 1, Message.Arrived(person)), "A message arrived out of turn")
+    t.equal(rejection(guest, 0, join_message(named_profile("Di", "#111111"))), "A message arrived out of turn")
+    t.equal(rejection(guest, 0, welcome), "A message arrived out of turn")
+    t.equal(rejection(guest, 0, Message.Refused("closed")), "closed")
+    t.equal(rejection(host, 1, Message.Refused("closed")), "closed")
+}
+
+fn test_guests_track_who_arrives_and_leaves(t: *testing.T) {
+    let host = host_session("q.sql", "", named_profile("Ada", "#e5484d"))
+    let first = accepted(t, host, 1, join_message(named_profile("Bo", "#0090ff")))
+    let bo = rebuilt(t, only(t, first.outgoing, 1), named_profile("Bo", "#0090ff"))
+    let second = accepted(t, host, 2, join_message(named_profile("Cy", "#46a758")))
+    feed_guests(t, second.outgoing, [Guest { link: 1, session: bo }])
+    t.equal(session_people(bo).len, 2)
+
+    feed_guests(t, session_disconnected(host, 2), [Guest { link: 1, session: bo }])
+
+    t.equal(session_people(bo).len, 1)
+    t.equal(session_people(bo)[0].profile.name, "Ada")
+    t.is_true(is_hosting(host))
+    t.is_false(is_hosting(bo))
+}

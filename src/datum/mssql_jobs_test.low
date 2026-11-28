@@ -1,0 +1,338 @@
+import core
+import mssql
+import pg
+import profiles
+import std/sql
+import std/testing
+import std/text
+
+const mssql_jobs_wait_ms: i64 = 5000
+
+struct MssqlFake {
+    receive: fn(sql.Notice)?
+    performed: chan[str]
+    started: chan[str]
+    hold: chan[bool]
+    refusing: str
+    blocking: str
+}
+
+fn mssql_fake_new(refusing: str, blocking: str) -> *MssqlFake {
+    new(MssqlFake { receive: none, performed: chan[str](16), started: chan[str](16), hold: chan[bool](1), refusing, blocking })
+}
+
+fn mssql_fake_dialect() -> sql.Dialect {
+    let types = sql.ColumnTypes { boolean: "", small: "", medium: "", large: "", unsigned_large: "", single: "", double: "", text: "", short_text: "", binary: "", enumeration: "", document: "", identity: "" }
+    let lock = sql.Lock { key: sql.LockKey.Absent, acquire: "", release: "" }
+    sql.Dialect { system: "fake", default_port: 0, placeholder_prefix: "@", numbered_placeholders: true, open_quote: 34, close_quote: 34, key_return: sql.KeyReturn.Skipped, paging: sql.Paging.Limit, types, upsert: sql.Upsert.Absent, table_guard: sql.TableGuard.IfNotExists, lock, begin_write: "" }
+}
+
+fn mssql_fake_column() -> sql.Column {
+    sql.Column { name: "", kind: "nvarchar", precision: 0, scale: 0, length: 0, table: 0, number: 0 }
+}
+
+fn mssql_fake_failure(code: str, message: str) -> sql.Notice {
+    sql.Notice.Message(sql.Diagnostic { level: sql.Level.Failure, code, message })
+}
+
+fn mssql_fake_stream(fake: *MssqlFake, statement: str, visit: fn(sql.Event) -> bool) ! sql.Error {
+    if text.starts_with(statement, "SELECT") {
+        visit(sql.Event.Columns([mssql_fake_column()]))
+        visit(sql.Event.Row([sql.Value.Text("57")]))
+        visit(sql.Event.Done(some(1)))
+        return
+    }
+    select {
+        fake.performed <- statement => {}
+        else => {}
+    }
+    if fake.refusing != "" && text.contains(statement, fake.refusing) {
+        let receive = fake.receive ?? return
+        receive(mssql_fake_failure("3201", "Cannot open backup device"))
+        return
+    }
+    if fake.blocking != "" && text.contains(statement, fake.blocking) {
+        select {
+            fake.started <- statement => {}
+            else => {}
+        }
+        let _ = <-fake.hold
+        fail sql.Error.Cancelled
+    }
+}
+
+fn mssql_fake_connection(fake: *MssqlFake) -> sql.Connection {
+    let query = fn(statement: str, parameters: sql.Value[]) -> sql.Rows ! sql.Error {
+        sql.Rows { columns: [mssql_fake_column()], rows: [[sql.Value.Text("57")]], count: 1 }
+    }
+    let each = fn(statement: str, parameters: sql.Value[], visit: fn(sql.Column[], sql.Value[]) -> bool) ! sql.Error {
+    }
+    let stream = fn(statement: str, parameters: sql.Value[], visit: fn(sql.Event) -> bool) ! sql.Error {
+        mssql_fake_stream(fake, statement, visit)?
+    }
+    let execute = fn(statement: str, parameters: sql.Value[]) -> i64 ! sql.Error {
+        0
+    }
+    let describe = fn(statement: str) -> sql.Description ! sql.Error {
+        sql.Description { columns: [], parameters: [] }
+    }
+    let on_notice = fn(receive: fn(sql.Notice)) {
+        fake.receive = some(receive)
+    }
+    let transaction = fn() ! sql.Error {
+    }
+    let cancel = fn() {
+        select {
+            fake.hold <- true => {}
+            else => {}
+        }
+    }
+    let nothing = fn() {
+    }
+    let handle = sql.ConnectionHandle { dialect: mssql_fake_dialect(), query, each, stream, execute, describe, stream_prepared: stream, cancel, on_notice, begin: transaction, commit: transaction, rollback: transaction, close: nothing }
+    sql.Connection { handle }
+}
+
+fn mssql_fake_tools(fake: *MssqlFake, asked: chan[i64]) -> MssqlJobTools {
+    let open = fn() -> mssql.Session ! mssql.SessionError {
+        mssql.session_through(fn() -> sql.Connection ! mssql.SessionError { mssql_fake_connection(fake) }, false)?
+    }
+    let progress = fn(spid: i64) -> i64? {
+        select {
+            asked <- spid => {}
+            else => {}
+        }
+        some(42)
+    }
+    MssqlJobTools { open, progress }
+}
+
+fn mssql_fake_job(statements: str[]) -> MssqlJob {
+    MssqlJob { title: "Restore of sales", statements, refresh: none }
+}
+
+fn mssql_jobs_ran(session: JobSession, feed: *JobFeed, done: chan[JobState]) {
+    done <- session.run(feed)
+}
+
+fn mssql_jobs_outcome(done: chan[JobState]) -> JobState {
+    var state = JobState.Running
+    select {
+        ended = <-done => {
+            state = ended ?? JobState.Running
+        }
+        after(mssql_jobs_wait_ms) => {}
+    }
+    state
+}
+
+fn mssql_jobs_failed_with(state: JobState) -> str {
+    match state {
+        Failed(reason) => reason
+        Finished(_) => "finished"
+        Running => "running"
+    }
+}
+
+fn mssql_jobs_performed(fake: *MssqlFake) -> str[] {
+    var statements: str[] = []
+    for {
+        select {
+            statement = <-fake.performed => {
+                statements.push(statement ?? "")
+            }
+            else => return statements
+        }
+    }
+    statements
+}
+
+fn mssql_jobs_log(feed: *JobFeed) -> str {
+    text.join(jobs_feed_lines(feed), "\n")
+}
+
+fn mssql_jobs_run_to_end(fake: *MssqlFake, statements: str[]) -> JobState {
+    let session = mssql_job_session(mssql_fake_job(statements), mssql_fake_tools(fake, chan[i64](4)))
+    let feed = jobs_feed_new()
+    session.run(feed)
+}
+
+fn test_mssql_jobs_each_statement_runs_alone_in_order_and_the_log_shows_each_before_it_runs(t: *testing.T) {
+    let fake = mssql_fake_new("", "")
+    let statements = ["RESTORE DATABASE [sales] FROM DISK = N'a.bak' WITH NORECOVERY", "RESTORE LOG [sales] FROM DISK = N'b.trn' WITH RECOVERY"]
+    let session = mssql_job_session(mssql_fake_job(statements), mssql_fake_tools(fake, chan[i64](4)))
+    let feed = jobs_feed_new()
+    let state = session.run(feed)
+    t.equal(mssql_jobs_failed_with(state), "finished")
+    t.equal_slice(mssql_jobs_performed(fake), statements)
+    t.equal(mssql_jobs_log(feed), "» {statements[0]}\n» {statements[1]}")
+}
+
+fn test_mssql_jobs_a_statement_the_server_refuses_stops_the_run_and_counts_what_applied(t: *testing.T) {
+    let fake = mssql_fake_new("LOG", "")
+    let state = mssql_jobs_run_to_end(fake, ["RESTORE DATABASE [sales] FROM DISK = N'a.bak'", "RESTORE LOG [sales] FROM DISK = N'b.trn'", "RESTORE LOG [sales] FROM DISK = N'c.trn'"])
+    t.equal(mssql_jobs_failed_with(state), "the server reported an error; 1 of 3 statements applied")
+    t.equal(mssql_jobs_performed(fake).len, 2)
+}
+
+fn test_mssql_jobs_a_lone_statement_that_fails_reports_no_count(t: *testing.T) {
+    let fake = mssql_fake_new("BACKUP", "")
+    let state = mssql_jobs_run_to_end(fake, ["BACKUP DATABASE [sales] TO DISK = N'a.bak'"])
+    t.equal(mssql_jobs_failed_with(state), "the server reported an error")
+}
+
+fn test_mssql_jobs_the_server_messages_of_a_statement_reach_the_log(t: *testing.T) {
+    let fake = mssql_fake_new("BACKUP", "")
+    let session = mssql_job_session(mssql_fake_job(["BACKUP DATABASE [sales] TO DISK = N'a.bak'"]), mssql_fake_tools(fake, chan[i64](4)))
+    let feed = jobs_feed_new()
+    let _ = session.run(feed)
+    t.is_true(text.contains(mssql_jobs_log(feed), "Msg 3201, Level 0, State 0: Cannot open backup device"))
+}
+
+fn test_mssql_jobs_a_session_that_cannot_open_fails_the_job_with_the_reason(t: *testing.T) {
+    let fake = mssql_fake_new("", "")
+    let open = fn() -> mssql.Session ! mssql.SessionError { fail mssql.SessionError.Unreachable("sql.example could not be reached") }
+    let tools = MssqlJobTools { open, progress: fn(spid: i64) -> i64? { none } }
+    let session = mssql_job_session(mssql_fake_job(["RESTORE DATABASE [sales] WITH RECOVERY"]), tools)
+    let state = session.run(jobs_feed_new())
+    t.equal(mssql_jobs_failed_with(state), "sql.example could not be reached")
+    t.equal(mssql_jobs_performed(fake).len, 0)
+}
+
+fn test_mssql_jobs_cancel_stops_the_running_statement_and_no_later_statement_starts(t: *testing.T) {
+    let fake = mssql_fake_new("", "LOG")
+    let statements = ["RESTORE DATABASE [sales] FROM DISK = N'a.bak'", "RESTORE LOG [sales] FROM DISK = N'b.trn'", "RESTORE LOG [sales] FROM DISK = N'c.trn'"]
+    let session = mssql_job_session(mssql_fake_job(statements), mssql_fake_tools(fake, chan[i64](4)))
+    let feed = jobs_feed_new()
+    let done = chan[JobState](1)
+    spawn mssql_jobs_ran(session, feed, done)
+    select {
+        began = <-fake.started => {}
+        after(mssql_jobs_wait_ms) => {}
+    }
+    session.cancel()
+    let state = mssql_jobs_outcome(done)
+    t.equal(mssql_jobs_failed_with(state), "it was cancelled; 1 of 3 statements applied")
+    t.equal(mssql_jobs_performed(fake).len, 2)
+}
+
+fn test_mssql_jobs_cancel_during_the_only_statement_reads_as_cancelled_not_finished(t: *testing.T) {
+    let fake = mssql_fake_new("", "BACKUP")
+    let session = mssql_job_session(mssql_fake_job(["BACKUP DATABASE [sales] TO DISK = N'a.bak'"]), mssql_fake_tools(fake, chan[i64](4)))
+    let feed = jobs_feed_new()
+    let done = chan[JobState](1)
+    spawn mssql_jobs_ran(session, feed, done)
+    select {
+        began = <-fake.started => {}
+        after(mssql_jobs_wait_ms) => {}
+    }
+    session.cancel()
+    t.equal(mssql_jobs_failed_with(mssql_jobs_outcome(done)), "it was cancelled")
+}
+
+fn test_mssql_jobs_a_job_cancelled_before_it_starts_opens_no_session(t: *testing.T) {
+    let fake = mssql_fake_new("", "")
+    let opened = chan[bool](4)
+    let fakes = mssql_fake_tools(fake, chan[i64](4))
+    let open = fn() -> mssql.Session ! mssql.SessionError {
+        select {
+            opened <- true => {}
+            else => {}
+        }
+        fakes.open()?
+    }
+    let tools = MssqlJobTools { open, progress: fakes.progress }
+    let session = mssql_job_session(mssql_fake_job(["RESTORE DATABASE [sales] WITH RECOVERY", "RESTORE LOG [sales] WITH RECOVERY"]), tools)
+    session.cancel()
+    let state = session.run(jobs_feed_new())
+    t.equal(mssql_jobs_failed_with(state), "it was cancelled; 0 of 2 statements applied")
+    t.equal(mssql_jobs_performed(fake).len, 0)
+    var sessions = 0
+    select {
+        asked = <-opened => {
+            sessions = 1
+        }
+        else => {}
+    }
+    t.equal(sessions, 0)
+}
+
+fn test_mssql_jobs_progress_is_asked_of_the_session_the_statements_run_on_and_none_before_it_is_known(t: *testing.T) {
+    let fake = mssql_fake_new("", "BACKUP")
+    let asked = chan[i64](4)
+    let session = mssql_job_session(mssql_fake_job(["BACKUP DATABASE [sales] TO DISK = N'a.bak'"]), mssql_fake_tools(fake, asked))
+    t.equal(session.poll(), none)
+    let feed = jobs_feed_new()
+    let done = chan[JobState](1)
+    spawn mssql_jobs_ran(session, feed, done)
+    select {
+        began = <-fake.started => {}
+        after(mssql_jobs_wait_ms) => {}
+    }
+    t.equal(session.poll(), some(42))
+    var spid = -1
+    select {
+        named = <-asked => {
+            spid = named ?? -1
+        }
+        else => {}
+    }
+    t.equal(spid, 57)
+    session.cancel()
+    mssql_jobs_outcome(done)
+}
+
+fn mssql_jobs_percent_of(cells: str?[]) -> i64? {
+    var row: core.Cell[] = []
+    for cell in cells {
+        row.push(core.Cell { value: cell })
+    }
+    mssql_job_percent(core.Table { columns: [], rows: [row], truncated: false })
+}
+
+fn test_mssql_jobs_the_percent_read_from_the_server_is_whole_and_absent_until_the_request_reports_progress(t: *testing.T) {
+    t.equal(mssql_jobs_percent_of(["12.7", "9000", "BACKUP DATABASE"]), some(12))
+    t.equal(mssql_jobs_percent_of(["0", "0", "BACKUP DATABASE"]), none)
+    t.equal(mssql_jobs_percent_of([none]), none)
+    t.equal(mssql_job_percent(core.Table { columns: [], rows: [], truncated: false }), none)
+}
+
+fn mssql_jobs_link_of(endpoint: profiles.Endpoint) -> *EngineLink {
+    let routed = chan[bool](1)
+    let serve = fn(at: profiles.Endpoint, link: *EngineLink) {
+        engine_link_routed(link, at)
+        routed <- true
+    }
+    let engine = engine_new(serve, fn(changed: *Engine) {})
+    let link = engine_link_for_endpoint(engine, "jobs-test", "jobs-test", endpoint)
+    select {
+        arrived = <-routed => {}
+        after(mssql_jobs_wait_ms) => {}
+    }
+    link
+}
+
+fn mssql_jobs_target_of(read_only: bool) -> mssql.Target {
+    mssql.Target { server: "fake", database: "master", user: "u", password: "p", read_only }
+}
+
+fn test_mssql_jobs_a_read_only_connection_is_refused_before_a_session_opens(t: *testing.T) {
+    let link = mssql_jobs_link_of(profiles.Endpoint.SqlServer(mssql_jobs_target_of(true)))
+    let found = mssql_job_target(link)
+    t.is_true(found.target == none)
+    t.equal(found.failure, some("this connection is read-only, so it cannot run a backup or restore"))
+}
+
+fn test_mssql_jobs_a_writable_connection_hands_its_target_to_the_job(t: *testing.T) {
+    let link = mssql_jobs_link_of(profiles.Endpoint.SqlServer(mssql_jobs_target_of(false)))
+    let found = mssql_job_target(link)
+    t.equal(found.failure, none)
+    let target = found.target ?? panic("no target")
+    t.equal(target.server, "fake")
+}
+
+fn test_mssql_jobs_a_postgres_connection_is_refused(t: *testing.T) {
+    let link = mssql_jobs_link_of(profiles.Endpoint.Postgres(pg.Target { conninfo: "host=fake user=u", setup: "" }, "fake"))
+    let found = mssql_job_target(link)
+    t.equal(found.failure, some("this connection is not a SQL Server"))
+}

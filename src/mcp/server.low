@@ -1,0 +1,173 @@
+import app
+import std/json
+
+const parse_error: i64 = -32700
+const invalid_request: i64 = -32600
+const method_not_found: i64 = -32601
+const invalid_params: i64 = -32602
+
+/// Why a tool did not produce its text; the client receives the reason as the tool's result, flagged as an error.
+pub enum ToolError {
+    Refused(reason: str)
+}
+
+/// One tool the server offers: `input` is the JSON schema of its arguments, and `run` receives the call's `arguments` object and returns the text the client reads.
+pub struct Tool {
+    pub name: str
+    pub description: str
+    pub input: json.Value
+    pub run: fn(json.Value) -> str ! ToolError
+}
+
+/// What the server tells a client about itself and the tools it answers `tools/list` and `tools/call` with, in the order given.
+pub struct Server {
+    pub name: str
+    pub version: str
+    pub instructions: str
+    pub tools: Tool[]
+}
+
+struct ToolOutcome {
+    text: str
+    failed: bool
+}
+
+fn protocol_versions() -> str[] {
+    ["2025-06-18", "2025-03-26", "2024-11-05"]
+}
+
+fn negotiated(requested: str) -> str {
+    let supported = protocol_versions()
+    for version in supported {
+        if version == requested {
+            return version
+        }
+    }
+    supported[0]
+}
+
+fn reply_success(id: json.Value, result: json.Value) -> json.Value {
+    json.object_value([json.text_member("jsonrpc", "2.0"), json.member("id", id), json.member("result", result)])
+}
+
+fn reply_failure(id: json.Value, code: i64, message: str) -> json.Value {
+    let error = json.object_value([json.int_member("code", code), json.text_member("message", message)])
+    json.object_value([json.text_member("jsonrpc", "2.0"), json.member("id", id), json.member("error", error)])
+}
+
+fn initialize_reply(server: Server, id: json.Value, params: json.Value) -> json.Value {
+    let requested = json.field_text(params, "protocolVersion") ?? ""
+    let version = negotiated(requested)
+    let tools = json.object_value([])
+    let capabilities = json.object_value([json.member("tools", tools)])
+    let info = json.object_value([json.text_member("name", server.name), json.text_member("version", server.version)])
+    let result = json.object_value([json.text_member("protocolVersion", version), json.member("capabilities", capabilities), json.member("serverInfo", info), json.text_member("instructions", server.instructions)])
+    reply_success(id, result)
+}
+
+fn listed_tool(tool: Tool) -> json.Value {
+    json.object_value([json.text_member("name", tool.name), json.text_member("description", tool.description), json.member("inputSchema", tool.input)])
+}
+
+fn list_reply(server: Server, id: json.Value) -> json.Value {
+    var listed: json.Value[] = []
+    for tool in server.tools {
+        listed.push(listed_tool(tool))
+    }
+    let result = json.object_value([json.array_member("tools", listed)])
+    reply_success(id, result)
+}
+
+fn tool_ran(tool: Tool, arguments: json.Value) -> ToolOutcome {
+    let text = tool.run(arguments) catch {
+        Refused(reason) => return ToolOutcome { text: reason, failed: true }
+    }
+    ToolOutcome { text, failed: false }
+}
+
+fn tool_called(server: Server, name: str, arguments: json.Value) -> ToolOutcome {
+    for tool in server.tools {
+        if tool.name == name {
+            return tool_ran(tool, arguments)
+        }
+    }
+    ToolOutcome { text: "{name} is not a Datum tool.", failed: true }
+}
+
+fn call_reply(server: Server, id: json.Value, params: json.Value) -> json.Value {
+    let name = json.field_text(params, "name") ?? return reply_failure(id, invalid_params, "tools/call needs a tool name.")
+    let arguments = json.get(params, "arguments") ?? json.object_value([])
+    let outcome = tool_called(server, name, arguments)
+    let block = json.object_value([json.text_member("type", "text"), json.text_member("text", outcome.text)])
+    let result = json.object_value([json.array_member("content", [block]), json.bool_member("isError", outcome.failed)])
+    reply_success(id, result)
+}
+
+fn dispatched(server: Server, id: json.Value, method: str, params: json.Value) -> json.Value {
+    match method {
+        "initialize" => initialize_reply(server, id, params)
+        "ping" => reply_success(id, json.object_value([]))
+        "tools/list" => list_reply(server, id)
+        "tools/call" => call_reply(server, id, params)
+        _ => reply_failure(id, method_not_found, "{method} is not supported.")
+    }
+}
+
+fn unnamed(id: json.Value?) -> json.Value? {
+    let given = id ?? return none
+    some(reply_failure(given, invalid_request, "The message has no method."))
+}
+
+fn is_last_named(members: json.Member[], at: i64) -> bool {
+    for later in at + 1..members.len {
+        if members[later].name == members[at].name {
+            return false
+        }
+    }
+    true
+}
+
+fn deduplicated(value: json.Value) -> json.Value {
+    match value {
+        Object(members) => {
+            var kept: json.Member[] = []
+            for at in 0..members.len {
+                if is_last_named(members, at) {
+                    let inner = deduplicated(members[at].value)
+                    kept.push(json.member(members[at].name, inner))
+                }
+            }
+            json.object_value(kept)
+        }
+        Array(items) => {
+            var kept: json.Value[] = []
+            for item in items {
+                kept.push(deduplicated(item))
+            }
+            json.Value.Array(kept)
+        }
+        _ => value
+    }
+}
+
+fn replied(server: Server, line: str) -> json.Value? {
+    let parsed = json.parse(bytes(line)) catch {
+        error => return some(reply_failure(json.Value.Null, parse_error, "The message is not JSON: {app.describe_serde(error)}"))
+    }
+    let request = deduplicated(parsed)
+    match request {
+        Object(_) => {}
+        _ => return some(reply_failure(json.Value.Null, invalid_request, "The message is not a JSON object."))
+    }
+    let id = json.get(request, "id")
+    let method = json.field_text(request, "method") ?? return unnamed(id)
+    let given = id ?? return none
+    let params = json.get(request, "params") ?? json.Value.Null
+    some(dispatched(server, given, method, params))
+}
+
+/// Answers one JSON-RPC message with the text of its single-line reply, or with `none` for a notification, which is a message with a method and no id. A name repeated in an object keeps its last value, and a message that is not an object, as a batch is not, is an invalid request.
+pub fn server_handle(server: Server, line: str) -> str? {
+    let reply = replied(server, line) ?? return none
+    some(json.stringify(reply, 0))
+}

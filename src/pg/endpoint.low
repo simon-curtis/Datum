@@ -1,0 +1,403 @@
+import core
+import std/crypto/x509
+import std/file
+import std/io
+import std/os
+import std/sql
+import std/sql/postgres
+import std/text
+import std/tls
+
+const used_keys = " host port user password dbname options application_name "
+const ignored_keys = " hostaddr connect_timeout tcp_user_timeout keepalives keepalives_idle keepalives_interval keepalives_retries target_session_attrs channel_binding load_balance_hosts "
+const default_application = "Datum"
+const default_host = "localhost"
+
+pub enum EndpointError {
+    Unusable(reason: str)
+    Unreachable(reason: str)
+    SetupFailed(reason: str)
+}
+
+pub struct Address {
+    pub host: str
+    pub port: i64
+}
+
+pub enum SslMode {
+    Disable
+    Prefer
+    Require
+}
+
+pub struct Target {
+    pub conninfo: str
+    pub setup: str
+}
+
+pub struct Files {
+    pub root: str?
+    pub crl: str?
+    pub certificate: str?
+    pub key: str?
+}
+
+pub struct Endpoint {
+    pub conninfo: Conninfo
+    pub ssl_mode: SslMode
+    pub verify: bool
+    pub files: Files
+    pub read_only: bool
+    pub setup: str
+    pub addresses: Address[]
+    pub startup: Setting[]
+    pub application: str
+}
+
+pub fn describe_endpoint_error(error: EndpointError) -> str {
+    match error {
+        Unusable(reason) => reason
+        Unreachable(reason) => reason
+        SetupFailed(reason) => reason
+    }
+}
+
+pub fn target_new(conninfo: str) -> Target {
+    Target { conninfo, setup: "" }
+}
+
+pub fn target_read_only(target: Target) -> bool {
+    let conninfo = conninfo_parse(target.conninfo) or return false
+    conninfo_read_only(conninfo)
+}
+
+fn default_client_file(name: str) -> str? {
+    let folder = os.env("APPDATA") ?? return none
+    let path = file.child_path(file.child_path(folder, "postgresql"), name)
+    if file.is_file(path) {
+        return path
+    }
+    none
+}
+
+fn take_path(mut conninfo: Conninfo, key: str) -> str? {
+    let value = conninfo.conninfo_take(key) ?? return none
+    if value == "" {
+        return none
+    }
+    value
+}
+
+fn files_take(mut conninfo: Conninfo) -> Files {
+    let root = conninfo.take_path("sslrootcert")
+    let crl = conninfo.take_path("sslcrl")
+    let certificate = conninfo.take_path("sslcert")
+    let key = conninfo.take_path("sslkey")
+    if certificate == none && key == none {
+        return Files { root, crl, certificate: default_client_file("postgresql.crt"), key: default_client_file("postgresql.key") }
+    }
+    Files { root, crl, certificate, key }
+}
+
+fn read_check(path: str, what: str) ! EndpointError {
+    file.read_text(path) catch {
+        error => fail EndpointError.Unusable("{what} {path} could not be read: {error}")
+    }
+}
+
+fn files_check(files: Files) ! EndpointError {
+    match files.root {
+        some(root) => if root != "system" {
+            read_check(root, "the root certificate file")?
+            match files.crl {
+                some(crl) => read_check(crl, "the revocation list")?
+                none => {}
+            }
+        }
+        none => {}
+    }
+    match files.certificate {
+        some(certificate) => match files.key {
+            some(key) => {
+                read_check(certificate, "the client certificate")?
+                read_check(key, "the client key")?
+            }
+            none => fail EndpointError.Unusable("a client certificate needs its key (sslkey)")
+        }
+        none => match files.key {
+            some(_) => fail EndpointError.Unusable("a client key needs its certificate (sslcert)")
+            none => {}
+        }
+    }
+}
+
+fn unusable(error: ConninfoError) -> EndpointError {
+    match error {
+        Invalid(reason) =>EndpointError.Unusable(reason)
+    }
+}
+
+pub fn endpoint_parse(target: Target) -> Endpoint ! EndpointError {
+    let parsed = conninfo_parse(target.conninfo) catch unusable
+    var conninfo = conninfo_expand(parsed) catch unusable
+    let read_only = conninfo_read_only(conninfo)
+    if read_only {
+        match refusal(target.setup) {
+            some(refused) => fail EndpointError.Unusable("the SQL to run after connecting cannot run on a read only connection: {refused.reason}")
+            none => {}
+        }
+    }
+    let files = conninfo.files_take()
+    let named = conninfo.conninfo_take("sslmode") ?? "prefer"
+    let mode = ssl_choice(named, files.root != none)?
+    files_check(files)?
+    keys_check(conninfo)?
+    let addresses = addresses_of(conninfo)?
+    let startup = conninfo_options(conninfo)
+    let application = conninfo_get(conninfo, "application_name") ?? default_application
+    Endpoint { conninfo, ssl_mode: mode.ssl_mode, verify: mode.verify, files, read_only, setup: target.setup, addresses, startup, application }
+}
+
+fn keys_check(conninfo: Conninfo) ! EndpointError {
+    for setting in conninfo.settings {
+        let known = text.contains(used_keys, " {setting.key} ") || text.contains(ignored_keys, " {setting.key} ")
+        if !known {
+            fail EndpointError.Unusable("the connection string is not usable: unknown option {setting.key}")
+        }
+    }
+}
+
+fn port_of(value: str) -> i64 ! EndpointError {
+    let named = if value == "" { default_port } else { value }
+    text.parse_int(named) catch {
+        _ => fail EndpointError.Unusable("the connection string is not usable: invalid port {value}")
+    }
+}
+
+fn addresses_of(conninfo: Conninfo) -> Address[] ! EndpointError {
+    let names = text.split(conninfo_get(conninfo, "host") ?? default_host, ',')
+    let ports = text.split(conninfo_get(conninfo, "port") ?? default_port, ',')
+    if ports.len != 1 && ports.len != names.len {
+        fail EndpointError.Unusable("the connection string is not usable: invalid number of ports")
+    }
+    var addresses: Address[] = []
+    for index, name in names {
+        if text.starts_with(name, "/") {
+            fail EndpointError.Unusable("the connection string is not usable: {name} is a Unix socket, which is not supported")
+        }
+        let at = if ports.len == 1 { 0 } else { index }
+        let port = port_of(ports[at])?
+        let host = if name == "" { default_host } else { name }
+        addresses.push(Address { host, port })
+    }
+    addresses
+}
+
+struct Mode {
+    ssl_mode: SslMode
+    verify: bool
+}
+
+fn ssl_choice(named: str, has_root: bool) -> Mode ! EndpointError {
+    match named {
+        "prefer" => Mode { ssl_mode: SslMode.Prefer, verify: false }
+        "allow" => Mode { ssl_mode: SslMode.Prefer, verify: false }
+        "disable" => Mode { ssl_mode: SslMode.Disable, verify: false }
+        "require" => Mode { ssl_mode: SslMode.Require, verify: has_root }
+        "verify-ca" => Mode { ssl_mode: SslMode.Require, verify: true }
+        "verify-full" => Mode { ssl_mode: SslMode.Require, verify: true }
+        _ => fail EndpointError.Unusable("the connection string is not usable: sslmode {named} is not one of disable, allow, prefer, require, verify-ca or verify-full")
+    }
+}
+
+/// `value` as a PostgreSQL string literal, in single quotes with each quote inside doubled.
+pub fn literal(value: str) -> str {
+    let escaped = text.replace(value, "'", "''")
+    "'{escaped}'"
+}
+
+fn run_sql(handle: sql.ConnectionHandle, statements: str) ! sql.Error {
+    handle.stream(statements, [], fn(event: sql.Event) -> bool { true })?
+}
+
+fn roots_of(files: Files) -> x509.Certificate[] ! EndpointError {
+    let path = files.root ?? return []
+    if path == "system" {
+        return []
+    }
+    let contents = file.read_text(path) catch {
+        error => fail EndpointError.Unusable("the root certificate file {path} could not be read: {error}")
+    }
+    var roots: x509.Certificate[] = []
+    for der in x509.pem_certificates(contents) {
+        let certificate = x509.parse(der) catch {
+            error => fail EndpointError.Unusable("{path} holds a certificate that cannot be trusted: {error}")
+        }
+        roots.push(certificate)
+    }
+    if roots.len == 0 {
+        fail EndpointError.Unusable("the certificates in {path} cannot verify a server: it holds none")
+    }
+    roots
+}
+
+fn revocation_of(files: Files) -> x509.Revocation ! EndpointError {
+    let root = files.root ?? return x509.Revocation {}
+    let path = files.crl ?? return x509.Revocation {}
+    if root == "system" {
+        return x509.Revocation {}
+    }
+    let contents = file.read_text(path) catch {
+        error => fail EndpointError.Unusable("the revocation list {path} could not be read: {error}")
+    }
+    let lists = x509.pem_blocks(contents, "X509 CRL")
+    if lists.len == 0 {
+        return x509.Revocation {}
+    }
+    let list = lists[0]
+    let fetcher = x509.Fetcher {
+        ocsp: fn(url: str, request: u8[]) -> u8[] ! io.Error { fail io.Error.Refused }
+        crl: fn(url: str) -> u8[] ! io.Error { list }
+    }
+    x509.Revocation { mode: x509.RevocationMode.HardFail, fetcher }
+}
+
+struct Credentials {
+    certificates: u8[][]
+    key: x509.PrivateKey
+}
+
+fn credentials_of(files: Files) -> Credentials? ! EndpointError {
+    let certificate = files.certificate ?? return none
+    let key_path = files.key ?? return none
+    let certificate_text = file.read_text(certificate) catch {
+        error => fail EndpointError.Unusable("the client certificate {certificate} could not be read: {error}")
+    }
+    let certificates = x509.pem_certificates(certificate_text)
+    if certificates.len == 0 {
+        fail EndpointError.Unusable("the client certificate {certificate} could not be read: it holds no certificate")
+    }
+    let key_text = file.read_text(key_path) catch {
+        error => fail EndpointError.Unusable("the client key {key_path} could not be read; it must be an unencrypted PEM key: {error}")
+    }
+    let key = x509.pem_private_key(key_text) catch {
+        error => fail EndpointError.Unusable("the client key {key_path} could not be read; it must be an unencrypted PEM key: {error}")
+    }
+    Credentials { certificates, key }
+}
+
+fn server_config_of(endpoint: Endpoint) -> tls.Config ! EndpointError {
+    if !endpoint.verify {
+        return tls.Config { verify: false }
+    }
+    let roots = roots_of(endpoint.files)?
+    let revocation = revocation_of(endpoint.files)?
+    tls.Config { roots, verify: true, revocation }
+}
+
+fn tls_config_of(endpoint: Endpoint) -> tls.Config ! EndpointError {
+    var config = server_config_of(endpoint)?
+    let credentials = credentials_of(endpoint.files)?
+    match credentials {
+        some(found) => {
+            config.certificates = found.certificates
+            config.key = some(found.key)
+        }
+        none => {}
+    }
+    config
+}
+
+fn options_of(endpoint: Endpoint, address: Address, user: str) -> sql.Options {
+    sql.Options {
+        host: address.host
+        port: address.port
+        user
+        password: conninfo_get(endpoint.conninfo, "password") ?? ""
+        database: conninfo_get(endpoint.conninfo, "dbname") ?? user
+        application: endpoint.application
+        timeout: 0
+        server_text: true
+    }
+}
+
+fn connect_host(endpoint: Endpoint, options: sql.Options, config: tls.Config) -> sql.Connection ! sql.Error {
+    if endpoint.ssl_mode == SslMode.Disable {
+        return postgres.connect(options)
+    }
+    if endpoint.ssl_mode == SslMode.Require {
+        return postgres.connect_tls(options, config)
+    }
+    using secured = postgres.connect_tls(options, config) catch {
+        Unsupported => return postgres.connect(options)
+        error => fail error
+    }
+    secured
+}
+
+fn connect_from(endpoint: Endpoint, user: str, config: tls.Config, at: i64, last: str) -> sql.Connection ! EndpointError {
+    if at >= endpoint.addresses.len {
+        fail EndpointError.Unreachable("Postgres could not be reached: {last}")
+    }
+    let options = options_of(endpoint, endpoint.addresses[at], user)
+    using connection = connect_host(endpoint, options, config) catch {
+        error => return connect_from(endpoint, user, config, at + 1, core.describe_sql_error(error))
+    }
+    connection
+}
+
+fn connect_any(endpoint: Endpoint, user: str, config: tls.Config) -> sql.Connection ! EndpointError {
+    connect_from(endpoint, user, config, 0, "no host was named")
+}
+
+fn startup_sql(startup: Setting[]) -> str {
+    var statements: str[] = []
+    for setting in startup {
+        let underscored = text.replace(setting.key, "-", "_")
+        let name = literal(underscored)
+        let value = literal(setting.value)
+        statements.push("SELECT set_config({name}, {value}, false)")
+    }
+    text.join(statements, ";\n")
+}
+
+fn prepare(handle: sql.ConnectionHandle, endpoint: Endpoint) ! EndpointError {
+    if endpoint.startup.len > 0 {
+        let statements = startup_sql(endpoint.startup)
+        run_sql(handle, statements) catch {
+            error => fail EndpointError.SetupFailed("the connection options could not be applied: {core.describe_sql_error(error)}")
+        }
+    }
+    if text.trim(endpoint.setup) != "" {
+        run_sql(handle, endpoint.setup) catch {
+            error => fail EndpointError.SetupFailed("the SQL to run after connecting failed: {core.describe_sql_error(error)}")
+        }
+    }
+}
+
+fn configure(connection: sql.Connection, endpoint: Endpoint, listener: fn(sql.Notice)) ! EndpointError {
+    connection.handle.on_notice(listener)
+    prepare(connection.handle, endpoint)?
+}
+
+fn login_name() -> str ! EndpointError {
+    match os.env("USERNAME") {
+        some(name) => name
+        none => match os.env("USER") {
+            some(name) => name
+            none => fail EndpointError.Unusable("the connection string is not usable: user missing")
+        }
+    }
+}
+
+fn user_of(endpoint: Endpoint) -> str ! EndpointError {
+    conninfo_get(endpoint.conninfo, "user") ?? login_name()?
+}
+
+pub fn endpoint_open(endpoint: Endpoint, listener: fn(sql.Notice)) -> sql.Connection ! EndpointError {
+    let user = user_of(endpoint)?
+    let config = tls_config_of(endpoint)?
+    using connection = connect_any(endpoint, user, config)?
+    configure(connection, endpoint, listener)?
+    connection
+}

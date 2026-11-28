@@ -1,0 +1,142 @@
+import core
+import mssql
+import profiles
+import std/testing
+import std/text
+import std/time/duration
+
+fn poll_table(columns: str[], rows: str[][]) -> core.Table {
+    dashboard_canned(columns, rows)
+}
+
+fn poll_plan(page: DashboardPage, job: DashboardJob?, sample: bool) -> DashboardPlan {
+    DashboardPlan { page, chosen: 3, database: "sales", job, sample }
+}
+
+fn test_findings_become_a_table_of_their_columns_and_keep_each_fix_beside_its_row(t: *testing.T) {
+    let urgent = mssql.Finding { priority: 1, area: "Backups", finding: "No recent full backup", object: "Shop", detail: "never", fix: some("BACKUP DATABASE [Shop] TO DISK = N'x';") }
+    let low = mssql.Finding { priority: 4, area: "Not checked", finding: "Job failing", object: "", detail: "denied", fix: none }
+    let table = dashboard_findings_table([urgent, low])
+    t.equal_slice(table.columns, ["priority", "area", "finding", "object", "detail"])
+    t.equal(table.rows[0][0].value ?? "", "Urgent")
+    t.equal(table.rows[1][0].value ?? "", "Low")
+    t.is_none(table.rows[1][3].value)
+}
+
+fn test_a_page_of_statements_asks_each_on_the_poll_lane_for_the_plan_database_and_answers_a_table_each(t: *testing.T) {
+    var asked: str[] = []
+    let poll = fn(database: str, sql: str) -> core.Answer[core.Table] {
+        asked.push("{database}|{sql}")
+        if sql == "two" {
+            return core.unanswered_by[core.Table]("permission denied")
+        }
+        core.answered(poll_table(["a"], [["1"]]))
+    }
+    let heavy = fn(database: str, sql: str) -> core.Answer[core.Table] { core.unanswered_by[core.Table]("heavy lane used") }
+    let plan = poll_plan(DashboardPage.Replication, some(DashboardJob.Statements(["one", "two", "three"])), false)
+    let polled = dashboard_read(plan, poll, heavy)
+    t.equal(polled.page, DashboardPage.Replication)
+    t.equal(polled.chosen, 3)
+    t.equal(polled.results.len, 3)
+    t.is_some(polled.results[0].table)
+    t.equal(polled.results[1].failure ?? "", "permission denied")
+    t.is_some(polled.results[2].table)
+    t.equal_slice(asked, ["sales|one", "sales|two", "sales|three"])
+}
+
+fn test_a_server_that_stops_answering_ends_the_page_at_the_statement_that_failed(t: *testing.T) {
+    var asked: i64 = 0
+    let poll = fn(database: str, sql: str) -> core.Answer[core.Table] {
+        asked += 1
+        core.unanswered_by[core.Table](core.unanswered(duration.seconds(5)))
+    }
+    let polled = dashboard_read(poll_plan(DashboardPage.Replication, some(DashboardJob.Statements(["one", "two"])), false), poll, poll)
+    t.equal(polled.results.len, 1)
+    t.equal(asked, 1)
+}
+
+fn test_the_findings_pages_and_the_deadlock_page_read_on_the_tool_lane(t: *testing.T) {
+    var polled_on: i64 = 0
+    var heavy_on: i64 = 0
+    let poll = fn(database: str, sql: str) -> core.Answer[core.Table] {
+        polled_on += 1
+        core.answered(poll_table([], []))
+    }
+    let heavy = fn(database: str, sql: str) -> core.Answer[core.Table] {
+        heavy_on += 1
+        core.answered(poll_table([], []))
+    }
+    let health = dashboard_read(poll_plan(DashboardPage.Health, some(DashboardJob.Health), false), poll, heavy)
+    t.equal(health.results.len, 1)
+    t.equal(health.results[0].fixes.len, 0)
+    let deadlocks = dashboard_read(poll_plan(DashboardPage.Deadlocks, some(DashboardJob.Deadlocks), false), poll, heavy)
+    t.equal(deadlocks.results.len, 1)
+    t.equal(polled_on, 0)
+    t.is_true(heavy_on > 1)
+}
+
+fn test_an_index_review_asks_for_the_database_of_its_job_and_a_review_that_fails_is_a_failed_page(t: *testing.T) {
+    var scoped: i64 = 0
+    let heavy = fn(database: str, sql: str) -> core.Answer[core.Table] {
+        if text.contains(sql, "[Shop].sys.") {
+            scoped += 1
+        }
+        if sql == mssql.index_keys_query("[Shop]", "N'Shop'") {
+            return core.unanswered_by[core.Table]("keys denied")
+        }
+        core.answered(poll_table([], []))
+    }
+    let poll = fn(database: str, sql: str) -> core.Answer[core.Table] { core.answered(poll_table([], [])) }
+    let polled = dashboard_read(poll_plan(DashboardPage.Indexes, some(DashboardJob.Indexes("Shop")), false), poll, heavy)
+    t.is_true(scoped > 0)
+    t.equal(polled.results[0].failure ?? "", "keys denied")
+}
+
+fn test_the_activity_page_takes_a_sample_and_reports_a_sample_the_server_cannot_give_as_its_failure(t: *testing.T) {
+    let sampled = fn(database: str, sql: str) -> core.Answer[core.Table] { core.answered(poll_table([], [])) }
+    let taken = dashboard_read(poll_plan(DashboardPage.Activity, none, true), sampled, sampled)
+    t.is_some(taken.sample)
+    t.equal(taken.results.len, 0)
+    let down = fn(database: str, sql: str) -> core.Answer[core.Table] { core.unanswered_by[core.Table]("down") }
+    let failed = dashboard_read(poll_plan(DashboardPage.Activity, none, true), down, down)
+    t.is_none(failed.sample)
+    t.equal(failed.results[0].failure ?? "", "down")
+}
+
+fn sampled_at(d: Dashboard, at: i64) -> Dashboard {
+    var next = d
+    next.waiting = true
+    dashboard_applied(next, DashboardPolled { page: d.page, chosen: d.chosen, results: [], sample: some(mssql.sample_from_rows([])), taken: at })
+}
+
+fn test_a_sample_adds_to_the_pressure_window_and_two_samples_make_findings(t: *testing.T) {
+    var d = dashboard_of(profiles.Kind.SqlServer, none, DashboardPage.Activity)
+    t.is_none(dashboard_pressure(d))
+    for step in 0..9 {
+        d = sampled_at(d, step * dashboard_tick_ms)
+    }
+    t.equal(d.pressure.len, 6)
+    t.is_some(dashboard_pressure(d))
+}
+
+fn test_samples_taken_more_than_a_poll_apart_do_not_make_findings_together(t: *testing.T) {
+    var d = dashboard_of(profiles.Kind.SqlServer, none, DashboardPage.Activity)
+    d = sampled_at(d, 0)
+    d = sampled_at(d, dashboard_tick_ms)
+    t.is_some(dashboard_pressure(d))
+    d = sampled_at(d, 10 * dashboard_tick_ms)
+    t.equal(d.pressure.len, 1)
+    t.is_none(dashboard_pressure(d))
+}
+
+fn test_leaving_the_activity_page_drops_its_samples_and_a_late_sample_for_the_page_left_is_not_kept(t: *testing.T) {
+    var d = dashboard_of(profiles.Kind.SqlServer, none, DashboardPage.Activity)
+    d = sampled_at(d, 0)
+    d = sampled_at(d, dashboard_tick_ms)
+    let late = DashboardPolled { page: d.page, chosen: d.chosen, results: [], sample: some(mssql.sample_from_rows([])), taken: 2 * dashboard_tick_ms }
+    let away = dashboard_chosen(d, DashboardPage.Sessions)
+    t.equal(away.pressure.len, 0)
+    let back = dashboard_chosen(away, DashboardPage.Activity)
+    t.equal(dashboard_applied(back, late).pressure.len, 0)
+    t.is_none(dashboard_pressure(dashboard_applied(back, late)))
+}

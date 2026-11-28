@@ -1,0 +1,612 @@
+import core
+import islands = std/ui/islands
+import profiles
+import std/slices
+import std/text
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+const row_group: str = "tree-row"
+const server_kind: str = "server"
+const tree_id: str = "tree"
+const tree_focus_id: str = "tree-focus"
+const remove_tip: str = "Remove this connection"
+const insertion_height: f32 = 2.0
+const indent: f32 = 12.0
+const tree_row_height: f32 = 24.0
+const edge_inset: f32 = 8.0
+const note_inset: f32 = 22.0
+const group_note: str = "Drag a connection here"
+const detail_separator: str = " · "
+const group_prefix: str = "group:"
+const connection_prefix: str = "connection:"
+
+pub enum RowKind {
+    Group
+    Connection
+    Note
+    Folder
+    Schema
+    Node
+    More
+}
+
+pub struct ServerRow {
+    pub kind: RowKind
+    pub depth: i64
+    pub key: str
+    pub label: str
+    pub detail: str
+    pub expanded: bool
+    pub id: str = ""
+    pub group: str = ""
+    pub failed: bool = false
+    pub path: core.Path? = none
+    pub glyph: str = ""
+    pub quiet: bool = false
+    pub leaf: bool = false
+    pub names: str[] = []
+}
+
+pub struct RowInsertion {
+    pub key: str
+    pub after: bool
+}
+
+pub struct ServerList {
+    pub loaded: bool
+    pub failure: str?
+    pub items: profiles.Profile[]
+    pub groups: str[]
+    pub collapsed: str[]
+    pub selected: str
+    pub store: profiles.Profiles? = none
+    pub menu_key: str = ""
+    pub insertion: RowInsertion? = none
+    pub environment: Environment? = none
+    pub tree: ServerTree = ServerTree {}
+}
+
+pub fn list_initial() -> ServerList {
+    ServerList { loaded: false, failure: none, items: [], groups: [], collapsed: [], selected: "" }
+}
+
+pub fn list_with_loaded(list: ServerList, loaded: profiles.Loaded) -> ServerList {
+    var next = list
+    next.loaded = true
+    next.failure = loaded.error
+    next.items = loaded.store.items
+    next.groups = loaded.store.groups
+    next.store = loaded.store
+    next
+}
+
+pub fn group_key(name: str) -> str {
+    "{group_prefix}{name}"
+}
+
+pub fn connection_key(id: str) -> str {
+    "{connection_prefix}{id}"
+}
+
+pub fn group_expanded(list: ServerList, name: str) -> bool {
+    !slices.contains(list.collapsed, name)
+}
+
+pub fn list_toggled(list: ServerList, name: str) -> ServerList {
+    var next = list
+    if group_expanded(list, name) {
+        next.collapsed.push(name)
+        return next
+    }
+    var kept: str[] = []
+    for collapsed in list.collapsed {
+        if collapsed != name {
+            kept.push(collapsed)
+        }
+    }
+    next.collapsed = kept
+    next
+}
+
+pub fn list_selected(list: ServerList, key: str) -> ServerList {
+    var next = list
+    next.selected = key
+    next
+}
+
+pub fn list_menu_for(list: ServerList, key: str) -> ServerList {
+    var next = list
+    next.menu_key = key
+    next
+}
+
+pub fn list_insertion_at(list: ServerList, target: RowInsertion?) -> ServerList {
+    var next = list
+    next.insertion = target
+    next
+}
+
+fn list_stored(list: ServerList, store: profiles.Profiles, failure: str?) -> ServerList {
+    var next = list
+    next.store = store
+    next.items = store.items
+    next.groups = store.groups
+    next.failure = failure
+    next.insertion = none
+    next
+}
+
+pub fn list_removed(list: ServerList, id: str) -> ServerList {
+    var store = list.store ?? return list
+    var failure: str? = none
+    profiles.profiles_remove(mut store, id) catch {
+        error => {
+            failure = profiles.failure_text(error)
+        }
+    }
+    var next = list_stored(list, store, failure)
+    next.tree = tree_forgotten(list.tree, id)
+    if list.selected == connection_key(id) {
+        next.selected = ""
+    }
+    next
+}
+
+pub fn list_placed(list: ServerList, id: str, group: str, beside: profiles.Beside?) -> ServerList {
+    var store = list.store ?? return list
+    var failure: str? = none
+    profiles.profiles_place(mut store, id, group, beside) catch {
+        error => {
+            failure = profiles.failure_text(error)
+        }
+    }
+    list_stored(list, store, failure)
+}
+
+pub fn list_group_added(list: ServerList, name: str) -> ServerList {
+    var store = list.store ?? return list
+    var failure: str? = none
+    profiles.profiles_add_group(mut store, name) catch {
+        error => {
+            failure = profiles.failure_text(error)
+        }
+    }
+    list_stored(list, store, failure)
+}
+
+pub fn list_group_taken(list: ServerList, name: str) -> bool {
+    for group in list.groups {
+        if text.lower(group) == text.lower(name) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn with_servers(shell: Shell, list: ServerList) -> Shell {
+    var next = shell
+    next.servers = list
+    next
+}
+
+fn mentions(name: str, part: str) -> bool {
+    part.len > 0 && text.contains(text.lower(name), text.lower(part))
+}
+
+pub fn connection_detail(profile: profiles.Profile) -> str {
+    var engine = "SQL Server"
+    var alias = "mssql"
+    if profile.kind == profiles.Kind.Postgres {
+        engine = "Postgres"
+        alias = "pg"
+    }
+    var place = profile.server
+    if place.len == 0 {
+        place = profiles.profile_label(profile)
+    }
+    var parts: str[] = []
+    if !mentions(profile.name, engine) && !mentions(profile.name, alias) {
+        parts.push(engine)
+    }
+    if !mentions(profile.name, place) {
+        parts.push(place)
+    }
+    text.join(parts, detail_separator)
+}
+
+fn connection_row(profile: profiles.Profile, depth: i64) -> ServerRow {
+    ServerRow { kind: RowKind.Connection, depth, key: connection_key(profile.id), label: profile.name, detail: connection_detail(profile), expanded: false, id: profile.id, group: profile.group }
+}
+
+fn group_members(list: ServerList, name: str) -> ServerRow[] {
+    var members: ServerRow[] = []
+    for profile in list.items {
+        if profile.group == name {
+            members.push(connection_row(profile, 1))
+        }
+    }
+    if members.len == 0 {
+        members.push(ServerRow { kind: RowKind.Note, depth: 1, key: "", label: group_note, detail: "", expanded: false, group: name })
+    }
+    members
+}
+
+fn group_rows(list: ServerList, name: str) -> ServerRow[] {
+    let expanded = group_expanded(list, name)
+    var rows: ServerRow[] = [ServerRow { kind: RowKind.Group, depth: 0, key: group_key(name), label: name, detail: "", expanded, group: name }]
+    if expanded {
+        rows = slices.concat(rows, group_members(list, name))
+    }
+    rows
+}
+
+pub fn list_rows(list: ServerList) -> ServerRow[] {
+    var rows: ServerRow[] = []
+    match list.environment {
+        some(environment) => rows.push(environment_row(environment))
+        none => {}
+    }
+    for profile in list.items {
+        if profile.group.len == 0 {
+            rows.push(connection_row(profile, 0))
+        }
+    }
+    for name in list.groups {
+        rows = slices.concat(rows, group_rows(list, name))
+    }
+    rows
+}
+
+pub fn list_shows_empty(list: ServerList) -> bool {
+    list.loaded && list.failure == none && list.items.len == 0 && list.groups.len == 0
+}
+
+pub fn profile_keyed(list: ServerList, key: str) -> profiles.Profile? {
+    for profile in list.items {
+        if connection_key(profile.id) == key {
+            return profile
+        }
+    }
+    none
+}
+
+fn key_selected(shell: Shell, key: str) -> Shell {
+    let selected = with_servers(shell, list_selected(shell.servers, key))
+    match shell.servers.environment {
+        some(environment) => {
+            if key == connection_key(environment_id) {
+                return with_tabs(selected, tabs_targeted(shell.tabs, environment.target))
+            }
+        }
+        none => {}
+    }
+    match profile_keyed(shell.servers, key) {
+        some(profile) => with_tabs(selected, tabs_targeted(shell.tabs, target_of(profile)))
+        none => selected
+    }
+}
+
+pub fn connection_chosen(state: ui.Signal[Shell], id: str) -> fn() {
+    fn() { ui.update(state, fn(shell: Shell) -> Shell { key_selected(shell, connection_key(id)) }) }
+}
+
+fn row_selected(state: ui.Signal[Shell], entry: ServerRow) {
+    if row_is_tree(entry) {
+        tree_selected(state, entry)
+        return
+    }
+    ui.update(state, fn(shell: Shell) -> Shell { tree_row_picked(key_selected(shell, entry.key), entry) })
+    details_clear(state)
+}
+
+fn row_activated(state: ui.Signal[Shell], entry: ServerRow) {
+    if row_is_tree(entry) {
+        tree_activated(state, entry)
+        return
+    }
+    if entry.kind == RowKind.Group {
+        ui.update(state, fn(shell: Shell) -> Shell { with_servers(shell, list_toggled(shell.servers, entry.label)) })
+    }
+    if entry.kind == RowKind.Connection {
+        tree_toggled(state, entry)
+    }
+}
+
+fn row_toggled(state: ui.Signal[Shell], entry: ServerRow) {
+    match entry.kind {
+        Group => disclosure_toggled(state, entry.label)()
+        Note => {}
+        _ => tree_toggled(state, entry)
+    }
+}
+
+fn row_clicked(state: ui.Signal[Shell], entry: ServerRow) -> fn(ui.ClickEvent) {
+    fn(event: ui.ClickEvent) {
+        row_selected(state, entry)
+        if event.click_count >= 2 {
+            row_activated(state, entry)
+        }
+    }
+}
+
+fn row_menu_prepared(state: ui.Signal[Shell], entry: ServerRow) {
+    ui.update(state, fn(shell: Shell) -> Shell {
+        let selected = tree_row_picked(key_selected(shell, entry.key), entry)
+        if entry.kind != RowKind.Note {
+            return with_servers(selected, list_menu_for(selected.servers, entry.key))
+        }
+        selected
+    })
+    if row_is_tree(entry) {
+        tree_row_menu_prepared(state, entry)
+    }
+}
+
+fn row_menu_shown(state: ui.Signal[Shell], chrome: RowChrome, entry: ServerRow, position: geometry.Point) {
+    row_menu_prepared(state, entry)
+    if entry.kind != RowKind.Note && tree_row_has_menu(state, entry) {
+        islands.show_menu(chrome.server_menu, position)
+    }
+}
+
+fn row_menu_opened(state: ui.Signal[Shell], chrome: RowChrome, entry: ServerRow) -> fn(ui.MouseDownEvent) {
+    fn(event: ui.MouseDownEvent) {
+        ui.stop_propagation(chrome.cx)
+        row_menu_shown(state, chrome, entry, event.position)
+    }
+}
+
+fn servers_body_menu_opened(state: ui.Signal[Shell], chrome: RowChrome) -> fn(ui.MouseDownEvent) {
+    fn(event: ui.MouseDownEvent) {
+        ui.update(state, fn(shell: Shell) -> Shell { with_servers(shell, list_menu_for(shell.servers, "")) })
+        islands.show_menu(chrome.server_menu, event.position)
+    }
+}
+
+fn row_insertion_is(current: RowInsertion?, key: str) -> bool {
+    match current {
+        some(at) => at.key == key
+        none => false
+    }
+}
+
+fn row_insertion_same(row_insertion: RowInsertion?, insertion: RowInsertion?) -> bool {
+    match row_insertion {
+        some(left) => {
+            match insertion {
+                some(right) => left.key == right.key && left.after == right.after
+                none => false
+            }
+        }
+        none => insertion == none
+    }
+}
+
+fn row_dragged_over(state: ui.Signal[Shell], entry: ServerRow) -> fn(ui.DragMoveEvent) {
+    fn(event: ui.DragMoveEvent) {
+        let inside = geometry.contains(event.bounds, event.position) && event.drag.value != entry.id
+        let after = event.position.y > event.bounds.y + event.bounds.height / 2.0
+        let target: RowInsertion? = if inside { RowInsertion { key: entry.key, after } } else { none }
+        let current = ui.get(state).servers.insertion
+        if (inside || row_insertion_is(current, entry.key)) && !row_insertion_same(current, target) {
+            ui.update(state, fn(shell: Shell) -> Shell { with_servers(shell, list_insertion_at(shell.servers, target)) })
+        }
+    }
+}
+
+fn row_dropped_beside(state: ui.Signal[Shell], entry: ServerRow) -> fn(ui.DropEvent) {
+    fn(event: ui.DropEvent) {
+        ui.update(state, fn(shell: Shell) -> Shell {
+            var after = false
+            match shell.servers.insertion {
+                some(at) => {
+                    after = at.key == entry.key && at.after
+                }
+                none => {}
+            }
+            let beside = profiles.Beside { anchor: entry.id, after }
+            with_servers(shell, list_placed(shell.servers, event.drag.value, entry.group, beside))
+        })
+    }
+}
+
+fn row_dropped_into(state: ui.Signal[Shell], group: str) -> fn(ui.DropEvent) {
+    fn(event: ui.DropEvent) {
+        ui.update(state, fn(shell: Shell) -> Shell { with_servers(shell, list_placed(shell.servers, event.drag.value, group, none)) })
+    }
+}
+
+fn row_ghost(look: islands.Theme, name: str) -> fn(str) -> ui.Element {
+    fn(value: str) -> ui.Element {
+        let icon = islands.small_icon_in("server", look.muted)
+        ui.row(islands.popover(look)).items_center().gap(islands.step(2.0)).height(islands.control_height).padding_xy(islands.step(2.5), 0.0).text_size(islands.body_size).text_color(look.text).font_family(islands.ui_font).child(icon).child(ui.text(name).nowrap())
+    }
+}
+
+fn row_insertion_line(look: islands.Theme, after: bool) -> ui.Element {
+    let line = ui.div().absolute().left(0.0).right(0.0).height(insertion_height).rounded(insertion_height / 2.0).background(look.accent)
+    if after {
+        return line.bottom(0.0)
+    }
+    line.top(0.0)
+}
+
+fn shown_on_hover(visual: ui.Visual) -> ui.Visual {
+    visual.with_visible(true)
+}
+
+fn row_lit_by_drag(look: islands.Theme) -> fn(ui.Visual) -> ui.Visual {
+    fn(visual: ui.Visual) -> ui.Visual { visual.with_background(look.accent_soft) }
+}
+
+fn disclosure_toggled(state: ui.Signal[Shell], group: str) -> fn() {
+    fn() { ui.update(state, fn(shell: Shell) -> Shell { with_servers(shell, list_toggled(shell.servers, group)) }) }
+}
+
+fn disclosure(state: ui.Signal[Shell], look: islands.Theme, index: i64, entry: ServerRow) -> ui.Element {
+    if entry.leaf {
+        return ui.div().size(indent, indent).shrink(0.0)
+    }
+    var glyph = "chevron-right"
+    if entry.expanded {
+        glyph = "chevron-down"
+    }
+    let chevron = islands.small_icon_in(glyph, look.faint)
+    match entry.kind {
+        Group => ui.div().id("tree-{index}-toggle").shrink(0.0).on_click(islands.click(disclosure_toggled(state, entry.label))).child(chevron)
+        Note => ui.div().id("tree-{index}-toggle").shrink(0.0).child(chevron)
+        _ => ui.div().id("tree-{index}-toggle").shrink(0.0).on_click(islands.click(tree_toggled_by(state, entry))).child(chevron)
+    }
+}
+
+fn leading(state: ui.Signal[Shell], look: islands.Theme, index: i64, entry: ServerRow) -> ui.Element {
+    let inset = edge_inset + f32(entry.depth) * indent
+    ui.row(ui.div()).items_center().shrink(0.0).child(spacer(inset)).child(disclosure(state, look, index, entry))
+}
+
+fn label_of(name: str) -> ui.Element {
+    ui.div().shrink(0.0).child(ui.text(name))
+}
+
+fn detail_of(look: islands.Theme, detail: str) -> ui.Element {
+    ui.div().grow(1.0).overflow_hidden().text_size(islands.small_size).text_color(look.faint).child(ui.text(detail))
+}
+
+fn row_remove_button(state: ui.Signal[Shell], chrome: RowChrome, look: islands.Theme, entry: ServerRow, selected: bool) -> ui.Element {
+    let button = islands.icon_button(look, "remove-{entry.id}", "trash", connection_removal_asked(state, chrome, entry.id)).size(tree_row_height, tree_row_height)
+    let tipped = islands.tooltip(look, button, remove_tip)
+    if selected {
+        return tipped
+    }
+    tipped.invisible().group_hover(row_group, shown_on_hover)
+}
+
+fn row_action_slot(state: ui.Signal[Shell], chrome: RowChrome?, look: islands.Theme, entry: ServerRow, selected: bool) -> ui.Element {
+    let actions = ui.row(ui.div()).shrink(0.0).items_center()
+    match chrome {
+        some(shared) => {
+            if row_is_environment(entry) {
+                return actions.child(engine_disconnect_button(state, look, entry, selected))
+            }
+            actions.child(engine_disconnect_button(state, look, entry, selected)).child(row_remove_button(state, shared, look, entry, selected))
+        }
+        none => actions
+    }
+}
+
+fn row_group_wired(state: ui.Signal[Shell], look: islands.Theme, entry: ServerRow, row: ui.Element) -> ui.Element {
+    row.drag_over(server_kind, row_lit_by_drag(look)).on_drop(server_kind, row_dropped_into(state, entry.label))
+}
+
+fn row_connection_wired(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, chrome: RowChrome, entry: ServerRow, row: ui.Element) -> ui.Element {
+    if row_is_environment(entry) {
+        return row
+    }
+    let wired = row.relative().on_drag(server_kind, entry.id, row_ghost(look, entry.label)).on_drag_move(server_kind, row_dragged_over(state, entry)).on_drop(server_kind, row_dropped_beside(state, entry))
+    match shell.servers.insertion {
+        some(at) => {
+            if at.key == entry.key && ui.dragging(chrome.cx) {
+                return wired.child(row_insertion_line(look, at.after))
+            }
+            wired
+        }
+        none => wired
+    }
+}
+
+fn tree_row(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, index: i64, entry: ServerRow) -> ui.Element {
+    let selected = entry.key == shell.servers.selected
+    let base = islands.row_with_clicks(look, "tree-{index}", selected, row_clicked(state, entry)).group(row_group).height(tree_row_height).gap(islands.step(1.0)).padding_xy(0.0, 0.0).child(leading(state, look, index, entry))
+    var row = base
+    match entry.kind {
+        Group => {
+            var glyph = "folder"
+            if entry.expanded {
+                glyph = "folder-open"
+            }
+            row = base.child(islands.small_icon_in(glyph, look.muted)).child(label_of(entry.label).font_weight(islands.semibold))
+        }
+        Connection => {
+            row = base.child(engine_mark(look, shell, entry)).child(label_of(entry.label)).child(detail_of(look, entry.detail)).child(row_action_slot(state, shell.chrome, look, entry, selected))
+        }
+        _ => {
+            row = tree_row_body(look, base, entry)
+        }
+    }
+    let chrome = shell.chrome ?? return row
+    let menu = row.on_mouse_down(platform.Button.Right, row_menu_opened(state, chrome, entry))
+    match entry.kind {
+        Group => row_group_wired(state, look, entry, menu)
+        Connection => row_connection_wired(state, shell, look, chrome, entry, menu)
+        _ => menu
+    }
+}
+
+fn note_row(look: islands.Theme, entry: ServerRow) -> ui.Element {
+    let inset = edge_inset + f32(entry.depth) * indent + indent + note_inset
+    let colour = if entry.failed { look.danger } else { look.faint }
+    ui.row(ui.div()).height(tree_row_height).shrink(0.0).items_center().overflow_hidden().text_size(islands.small_size).text_color(colour).child(spacer(inset)).child(ui.text(entry.label))
+}
+
+fn tree_rows(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, rows: ServerRow[]) -> fn(i64, i64) -> ui.Element[] {
+    fn(start: i64, end: i64) -> ui.Element[] {
+        var elements: ui.Element[] = []
+        for index in start..end {
+            let entry = rows[index]
+            if entry.kind == RowKind.Note {
+                elements.push(note_row(look, entry))
+            } else {
+                elements.push(tree_row_tipped(look, entry, tree_row(state, shell, look, index, entry)))
+            }
+        }
+        elements
+    }
+}
+
+fn tree_list(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let rows = engine_rows(shell, list_rows(shell.servers))
+    let tree = ui.uniform_list(tree_id, rows.len, tree_rows(state, shell, look, rows)).grow(1.0).min_height(0.0).padding_xy(islands.step(1.0), 0.0).scrollbar(islands.scrollbars(look))
+    let tracked = match shell.chrome {
+        some(chrome) => tree.track_scroll(chrome.scroll)
+        none => tree
+    }
+    nav_view(state, look, servers_nav_panel(shell), tracked)
+}
+
+fn failure_note(look: islands.Theme, failure: str) -> ui.Element {
+    ui.div().shrink(0.0).padding_xy(islands.step(2.0), islands.step(1.5)).text_size(islands.small_size).text_color(look.danger).child(ui.text(failure))
+}
+
+fn servers_body(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let list = shell.servers
+    var parts: ui.Element[] = [ui.div().height(islands.step(1.0)).shrink(0.0)]
+    match list.failure {
+        some(failure) => parts.push(failure_note(look, failure))
+        none => {}
+    }
+    if list_shows_empty(list) {
+        parts.push(islands.empty(look, servers_empty_text))
+    }
+    parts.push(tree_list(state, shell, look))
+    let body = column_body().id("servers-body").on_drop(server_kind, row_dropped_into(state, ""))
+    let wired = match shell.chrome {
+        some(chrome) => body.on_mouse_down(platform.Button.Right, servers_body_menu_opened(state, chrome))
+        none => body
+    }
+    wired.children(parts)
+}
+
+pub fn servers_panel(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let trailing = [jobs_button(state, shell, look), tree_system_button(state, shell, look), tree_refresh_button(state, look), profile_form_title_action(state, shell, look)]
+    let header = islands.panel_header(look, islands.panel_title(look, panel_title(Panel.Servers)), trailing)
+    ui.column(ui.div()).grow(1.0).overflow_hidden().child(header).child(servers_body(state, shell, look)).child(tree_status_strip(state, shell, look))
+}
+
+pub fn load_servers_from(handle: ui.Handle, state: ui.Signal[Shell], directory: str) {
+    let loaded = profiles.profiles_load(directory)
+    ui.post(handle, fn() {
+        ui.update(state, fn(shell: Shell) -> Shell { with_servers(shell, list_with_loaded(shell.servers, loaded)) })
+    })
+}

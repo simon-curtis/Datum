@@ -1,0 +1,211 @@
+import islands = std/ui/islands
+import profiles
+import std/slices
+import std/ui
+import std/ui/geometry
+
+const engine_connecting_note: str = "Connecting…"
+const engine_connect_label: str = "Connect"
+const engine_disconnect_label: str = "Disconnect"
+const engine_cancel_label: str = "Cancel"
+const engine_cancel_tip: str = "Cancel the run"
+const engine_row_button: f32 = 24.0
+const engine_status_dot: f32 = 6.0
+const engine_row_group: str = "tree-row"
+
+pub fn engine_hosted(host: Host, engine: *Engine, runner: Runner) -> Host {
+    var next = host
+    next.engine = some(engine)
+    next.runner = some(runner)
+    next
+}
+
+pub fn engine_synced(shell: Shell, engine: *Engine) -> Shell {
+    var next = shell
+    var host = shell.host
+    host.links += 1
+    next.host = host
+    next.connected = engine_open_count(engine)
+    next
+}
+
+pub fn engine_attach_serving(state: ui.Signal[Shell], post: ui.Handle, serve: fn(profiles.Endpoint, *EngineLink)) {
+    let changed = fn(engine: *Engine) {
+        ui.post(post, fn() {
+            ui.update(state, fn(shell: Shell) -> Shell { engine_synced(shell, engine) })
+            tree_synced(state)
+        })
+    }
+    let engine = engine_new(serve, changed)
+    let runner = engine.engine_runner()
+    ui.update(state, fn(shell: Shell) -> Shell {
+        let hosted = engine_hosted(shell.host, engine, runner)
+        with_host(shell, hosted)
+    })
+}
+
+pub fn engine_attach(state: ui.Signal[Shell], post: ui.Handle) {
+    engine_attach_serving(state, post, engine_serve_endpoint)
+}
+
+fn engine_server_key(id: str) -> str {
+    "{engine_server_prefix}{id}"
+}
+
+fn engine_server_status(shell: Shell, id: str) -> EngineStatus? {
+    let engine = shell.host.engine ?? return none
+    let link = engine_link_find(engine, engine_server_key(id)) ?? return none
+    some(engine_link_status(link))
+}
+
+fn engine_connected(shell: Shell, id: str) -> bool {
+    let status = engine_server_status(shell, id) ?? return false
+    status.phase == EnginePhase.Open
+}
+
+pub fn engine_connect(state: ui.Signal[Shell], profile: profiles.Profile) {
+    let shell = ui.get(state)
+    let engine = shell.host.engine ?? return
+    let store = shell.servers.store ?? return
+    let key = engine_server_key(profile.id)
+    tree_connecting(state, profile.id)
+    let link = engine.engine_link_for(key, store, profile)
+    tree_link_made(state, link)
+}
+
+pub fn engine_disconnect(state: ui.Signal[Shell], id: str) {
+    let shell = ui.get(state)
+    let engine = shell.host.engine ?? return
+    let key = engine_server_key(id)
+    engine.engine_link_release(key)
+    tree_synced(state)
+}
+
+fn engine_toggled(state: ui.Signal[Shell], profile: profiles.Profile, connected: bool) -> fn() {
+    fn() {
+        if connected {
+            engine_disconnect(state, profile.id)
+            return
+        }
+        engine_connect(state, profile)
+    }
+}
+
+pub fn engine_menu_with(state: ui.Signal[Shell], profile: profiles.Profile, rest: islands.MenuItem[]) -> islands.MenuItem[] {
+    let shell = ui.get(state)
+    if shell.host.engine == none {
+        return rest
+    }
+    let connected = engine_connected(shell, profile.id)
+    let toggled = engine_toggled(state, profile, connected)
+    let item = if connected {
+        islands.plain(engine_disconnect_label, "unplug", toggled)
+    } else {
+        islands.plain(engine_connect_label, "plug", toggled)
+    }
+    let lead = [item]
+    slices.concat(lead, rest)
+}
+
+fn engine_dot_colour(look: islands.Theme, shell: Shell, id: str) -> geometry.Color {
+    let status = engine_server_status(shell, id) ?? return look.faint
+    match status.phase {
+        Open => {
+            if tree_failed(shell.servers.tree, id) {
+                return look.danger
+            }
+            if tree_verified(shell.servers.tree, id) {
+                return look.ok
+            }
+            look.faint
+        }
+        Failed => look.danger
+        Opening => look.faint
+    }
+}
+
+fn engine_icon_colour(look: islands.Theme, shell: Shell, id: str) -> geometry.Color {
+    let source = tree_source(shell.servers, id) ?? return look.muted
+    islands.colour_named(source.colour, look.muted)
+}
+
+pub fn engine_mark(look: islands.Theme, shell: Shell, entry: ServerRow) -> ui.Element {
+    let colour = engine_dot_colour(look, shell, entry.id)
+    let dot = ui.div().absolute().right(-2.0).bottom(-2.0).size(engine_status_dot, engine_status_dot).rounded(engine_status_dot / 2.0).background(colour)
+    let mark = ui.div().relative().shrink(0.0).child(islands.small_icon_in("server", engine_icon_colour(look, shell, entry.id))).child(dot)
+    ui.row(ui.div()).items_center().shrink(0.0).child(mark).child(spacer(islands.step(1.0)))
+}
+
+fn engine_note(depth: i64, label: str, failed: bool) -> ServerRow {
+    ServerRow { kind: RowKind.Note, depth, key: "", label, detail: "", expanded: false, failed }
+}
+
+fn engine_under(shell: Shell, row: ServerRow, status: EngineStatus) -> ServerRow[] {
+    let depth = row.depth + 1
+    match status.phase {
+        Opening => [engine_note(depth, engine_connecting_note, false)]
+        Failed => [engine_note(depth, status.failure, true)]
+        Open => {
+            let source = tree_source(shell.servers, row.id) ?? return []
+            tree_rows_under(shell.servers.tree, row.id, source, depth)
+        }
+    }
+}
+
+pub fn engine_rows(shell: Shell, rows: ServerRow[]) -> ServerRow[] {
+    if shell.host.engine == none {
+        return rows
+    }
+    var shown: ServerRow[] = []
+    for row in rows {
+        if row.kind != RowKind.Connection {
+            shown.push(row)
+            continue
+        }
+        let expanded = tree_is_open(shell.servers.tree, tree_key_server(row.id))
+        var entry = row
+        entry.expanded = expanded
+        shown.push(entry)
+        if !expanded {
+            continue
+        }
+        let status = engine_server_status(shell, row.id) ?? continue
+        for under in engine_under(shell, row, status) {
+            shown.push(under)
+        }
+    }
+    shown
+}
+
+fn engine_shown_on_hover(visual: ui.Visual) -> ui.Visual {
+    visual.with_visible(true)
+}
+
+pub fn engine_disconnect_button(state: ui.Signal[Shell], look: islands.Theme, entry: ServerRow, selected: bool) -> ui.Element {
+    if !engine_connected(ui.get(state), entry.id) {
+        return ui.div().shrink(0.0)
+    }
+    let disconnect = fn() { engine_disconnect(state, entry.id) }
+    let button = islands.icon_button(look, "disconnect-{entry.id}", "unplug", disconnect).size(engine_row_button, engine_row_button)
+    let tipped = islands.tooltip(look, button, engine_disconnect_label)
+    if selected {
+        return tipped
+    }
+    tipped.invisible().group_hover(engine_row_group, engine_shown_on_hover)
+}
+
+fn engine_cancel_pressed(state: ui.Signal[Shell]) -> fn() {
+    fn() { engine_cancel_active(state) }
+}
+
+pub fn engine_run_or_cancel(state: ui.Signal[Shell], look: islands.Theme, tab: Tab, idle: ui.Element) -> ui.Element {
+    if !tab.tab_running() {
+        return idle
+    }
+    let cancel = islands.tool_button(look, "toolbar-cancel", "square", look.danger, engine_cancel_label, engine_cancel_pressed(state))
+    islands.tooltip(look, cancel, engine_cancel_tip)
+}
+
+pub fn engine_header_cancel(state: ui.Signal[Shell], look: islands.Theme) -> ui.Element {
+    islands.button(look, "cancel-run", engine_cancel_label, islands.ButtonKind.Secondary, engine_cancel_pressed(state))
+}

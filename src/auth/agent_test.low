@@ -1,0 +1,152 @@
+import std/crypto/x509
+import std/file
+import std/io
+import std/net
+import std/os
+import std/ssh/key
+import std/ssh/wire
+import std/testing
+
+const agent_failure: u8 = 5
+const agent_identities_answer: u8 = 12
+const agent_sign_response: u8 = 14
+const agent_request_identities: u8 = 11
+const agent_sign_request: u8 = 13
+const agent_variable = "SSH_AUTH_SOCK"
+
+fn read_frame(reader: *io.Reader) -> u8[] ! io.Error {
+    let header = io.read_exact(reader, 4)?
+    let size = io.be32(header, 0)
+    io.read_exact(reader, size)?
+}
+
+fn frame(payload: u8[]) -> u8[] {
+    var framed: u8[] = []
+    io.put_be32(mut framed, payload.len)
+    io.append(mut framed, payload)
+    framed
+}
+
+fn failure_reply() -> u8[] {
+    [agent_failure]
+}
+
+fn identities_reply(public: key.PublicKey, holding: bool) -> u8[] {
+    var reply: u8[] = [agent_identities_answer]
+    if !holding {
+        wire.put_u32(mut reply, 0)
+        return reply
+    }
+    wire.put_u32(mut reply, 1)
+    wire.put_string(mut reply, public.blob)
+    wire.put_str(mut reply, "test key")
+    reply
+}
+
+fn sign_reply(request: u8[], private: x509.PrivateKey) -> u8[] {
+    let reader = wire.reader(request[1..])
+    wire.read_string(reader) or return failure_reply()
+    let data = wire.read_string(reader) or return failure_reply()
+    let signature = key.sign(private, "ssh-ed25519", data) or return failure_reply()
+    var reply: u8[] = [agent_sign_response]
+    wire.put_string(mut reply, signature)
+    reply
+}
+
+fn agent_reply(request: u8[], private: x509.PrivateKey, public: key.PublicKey, holding: bool) -> u8[] {
+    match request[0] {
+        agent_request_identities => identities_reply(public, holding)
+        agent_sign_request => sign_reply(request, private)
+        _ => failure_reply()
+    }
+}
+
+fn serve_agent_connection(h: net.ConnHandle, private: x509.PrivateKey, public: key.PublicKey, holding: bool) {
+    using socket = net.adopt(h)
+    let reader = io.reader(net.stream(socket))
+    for {
+        let request = read_frame(reader) or return
+        let reply = agent_reply(request, private, public, holding)
+        net.write_all(socket, frame(reply)) or return
+    }
+}
+
+fn serve_agent(listener: net.ListenerHandle, private: x509.PrivateKey, public: key.PublicKey, holding: bool) {
+    for {
+        let accepted = net.accept_handle(listener) catch {
+            e => return
+        }
+        spawn serve_agent_connection(accepted, private, public, holding)
+    }
+}
+
+fn start_agent(location: str, private: x509.PrivateKey, public: key.PublicKey, holding: bool) -> net.Listener {
+    using listener = net.listen_unix(location) or panic("agent socket")
+    spawn serve_agent(listener.handle, private, public, holding)
+    listener
+}
+
+fn point_agent_at(t: *testing.T, location: str) {
+    os.set_env(agent_variable, location) catch { e => t.fatal("{agent_variable} was not set: {e}") }
+}
+
+fn restore_agent(previous: str?) {
+    match previous {
+        some(value) => os.set_env(agent_variable, value) or {}
+        none => os.unset_env(agent_variable) or {}
+    }
+}
+
+fn test_the_agent_signs_for_the_tunnel(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let login = make_credentials(t, folder)
+    using h = harness(login.authorized)
+    using agent = start_agent("{folder}/agent.sock", login.private, login.authorized, true)
+    let previous = os.env(agent_variable)
+    defer restore_agent(previous)
+    point_agent_at(t, "{folder}/agent.sock")
+    using tunnel = open_tunnel(t, jump_to(h, folder, Sign.Agent), "127.0.0.1", target_port(h))
+    exchange(t, tunnel.port())
+}
+
+fn test_an_agent_without_an_authorised_key_is_reported_as_refused(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let login = make_credentials(t, folder)
+    let stranger = workspace(t)
+    defer file.remove_all(stranger) or {}
+    let other = make_credentials(t, stranger)
+    using h = harness(login.authorized)
+    using agent = start_agent("{folder}/agent.sock", other.private, other.authorized, true)
+    let previous = os.env(agent_variable)
+    defer restore_agent(previous)
+    point_agent_at(t, "{folder}/agent.sock")
+    let refused = failure_text(jump_to(h, folder, Sign.Agent), "127.0.0.1", target_port(h))
+    t.equal(refused, "the SSH server {test_user}@127.0.0.1:{ssh_port(h)} refused the keys in the SSH agent")
+}
+
+fn test_an_agent_without_keys_is_reported_as_refused(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let login = make_credentials(t, folder)
+    using h = harness(login.authorized)
+    using agent = start_agent("{folder}/agent.sock", login.private, login.authorized, false)
+    let previous = os.env(agent_variable)
+    defer restore_agent(previous)
+    point_agent_at(t, "{folder}/agent.sock")
+    let refused = failure_text(jump_to(h, folder, Sign.Agent), "127.0.0.1", target_port(h))
+    t.equal(refused, "the SSH server {test_user}@127.0.0.1:{ssh_port(h)} refused the keys in the SSH agent")
+}
+
+fn test_a_missing_agent_is_reported(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let login = make_credentials(t, folder)
+    using h = harness(login.authorized)
+    let previous = os.env(agent_variable)
+    defer restore_agent(previous)
+    os.unset_env(agent_variable) catch { e => t.fatal("{agent_variable} was not cleared: {e}") }
+    let reported = failure_text(jump_to(h, folder, Sign.Agent), "127.0.0.1", target_port(h))
+    t.equal(reported, "no SSH agent answered, neither the OpenSSH agent service nor Pageant: not found")
+}

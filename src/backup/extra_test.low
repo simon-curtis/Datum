@@ -1,0 +1,95 @@
+import std/file
+import std/filepath
+import std/testing
+
+fn workspace(t: *testing.T) -> str {
+    file.temp_dir("backup-detect") catch { e => t.unexpected(e, "") }
+}
+
+fn put(t: *testing.T, location: str, data: u8[]) {
+    file.write_file(location, data) catch { e => t.error("{location} was not written: {e}") }
+}
+
+fn test_detect_reads_files_and_folders(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    t.equal(detect(""), Archive.Unchosen)
+    t.equal(detect("   "), Archive.Unchosen)
+    t.equal(detect(filepath.join([folder, "absent.backup"])), Archive.Missing)
+    let custom = filepath.join([folder, "a.backup"])
+    put(t, custom, bytes("PGDMP\x01\x10 and more"))
+    t.equal(detect(custom), Archive.Custom)
+    t.equal(detect(" {custom} "), Archive.Custom)
+    let script = filepath.join([folder, "a.sql"])
+    put(t, script, bytes("SELECT 1;\n"))
+    t.equal(detect(script), Archive.Script(false, false))
+    let binary = filepath.join([folder, "a.bin"])
+    put(t, binary, [0x00, 0x01, 0x02])
+    t.equal(detect(binary), Archive.Unknown("The file is not a PostgreSQL backup"))
+    let tar = filepath.join([folder, "a.tar"])
+    put(t, tar, tar_head())
+    t.equal(detect(tar), Archive.Tar)
+    t.equal(detect(folder), Archive.Unknown("The folder holds no toc.dat, so it is not a directory backup"))
+    put(t, filepath.join([folder, "toc.dat"]), bytes("PGDMP"))
+    t.equal(detect(folder), Archive.Directory)
+}
+
+fn test_new_choices_name_their_file_and_format_from_the_target(t: *testing.T) {
+    let database = choices_for(Target.Database, false)
+    t.equal(database.file, "D:\\Documents\\sales.backup")
+    t.equal(database.format, Format.Custom)
+    let server = choices_for(Target.Server, false)
+    t.equal(server.file, "D:\\Documents\\server.sql")
+    t.equal(server.format, Format.Plain)
+    t.equal(server.cluster, Cluster.Everything)
+    let globals = choices_for(Target.Globals, false)
+    t.equal(globals.file, "D:\\Documents\\globals.sql")
+    t.equal(globals.cluster, Cluster.Globals)
+    let table = choices_for(Target.Table("Shop", "orders"), false)
+    t.equal(table.file, "D:\\Documents\\sales_Shop_orders.backup")
+    t.equal(value_of(table, tables_flag), "\"Shop\".\"orders\"")
+    let restoring = choices_for(Target.Database, true)
+    t.equal(restoring.file, "")
+    let hostile = new_choices(Request { restoring: false, database: "a/b:c", target: Target.Database, read_only: false }, "")
+    t.equal(hostile.file, "a_b_c.backup")
+}
+
+fn test_the_file_extension_follows_the_format(t: *testing.T) {
+    var choices = choices_for(Target.Database, false)
+    choices.format = Format.Plain
+    rename_for_format(mut choices)
+    t.equal(choices.file, "D:\\Documents\\sales.sql")
+    choices.format = Format.Directory
+    rename_for_format(mut choices)
+    t.equal(choices.file, "D:\\Documents\\sales")
+    choices.format = Format.Tar
+    rename_for_format(mut choices)
+    t.equal(choices.file, "D:\\Documents\\sales.tar")
+}
+
+fn test_the_preview_shows_each_step_with_quoted_arguments(t: *testing.T) {
+    var choices = choices_for(Target.Server, true)
+    choices.request.database = ""
+    choices.file = "D:\\my backups\\sales.backup"
+    choices.archive = Archive.Custom
+    choices.name = "copy"
+    let made = planned(t, choices)
+    t.equal(preview(made), "psql --set=ON_ERROR_STOP=1 \"--command=CREATE DATABASE \\\"copy\\\" TEMPLATE template0\"\npg_restore --dbname=\"copy\" --verbose --exit-on-error \"D:\\my backups\\sales.backup\"")
+}
+
+fn test_a_server_dump_chooses_its_cluster_flags(t: *testing.T) {
+    var choices = choices_for(Target.Globals, false)
+    choices.file = "g.sql"
+    let made = planned(t, choices)
+    t.equal(made.steps[0].program, "pg_dumpall")
+    t.equal_slice(made.steps[0].arguments, ["--file=g.sql", "--globals-only", "--verbose"])
+    t.equal(made.output, some("g.sql"))
+}
+
+fn test_titles_and_quoting(t: *testing.T) {
+    t.equal(request_title(request_for(Target.Table("s", "o"), false)), "Back up s.o of sales")
+    t.equal(request_title(request_for(Target.Globals, true)), "Restore onto the server")
+    t.equal(quoted("a\"b"), "\"a\"\"b\"")
+    t.equal(shown("plain"), "plain")
+    t.equal(shown("two words"), "\"two words\"")
+}

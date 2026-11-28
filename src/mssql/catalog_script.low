@@ -1,0 +1,144 @@
+import core
+import std/text
+
+const script_none = "There is no script for this item"
+const script_generate_needs_database = "Generate scripts covers a whole database; choose the database"
+const script_usage_needs_index = "Usage statistics are kept for indexes"
+const script_table_gone = "The table no longer exists"
+const script_table_alter = "Tables change through ALTER TABLE statements; script the table as CREATE to see its definition"
+const script_no_definition = "The object has no definition to script"
+
+fn catalog_rows(catalog: *Catalog, sql_text: str) -> core.Cell[][] ! SessionError {
+    let table = catalog.catalog_table(sql_text)?
+    table.rows
+}
+
+fn catalog_columns_of(catalog: *Catalog, scope: str, filter: str) -> Column[] ! SessionError {
+    var columns: Column[] = []
+    for row in catalog.catalog_rows(columns_query(scope, filter))? {
+        columns.push(column_of(row))
+    }
+    columns
+}
+
+fn catalog_tables_of(catalog: *Catalog, scope: str, filter: str) -> Table[] ! SessionError {
+    let sets = catalog.catalog_tables(table_queries(scope, filter))?
+    var rows: core.Cell[][][] = []
+    for set in sets {
+        rows.push(set.rows)
+    }
+    tables_of(rows)
+}
+
+fn catalog_generate(catalog: *Catalog, database: str) -> str ! SessionError {
+    let scope = identifier(database)
+    let schemas = catalog.catalog_rows(schemas_query(scope))?
+    let tables = catalog.catalog_tables_of(scope, user_tables(scope))?
+    let modules = catalog.catalog_rows(modules_query(scope))?
+    let dependencies = catalog.catalog_rows(dependencies_query(scope))?
+    generate_script(database, schemas, tables, modules, dependencies)
+}
+
+fn catalog_module_script(catalog: *Catalog, scope: str, id: str, script: core.Script) -> str ! SessionError {
+    let rows = catalog.catalog_rows(module_query(scope, id))?
+    if rows.len == 0 {
+        fail SessionError.Failed(script_no_definition)
+    }
+    var alter = false
+    match script {
+        Alter => {
+            alter = true
+        }
+        _ => {}
+    }
+    module_script(rows[0], alter)
+}
+
+fn catalog_execute_script(catalog: *Catalog, scope: str, id: str, qualified: str) -> str ! SessionError {
+    let parameters = catalog.catalog_rows(parameters_query(scope, id))?
+    execute_script(qualified, parameters)
+}
+
+fn catalog_object_script(catalog: *Catalog, database: str, folder: core.Folder, schema: str, name: str, script: core.Script) -> str ! SessionError {
+    let scope = identifier(database)
+    let qualified = "{identifier(schema)}.{identifier(name)}"
+    let id = "OBJECT_ID({literal("{scope}.{qualified}")})"
+    let filter = "= {id}"
+    match script {
+        Drop(_) => drop_script(folder, qualified)
+        Generate => fail SessionError.Failed(script_generate_needs_database)
+        Usage => fail SessionError.Failed(script_usage_needs_index)
+        Create => {
+            if folder != core.Folder.Tables {
+                return catalog.catalog_module_script(scope, id, script)?
+            }
+            let tables = catalog.catalog_tables_of(scope, filter)?
+            if tables.len == 0 {
+                fail SessionError.Failed(script_table_gone)
+            }
+            table_whole(tables[0])
+        }
+        Alter => {
+            if folder == core.Folder.Tables {
+                fail SessionError.Failed(script_table_alter)
+            }
+            catalog.catalog_module_script(scope, id, script)?
+        }
+        Execute => catalog.catalog_execute_script(scope, id, qualified)?
+        _ => rows_script(script, qualified, catalog.catalog_columns_of(scope, filter)?)
+    }
+}
+
+/// The text of a script for the object or index at `path`, or the reason there is none. A database scripts whole with Generate, an index with Create, Drop or Usage, a table with Create, Drop and the row statements, and a view, function or procedure with Create, Alter, Drop and Execute.
+pub fn catalog_script(catalog: *Catalog, path: core.Path, script: core.Script) -> str ! SessionError {
+    match path {
+        Database(database) => {
+            match script {
+                Generate => return catalog.catalog_generate(database)?
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    match indexed_of(path) {
+        some(indexed) => return catalog.catalog_index_script(indexed, script)?
+        none => {}
+    }
+    match path {
+        Object(database, folder, schema, name) => catalog.catalog_object_script(database, folder, schema, name, script)?
+        _ => fail SessionError.Failed(script_none)
+    }
+}
+
+fn inspected_table(columns: str[], rows: core.Cell[][]) -> core.Inspection {
+    core.Inspection.Table(core.Table { columns, rows, truncated: false })
+}
+
+fn inspected_text(catalog: *Catalog, path: core.Path, sql_text: str) -> core.Inspection ! SessionError {
+    var lines: str[] = []
+    for row in catalog.catalog_rows(sql_text)? {
+        if row.len > 0 {
+            match row[0].value {
+                some(line) => lines.push(line)
+                none => {}
+            }
+        }
+    }
+    let joined = text.join(lines, "\n")
+    if joined == "" {
+        return core.Inspection.Text("{core.path_name(path)} has no definition to show.")
+    }
+    core.Inspection.Text(joined)
+}
+
+/// What the details pane shows for a database or an object under one aspect: its properties as property and value rows, its definition, its statistics, or what it uses and what uses it. Anything else answers that it has no details.
+pub fn catalog_inspect(catalog: *Catalog, path: core.Path, aspect: core.Aspect) -> core.Inspection ! SessionError {
+    let planned = query(path, aspect) ?? fail SessionError.Failed("{core.path_name(path)} has no details to show")
+    match planned {
+        Pairs(sql_text) => inspected_table(["Property", "Value"], catalog.catalog_rows(sql_text)?)
+        Listing(columns, sql_text) => inspected_table(columns, catalog.catalog_rows(sql_text)?)
+        Text(sql_text) => catalog.inspected_text(path, sql_text)?
+        Definition => core.Inspection.Text(catalog.catalog_script(path, core.Script.Create)?)
+        Note(note) => core.Inspection.Text(note)
+    }
+}

@@ -1,0 +1,479 @@
+import core
+import std/testing
+import std/text
+import std/time
+import std/ui
+import std/ui/platform
+
+const budget_lines: i64 = 180000
+const budget_ceiling_ms: i64 = 250
+
+fn budget_body() -> str {
+    var lines: str[] = []
+    for n in 0..budget_lines {
+        lines.push("    select {n} from dbo.Payment where Id = {n} -- summarises last month's sales")
+    }
+    text.join(lines, "\r\n")
+}
+
+fn budget_rig() -> Rig {
+    let r = ed_rig(editing(budget_body()))
+    shot(r)
+    ui.set_focus(r.cx, editor_key(1))
+    shot(r)
+    r
+}
+
+fn budget_ms(started: i64) -> i64 {
+    (time.monotonic() - started) / 1_000_000
+}
+
+fn budget_worst(r: Rig, steps: i64, act: fn(i64)) -> i64 {
+    var worst = 0
+    for step in 0..steps {
+        let started = time.monotonic()
+        act(step)
+        let took = budget_ms(started)
+        if took > worst {
+            worst = took
+        }
+    }
+    worst
+}
+
+fn budget_largest(steps: i64[]) -> i64 {
+    var largest = 0
+    for step in steps {
+        if step > largest {
+            largest = step
+        }
+    }
+    largest
+}
+
+fn test_edits_and_transforms_in_a_script_of_180000_lines_stay_off_the_whole_body_inside_the_budget(t: *testing.T) {
+    let r = budget_rig()
+    let middle = budget_lines / 2
+    ed_put(r, middle, 4)
+    let idle = budget_worst(r, 20, fn(step: i64) { shot(r) })
+    t.log("an idle frame: worst {idle} ms")
+    let typed = budget_worst(r, 20, fn(step: i64) { ed_type(r, "x") })
+    t.log("typing a character: worst {typed} ms")
+    t.is_true(typed < budget_ceiling_ms)
+    let toggled = budget_worst(r, 6, fn(step: i64) { transform_chord(r, platform.Key.Character("/"), control()) })
+    t.log("toggling a comment: worst {toggled} ms")
+    t.is_true(toggled < budget_ceiling_ms)
+    let upper = budget_worst(r, 6, fn(step: i64) {
+        transform_chord(r, platform.Key.Character("u"), control_shift())
+        transform_chord(r, platform.Key.Character("l"), control_shift())
+    })
+    t.log("changing a word's case twice: worst {upper} ms")
+    t.is_true(upper < budget_ceiling_ms)
+    let moved = budget_worst(r, 6, fn(step: i64) {
+        transform_named(r, platform.NamedKey.Down, alt())
+        transform_named(r, platform.NamedKey.Up, alt())
+    })
+    t.log("moving a line down and up: worst {moved} ms")
+    t.is_true(moved < budget_ceiling_ms)
+    let stopped = budget_worst(r, 6, fn(step: i64) {
+        ed_press(r, platform.NamedKey.Tab)
+        transform_named(r, platform.NamedKey.Tab, shift_only())
+    })
+    t.log("tabbing to a stop and back: worst {stopped} ms")
+    t.is_true(stopped < budget_ceiling_ms)
+    ed_put(r, budget_lines - 1, 4)
+    let last = budget_worst(r, 6, fn(step: i64) {
+        ed_press(r, platform.NamedKey.Tab)
+        transform_named(r, platform.NamedKey.Tab, shift_only())
+    })
+    t.log("tabbing to a stop and back on the last line: worst {last} ms")
+    t.is_true(last < budget_ceiling_ms)
+    let undone = budget_worst(r, 6, fn(step: i64) { ed_ctrl(r, "z") })
+    t.log("undoing a step: worst {undone} ms")
+    t.is_true(undone < budget_ceiling_ms)
+    t.equal(ed_tab(r).lines.len, budget_lines)
+}
+
+fn budget_carets(count: i64) -> ui.TextSelection[] {
+    var carets: ui.TextSelection[] = []
+    let gap = budget_lines / count
+    for n in 0..count {
+        carets.push(cursors_caret(n * gap, 4))
+    }
+    carets
+}
+
+fn test_several_carets_in_a_script_of_180000_lines_stay_inside_the_budget(t: *testing.T) {
+    let r = budget_rig()
+    ui.set_text_area_selections(r.cx, editor_key(1), budget_carets(50))
+    shot(r)
+    let typed = budget_worst(r, 20, fn(step: i64) { ed_type(r, "x") })
+    t.log("typing a character at 50 carets: worst {typed} ms")
+    t.is_true(typed < budget_ceiling_ms)
+    t.equal(cursors_all(r).len, 50)
+    let erased = budget_worst(r, 20, fn(step: i64) { ed_press(r, platform.NamedKey.Backspace) })
+    t.log("erasing a character at 50 carets: worst {erased} ms")
+    t.is_true(erased < budget_ceiling_ms)
+    let broken = budget_worst(r, 3, fn(step: i64) { ed_press(r, platform.NamedKey.Enter) })
+    t.log("breaking a line at 50 carets: worst {broken} ms")
+    t.is_true(broken < budget_ceiling_ms)
+    let undone = budget_worst(r, 3, fn(step: i64) { ed_ctrl(r, "z") })
+    t.log("undoing a step at 50 carets: worst {undone} ms")
+    t.is_true(undone < budget_ceiling_ms)
+    t.equal(ed_tab(r).lines.len, budget_lines)
+    cursors_set(r, [cursors_span(90000, 4, 90000, 16)])
+    let scanned = budget_worst(r, 3, fn(step: i64) { cursors_next(r) })
+    t.log("selecting the next occurrence of text that occurs once: worst {scanned} ms")
+    t.is_true(scanned < budget_ceiling_ms)
+    t.equal(cursors_all(r).len, 1)
+    let line = tab_line_text(ed_tab(r), 0)
+    let column = text.index(line, "summarises")
+    cursors_set(r, [cursors_span(0, column, 0, column + 10)])
+    let every = budget_worst(r, 1, fn(step: i64) { cursors_every(r) })
+    t.log("selecting every occurrence, which stops at {cursors_all(r).len}: {every} ms")
+    t.equal(cursors_all(r).len, 10000)
+    let typed_many = budget_worst(r, 1, fn(step: i64) { ed_type(r, "x") })
+    t.log("typing a character at 10000 carets: {typed_many} ms")
+    let undone_many = budget_worst(r, 1, fn(step: i64) { ed_ctrl(r, "z") })
+    t.log("undoing it: {undone_many} ms")
+}
+
+fn test_expanding_and_shrinking_a_selection_in_a_script_of_180000_lines_stay_inside_the_budget(t: *testing.T) {
+    let r = budget_rig()
+    ed_put(r, budget_lines / 2, 14)
+    var frame = 0
+    let pressed = budget_worst(r, 3, fn(step: i64) {
+        let before = ed_tab(r).expansion.len
+        let started = time.monotonic()
+        transform_named(r, platform.NamedKey.Right, alt_shift())
+        let press = budget_ms(started)
+        if press > frame {
+            frame = press
+        }
+        for _ in 0..1_000_000 {
+            if ed_tab(r).expansion.len > before || budget_ms(started) > 10000 {
+                return
+            }
+            let drawn = time.monotonic()
+            shot(r)
+            let took = budget_ms(drawn)
+            if took > frame {
+                frame = took
+            }
+        }
+    })
+    t.log("expanding the selection three times: worst until it arrived {pressed} ms, worst frame meanwhile {frame} ms")
+    t.is_true(frame < budget_ceiling_ms)
+    t.equal(ed_tab(r).expansion.len, 4)
+    let narrowed = budget_worst(r, 3, fn(step: i64) { transform_named(r, platform.NamedKey.Left, alt_shift()) })
+    t.log("shrinking the selection: worst {narrowed} ms")
+    t.is_true(narrowed < budget_ceiling_ms)
+}
+
+fn budget_find_body() -> str {
+    var lines: str[] = []
+    for n in 0..budget_lines {
+        if n % 37 == 0 {
+            lines.push("    RAISERROR('step {n}', 0, 1) WITH NOWAIT")
+        } else {
+            lines.push("    select {n} from dbo.Payment where Id = {n} -- summarises last month's sales")
+        }
+    }
+    text.join(lines, "\r\n")
+}
+
+fn budget_find_settled(r: Rig) -> i64 {
+    var worst = 0
+    for step in 0..4000 {
+        let started = time.monotonic()
+        shot(r)
+        let took = budget_ms(started)
+        if took > worst {
+            worst = took
+        }
+        if ui.get(r.state).find.complete {
+            return worst
+        }
+    }
+    worst
+}
+
+fn budget_find_searched(t: *testing.T, r: Rig, query: str) {
+    ui.set_focus(r.cx, find_field_id)
+    shot(r)
+    ed_ctrl(r, "a")
+    let started = time.monotonic()
+    let typed = budget_worst(r, 1, fn(step: i64) { ed_type(r, query) })
+    let frame = budget_find_settled(r)
+    let total = budget_ms(started)
+    let found = ui.get(r.state).find.matches.len
+    t.log("finding {query}: {found} matches, typed in {typed} ms, complete after {total} ms, worst frame {frame} ms")
+    t.is_true(typed < budget_ceiling_ms)
+    t.is_true(frame < budget_ceiling_ms)
+}
+
+fn test_find_streams_through_a_script_of_180000_lines_and_stays_inside_the_budget(t: *testing.T) {
+    let r = ed_rig(editing(budget_find_body()))
+    shot(r)
+    ui.set_focus(r.cx, editor_key(1))
+    shot(r)
+    let opened = budget_worst(r, 1, fn(step: i64) { ed_ctrl(r, "f") })
+    t.log("opening the bar: {opened} ms")
+    t.is_true(opened < budget_ceiling_ms)
+    budget_find_searched(t, r, "raiserror")
+    t.equal(ui.get(r.state).find.matches.len, 4865)
+    let stepped = budget_worst(r, 6, fn(step: i64) { ed_press(r, platform.NamedKey.Enter) })
+    t.log("stepping to the next match: worst {stepped} ms")
+    t.is_true(stepped < budget_ceiling_ms)
+    let back = budget_worst(r, 6, fn(step: i64) { ed_modified(r, platform.NamedKey.Enter, true, false) })
+    t.log("stepping to the previous match: worst {back} ms")
+    t.is_true(back < budget_ceiling_ms)
+    ui.set_focus(r.cx, find_field_id)
+    ed_ctrl(r, "a")
+    budget_find_searched(t, r, "summarises")
+    t.equal(ui.get(r.state).find.matches.len, budget_lines - 4865)
+}
+
+fn budget_find_replaced(t: *testing.T, r: Rig, query: str, replacement: str) -> i64 {
+    budget_find_searched(t, r, query)
+    ui.set_focus(r.cx, replace_field_id)
+    shot(r)
+    ed_ctrl(r, "a")
+    ed_type(r, replacement)
+    let matches = ui.get(r.state).find.matches.len
+    let revision = ed_tab(r).revision
+    let started = time.monotonic()
+    press(r, replace_all_id)
+    var worst = 0
+    for step in 0..4000 {
+        let frame = time.monotonic()
+        shot(r)
+        let took = budget_ms(frame)
+        if took > worst {
+            worst = took
+        }
+        if ed_tab(r).revision != revision {
+            break
+        }
+    }
+    let total = budget_ms(started)
+    t.log("replacing {matches} matches of {query}: applied after {total} ms, worst frame {worst} ms")
+    t.is_true(worst < budget_ceiling_ms)
+    let settled = budget_find_settled(r)
+    t.log("searching again after the replacement: worst frame {settled} ms")
+    t.is_true(settled < budget_ceiling_ms)
+    matches
+}
+
+fn test_find_by_pattern_and_replace_all_in_a_script_of_180000_lines_stay_inside_the_budget(t: *testing.T) {
+    let r = ed_rig(editing(budget_find_body()))
+    shot(r)
+    ui.set_focus(r.cx, editor_key(1))
+    shot(r)
+    ed_ctrl(r, "h")
+    press(r, find_regex_id)
+    budget_find_searched(t, r, "RAISERROR\\('step \\d+'")
+    t.equal(ui.get(r.state).find.matches.len, 4865)
+    budget_find_searched(t, r, "Id = (\\d+) --")
+    t.equal(budget_find_replaced(t, r, "RAISERROR", "PRINT"), 4865)
+    t.equal(budget_find_replaced(t, r, "summarises", "x"), 175135)
+}
+
+fn test_undoing_and_redoing_a_replace_all_in_a_script_of_180000_lines_stays_inside_the_budget(t: *testing.T) {
+    let r = ed_rig(editing(budget_find_body()))
+    shot(r)
+    ui.set_focus(r.cx, editor_key(1))
+    shot(r)
+    let before = ed_tab(r).lines.len
+    ed_ctrl(r, "h")
+    t.equal(budget_find_replaced(t, r, "RAISERROR", "PRINT"), 4865)
+    ui.set_focus(r.cx, editor_key(1))
+    shot(r)
+    let undone = budget_worst(r, 1, fn(step: i64) { ed_ctrl(r, "z") })
+    t.log("undoing a replace all of 4865 matches: {undone} ms")
+    t.is_true(undone < budget_ceiling_ms)
+    t.is_true(text.contains(tab_line_text(ed_tab(r), 0), "RAISERROR"))
+    let redone = budget_worst(r, 1, fn(step: i64) { ed_ctrl(r, "y") })
+    t.log("redoing it: {redone} ms")
+    t.is_true(redone < budget_ceiling_ms)
+    t.is_true(text.contains(tab_line_text(ed_tab(r), 0), "PRINT"))
+    t.equal(ed_tab(r).lines.len, before)
+}
+
+const budget_objects: i64 = 5000
+
+fn budget_catalog_nodes() -> core.Node[] {
+    var nodes: core.Node[] = []
+    for n in 0..budget_objects {
+        let schema = if n % 3 == 0 { "lookup" } else { "dbo" }
+        nodes.push(completion_node("shop", schema, "Object{n}"))
+    }
+    nodes.push(completion_node("shop", "dbo", "Payment"))
+    nodes
+}
+
+fn budget_cataloged(r: Rig) -> Target {
+    let target = completion_sql_target("shop")
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, tabs_targeted(s.tabs, target)) })
+    ui.update(r.state, fn(s: Shell) -> Shell { completion_names_answered_in(s, completion_key(target), budget_catalog_nodes()) })
+    shot(r)
+    target
+}
+
+fn test_typing_with_the_list_open_in_a_script_of_180000_lines_stays_inside_the_budget(t: *testing.T) {
+    let r = budget_rig()
+    let target = budget_cataloged(r)
+    let middle = budget_lines / 2
+    ed_put(r, middle, 0)
+    let typed = budget_worst(r, 1, fn(step: i64) { ed_type(r, "Obj") })
+    t.log("typing a word that opens a list of {budget_objects} objects: {typed} ms")
+    t.is_true(typed < budget_ceiling_ms)
+    t.is_true(completion_opens(r))
+    t.is_true(completion_popup_of(r).items.len >= budget_objects)
+    let refined = budget_worst(r, 3, fn(step: i64) { ed_type(r, "1") })
+    t.log("typing with the list open: worst {refined} ms")
+    t.is_true(refined < budget_ceiling_ms)
+    let idle = budget_worst(r, 10, fn(step: i64) { shot(r) })
+    t.log("a frame with the list open: worst {idle} ms")
+    t.is_true(idle < budget_ceiling_ms)
+    let moved = budget_worst(r, 10, fn(step: i64) { ed_press(r, platform.NamedKey.Down) })
+    t.log("moving down the list ten rows: worst {moved} ms")
+    t.is_true(moved < budget_ceiling_ms)
+    let accepted = budget_worst(r, 1, fn(step: i64) { ed_press(r, platform.NamedKey.Enter) })
+    t.log("accepting a row: {accepted} ms")
+    t.is_true(accepted < budget_ceiling_ms)
+    t.is_true(completion_shown(r) == none)
+    let undone = budget_worst(r, 1, fn(step: i64) { ed_ctrl(r, "z") })
+    t.log("undoing it: {undone} ms")
+    t.is_true(undone < budget_ceiling_ms)
+    let asked = budget_worst(r, 1, fn(step: i64) { completion_ctrl_space(r) })
+    t.log("asking for a list: {asked} ms")
+    t.is_true(asked < budget_ceiling_ms)
+    let worst = budget_largest([typed, refined, idle, moved, accepted, undone, asked])
+    t.log("worst step with the list: {worst} ms")
+    t.equal(ed_tab(r).lines.len, budget_lines)
+    t.equal(completion_key(target), completion_target_key(ed_tab(r)))
+}
+
+fn budget_star_body() -> str {
+    var lines: str[] = []
+    for n in 0..budget_lines {
+        lines.push("    select {n} from dbo.Payment where Id = {n}; -- summarises last month's sales")
+    }
+    text.join(lines, "\r\n")
+}
+
+fn budget_star_settled(r: Rig, tried: fn() -> bool) -> i64 {
+    var worst = 0
+    for step in 0..4000 {
+        let started = time.monotonic()
+        shot(r)
+        let took = budget_ms(started)
+        if took > worst {
+            worst = took
+        }
+        if tried() {
+            return worst
+        }
+    }
+    worst
+}
+
+fn test_a_star_hint_and_expansion_in_a_script_of_180000_lines_stay_inside_the_budget(t: *testing.T) {
+    let r = ed_rig(editing(budget_star_body()))
+    shot(r)
+    ui.set_focus(r.cx, editor_key(1))
+    shot(r)
+    let target = budget_cataloged(r)
+    star_columns_arrive(r, target, "Payment", ["Id", "Name", "Kind"])
+    ed_put(r, budget_lines / 2, 11)
+    let typed = budget_worst(r, 1, fn(step: i64) { ed_type(r, "*") })
+    t.log("typing a star: {typed} ms")
+    t.is_true(typed < budget_ceiling_ms)
+    let frame = budget_star_settled(r, fn() -> bool { ui.bounds_of(r.cx, "star-hint") != none })
+    t.log("worst frame until the hint showed: {frame} ms")
+    t.is_true(frame < budget_ceiling_ms)
+    t.is_true(ui.bounds_of(r.cx, "star-hint") != none)
+    let expanded = budget_worst(r, 1, fn(step: i64) { ed_press(r, platform.NamedKey.Tab) })
+    t.log("expanding the star: {expanded} ms")
+    t.is_true(expanded < budget_ceiling_ms)
+    t.equal(ed_tab(r).lines.len, budget_lines + 2)
+    let undone = budget_worst(r, 1, fn(step: i64) { ed_ctrl(r, "z") })
+    t.log("undoing the expansion: {undone} ms")
+    t.is_true(undone < budget_ceiling_ms)
+    let worst = budget_largest([typed, frame, expanded, undone])
+    t.log("worst step with the star: {worst} ms")
+    t.equal(ed_tab(r).lines.len, budget_lines)
+}
+
+fn budget_tabbed_body() -> str {
+    var lines: str[] = []
+    for n in 0..budget_lines {
+        if n % 9 == 0 {
+            lines.push("\t\tselect {n}\tfrom dbo.Payment\twhere Id = {n}  \t-- summarises last month's sales \t")
+        } else {
+            lines.push("    select {n} from dbo.Payment where Id = {n} -- summarises last month's sales")
+        }
+    }
+    text.join(lines, "\r\n")
+}
+
+fn budget_untabify_settled(r: Rig, revision: u64) -> i64 {
+    var worst = 0
+    for step in 0..4000 {
+        let started = time.monotonic()
+        shot(r)
+        let took = budget_ms(started)
+        if took > worst {
+            worst = took
+        }
+        if ed_tab(r).revision != revision {
+            return worst
+        }
+    }
+    worst
+}
+
+fn test_converting_tabs_in_a_script_of_180000_lines_stays_inside_the_budget(t: *testing.T) {
+    let r = ed_rig(editing(budget_tabbed_body()))
+    shot(r)
+    ui.set_focus(r.cx, editor_key(1))
+    shot(r)
+    let revision = ed_tab(r).revision
+    let started = time.monotonic()
+    let pressed = budget_worst(r, 1, fn(step: i64) { commands_invoked(r, "Edit: Convert tabs to spaces") })
+    let frame = budget_untabify_settled(r, revision)
+    let total = budget_ms(started)
+    t.log("converting the tabs of {budget_lines} lines: command returned after {pressed} ms, applied after {total} ms, worst frame {frame} ms, notice {commands_notice(r)}")
+    t.is_true(pressed < budget_ceiling_ms)
+    t.is_true(frame < budget_ceiling_ms)
+    t.is_false(text.contains(ed_body(r), "\t"))
+    t.equal(ed_tab(r).lines.len, budget_lines)
+    ui.set_focus(r.cx, editor_key(1))
+    shot(r)
+    let undone = budget_worst(r, 1, fn(step: i64) { ed_ctrl(r, "z") })
+    t.log("undoing it: {undone} ms")
+    t.is_true(text.contains(ed_body(r), "\t"))
+    let redone = budget_worst(r, 1, fn(step: i64) { ed_ctrl(r, "y") })
+    t.log("redoing it: {redone} ms")
+    t.is_false(text.contains(ed_body(r), "\t"))
+    ed_ctrl(r, "a")
+    let again_started = time.monotonic()
+    let again = budget_worst(r, 1, fn(step: i64) { commands_invoked(r, "Edit: Convert tabs to spaces") })
+    var again_frame = 0
+    for step in 0..4000 {
+        let drawn = time.monotonic()
+        shot(r)
+        let took = budget_ms(drawn)
+        if took > again_frame {
+            again_frame = took
+        }
+        if commands_notice(r) == no_tabs_notice {
+            break
+        }
+    }
+    t.log("converting a script with no tabs left over a selection of all of it: command returned after {again} ms, answered after {budget_ms(again_started)} ms, worst frame {again_frame} ms")
+    t.is_true(again < budget_ceiling_ms)
+    t.is_true(again_frame < budget_ceiling_ms)
+    t.equal(commands_notice(r), no_tabs_notice)
+}

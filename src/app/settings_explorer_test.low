@@ -1,0 +1,94 @@
+import std/file
+import std/testing
+import win32
+
+const explorer_test_base = "Software\\Datum low test settings explorer"
+const explorer_follow_base = "Software\\Datum low test settings explorer follow"
+const explorer_stale_base = "Software\\Datum low test settings explorer stale"
+const explorer_test_program = "C:\\Program Files\\Datum\\datum.exe"
+
+fn explorer_failure(e: SettingsError) -> str {
+    failure_text(e)
+}
+
+fn explorer_read(path: str, name: str) -> str {
+    win32.user_text("{explorer_test_base}\\{path}", name) ?? "missing"
+}
+
+fn explorer_follow_read(path: str, name: str) -> str {
+    win32.user_text("{explorer_follow_base}\\{path}", name) ?? "missing"
+}
+
+fn explorer_test_art(scheme: str) -> ExplorerArt {
+    ExplorerArt { scheme, app: bytes("{scheme} app"), script: bytes("{scheme} script") }
+}
+
+fn explorer_icon_value(path: str) -> str {
+    "\"{path}\",0"
+}
+
+fn test_registering_adds_open_with_and_folder_entries_that_unregistering_removes(t: *testing.T) {
+    explorer_unregister(explorer_test_base) catch { e => t.fatal(explorer_failure(e)) }
+    let icons = explorer_icons_in("C:\\Users\\someone\\AppData\\Local\\Datum\\icons", "pink")
+    explorer_register(explorer_test_base, explorer_test_program, icons) catch { e => t.fatal(explorer_failure(e)) }
+    t.equal(explorer_registered(explorer_test_base) ?? "missing", explorer_test_program)
+    t.equal(explorer_read("Datum.SqlScript\\shell\\open\\command", ""), "\"C:\\Program Files\\Datum\\datum.exe\" \"%1\"")
+    t.equal(explorer_read("Directory\\Background\\shell\\Datum\\command", ""), "\"C:\\Program Files\\Datum\\datum.exe\" \"%V\"")
+    t.equal(explorer_read("Directory\\shell\\Datum", ""), "Open with Datum")
+    t.equal(explorer_read(".sql\\OpenWithProgids", "Datum.SqlScript"), "")
+    t.equal(explorer_read(".code-workspace\\OpenWithProgids", "Datum.Workspace"), "")
+    t.equal(explorer_read("Applications\\datum.exe\\SupportedTypes", ".sql"), "")
+    t.equal(explorer_read("Datum.SqlScript\\DefaultIcon", ""), "\"C:\\Users\\someone\\AppData\\Local\\Datum\\icons\\pink-script.ico\",0")
+    t.equal(explorer_read("Datum.Workspace\\DefaultIcon", ""), "\"C:\\Users\\someone\\AppData\\Local\\Datum\\icons\\pink.ico\",0")
+    t.equal(explorer_read("Directory\\shell\\Datum", "Icon"), "\"C:\\Users\\someone\\AppData\\Local\\Datum\\icons\\pink.ico\",0")
+    win32.write_user_text("{explorer_test_base}\\.sql\\OpenWithProgids", "Other.Editor", "") catch { e => t.fatal(win32.describe_registry(e)) }
+    explorer_unregister(explorer_test_base) catch { e => t.fatal(explorer_failure(e)) }
+    explorer_unregister(explorer_test_base) catch { e => t.fatal(explorer_failure(e)) }
+    t.is_true(explorer_registered(explorer_test_base) == none)
+    t.equal(explorer_read(".sql\\OpenWithProgids", "Datum.SqlScript"), "missing")
+    t.equal(explorer_read(".sql\\OpenWithProgids", "Other.Editor"), "")
+    win32.remove_user_tree(explorer_test_base) or {}
+}
+
+fn test_the_entries_follow_the_colour_scheme_and_keep_only_its_icons(t: *testing.T) {
+    win32.remove_user_tree(explorer_follow_base) or {}
+    defer win32.remove_user_tree(explorer_follow_base) or {}
+    let place = ExplorerPlace { classes: explorer_follow_base, icons: file.child_path(workspace_folder(t), "icons") }
+    let pink = explorer_icons_written(place.icons, explorer_test_art("pink")) catch { e => t.unexpected(explorer_failure(e), ExplorerWritten { icons: ExplorerIcons { app: "", script: "" }, rewritten: false }) }
+    explorer_register(place.classes, explorer_test_program, pink.icons) catch { e => t.fatal(explorer_failure(e)) }
+    t.is_false(explorer_followed_by(place, "C:\\elsewhere\\datum.exe", explorer_test_art("teal")) catch { e => t.unexpected(explorer_failure(e), true) })
+    t.is_true(file.exists(pink.icons.script))
+    t.is_true(explorer_followed_by(place, explorer_test_program, explorer_test_art("teal")) catch { e => t.unexpected(explorer_failure(e), false) })
+    let teal = explorer_icons_in(place.icons, "teal")
+    t.equal(explorer_follow_read("Datum.SqlScript\\DefaultIcon", ""), explorer_icon_value(teal.script))
+    t.equal(explorer_follow_read("Datum.Workspace\\DefaultIcon", ""), explorer_icon_value(teal.app))
+    t.equal(explorer_follow_read("Directory\\Background\\shell\\Datum", "Icon"), explorer_icon_value(teal.app))
+    t.equal(file.read_text(teal.script) catch { e => t.unexpected(describe_io(e), "") }, "teal script")
+    t.is_true(file.exists(teal.app))
+    t.is_false(file.exists(pink.icons.app))
+    t.is_false(file.exists(pink.icons.script))
+    t.is_false(explorer_followed_by(place, explorer_test_program, explorer_test_art("teal")) catch { e => t.unexpected(explorer_failure(e), true) })
+}
+
+fn test_the_state_line_says_whether_this_copy_or_another_is_offered(t: *testing.T) {
+    t.equal(explorer_state([], some("C:\\a\\datum.exe")), "Not offered.")
+    t.equal(explorer_state(["C:\\a\\datum.exe"], some("C:\\a\\datum.exe")), "Offered as C:\\a\\datum.exe.")
+    t.equal(explorer_state(["C:\\b\\datum.exe"], some("C:\\a\\datum.exe")), "Offered as another copy of Datum, C:\\b\\datum.exe. Add it again to offer this one.")
+    t.equal(explorer_state(["C:\\b\\datum.exe"], none), "Offered as another copy of Datum, C:\\b\\datum.exe. Add it again to offer this one.")
+    t.equal(explorer_state(["C:\\a\\datum.exe", "C:\\b\\datum.exe"], some("C:\\a\\datum.exe")), "The entries open different copies of Datum: C:\\a\\datum.exe, C:\\b\\datum.exe. Add it again to offer this one.")
+}
+
+fn test_entries_that_open_different_copies_are_not_registered_to_either(t: *testing.T) {
+    win32.remove_user_tree(explorer_stale_base) or {}
+    defer win32.remove_user_tree(explorer_stale_base) or {}
+    let icons = explorer_icons_in("C:\\icons", "pink")
+    explorer_register(explorer_stale_base, explorer_test_program, icons) catch { e => t.fatal(explorer_failure(e)) }
+    win32.write_user_text("{explorer_stale_base}\\Datum.SqlScript\\shell\\open\\command", "", "\"C:\\gone\\datum.exe\" \"%1\"") catch { e => t.fatal(win32.describe_registry(e)) }
+    let named = explorer_named(explorer_stale_base)
+    t.equal(named.len, 2)
+    t.equal(named[0], explorer_test_program)
+    t.equal(named[1], "C:\\gone\\datum.exe")
+    t.is_true(explorer_registered(explorer_stale_base) == none)
+    explorer_register(explorer_stale_base, explorer_test_program, icons) catch { e => t.fatal(explorer_failure(e)) }
+    t.equal(explorer_registered(explorer_stale_base) ?? "missing", explorer_test_program)
+}

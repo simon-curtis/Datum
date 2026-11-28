@@ -1,0 +1,424 @@
+import core
+import std/sql
+import std/text
+
+const transaction_open = "SELECT CASE WHEN now() <> statement_timestamp() THEN 1 ELSE 0 END"
+const read_only_code = "25006"
+const read_only_class: u8 = 16
+const query_canceled = "57014"
+const in_failed_transaction = "25P02"
+const notification_code = "00000"
+const closed_reason = "the server closed the connection"
+
+pub enum SessionError {
+    Failed(reason: str)
+}
+
+struct State {
+    read_only: bool
+    output: *core.Output?
+    cancel: *core.Cancel?
+    contents: str
+    first_line: i64
+    held: core.Entry[]
+    lost: str?
+    fatal: bool
+}
+
+pub struct Session {
+    connection: sql.Connection
+    state: *State
+}
+
+pub fn describe_session_error(error: SessionError) -> str {
+    match error {
+        Failed(reason) => reason
+    }
+}
+
+fn new_state(read_only: bool) -> *State {
+    new(State {
+        read_only
+        output: none
+        cancel: none
+        contents: ""
+        first_line: 1
+        held: []
+        lost: none
+        fatal: false
+    })
+}
+
+/// Starts a session on the connection that `connect` opens, handing it the function that receives the connection's notices.
+pub fn session_through(connect: fn(fn(sql.Notice)) -> sql.Connection ! EndpointError, read_only: bool) -> Session ! EndpointError {
+    let state = new_state(read_only)
+    using connection = connect(fn(notice: sql.Notice) {
+        state.session_notice(notice)
+    })?
+    Session { connection, state }
+}
+
+pub fn session_open(target: Target) -> Session ! EndpointError {
+    let endpoint = endpoint_parse(target)?
+    session_through(fn(listener: fn(sql.Notice)) -> sql.Connection ! EndpointError {
+        endpoint_open(endpoint, listener)
+    }, endpoint.read_only)
+}
+
+fn emit(state: *State, entry: core.Entry) {
+    let output = state.output ?? return
+    core.record(output, entry) catch {
+        error => state.keep_lost(core.describe_output_error(error))
+    }
+}
+
+fn keep_lost(state: *State, reason: str) {
+    if state.lost == none {
+        state.lost = reason
+    }
+}
+
+fn cancel_asked(state: *State) -> bool {
+    let cancel = state.cancel ?? return false
+    core.cancel_requested(cancel)
+}
+
+fn is_failure(diagnostic: sql.Diagnostic) -> bool {
+    match diagnostic.level {
+        Failure => true
+        Fatal => true
+        _ => false
+    }
+}
+
+fn line_of(state: *State, diagnostic: sql.Diagnostic) -> i64? {
+    if !is_failure(diagnostic) {
+        return none
+    }
+    line_at(state.contents, state.first_line, diagnostic.position)
+}
+
+fn note_message(state: *State, diagnostic: sql.Diagnostic) {
+    match diagnostic.level {
+        Fatal => {
+            state.fatal = true
+        }
+        _ => {}
+    }
+    if diagnostic.code == query_canceled && cancel_asked(state) {
+        return
+    }
+    let line = line_of(state, diagnostic)
+    let class = severity_class(diagnostic.severity)
+    let entry = core.Entry.Message(line, none, diagnostic.code, class, diagnostic.message)
+    state.emit(entry)
+}
+
+fn note_notification(state: *State, channel: str, payload: str, process: i64) {
+    let text = notification_text(channel, payload, i32(process))
+    let entry = core.Entry.Message(none, none, notification_code, 0, text)
+    if state.output == none {
+        state.held.push(entry)
+        return
+    }
+    state.emit(entry)
+}
+
+fn session_notice(state: *State, notice: sql.Notice) {
+    match notice {
+        Message(diagnostic) => state.note_message(diagnostic)
+        Notification(channel, payload, process) => state.note_notification(channel, payload, process)
+        Setting(_, _) => {}
+    }
+}
+
+fn cell_of(value: sql.Value) -> core.Cell {
+    match value {
+        Null => core.Cell { value: none }
+        Text(characters) => core.Cell { value: characters }
+        _ => core.Cell { value: "{value}" }
+    }
+}
+
+fn cells_of(values: sql.Value[]) -> core.Cell[] {
+    var row: core.Cell[] = []
+    for value in values {
+        row.push(cell_of(value))
+    }
+    row
+}
+
+fn column_names(columns: sql.Column[]) -> str[] {
+    var names: str[] = []
+    for column in columns {
+        names.push(column.name)
+    }
+    names
+}
+
+fn close_rows(state: *State, writer: *core.Writer) {
+    let rows = core.writer_close(writer) catch {
+        error => {
+            state.keep_lost(core.describe_output_error(error))
+            return
+        }
+    }
+    let entry = core.Entry.Rows(rows)
+    state.emit(entry)
+}
+
+fn close_open_rows(state: *State, writer: *core.Writer) {
+    if core.writer_is_open(writer) {
+        state.close_rows(writer)
+    }
+}
+
+fn stream_event(state: *State, writer: *core.Writer, event: sql.Event) -> bool {
+    match event {
+        Columns(columns) => {
+            state.close_open_rows(writer)
+            let names = column_names(columns)
+            core.writer_open(writer, names)
+        }
+        Row(values) => {
+            let cells = cells_of(values)
+            core.writer_push(writer, cells) catch {
+                error => state.keep_lost(core.describe_output_error(error))
+            }
+        }
+        Done(count) => {
+            if core.writer_is_open(writer) {
+                state.close_rows(writer)
+            } else {
+                match count {
+                    some(affected) => if affected > 0 {
+                        let entry = core.Entry.Affected(u64(affected))
+                        state.emit(entry)
+                    }
+                    none => {}
+                }
+            }
+        }
+    }
+    state.lost == none
+}
+
+fn cancelled_by_server(errors: sql.Diagnostic[]) -> bool {
+    for diagnostic in errors {
+        if diagnostic.code == query_canceled {
+            return true
+        }
+    }
+    false
+}
+
+fn lost_by_sql(error: sql.Error) -> core.Outcome {
+    let reason = core.describe_sql_error(error)
+    core.Outcome.Lost(reason)
+}
+
+fn lost_by_output(error: core.OutputError) -> core.Outcome {
+    let reason = core.describe_output_error(error)
+    core.Outcome.Lost(reason)
+}
+
+fn stopped(state: *State, error: sql.Error) -> core.Outcome {
+    match error {
+        Cancelled => core.Outcome.Cancelled(state.first_line)
+        Server(errors) => {
+            if cancelled_by_server(errors) && cancel_asked(state) {
+                return core.Outcome.Cancelled(state.first_line)
+            }
+            if state.fatal {
+                return core.Outcome.Lost(closed_reason)
+            }
+            core.Outcome.Completed
+        }
+        _ => lost_by_sql(error)
+    }
+}
+
+fn stream_contents(session: Session, contents: str, first_line: i64, output: *core.Output) -> core.Outcome {
+    let state = session.state
+    let writer = core.new_writer(output)
+    state.contents = contents
+    state.first_line = first_line
+    state.fatal = false
+    state.lost = none
+    var failure: sql.Error? = none
+    session.connection.handle.stream(contents, [], fn(event: sql.Event) -> bool {
+        state.stream_event(writer, event)
+    }) catch {
+        error => {
+            failure = error
+        }
+    }
+    state.close_open_rows(writer)
+    match state.lost {
+        some(reason) => return core.Outcome.Lost(reason)
+        none => {}
+    }
+    match failure {
+        some(error) => stopped(state, error)
+        none => core.Outcome.Completed
+    }
+}
+
+fn refuse(output: *core.Output, entry: core.Entry) -> core.Outcome {
+    core.record(output, entry) catch {
+        error => return lost_by_output(error)
+    }
+    core.Outcome.Completed
+}
+
+fn refused(read_only: bool, contents: str, first_line: i64) -> core.Entry? {
+    if !read_only {
+        return none
+    }
+    let found = refusal(contents) ?? return none
+    core.Entry.Message(first_line + found.line_offset, none, read_only_code, read_only_class, found.reason)
+}
+
+fn attempt(session: Session, contents: str, first_line: i64, output: *core.Output, cancel: *core.Cancel) -> core.Outcome {
+    match refused(session.state.read_only, contents, first_line) {
+        some(entry) => return output.refuse(entry)
+        none => {}
+    }
+    if core.cancel_requested(cancel) {
+        return core.Outcome.Cancelled(first_line)
+    }
+    core.record(output, core.Entry.Batch(1, first_line)) catch {
+        error => return lost_by_output(error)
+    }
+    stream_contents(session, contents, first_line, output)
+}
+
+fn attach(state: *State, output: *core.Output, cancel: *core.Cancel) {
+    state.output = output
+    state.cancel = cancel
+    let held = state.held
+    state.held = []
+    for entry in held {
+        state.emit(entry)
+    }
+}
+
+fn detach(state: *State) {
+    state.output = none
+    state.cancel = none
+}
+
+pub fn session_run(session: Session, contents: str, first_line: i64, output: *core.Output, cancel: *core.Cancel) -> core.Outcome {
+    let state = session.state
+    core.cancel_attach(cancel, session.connection.handle)
+    state.attach(output, cancel)
+    let outcome = attempt(session, contents, first_line, output, cancel)
+    state.detach()
+    core.cancel_detach(cancel)
+    core.record(output, core.Entry.Finished(outcome)) or {}
+    outcome
+}
+
+fn failed(error: sql.Error) -> SessionError {
+    SessionError.Failed(core.describe_sql_error(error))
+}
+
+fn in_failed_transaction_state(errors: sql.Diagnostic[]) -> bool {
+    for diagnostic in errors {
+        if diagnostic.code == in_failed_transaction {
+            return true
+        }
+    }
+    false
+}
+
+pub fn session_transaction_count(session: Session) -> i64 ! SessionError {
+    let rows = session.connection.handle.query(transaction_open, []) catch {
+        Server(errors) => {
+            if in_failed_transaction_state(errors) {
+                return 1
+            }
+            fail failed(sql.Error.Server(errors))
+        }
+        error => fail failed(error)
+    }
+    if rows.rows.len == 0 || rows.rows[0].len == 0 {
+        return 0
+    }
+    match rows.rows[0][0] {
+        Text(characters) => text.parse_int(characters) or 0
+        _ => 0
+    }
+}
+
+fn statement(session: Session, sql_text: str) ! SessionError {
+    let _ = session.connection.handle.execute(sql_text, []) catch failed
+}
+
+pub fn session_begin(session: Session) ! SessionError {
+    statement(session, "BEGIN")?
+}
+
+fn transaction_failed(session: Session) -> bool ! SessionError {
+    let _ = session.connection.handle.query(transaction_open, []) catch {
+        Server(errors) => {
+            if in_failed_transaction_state(errors) {
+                return true
+            }
+            fail failed(sql.Error.Server(errors))
+        }
+        error => fail failed(error)
+    }
+    false
+}
+
+/// Ends the session's transaction and says whether it committed: the server answers COMMIT in a failed transaction by rolling back.
+pub fn session_end_transaction(session: Session, commit: bool) -> bool ! SessionError {
+    if !commit {
+        statement(session, "ROLLBACK")?
+        return false
+    }
+    let aborted = transaction_failed(session)?
+    statement(session, "COMMIT")?
+    !aborted
+}
+
+const temporary_columns_sql = "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod) || CASE WHEN a.attnotnull THEN ', not null' ELSE ', null' END FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relnamespace = pg_my_temp_schema() AND c.relname = lower($1) AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
+
+fn temporary_column_of(values: sql.Value[]) -> core.TemporaryColumn? {
+    if values.len < 2 {
+        return none
+    }
+    let name = match values[0] {
+        Text(characters) => characters
+        _ => return none
+    }
+    let kind = match values[1] {
+        Text(characters) => characters
+        _ => return none
+    }
+    core.TemporaryColumn { name, kind }
+}
+
+/// The columns of a temporary table that only this session can see, inside the session's open transaction if there is one. A name that is not a temporary table gives none.
+fn temporary_columns(handle: sql.ConnectionHandle, table: str) -> core.TemporaryColumn[] ! SessionError {
+    let rows = handle.query(temporary_columns_sql, [sql.Value.Text(table)]) catch failed
+    var columns: core.TemporaryColumn[] = []
+    for values in rows.rows {
+        let column = temporary_column_of(values) ?? continue
+        columns.push(column)
+    }
+    columns
+}
+
+/// A lookup of temporary table columns on the session's connection, usable for as long as the session is open.
+pub fn session_columns(session: Session) -> fn(str) -> core.Answer[core.TemporaryColumn[]] {
+    let handle = session.connection.handle
+    let reader = fn(table: str) -> core.Answer[core.TemporaryColumn[]] {
+        let columns = temporary_columns(handle, table) catch {
+            error => return core.unanswered_by[core.TemporaryColumn[]](describe_session_error(error))
+        }
+        core.answered(columns)
+    }
+    reader
+}

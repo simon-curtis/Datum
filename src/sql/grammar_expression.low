@@ -1,0 +1,607 @@
+fn after_comma(grammar: *Grammar, comma: i64) -> bool {
+    if at_symbol(grammar, ",") {
+        grammar.report(grammar.at, "Expected an expression between the commas")
+        return false
+    }
+    if at_symbol(grammar, ")") {
+        grammar.report(comma, "Comma before )")
+        return false
+    }
+    if at_clause_word(grammar) || at_word(grammar, "INTO") {
+        grammar.report(comma, "Comma before {operator_text(token_at(grammar, 0))}")
+        return false
+    }
+    if at_end(grammar) || at_symbol(grammar, ";") {
+        grammar.bail = true
+        return false
+    }
+    true
+}
+
+fn parse_expression(grammar: *Grammar) {
+    grammar.parse_chain(true, -1)
+}
+
+fn parse_chain(grammar: *Grammar, logical: bool, operator: i64) {
+    grammar.parse_operand(operator)
+    for !grammar.bail {
+        if at_kind(grammar, GrammarKind.Symbol) && is_binary_symbol(token_at(grammar, 0).text) {
+            let index = grammar.at
+            grammar.step()
+            grammar.parse_operand(index)
+        } else if logical && (at_word(grammar, "AND") || at_word(grammar, "OR")) {
+            let index = grammar.at
+            grammar.step()
+            grammar.parse_operand(index)
+        } else {
+            break
+        }
+    }
+}
+
+fn operand_missing(grammar: *Grammar, operator: i64) -> bool {
+    if !at_list_closer(grammar) {
+        return false
+    }
+    if operator >= 0 {
+        grammar.report(operator, "Expected an expression after {operator_text(grammar.tokens[operator])}")
+        return true
+    }
+    if at_clause_word(grammar) {
+        grammar.report(grammar.at, "Expected an expression before {operator_text(token_at(grammar, 0))}")
+        return true
+    }
+    grammar.bail = true
+    true
+}
+
+fn parse_operand(grammar: *Grammar, operator: i64) {
+    if grammar.bail || grammar.operand_missing(operator) {
+        return
+    }
+    match token_at(grammar, 0).kind {
+        Number => grammar.step()
+        Text => grammar.step()
+        Variable => grammar.step()
+        Name => grammar.parse_name_operand()
+        Word => grammar.parse_word_operand()
+        Symbol => grammar.parse_symbol_operand()
+    }
+    grammar.parse_postfix()
+}
+
+fn parse_name(grammar: *Grammar) {
+    grammar.step()
+    for !grammar.bail && at_symbol(grammar, ".") {
+        grammar.step()
+        if at_symbol(grammar, ".") {
+            continue
+        }
+        if at_name(grammar) {
+            grammar.step()
+        } else if at_symbol(grammar, "*") {
+            grammar.step()
+            return
+        } else {
+            grammar.bail = true
+        }
+    }
+}
+
+fn parse_name_operand(grammar: *Grammar) {
+    grammar.parse_name()
+    if !grammar.bail && at_symbol(grammar, "(") {
+        grammar.parse_call_arguments()
+    }
+}
+
+fn parse_symbol_operand(grammar: *Grammar) {
+    let text = token_at(grammar, 0).text
+    if text == "(" {
+        grammar.parse_parenthesis()
+    } else if text == "-" || text == "+" || text == "~" {
+        let index = grammar.at
+        grammar.step()
+        grammar.parse_operand(index)
+    } else if text == "*" {
+        grammar.step()
+    } else {
+        grammar.bail = true
+    }
+}
+
+fn parse_word_operand(grammar: *Grammar) {
+    let upper = grammar_upper(token_at(grammar, 0).text)
+    let call = at_symbol_after(grammar, 1, "(")
+    if upper == "CASE" {
+        grammar.parse_case()
+    } else if upper == "NOT" {
+        let index = grammar.at
+        grammar.step()
+        grammar.parse_operand(index)
+    } else if call && (upper == "CAST" || upper == "TRY_CAST") {
+        grammar.parse_cast()
+    } else if call && grammar.dialect == Dialect.TSql && (upper == "CONVERT" || upper == "TRY_CONVERT") {
+        grammar.parse_convert()
+    } else if call && (upper == "EXISTS" || upper == "ANY" || upper == "ALL" || upper == "SOME" || upper == "LEFT" || upper == "RIGHT") {
+        grammar.step()
+        grammar.parse_call_arguments()
+    } else if grammar.dialect == Dialect.Postgres && upper == "ARRAY" && at_symbol_after(grammar, 1, "[") {
+        grammar.step()
+        grammar.parse_array_brackets()
+    } else if word_class_of(upper) == WordClass.Plain {
+        grammar.parse_plain_word()
+    } else {
+        grammar.bail = true
+    }
+}
+
+fn parse_plain_word(grammar: *Grammar) {
+    let first = grammar.at
+    grammar.parse_name()
+    if grammar.bail {
+        return
+    }
+    if at_symbol(grammar, "(") {
+        grammar.parse_call_arguments()
+    } else if grammar.dialect == Dialect.Postgres && grammar.at == first + 1 && at_kind(grammar, GrammarKind.Text) {
+        grammar.step()
+    }
+}
+
+fn parse_array_brackets(grammar: *Grammar) {
+    grammar.step()
+    if at_symbol(grammar, "]") {
+        grammar.step()
+        return
+    }
+    for !grammar.bail {
+        if at_symbol(grammar, "[") {
+            grammar.parse_array_brackets()
+        } else {
+            grammar.parse_expression()
+        }
+        if grammar.bail {
+            return
+        }
+        if at_symbol(grammar, ",") {
+            let comma = grammar.at
+            grammar.step()
+            if !grammar.after_comma(comma) {
+                return
+            }
+            continue
+        }
+        break
+    }
+    grammar.expect_symbol("]")
+}
+
+fn parse_parenthesis(grammar: *Grammar) {
+    grammar.step()
+    if at_symbol(grammar, ")") {
+        grammar.bail = true
+        return
+    }
+    if at_word(grammar, "SELECT") || at_word(grammar, "WITH") {
+        grammar.parse_select()
+        grammar.expect_symbol(")")
+        return
+    }
+    if at_word(grammar, "VALUES") {
+        grammar.parse_values(-1)
+        grammar.expect_symbol(")")
+        return
+    }
+    grammar.parse_expression_list()
+    grammar.expect_symbol(")")
+}
+
+fn parse_expression_list(grammar: *Grammar) {
+    for !grammar.bail {
+        grammar.parse_expression()
+        if grammar.bail {
+            return
+        }
+        if at_symbol(grammar, ",") {
+            let comma = grammar.at
+            grammar.step()
+            if !grammar.after_comma(comma) {
+                return
+            }
+            continue
+        }
+        break
+    }
+}
+
+fn parse_call_arguments(grammar: *Grammar) {
+    grammar.step()
+    if at_symbol(grammar, ")") {
+        grammar.step()
+        return
+    }
+    if at_word(grammar, "SELECT") || at_word(grammar, "WITH") {
+        grammar.parse_select()
+        grammar.expect_symbol(")")
+        return
+    }
+    if (at_word(grammar, "DISTINCT") || at_word(grammar, "ALL")) && !at_symbol_after(grammar, 1, ")") {
+        grammar.step()
+    }
+    for !grammar.bail {
+        if at_symbol(grammar, "*") && (at_symbol_after(grammar, 1, ")") || at_symbol_after(grammar, 1, ",")) {
+            grammar.step()
+        } else {
+            grammar.parse_expression()
+        }
+        if grammar.bail {
+            return
+        }
+        if grammar.dialect == Dialect.Postgres && at_word(grammar, "ORDER") && at_word_after(grammar, 1, "BY") {
+            grammar.step()
+            grammar.parse_order_list()
+            if grammar.bail {
+                return
+            }
+        }
+        if at_symbol(grammar, ",") {
+            let comma = grammar.at
+            grammar.step()
+            if !grammar.after_comma(comma) {
+                return
+            }
+            continue
+        }
+        break
+    }
+    grammar.expect_symbol(")")
+}
+
+fn parse_case(grammar: *Grammar) {
+    grammar.step()
+    if !at_word(grammar, "WHEN") {
+        grammar.parse_expression()
+    }
+    for !grammar.bail && at_word(grammar, "WHEN") {
+        grammar.step()
+        grammar.parse_expression()
+        if grammar.bail {
+            return
+        }
+        grammar.expect_word("THEN")
+        if grammar.bail {
+            return
+        }
+        grammar.parse_expression()
+    }
+    if grammar.bail {
+        return
+    }
+    if at_word(grammar, "ELSE") {
+        grammar.step()
+        grammar.parse_expression()
+        if grammar.bail {
+            return
+        }
+    }
+    grammar.expect_word("END")
+}
+
+fn skip_balanced(grammar: *Grammar) {
+    var level = 0
+    for !at_end(grammar) {
+        if at_symbol(grammar, "(") {
+            level += 1
+        } else if at_symbol(grammar, ")") {
+            level -= 1
+            if level == 0 {
+                grammar.step()
+                return
+            }
+        }
+        grammar.step()
+    }
+    grammar.bail = true
+}
+
+fn skip_type_tokens(grammar: *Grammar, stop: str) {
+    for !grammar.bail && !at_end(grammar) && !at_symbol(grammar, stop) {
+        if at_name(grammar) || at_kind(grammar, GrammarKind.Number) || at_symbol(grammar, ".") || at_symbol(grammar, ",") && stop == ")" || at_symbol(grammar, "[") || at_symbol(grammar, "]") {
+            grammar.step()
+        } else if at_symbol(grammar, "(") {
+            grammar.skip_balanced()
+        } else {
+            grammar.bail = true
+        }
+    }
+}
+
+fn parse_cast(grammar: *Grammar) {
+    grammar.step()
+    grammar.step()
+    grammar.parse_expression()
+    if grammar.bail {
+        return
+    }
+    grammar.expect_word("AS")
+    if grammar.bail {
+        return
+    }
+    grammar.skip_type_tokens(")")
+    grammar.expect_symbol(")")
+}
+
+fn parse_convert(grammar: *Grammar) {
+    grammar.step()
+    grammar.step()
+    grammar.skip_type_tokens(",")
+    if grammar.bail {
+        return
+    }
+    grammar.expect_symbol(",")
+    if grammar.bail {
+        return
+    }
+    grammar.parse_expression_list()
+    grammar.expect_symbol(")")
+}
+
+fn parse_postfix(grammar: *Grammar) {
+    for !grammar.bail {
+        if at_symbol(grammar, "::") {
+            grammar.step()
+            grammar.parse_cast_target()
+        } else if at_symbol(grammar, "[") && grammar.dialect == Dialect.Postgres {
+            grammar.step()
+            grammar.parse_expression()
+            grammar.expect_symbol("]")
+        } else if at_symbol(grammar, ".") && (at_name_after(grammar, 1) || at_symbol_after(grammar, 1, "*")) {
+            grammar.step()
+            grammar.parse_name_operand()
+        } else if at_word(grammar, "COLLATE") {
+            grammar.step()
+            if at_name(grammar) {
+                grammar.parse_name()
+            } else {
+                grammar.bail = true
+            }
+        } else if at_word(grammar, "AT") && at_word_after(grammar, 1, "TIME") && at_word_after(grammar, 2, "ZONE") {
+            grammar.step()
+            grammar.step()
+            grammar.step()
+            grammar.parse_operand(-1)
+        } else if at_word(grammar, "IS") {
+            grammar.parse_is()
+        } else if at_word(grammar, "NOT") && (at_word_after(grammar, 1, "IN") || at_word_after(grammar, 1, "BETWEEN") || at_word_after(grammar, 1, "LIKE") || at_word_after(grammar, 1, "ILIKE") || at_word_after(grammar, 1, "SIMILAR")) {
+            grammar.step()
+        } else if at_word(grammar, "IN") {
+            grammar.parse_in()
+        } else if at_word(grammar, "BETWEEN") {
+            grammar.parse_between()
+        } else if at_word(grammar, "LIKE") || at_word(grammar, "ILIKE") || at_word(grammar, "SIMILAR") {
+            grammar.parse_like()
+        } else if at_word(grammar, "OVER") && (at_symbol_after(grammar, 1, "(") || at_name_after(grammar, 1)) {
+            grammar.parse_over()
+        } else if at_word(grammar, "WITHIN") && at_word_after(grammar, 1, "GROUP") && at_symbol_after(grammar, 2, "(") {
+            grammar.parse_within_group()
+        } else if grammar.dialect == Dialect.Postgres && at_word(grammar, "FILTER") && at_symbol_after(grammar, 1, "(") && at_word_after(grammar, 2, "WHERE") {
+            grammar.parse_filter()
+        } else {
+            break
+        }
+    }
+}
+
+fn parse_cast_target(grammar: *Grammar) {
+    if grammar.dialect == Dialect.TSql {
+        if at_name(grammar) && at_symbol_after(grammar, 1, "(") {
+            grammar.parse_name()
+            grammar.parse_call_arguments()
+        } else {
+            grammar.bail = true
+        }
+        return
+    }
+    if !at_name(grammar) {
+        grammar.bail = true
+        return
+    }
+    let base = grammar_upper(token_at(grammar, 0).text)
+    grammar.parse_name()
+    if base == "DOUBLE" && at_word(grammar, "PRECISION") {
+        grammar.step()
+    } else if (base == "CHARACTER" || base == "CHAR" || base == "BIT") && at_word(grammar, "VARYING") {
+        grammar.step()
+    } else if base == "INTERVAL" {
+        grammar.skip_interval_fields()
+    }
+    if at_symbol(grammar, "(") {
+        grammar.skip_balanced()
+    }
+    if (at_word(grammar, "WITH") || at_word(grammar, "WITHOUT")) && at_word_after(grammar, 1, "TIME") && at_word_after(grammar, 2, "ZONE") {
+        grammar.step()
+        grammar.step()
+        grammar.step()
+    }
+    for !grammar.bail && at_symbol(grammar, "[") {
+        grammar.step()
+        if at_kind(grammar, GrammarKind.Number) {
+            grammar.step()
+        }
+        grammar.expect_symbol("]")
+    }
+}
+
+fn skip_interval_fields(grammar: *Grammar) {
+    for at_word(grammar, "YEAR") || at_word(grammar, "MONTH") || at_word(grammar, "DAY") || at_word(grammar, "HOUR") || at_word(grammar, "MINUTE") || at_word(grammar, "SECOND") || at_word(grammar, "TO") {
+        grammar.step()
+    }
+}
+
+fn parse_is(grammar: *Grammar) {
+    grammar.step()
+    if at_word(grammar, "NOT") {
+        grammar.step()
+    }
+    if at_word(grammar, "NULL") || at_word(grammar, "TRUE") || at_word(grammar, "FALSE") || at_word(grammar, "UNKNOWN") || at_word(grammar, "DOCUMENT") {
+        grammar.step()
+    } else if at_word(grammar, "DISTINCT") && at_word_after(grammar, 1, "FROM") {
+        grammar.step()
+        grammar.step()
+        grammar.parse_operand(-1)
+    } else {
+        grammar.bail = true
+    }
+}
+
+fn parse_in(grammar: *Grammar) {
+    let index = grammar.at
+    grammar.step()
+    if !at_symbol(grammar, "(") {
+        grammar.bail = true
+        return
+    }
+    grammar.step()
+    if at_symbol(grammar, ")") {
+        grammar.report(index, "IN needs at least one value")
+        return
+    }
+    if at_word(grammar, "SELECT") || at_word(grammar, "WITH") {
+        grammar.parse_select()
+    } else {
+        grammar.parse_expression_list()
+    }
+    grammar.expect_symbol(")")
+}
+
+fn parse_between(grammar: *Grammar) {
+    let index = grammar.at
+    grammar.step()
+    if grammar.dialect == Dialect.Postgres && (at_word(grammar, "SYMMETRIC") || at_word(grammar, "ASYMMETRIC")) {
+        grammar.step()
+    }
+    grammar.parse_chain(false, index)
+    if grammar.bail {
+        return
+    }
+    let and_index = grammar.at
+    grammar.expect_word("AND")
+    if grammar.bail {
+        return
+    }
+    grammar.parse_chain(false, and_index)
+}
+
+fn parse_like(grammar: *Grammar) {
+    let index = grammar.at
+    if at_word(grammar, "SIMILAR") {
+        grammar.step()
+        grammar.expect_word("TO")
+        if grammar.bail {
+            return
+        }
+    } else {
+        grammar.step()
+    }
+    grammar.parse_chain(false, index)
+    if grammar.bail {
+        return
+    }
+    if at_word(grammar, "ESCAPE") {
+        let escape = grammar.at
+        grammar.step()
+        grammar.parse_operand(escape)
+    }
+}
+
+fn parse_over(grammar: *Grammar) {
+    grammar.step()
+    if !at_symbol(grammar, "(") {
+        grammar.step()
+        return
+    }
+    grammar.step()
+    if at_plain_word(grammar) && !at_word(grammar, "ROWS") && !at_word(grammar, "RANGE") && !at_word(grammar, "GROUPS") && !at_symbol_after(grammar, 1, "(") {
+        grammar.step()
+    }
+    if at_word(grammar, "PARTITION") && at_word_after(grammar, 1, "BY") {
+        grammar.step()
+        grammar.step()
+        grammar.parse_expression_list()
+        if grammar.bail {
+            return
+        }
+    }
+    if at_word(grammar, "ORDER") && at_word_after(grammar, 1, "BY") {
+        grammar.step()
+        grammar.parse_order_list()
+        if grammar.bail {
+            return
+        }
+    }
+    if at_word(grammar, "ROWS") || at_word(grammar, "RANGE") || at_word(grammar, "GROUPS") {
+        grammar.skip_frame()
+    }
+    grammar.expect_symbol(")")
+}
+
+fn skip_frame(grammar: *Grammar) {
+    for !at_end(grammar) && !at_symbol(grammar, ")") {
+        if at_symbol(grammar, "(") {
+            grammar.skip_balanced()
+            if grammar.bail {
+                return
+            }
+        } else {
+            grammar.step()
+        }
+    }
+}
+
+fn parse_within_group(grammar: *Grammar) {
+    grammar.step()
+    grammar.step()
+    grammar.step()
+    if !at_word(grammar, "ORDER") || !at_word_after(grammar, 1, "BY") {
+        grammar.bail = true
+        return
+    }
+    grammar.step()
+    grammar.parse_order_list()
+    grammar.expect_symbol(")")
+}
+
+fn parse_filter(grammar: *Grammar) {
+    grammar.step()
+    grammar.step()
+    grammar.step()
+    grammar.parse_expression()
+    grammar.expect_symbol(")")
+}
+
+fn parse_order_list(grammar: *Grammar) {
+    grammar.expect_word("BY")
+    for !grammar.bail {
+        grammar.parse_expression()
+        if grammar.bail {
+            return
+        }
+        if at_word(grammar, "ASC") || at_word(grammar, "DESC") {
+            grammar.step()
+        }
+        if at_word(grammar, "NULLS") && (at_word_after(grammar, 1, "FIRST") || at_word_after(grammar, 1, "LAST")) {
+            grammar.step()
+            grammar.step()
+        }
+        if at_symbol(grammar, ",") {
+            let comma = grammar.at
+            grammar.step()
+            if !grammar.after_comma(comma) {
+                return
+            }
+            continue
+        }
+        break
+    }
+}

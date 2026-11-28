@@ -1,0 +1,570 @@
+import std/slices
+import std/text
+
+const newest = 4294967295
+const max_whole = 2147483647
+
+pub enum Refusal {
+    Message(reason: str)
+}
+
+pub enum Refresh {
+    Nothing
+    Server
+    Database(name: str)
+}
+
+pub struct Step {
+    pub program: str
+    pub database: str?
+    pub arguments: str[]
+    pub list: str?
+}
+
+pub struct Plan {
+    pub title: str
+    pub steps: Step[]
+    pub output: str?
+    pub refresh: Refresh
+}
+
+pub struct ToolVersion {
+    pub tool: Tool
+    pub version: i64
+}
+
+pub struct Choices {
+    pub request: Request
+    pub file: str
+    pub format: Format
+    pub archive: Archive
+    pub contents: Contents?
+    pub compression: Compression
+    pub content: Content
+    pub sections: bool[]
+    pub large_objects: Toggle
+    pub statistics: Toggle
+    pub cluster: Cluster
+    pub children: bool
+    pub creation: Creation
+    pub name: str
+    pub switches: bool[]
+    pub values: str[]
+    pub versions: ToolVersion[]
+}
+
+fn set_value(mut values: str[], flag: str, value: str) {
+    for index, setting in setting_table() {
+        if setting.flag == flag {
+            values[index] = value
+        }
+    }
+}
+
+pub fn new_choices(request: Request, documents: str) -> Choices {
+    var values: str[] = []
+    for setting in setting_table() {
+        values.push("")
+    }
+    match request.target {
+        Schema(schema) => values.set_value(schemas_flag, quoted(schema))
+        Table(schema, name) => {
+            if request.restoring {
+                values.set_value(schemas_flag, quoted(schema))
+                values.set_value(tables_flag, quoted(name))
+            } else {
+                values.set_value(tables_flag, "{quoted(schema)}.{quoted(name)}")
+            }
+        }
+        _ => {}
+    }
+    let stem = request_stem(request)
+    var format = Format.Custom
+    var file = ""
+    if !request.restoring {
+        match request.target {
+            Server => {
+                format = Format.Plain
+                file = join_folder(documents, "{stem}.sql")
+            }
+            Globals => {
+                format = Format.Plain
+                file = join_folder(documents, "{stem}.sql")
+            }
+            _ => {
+                file = join_folder(documents, "{stem}.backup")
+            }
+        }
+    }
+    let cluster = match request.target {
+        Globals => Cluster.Globals
+        _ => Cluster.Everything
+    }
+    var switches: bool[] = []
+    for entry in switch_table() {
+        switches.push(entry.on)
+    }
+    Choices {
+        request,
+        file,
+        format,
+        archive: Archive.Unchosen,
+        contents: none,
+        compression: Compression.Default,
+        content: Content.Everything,
+        sections: [true, true, true],
+        large_objects: Toggle.Default,
+        statistics: Toggle.Default,
+        cluster,
+        children: false,
+        creation: Creation.Named,
+        name: "",
+        switches,
+        values,
+        versions: [],
+    }
+}
+
+fn is_script(archive: Archive) -> bool {
+    match archive {
+        Script(_, _) => true
+        _ => false
+    }
+}
+
+pub fn tool_of(choices: Choices) -> Tool {
+    if choices.request.restoring {
+        if is_script(choices.archive) {
+            return Tool.Script
+        }
+        return Tool.Restore
+    }
+    match choices.request.target {
+        Server => Tool.DumpAll
+        Globals => Tool.DumpAll
+        _ => Tool.Dump
+    }
+}
+
+pub fn version_of(choices: Choices) -> i64 {
+    let tool = tool_of(choices)
+    for known in choices.versions {
+        if known.tool == tool {
+            return known.version
+        }
+    }
+    newest
+}
+
+fn is_plain(choices: Choices) -> bool {
+    match tool_of(choices) {
+        Dump => choices.format == Format.Plain
+        DumpAll => true
+        Script => true
+        Restore => false
+    }
+}
+
+pub fn whole_database(choices: Choices) -> bool {
+    tool_of(choices) == Tool.Restore && is_server(choices.request.target)
+}
+
+fn data_content(choices: Choices) -> bool {
+    choices.content != Content.Schema && choices.content != Content.Statistics && choices.cluster == Cluster.Everything
+}
+
+pub fn shows_switch(choices: Choices, index: i64) -> bool {
+    let entry = switch_table()[index]
+    let tool = tool_of(choices)
+    if !slices.contains(entry.tools, tool) || version_of(choices) < entry.since || (entry.plain && tool == Tool.Dump && !is_plain(choices)) {
+        return false
+    }
+    match entry.flag {
+        "--sequence-data" => choices.content == Content.Schema
+        "--disable-triggers" => choices.content == Content.Data
+        "--no-data-for-failed-tables" => data_content(choices)
+        "--inserts" => data_content(choices)
+        "--column-inserts" => data_content(choices)
+        "--on-conflict-do-nothing" => data_content(choices)
+        "--load-via-partition-root" => data_content(choices)
+        "--no-unlogged-table-data" => data_content(choices)
+        "--no-role-passwords" => choices.cluster != Cluster.Tablespaces
+        _ => true
+    }
+}
+
+pub fn shows_setting(choices: Choices, index: i64) -> bool {
+    let entry = setting_table()[index]
+    let tool = tool_of(choices)
+    if !slices.contains(entry.tools, tool) || version_of(choices) < entry.since || (entry.shape == Shape.Plain && tool == Tool.Dump && !is_plain(choices)) {
+        return false
+    }
+    match entry.flag {
+        jobs_flag => {
+            match tool {
+                Dump => choices.format == Format.Directory
+                _ => choices.archive == Archive.Custom || choices.archive == Archive.Directory
+            }
+        }
+        level_flag => choices.format != Format.Tar && choices.compression != Compression.None
+        "--rows-per-insert" => choices.content != Content.Schema && choices.cluster == Cluster.Everything
+        "--superuser" => choices.content == Content.Data
+        "--exclude-database" => choices.cluster == Cluster.Everything
+        _ => true
+    }
+}
+
+pub fn shows_compression_method(choices: Choices) -> bool {
+    tool_of(choices) == Tool.Dump && choices.format != Format.Tar && version_of(choices) >= 16
+}
+
+pub fn shows_content(choices: Choices) -> bool {
+    tool_of(choices) != Tool.Script && choices.cluster == Cluster.Everything
+}
+
+pub fn contents_offered(choices: Choices) -> Content[] {
+    var offered: Content[] = []
+    for content in all_contents() {
+        if content != Content.Statistics || version_of(choices) >= 18 {
+            offered.push(content)
+        }
+    }
+    offered
+}
+
+pub fn shows_sections(choices: Choices) -> bool {
+    let tool = tool_of(choices)
+    (tool == Tool.Dump || tool == Tool.Restore) && choices.content == Content.Everything
+}
+
+pub fn shows_large_objects(choices: Choices) -> bool {
+    tool_of(choices) == Tool.Dump && (choices.content == Content.Everything || choices.content == Content.Data)
+}
+
+pub fn shows_statistics(choices: Choices) -> bool {
+    tool_of(choices) != Tool.Script && version_of(choices) >= 18 && choices.content != Content.Statistics && choices.cluster == Cluster.Everything
+}
+
+pub fn shows_children(choices: Choices) -> bool {
+    tool_of(choices) == Tool.Dump && version_of(choices) >= 16
+}
+
+pub fn value_of(choices: Choices, flag: str) -> str {
+    for index, setting in setting_table() {
+        if setting.flag == flag {
+            return text.trim(choices.values[index])
+        }
+    }
+    ""
+}
+
+fn switched(choices: Choices, flag: str) -> bool {
+    for index, entry in switch_table() {
+        if entry.flag == flag && choices.switches[index] && shows_switch(choices, index) {
+            return true
+        }
+    }
+    false
+}
+
+fn jobs_of(choices: Choices) -> i64 {
+    for index, setting in setting_table() {
+        if setting.flag == jobs_flag {
+            if !shows_setting(choices, index) {
+                return 1
+            }
+            let parsed = text.parse_int(value_of(choices, jobs_flag)) or 1
+            return if parsed < 0 { 1 } else { parsed }
+        }
+    }
+    1
+}
+
+fn whole(value: str, label: str, low: i64, high: i64) ! Refusal {
+    let number = text.parse_int(value) or fail Refusal.Message("{label} must be a whole number from {low} to {high}")
+    if number < low || number > high {
+        fail Refusal.Message("{label} must be a whole number from {low} to {high}")
+    }
+}
+
+fn setting_shown(choices: Choices, flag: str) -> bool {
+    for index, setting in setting_table() {
+        if setting.flag == flag {
+            return shows_setting(choices, index)
+        }
+    }
+    false
+}
+
+fn creates_database(choices: Choices) -> bool {
+    match choices.request.target {
+        Server => {
+            match choices.archive {
+                Script(cluster, creates) => !cluster && !creates
+                _ => tool_of(choices) == Tool.Restore && choices.creation == Creation.Named
+            }
+        }
+        _ => false
+    }
+}
+
+fn check(choices: Choices) ! Refusal {
+    let tool = tool_of(choices)
+    if text.trim(choices.file).len == 0 {
+        if choices.request.restoring {
+            fail Refusal.Message("Choose a backup to restore")
+        }
+        fail Refusal.Message("Choose where the backup goes")
+    }
+    if choices.request.restoring {
+        if choices.request.read_only {
+            fail Refusal.Message("The connection is read only, so it cannot restore")
+        }
+        match choices.archive {
+            Unchosen => fail Refusal.Message(archive_describe(choices.archive))
+            Missing => fail Refusal.Message(archive_describe(choices.archive))
+            Unknown(_) => fail Refusal.Message(archive_describe(choices.archive))
+            Script(cluster, _) => {
+                if cluster && !is_server(choices.request.target) {
+                    fail Refusal.Message("This script holds the whole server; restore it from the server's Restore\u2026")
+                }
+            }
+            _ => {}
+        }
+        if creates_database(choices) && text.trim(choices.name).len == 0 {
+            fail Refusal.Message("Name the new database")
+        }
+    }
+    if shows_sections(choices) && !slices.contains(choices.sections, true) {
+        fail Refusal.Message("Choose at least one section")
+    }
+    if switched(choices, "--clean") && choices.content == Content.Data && shows_content(choices) {
+        fail Refusal.Message("Drop objects first cannot go with Data only")
+    }
+    if switched(choices, "--if-exists") && !switched(choices, "--clean") {
+        fail Refusal.Message("Drop with IF EXISTS needs Drop objects first")
+    }
+    if switched(choices, "--single-transaction") && jobs_of(choices) > 1 {
+        fail Refusal.Message("A single transaction runs on one job")
+    }
+    if tool == Tool.Restore && whole_database(choices) && choices.creation == Creation.AsBackedUp && switched(choices, "--single-transaction") {
+        fail Refusal.Message("Creating the database cannot run in a single transaction")
+    }
+    check_number(choices, jobs_flag, "Jobs", 1, 256)?
+    check_number(choices, "--rows-per-insert", "Rows per INSERT", 1, max_whole)?
+    check_number(choices, "--extra-float-digits", "Extra float digits", -15, 3)?
+    check_number(choices, "--transaction-size", "Commit every N objects", 1, max_whole)?
+    check_number(choices, level_flag, "Compression level", 0, 22)?
+}
+
+fn check_number(choices: Choices, flag: str, label: str, low: i64, high: i64) ! Refusal {
+    let given = value_of(choices, flag)
+    if setting_shown(choices, flag) && given.len > 0 {
+        whole(given, label, low, high)?
+    }
+}
+
+fn compression_argument(choices: Choices) -> str? {
+    let level = value_of(choices, level_flag)
+    if !shows_compression_method(choices) {
+        let applies = tool_of(choices) == Tool.Dump && choices.format != Format.Tar && level.len > 0
+        return "--compress={level}" when applies
+    }
+    let method = match choices.compression {
+        Default => {
+            return "--compress={level}" when level.len > 0
+        }
+        None => return "--compress=none"
+        Gzip => "gzip"
+        Lz4 => "lz4"
+        Zstd => "zstd"
+    }
+    if level.len == 0 {
+        return "--compress={method}"
+    }
+    "--compress={method}:{level}"
+}
+
+fn script_options(choices: Choices) -> str[] {
+    var arguments: str[] = []
+    for index, entry in switch_table() {
+        if entry.flag != "--verbose" && choices.switches[index] && shows_switch(choices, index) {
+            arguments.push(entry.flag)
+        }
+    }
+    if !switched(choices, "--verbose") {
+        arguments.push("--quiet")
+        arguments.push("--output=NUL")
+    }
+    arguments
+}
+
+fn options(choices: Choices) -> str[] {
+    let tool = tool_of(choices)
+    let version = version_of(choices)
+    if tool == Tool.Script {
+        return script_options(choices)
+    }
+    var arguments: str[] = []
+    if tool == Tool.DumpAll {
+        match cluster_flag(choices.cluster) {
+            some(flag) => arguments.push(flag)
+            none => {}
+        }
+    }
+    if shows_content(choices) {
+        match content_flag(choices.content) {
+            some(flag) => arguments.push(flag)
+            none => {}
+        }
+    }
+    if shows_sections(choices) && !(choices.sections[0] && choices.sections[1] && choices.sections[2]) {
+        let names = ["pre-data", "data", "post-data"]
+        for index, name in names {
+            if choices.sections[index] {
+                arguments.push("--section={name}")
+            }
+        }
+    }
+    if shows_large_objects(choices) {
+        let include = if version >= 16 { "--large-objects" } else { "--blobs" }
+        let exclude = if version >= 16 { "--no-large-objects" } else { "--no-blobs" }
+        match choices.large_objects {
+            Default => {}
+            Include => arguments.push(include)
+            Exclude => arguments.push(exclude)
+        }
+    }
+    if shows_statistics(choices) {
+        match choices.statistics {
+            Default => {}
+            Include => arguments.push("--statistics")
+            Exclude => arguments.push("--no-statistics")
+        }
+    }
+    match compression_argument(choices) {
+        some(argument) => arguments.push(argument)
+        none => {}
+    }
+    for index, entry in switch_table() {
+        if choices.switches[index] && shows_switch(choices, index) {
+            arguments.push(entry.flag)
+        }
+    }
+    let children = [tables_flag, "--exclude-table", "--exclude-table-data"]
+    for index, setting in setting_table() {
+        let given = text.trim(choices.values[index])
+        if given.len == 0 || setting.flag == level_flag || !shows_setting(choices, index) || (setting.flag == jobs_flag && given == "1") {
+            continue
+        }
+        var flag = setting.flag
+        if choices.children && shows_children(choices) && slices.contains(children, setting.flag) {
+            flag = "{setting.flag}-and-children"
+        }
+        match setting.shape {
+            Many => {
+                for name in split_names(given) {
+                    arguments.push(if tool == Tool.Restore { "{flag}={unquoted(name)}" } else { "{flag}={name}" })
+                }
+            }
+            _ => arguments.push("{flag}={given}")
+        }
+    }
+    arguments
+}
+
+pub fn plan(choices: Choices) -> Plan ! Refusal {
+    check(choices)?
+    let tool = tool_of(choices)
+    let location = text.trim(choices.file)
+    let database = choices.request.database when choices.request.database.len > 0
+    let title = request_title(choices.request)
+    if !choices.request.restoring {
+        var arguments = ["--file={location}"]
+        if tool == Tool.Dump {
+            arguments.push("--format={format_flag(choices.format)}")
+        }
+        for argument in options(choices) {
+            arguments.push(argument)
+        }
+        let step = Step { program: tool_program(tool), database, arguments, list: none }
+        return Plan { title, steps: [step], output: some(location), refresh: Refresh.Nothing }
+    }
+    let name = text.trim(choices.name)
+    var steps: Step[] = []
+    var into: str? = none
+    if creates_database(choices) {
+        let create = "--command=CREATE DATABASE {quoted(name)} TEMPLATE template0"
+        steps.push(Step { program: tool_program(Tool.Script), database: none, arguments: ["--set=ON_ERROR_STOP=1", create], list: none })
+        into = some(name)
+    } else if !is_server(choices.request.target) {
+        into = database
+    }
+    var list: str? = none
+    match choices.contents {
+        some(found) => {
+            if tool == Tool.Restore {
+                list = contents_list(found)
+            }
+        }
+        none => {}
+    }
+    var arguments: str[] = []
+    if tool == Tool.Script {
+        arguments.push("--file={location}")
+        for argument in options(choices) {
+            arguments.push(argument)
+        }
+    } else {
+        if whole_database(choices) && choices.creation == Creation.AsBackedUp {
+            arguments.push("--create")
+        }
+        for argument in options(choices) {
+            arguments.push(argument)
+        }
+        arguments.push(location)
+    }
+    steps.push(Step { program: tool_program(tool), database: into, arguments, list })
+    let refresh = refresh_after(choices.request.target, into)
+    Plan { title, steps, output: none, refresh }
+}
+
+fn refresh_after(target: Target, into: str?) -> Refresh {
+    match target {
+        Server => return Refresh.Server
+        Globals => return Refresh.Server
+        _ => {}
+    }
+    match into {
+        some(database) => Refresh.Database(database)
+        none => Refresh.Server
+    }
+}
+
+pub fn rename_for_format(mut choices: Choices) {
+    if choices.request.restoring || text.trim(choices.file).len == 0 || tool_of(choices) != Tool.Dump {
+        return
+    }
+    choices.file = with_extension(text.trim(choices.file), format_extension(choices.format))
+}
+
+pub fn preview(plan: Plan) -> str {
+    var lines: str[] = []
+    for step in plan.steps {
+        var target = ""
+        match step.database {
+            some(database) => {
+                target = " --dbname={quoted(database)}"
+            }
+            none => {}
+        }
+        let list = if step.list != none { " --use-list=<chosen entries>" } else { "" }
+        var arguments: str[] = []
+        for argument in step.arguments {
+            arguments.push(shown(argument))
+        }
+        let joined = text.join(arguments, " ")
+        lines.push("{step.program}{target}{list} {joined}")
+    }
+    text.join(lines, "\n")
+}

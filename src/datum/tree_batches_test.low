@@ -1,0 +1,239 @@
+import core
+import forms
+import std/testing
+import std/text
+import std/ui
+
+struct Recorder {
+    seen: str[]
+}
+
+fn bt_failing(seen: *Recorder, breaking: str) -> fn(str) -> core.Answer[EngineScalar] {
+    fn(sql: str) -> core.Answer[EngineScalar] {
+        seen.seen.push(sql)
+        if text.contains(sql, breaking) {
+            return core.unanswered_by[EngineScalar]("boom")
+        }
+        core.answered(EngineScalar { value: none })
+    }
+}
+
+fn bt_texts(statements: str[]) -> forms.Batch[] {
+    forms.batches(statements)
+}
+
+fn test_admin_save_runs_one_text_for_statements_that_share_a_transaction_and_reports_a_plain_reason_when_it_fails(t: *testing.T) {
+    let seen = new(Recorder { seen: [] })
+    let ok = tree_batches_executed(bt_texts(["COMMENT ON VIEW v IS 'a';", "ALTER VIEW v RENAME TO w;"]), bt_failing(seen, "never"))
+    t.is_true(ok.failure == none)
+    t.equal_slice(seen.seen, ["COMMENT ON VIEW v IS 'a';\nALTER VIEW v RENAME TO w;"])
+
+    let failed = new(Recorder { seen: [] })
+    let broken = tree_batches_executed(bt_texts(["COMMENT ON VIEW v IS 'a';", "ALTER VIEW v RENAME TO w;"]), bt_failing(failed, "RENAME"))
+    t.equal(broken.failure ?? "", "boom")
+    t.equal(failed.seen.len, 1)
+}
+
+fn test_admin_save_runs_statements_refused_in_a_transaction_one_at_a_time_and_counts_what_was_applied_before_a_failure(t: *testing.T) {
+    let statements = ["CREATE TABLESPACE \"fast\" LOCATION '/ssd';", "COMMENT ON TABLESPACE \"fast\" IS 'Quick';"]
+    let seen = new(Recorder { seen: [] })
+    let ok = tree_batches_executed(bt_texts(statements), bt_failing(seen, "never"))
+    t.is_true(ok.failure == none)
+    t.equal_slice(seen.seen, statements)
+
+    let second = new(Recorder { seen: [] })
+    let partway = tree_batches_executed(bt_texts(statements), bt_failing(second, "COMMENT"))
+    t.equal(partway.failure ?? "", "1 of 2 applied: boom")
+    t.equal(second.seen.len, 2)
+
+    let first = new(Recorder { seen: [] })
+    let none_applied = tree_batches_executed(bt_texts(statements), bt_failing(first, "CREATE"))
+    t.equal(none_applied.failure ?? "", "0 of 2 applied: boom")
+    t.equal(first.seen.len, 1)
+}
+
+fn test_admin_save_counts_statements_and_not_texts_in_the_report_of_a_partial_run(t: *testing.T) {
+    let statements = ["COMMENT ON VIEW a IS 'x';", "COMMENT ON VIEW b IS 'x';", "COMMENT ON VIEW c IS 'x';", "VACUUM d;"]
+    let seen = new(Recorder { seen: [] })
+    let answer = tree_batches_executed(bt_texts(statements), bt_failing(seen, "VACUUM"))
+    t.equal(answer.failure ?? "", "3 of 4 applied: boom")
+    t.equal_slice(seen.seen, ["COMMENT ON VIEW a IS 'x';\nCOMMENT ON VIEW b IS 'x';\nCOMMENT ON VIEW c IS 'x';", "VACUUM d;"])
+}
+
+fn test_admin_save_has_a_reason_when_there_is_nothing_to_run(t: *testing.T) {
+    let seen = new(Recorder { seen: [] })
+    let answer = tree_batches_executed([], bt_failing(seen, "never"))
+    t.is_true(answer.failure != none)
+    t.equal(seen.seen.len, 0)
+}
+
+fn bt_request(t: *testing.T, m: TreeFormModel, entered: forms.Pair[]) -> TreeStatement {
+    let values = tf_values(m, entered)
+    tree_form_request("s1", core.Path.Server, m, values, []) catch { Message(reason) => t.unexpected(reason, TreeStatement { server: "", path: core.Path.Server, sql: "", after: TreeAfter.Added }) }
+}
+
+fn bt_object(kind: core.Kind, editing: str?, initial: forms.Pair[]) -> TreeFormModel {
+    let place = forms.Place { schema: some("public"), table: none, parent: some("remote"), foreign: false }
+    TreeFormModel.Object(forms.ObjectForm { kind, place, editing, initial, schemas: [] })
+}
+
+fn test_admin_save_hands_the_runner_every_statement_of_an_object_form_so_the_comment_is_split_from_the_create(t: *testing.T) {
+    let space = bt_object(core.Kind.Tablespace, none, [])
+    let request = bt_request(t, space, [forms.Pair { key: "name", value: "fast" }, forms.Pair { key: "location", value: "/ssd" }, forms.Pair { key: "comment", value: "Quick" }])
+    t.equal_slice(request.parts, ["CREATE TABLESPACE \"fast\" LOCATION '/ssd';", "COMMENT ON TABLESPACE \"fast\" IS 'Quick';"])
+    t.equal(request.sql, "CREATE TABLESPACE \"fast\" LOCATION '/ssd';\nCOMMENT ON TABLESPACE \"fast\" IS 'Quick';")
+    t.equal(forms.batches(request.parts).len, 2)
+}
+
+fn test_admin_save_masks_a_password_in_the_status_and_keeps_it_in_the_text_that_runs(t: *testing.T) {
+    let id = "bt1"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    let mapping = bt_object(core.Kind.UserMapping, none, [])
+    var request = bt_request(t, mapping, [forms.Pair { key: "user", value: "app" }, forms.Pair { key: "options", value: "user=app, password=hunter2" }])
+    request.server = id
+    t.is_true(text.contains(request.parts[0], "password 'hunter2'"))
+    t.is_false(text.contains(request.shown ?? "", "hunter2"))
+    pg_settled(tr.r, request, pg_done())
+    t.equal(pg_status(tr.r).text, "Done: CREATE USER MAPPING FOR app SERVER \"remote\" OPTIONS (user 'app', password '********');")
+    t.is_false(text.contains(pg_status(tr.r).text, "hunter2"))
+
+    let created = bt_object(core.Kind.Subscription, none, [])
+    let feed = bt_request(t, created, [forms.Pair { key: "name", value: "feed" }, forms.Pair { key: "connection", value: "host=a password=hunter2" }, forms.Pair { key: "publications", value: "p" }])
+    t.is_true(text.contains(feed.sql, "CONNECTION 'host=a password=hunter2'"))
+    t.is_false(text.contains(feed.shown ?? "", "hunter2"))
+
+    let editing = bt_object(core.Kind.Subscription, some("\"feed\""), [forms.Pair { key: "enabled", value: "true" }, forms.Pair { key: "connection", value: "" }, forms.Pair { key: "publications", value: "p" }])
+    var changed = bt_request(t, editing, [forms.Pair { key: "connection", value: "host=b password=hunter2" }])
+    changed.server = id
+    t.is_true(text.contains(changed.sql, "hunter2"))
+    pg_settled(tr.r, changed, pg_done())
+    t.equal(pg_status(tr.r).text, "Done: ALTER SUBSCRIPTION \"feed\" CONNECTION '********';")
+}
+
+fn test_admin_save_reloads_the_folder_of_a_role_that_was_edited_or_reassigned_and_adds_to_the_folder_of_a_new_one(t: *testing.T) {
+    let role = forms.RoleState { name: "app", flags: [true, false, false, false, true, false, false], limit: "-1", valid: "", members: [], comment: "" }
+    t.is_true(tree_form_after(TreeFormModel.Admin(forms.AdminForm.RoleEdit(role))) == TreeAfter.Changed)
+    t.is_true(tree_form_after(TreeFormModel.Admin(forms.AdminForm.Reassign("app"))) == TreeAfter.Changed)
+    t.is_true(tree_form_after(TreeFormModel.Admin(forms.AdminForm.Role)) == TreeAfter.Added)
+    t.is_true(tree_form_after(bt_object(core.Kind.View, none, [])) == TreeAfter.Added)
+    t.is_true(tree_form_after(bt_object(core.Kind.View, some("v"), [])) == TreeAfter.Changed)
+}
+
+fn test_admin_save_reports_how_many_statements_were_applied_when_the_run_stops_partway(t: *testing.T) {
+    let id = "bt2"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    var split = pg_inert_statement(id, "CREATE TABLESPACE \"fast\" LOCATION '/ssd';\nCOMMENT ON TABLESPACE \"fast\" IS 'Quick';")
+    split.parts = ["CREATE TABLESPACE \"fast\" LOCATION '/ssd';", "COMMENT ON TABLESPACE \"fast\" IS 'Quick';"]
+    tree_statement_run(tr.r.state, split)
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_reported(tr.r) }))
+    t.is_true(pg_status(tr.r).failed)
+    t.is_true(text.starts_with(pg_status(tr.r).text, "0 of 2 applied: "))
+    tree_status_dismissed(tr.r.state)
+
+    var together = pg_inert_statement(id, "COMMENT ON VIEW v IS 'a';\nALTER VIEW v RENAME TO w;")
+    together.parts = ["COMMENT ON VIEW v IS 'a';", "ALTER VIEW v RENAME TO w;"]
+    tree_statement_run(tr.r.state, together)
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_reported(tr.r) }))
+    t.is_true(pg_status(tr.r).failed)
+    t.is_false(text.contains(pg_status(tr.r).text, " applied: "))
+}
+
+fn test_admin_save_says_an_object_that_is_gone_no_longer_exists_instead_of_opening_a_blank_form(t: *testing.T) {
+    let id = "bt3"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    let sequence = menu_entry(pg_schema(), core.Kind.Sequence, core.Kind.Sequence, 4100, "tickets")
+    let subject = tf_subject(id, sequence)
+    let empty = core.Answer[core.Table] { value: some(core.Table { columns: ["increment"], rows: [], truncated: false }), failure: none }
+    tree_edit_loaded(tr.r.state, subject, sequence, tree_form_asked(tr.r.state), empty)
+    shot(tr.r)
+    t.is_false(tf_open(tr.r))
+    t.equal(pg_status(tr.r).text, "tickets no longer exists")
+    t.is_true(pg_status(tr.r).failed)
+    tree_status_dismissed(tr.r.state)
+
+    let view = menu_entry(pg_schema(), core.Kind.View, core.Kind.View, 4002, "recent")
+    tree_edit_loaded(tr.r.state, tf_subject(id, view), view, tree_form_asked(tr.r.state), tf_answer(["definition"], [none]))
+    shot(tr.r)
+    t.is_false(tf_open(tr.r))
+    t.equal(pg_status(tr.r).text, "recent no longer exists")
+}
+
+fn bt_role_row() -> core.Answer[core.Table] {
+    tf_answer(["rolname"], [some("app"), some("true"), some("false"), some("false"), some("false"), some("true"), some("false"), some("false"), some("-1"), some(""), some(""), none])
+}
+
+fn test_admin_save_drops_a_catalog_reply_when_another_form_was_opened_or_asked_for_since_its_request(t: *testing.T) {
+    let id = "bt4"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    tree_reveal(tr.r.state, id, pg_orders())
+    shot(tr.r)
+    let view = menu_entry(pg_schema(), core.Kind.View, core.Kind.View, 4002, "recent")
+    let role = tf_role()
+
+    let overtaken = tree_form_asked(tr.r.state)
+    tf_created(tr, "Views", "Create view…")
+    t.is_true(tf_has(tr.r, "object-name"))
+    tree_edit_loaded(tr.r.state, tf_subject(id, view), view, overtaken, tf_answer(["definition"], [some("SELECT 1")]))
+    shot(tr.r)
+    t.is_true(tf_has(tr.r, "object-name"))
+    tree_role_edit_loaded(tr.r.state, tf_subject(id, role), role, overtaken, bt_role_row())
+    shot(tr.r)
+    t.is_true(tf_has(tr.r, "object-name"))
+    t.is_false(tf_has(tr.r, "object-superuser"))
+
+    ui.close_overlay(tr.r.cx, tree_form_dialog_id)
+    shot(tr.r)
+    tree_edit_loaded(tr.r.state, tf_subject(id, view), view, overtaken, tf_answer(["definition"], [some("SELECT 1")]))
+    shot(tr.r)
+    t.is_false(tf_open(tr.r))
+
+    let first = tree_form_asked(tr.r.state)
+    let second = tree_form_asked(tr.r.state)
+    tree_edit_loaded(tr.r.state, tf_subject(id, view), view, first, tf_answer(["definition"], [some("SELECT 1")]))
+    shot(tr.r)
+    t.is_false(tf_open(tr.r))
+    tree_edit_loaded(tr.r.state, tf_subject(id, view), view, second, tf_answer(["definition"], [some("SELECT 1")]))
+    shot(tr.r)
+    t.is_true(tf_open(tr.r))
+    t.is_true(tf_has(tr.r, "object-definition"))
+    t.is_false(tf_has(tr.r, "object-name"))
+}
+
+fn test_admin_save_refuses_a_connection_limit_that_is_not_a_whole_number_in_the_database_and_settings_forms(t: *testing.T) {
+    let bad = "5; DROP DATABASE x"
+    t.equal_slice(tree_database_statements(TreeDatabaseValues { name: "sales", limit: bad }), [])
+    t.equal(tree_database_problem(TreeDatabaseValues { name: "sales", limit: bad }) ?? "", "-- The connection limit is a whole number, -1 or more")
+    t.is_true(tree_database_problem(TreeDatabaseValues { name: "sales", limit: "5" }) == none)
+    t.is_true(tree_database_problem(TreeDatabaseValues { name: "sales", limit: "  " }) == none)
+    t.equal_slice(tree_database_statements(TreeDatabaseValues { name: "sales", limit: "-3" }), [])
+
+    let before = settings_sales()
+    var now = before
+    now.limit = bad
+    now.allow = false
+    t.equal_slice(tree_settings_statements(before, now), [])
+    t.equal(tree_settings_problem(before, now) ?? "", "-- The connection limit is a whole number, -1 or more")
+    now.limit = "7"
+    t.equal_slice(tree_settings_statements(before, now), ["ALTER DATABASE \"sa\"\"les\" WITH CONNECTION LIMIT 7 ALLOW_CONNECTIONS false;"])
+    t.is_true(tree_settings_problem(before, now) == none)
+}
+
+fn test_admin_save_of_a_database_with_a_comment_runs_the_create_and_the_comment_as_separate_texts(t: *testing.T) {
+    let id = "bt5"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    let statements = tree_database_statements(TreeDatabaseValues { name: "sales", comment: "Main" })
+    t.equal(statements.len, 2)
+    tree_admin_saved(tr.r.state, tree_database_dialog_id, id, core.Path.Server, statements, TreeAfter.Added)
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_reported(tr.r) }))
+    t.is_true(text.starts_with(pg_status(tr.r).text, "0 of 2 applied: "))
+}

@@ -1,0 +1,156 @@
+import std/file
+import std/testing
+import std/text
+
+fn test_a_folder_finds_the_repository_around_it_and_a_folder_outside_finds_none(t: *testing.T) {
+    let fixture = scratch(t)
+    defer file.remove_all(fixture.folder) or {}
+    write(t, fixture.repository, "Tables/Orders.sql", "select 1\n")
+    let tables = "{fixture.folder}/Tables"
+    let inner = found(t, tables)
+    t.is_true(encloses(inner, "{fixture.folder}/Tables/Orders.sql"))
+    t.equal(components(inner.root).len, components(fixture.folder).len)
+    let outside = temporary_folder(t)
+    defer file.remove_all(outside) or {}
+    let none_found = discover(outside) catch { e => t.unexpected(e, no_repository()) }
+    t.is_none(none_found)
+}
+
+fn test_status_sorts_each_change_into_staged_changes_or_merge_changes(t: *testing.T) {
+    let fixture = scratch(t)
+    defer file.remove_all(fixture.folder) or {}
+    let repository = fixture.repository
+    for name in ["edited.sql", "gone.sql", "moved.sql", "both.sql"] {
+        write(t, repository, name, "-- {name}\nselect 1\n")
+    }
+    commit(repository, "First", true) catch { e => t.error(describe(e)) }
+    write(t, repository, "edited.sql", "-- edited\nselect 2\n")
+    file.remove(file_path(repository, "gone.sql")) catch { e => t.error("gone.sql was not deleted: {e}") }
+    file.mkdir_all(file_path(repository, "Renamed")) catch { e => t.error("Renamed was not created: {e}") }
+    git(t, repository.root, ["mv", "moved.sql", "Renamed/moved here.sql"])
+    write(t, repository, "both.sql", "-- staged\n")
+    stage(repository, ["both.sql"]) catch { e => t.error(describe(e)) }
+    write(t, repository, "both.sql", "-- staged then edited\n")
+    write(t, repository, "New folder/\u00e9 new.sql", "select 3\n")
+    let snapshot = status(repository) catch { e => t.unexpected(describe(e), Snapshot {}) }
+    t.equal(snapshot.branch.head, some("main"))
+    t.equal_slice(snapshot.changes, [
+        change(Area.Staged, Status.Renamed, "Renamed/moved here.sql", some("moved.sql")),
+        change(Area.Staged, Status.Modified, "both.sql", none),
+        change(Area.Changes, Status.Modified, "both.sql", none),
+        change(Area.Changes, Status.Modified, "edited.sql", none),
+        change(Area.Changes, Status.Deleted, "gone.sql", none),
+        change(Area.Changes, Status.Untracked, "New folder/\u00e9 new.sql", none),
+    ])
+}
+
+fn test_staging_unstaging_discarding_and_committing_change_what_status_reports(t: *testing.T) {
+    let fixture = scratch(t)
+    defer file.remove_all(fixture.folder) or {}
+    let repository = fixture.repository
+    write(t, repository, "first.sql", "select 1\n")
+    stage(repository, ["first.sql"]) catch { e => t.error(describe(e)) }
+    t.equal_slice(changes_of(t, repository), [change(Area.Staged, Status.Added, "first.sql", none)])
+    unstage(repository, ["first.sql"]) catch { e => t.error(describe(e)) }
+    t.equal_slice(changes_of(t, repository), [change(Area.Changes, Status.Untracked, "first.sql", none)])
+    commit(repository, "Add the first script\n\nWith a body.", true) catch { e => t.error(describe(e)) }
+    t.equal(text.trim_end(git(t, repository.root, ["log", "-1", "--format=%B"])), "Add the first script\n\nWith a body.")
+    write(t, repository, "first.sql", "select 2\n")
+    write(t, repository, "scratch.sql", "select 3\n")
+    discard(repository, ["first.sql"], ["scratch.sql"]) catch { e => t.error(describe(e)) }
+    let restored = file.read_text(file_path(repository, "first.sql")) catch { e => t.unexpected(e, "") }
+    t.equal(restored, "select 1\n")
+    t.is_false(file.exists(file_path(repository, "scratch.sql")))
+    t.equal(changes_of(t, repository).len, 0)
+    t.is_true(commit_is_refused(repository, "Nothing", false))
+}
+
+fn test_show_reads_head_and_the_index_and_refuses_binary_files(t: *testing.T) {
+    let fixture = scratch(t)
+    defer file.remove_all(fixture.folder) or {}
+    let repository = fixture.repository
+    write(t, repository, "script.sql", "\ufeffselect 1\n")
+    let binary = file_path(repository, "data.bin")
+    file.write_file(binary, [0, 1, 2]) catch { e => t.error("{binary} was not written: {e}") }
+    commit(repository, "First", true) catch { e => t.error(describe(e)) }
+    write(t, repository, "script.sql", "select 2\n")
+    stage(repository, ["script.sql"]) catch { e => t.error(describe(e)) }
+    t.equal(show(repository, "HEAD:script.sql") or "", "select 1\n")
+    t.equal(show(repository, ":script.sql") or "", "select 2\n")
+    let refusal = show(repository, "HEAD:data.bin") catch { e => describe(e) }
+    t.contains(refusal, "binary")
+}
+
+fn test_a_linked_worktree_finds_its_own_git_folder_and_the_shared_one(t: *testing.T) {
+    let fixture = scratch(t)
+    defer file.remove_all(fixture.folder) or {}
+    write(t, fixture.repository, "a.sql", "select 1\n")
+    git(t, fixture.folder, ["add", "a.sql"])
+    git(t, fixture.folder, ["commit", "--quiet", "-m", "first"])
+    let linked = "{fixture.folder}-linked"
+    defer file.remove_all(linked) or {}
+    git(t, fixture.folder, ["worktree", "add", "--quiet", linked])
+    let repository = found(t, linked)
+    t.equal_slice(components(repository.common_dir), components("{fixture.folder}/.git"))
+    t.equal_slice(components(repository.git_dir), components("{fixture.folder}/.git/worktrees/{name(repository)}"))
+}
+
+fn test_status_moves_with_the_working_tree_the_index_and_refs_but_not_objects_or_locks(t: *testing.T) {
+    let main = Repository { root: "C:/r", git_dir: "C:/r/.git", common_dir: "C:/r/.git" }
+    t.is_true(moves_status(main, "C:/r/Tables/Orders.sql"))
+    t.is_true(moves_status(main, "C:/r/.git/index"))
+    t.is_true(moves_status(main, "C:/r/.git/HEAD"))
+    t.is_true(moves_status(main, "C:/r/.git/refs/heads/main"))
+    t.is_true(moves_status(main, "C:/r/.git/rebase-merge/done"))
+    t.is_false(moves_status(main, "C:/r/.git/index.lock"))
+    t.is_false(moves_status(main, "C:/r/.git/refs/heads/main.lock"))
+    t.is_true(moves_status(main, "C:/r/Cargo.lock"))
+    t.is_false(moves_status(main, "C:/r/.git/objects/ab/cdef"))
+    t.is_false(moves_status(main, "C:/r/.git/logs/HEAD"))
+    t.is_false(moves_status(main, "C:/elsewhere/a.sql"))
+    let linked = Repository { root: "C:/w", git_dir: "C:/r/.git/worktrees/w", common_dir: "C:/r/.git" }
+    t.is_true(moves_status(linked, "C:/r/.git/worktrees/w/index"))
+    t.is_true(moves_status(linked, "C:/r/.git/refs/heads/feature"))
+    t.is_false(moves_status(linked, "C:/r/.git/worktrees/other/index"))
+    t.is_false(moves_status(linked, "C:/r/.git/index"))
+    t.is_false(moves_status(linked, "C:/w/.git"))
+}
+
+fn branch_of(t: *testing.T, repository: Repository) -> Branch {
+    let snapshot = status(repository) catch { e => t.unexpected(describe(e), Snapshot {}) }
+    snapshot.branch
+}
+
+fn pull_refusal(repository: Repository, branch: Branch) -> str {
+    pull_rebase(repository, branch) catch { e => return describe(e) }
+    ""
+}
+
+fn test_push_sets_an_upstream_and_pull_rebases_onto_what_another_clone_pushed(t: *testing.T) {
+    let remote = temporary_folder(t)
+    defer file.remove_all(remote) or {}
+    git(t, remote, ["init", "--quiet", "--bare", "--initial-branch=main"])
+    let one = scratch(t)
+    defer file.remove_all(one.folder) or {}
+    write(t, one.repository, "first.sql", "select 1\n")
+    commit(one.repository, "First", true) catch { e => t.error(describe(e)) }
+    git(t, one.folder, ["remote", "add", "origin", remote])
+    t.equal(pull_refusal(one.repository, branch_of(t, one.repository)), "main has no upstream branch to pull from")
+    push_branch(one.repository, branch_of(t, one.repository)) catch { e => t.error(describe(e)) }
+    t.equal(branch_of(t, one.repository).upstream, some("origin/main"))
+    let two = scratch(t)
+    defer file.remove_all(two.folder) or {}
+    git(t, two.folder, ["remote", "add", "origin", remote])
+    git(t, two.folder, ["fetch", "--quiet", "origin"])
+    git(t, two.folder, ["reset", "--quiet", "--hard", "origin/main"])
+    git(t, two.folder, ["branch", "--quiet", "--set-upstream-to=origin/main"])
+    write(t, two.repository, "second.sql", "select 2\n")
+    commit(two.repository, "Second from two", true) catch { e => t.error(describe(e)) }
+    push_branch(two.repository, branch_of(t, two.repository)) catch { e => t.error(describe(e)) }
+    write(t, one.repository, "third.sql", "select 3\n")
+    commit(one.repository, "Third from one", true) catch { e => t.error(describe(e)) }
+    pull_rebase(one.repository, branch_of(t, one.repository)) catch { e => t.error(describe(e)) }
+    t.equal(text.trim_end(git(t, one.folder, ["log", "--format=%s"])), "Third from one\nSecond from two\nFirst")
+    push_branch(one.repository, branch_of(t, one.repository)) catch { e => t.error(describe(e)) }
+    t.equal(branch_of(t, one.repository).ahead, 0)
+}

@@ -1,0 +1,480 @@
+import editor
+import rope
+import std/builder
+import std/text
+import std/unicode
+
+const comment_marker: str = "--"
+const comment_prefix: str = "-- "
+
+pub struct Splice {
+    pub start: i64
+    pub end: i64
+    pub text: str
+}
+
+pub struct LineShift {
+    pub splice: Splice
+    pub by: i64
+}
+
+pub struct LineSpan {
+    pub first: i64
+    pub end: i64
+}
+
+enum WordClass {
+    Space
+    Break
+    Word
+    Punctuation
+}
+
+fn content_end(document: rope.Rope, line: i64) -> i64 {
+    rope.line_to_char(document, line) + text.char_count(rope_line(document, line))
+}
+
+fn chars_between(document: rope.Rope, from: i64, to: i64) -> str {
+    rope.slice_to_string(rope.slice(document, from, to))
+}
+
+fn space_at(content: str, at: i64) -> i64 {
+    let rune = unicode.decode_rune(content, at)
+    if rune.size > 0 && unicode.is_space(rune.code) {
+        return rune.size
+    }
+    0
+}
+
+fn leading_bytes(content: str) -> i64 {
+    var at = 0
+    for at < content.len {
+        let width = space_at(content, at)
+        if width == 0 {
+            break
+        }
+        at += width
+    }
+    at
+}
+
+fn is_blank(content: str) -> bool {
+    leading_bytes(content) == content.len
+}
+
+fn rest_after_space(content: str) -> str {
+    content[leading_bytes(content)..]
+}
+
+/// Returns the lines a selection touches, `first` up to but not including `end`. A selection that ends at the start of a later line leaves that line out.
+pub fn lines_selected(document: rope.Rope, from: i64, to: i64) -> LineSpan {
+    let first = rope.char_to_line(document, from)
+    var last = rope.char_to_line(document, to)
+    if last > first && to == rope.line_to_char(document, last) {
+        last -= 1
+    }
+    LineSpan { first, end: last + 1 }
+}
+
+/// What a comment command does to the lines it reaches: `Toggle` removes the markers when every filled line has one and adds them otherwise, `Add` always adds one, and `Remove` takes off the markers there are.
+pub enum CommentMode {
+    Toggle
+    Add
+    Remove
+}
+
+fn comment_removing(mode: CommentMode, every_line_commented: bool) -> bool {
+    match mode {
+        Toggle => every_line_commented
+        Add => false
+        Remove => true
+    }
+}
+
+/// Plans the edits that comment the lines, or uncomment them when every non-blank line is already commented, in ascending order of position.
+pub fn lines_commented(document: rope.Rope, lines: LineSpan) -> Splice[] {
+    lines_commenting(document, lines, CommentMode.Toggle)
+}
+
+/// Plans the edits that `mode` makes to the comment markers of the lines, in ascending order of position.
+pub fn lines_commenting(document: rope.Rope, lines: LineSpan, mode: CommentMode) -> Splice[] {
+    var filled: i64[] = []
+    var contents: str[] = []
+    for line in lines.first..lines.end {
+        let content = rope_line(document, line)
+        if !is_blank(content) {
+            filled.push(line)
+            contents.push(content)
+        }
+    }
+    if filled.len == 0 {
+        return []
+    }
+    var commented = true
+    var indent = -1
+    for content in contents {
+        if !text.starts_with(rest_after_space(content), comment_marker) {
+            commented = false
+        }
+        let width = text.char_count(content[..leading_bytes(content)])
+        if indent < 0 || width < indent {
+            indent = width
+        }
+    }
+    let removing = comment_removing(mode, commented)
+    var out: Splice[] = []
+    for at, line in filled {
+        let content = contents[at]
+        let start = rope.line_to_char(document, line)
+        if removing {
+            if !text.starts_with(rest_after_space(content), comment_marker) {
+                continue
+            }
+            let leading = text.char_count(content[..leading_bytes(content)])
+            let marker = if text.starts_with(rest_after_space(content), comment_prefix) { 3 } else { 2 }
+            out.push(Splice { start: start + leading, end: start + leading + marker, text: "" })
+        } else {
+            out.push(Splice { start: start + indent, end: start + indent, text: comment_prefix })
+        }
+    }
+    out
+}
+
+fn indent_bytes(content: str) -> i64 {
+    var at = 0
+    for at < content.len && (content[at] == ' ' || content[at] == '\t') {
+        at += 1
+    }
+    at
+}
+
+fn display_columns(prefix: str, size: i64) -> i64 {
+    editor.display_width(editor.owned_display(prefix, size))
+}
+
+fn stop_after(width: i64, size: i64) -> i64 {
+    (width / size + 1) * size
+}
+
+fn stop_before(width: i64, size: i64) -> i64 {
+    if width == 0 {
+        return 0
+    }
+    (width - 1) / size * size
+}
+
+fn indent_splice(start: i64, leading: str, width: i64, target: i64) -> Splice {
+    if text.contains(leading, "\t") {
+        return Splice { start, end: start + text.char_count(leading), text: text.repeat(" ", target) }
+    }
+    if target > width {
+        return Splice { start, end: start, text: text.repeat(" ", target - width) }
+    }
+    Splice { start, end: start + width - target, text: "" }
+}
+
+/// Returns the spaces that carry a caret at `at` to the next tab stop of `size` columns.
+pub fn caret_tab_spaces(document: rope.Rope, at: i64, size: i64) -> str {
+    let start = rope.line_to_char(document, rope.char_to_line(document, at))
+    let column = display_columns(chars_between(document, start, at), size)
+    text.repeat(" ", size - column % size)
+}
+
+/// Plans the edits that move the leading blanks of each filled line to its next tab stop of `size` columns, or its previous one when `outdent` is set, in ascending order of position. Empty lines are left alone.
+pub fn lines_indented(document: rope.Rope, lines: LineSpan, outdent: bool, size: i64) -> Splice[] {
+    var out: Splice[] = []
+    for line in lines.first..lines.end {
+        let content = rope_line(document, line)
+        if content.len == 0 {
+            continue
+        }
+        let leading = content[..indent_bytes(content)]
+        let width = display_columns(leading, size)
+        let target = if outdent { stop_before(width, size) } else { stop_after(width, size) }
+        if target != width {
+            out.push(indent_splice(rope.line_to_char(document, line), leading, width, target))
+        }
+    }
+    out
+}
+
+/// The edits that turn tabs to spaces and trim trailing blanks, with how many tabs they convert and how many lines they trim.
+pub struct Untabified {
+    pub planned: Splice[]
+    pub tabs: i64
+    pub trimmed: i64
+}
+
+/// Splices in ascending order with the shift each carries to the offsets after it, for mapping many offsets through them.
+pub struct SpliceMap {
+    pub planned: Splice[]
+    pub carried: i64[]
+}
+
+fn ends_clean(content: str) -> bool {
+    if content.len == 0 {
+        return true
+    }
+    let last = content[content.len - 1]
+    last < 128 && last != ' ' && (last < 9 || last > 13)
+}
+
+fn line_untabified(mut out: Untabified, content: str, base: i64, size: i64, convert: bool) {
+    if (!convert || text.index_byte(content, '\t') < 0) && ends_clean(content) {
+        return
+    }
+    var found: Splice[] = []
+    var at = 0
+    var chars = 0
+    var column = 0
+    var blank_from = -1
+    var blank_first = 0
+    for at < content.len {
+        let rune = unicode.decode_rune(content, at)
+        if !unicode.is_space(rune.code) {
+            blank_from = -1
+        } else if blank_from < 0 {
+            blank_from = chars
+            blank_first = found.len
+        }
+        if convert && rune.code == '\t' {
+            let spaces = size - column % size
+            found.push(Splice { start: base + chars, end: base + chars + 1, text: text.repeat(" ", spaces) })
+            column += spaces
+            out.tabs += 1
+        } else {
+            column += 1
+        }
+        chars += 1
+        at += if rune.size > 0 { rune.size } else { 1 }
+    }
+    let kept = if blank_from < 0 { found.len } else { blank_first }
+    for at in 0..kept {
+        out.planned.push(found[at])
+    }
+    if blank_from >= 0 {
+        out.planned.push(Splice { start: base + blank_from, end: base + chars, text: "" })
+        out.trimmed += 1
+    }
+}
+
+/// Plans the edits that turn each tab of the lines to the spaces up to the next tab stop of `size` characters, counting the characters already on the line, and trim the blanks off the end of each line, in ascending order of position.
+pub fn lines_untabified(document: rope.Rope, spans: LineSpan[], size: i64) -> Untabified {
+    lines_blanks_fixed(document, spans, size, true)
+}
+
+/// Plans the edits that trim the blanks off the end of each line, in ascending order of position, and leave the tabs inside the lines alone.
+pub fn lines_trimmed(document: rope.Rope, spans: LineSpan[]) -> Untabified {
+    lines_blanks_fixed(document, spans, 1, false)
+}
+
+fn lines_blanks_fixed(document: rope.Rope, spans: LineSpan[], size: i64, convert: bool) -> Untabified {
+    var out = Untabified { planned: [], tabs: 0, trimmed: 0 }
+    for span in spans {
+        for line in span.first..span.end {
+            out.line_untabified(rope_line(document, line), rope.line_to_char(document, line), size, convert)
+        }
+    }
+    out
+}
+
+/// Joins the planned edits that lie within `gap` characters of each other into one edit of at most `reach` characters, so the history holds few large edits instead of many small ones. The planned edits are in ascending order of position and do not overlap.
+pub fn splices_coalesced(document: rope.Rope, planned: Splice[], gap: i64, reach: i64) -> Splice[] {
+    var out: Splice[] = []
+    var at = 0
+    for at < planned.len {
+        let first = planned[at]
+        var end = first.end
+        var next = at + 1
+        var joined = builder.builder()
+        joined.write(first.text)
+        for next < planned.len && planned[next].start - end <= gap && planned[next].end - first.start <= reach {
+            joined.write(chars_between(document, end, planned[next].start))
+            joined.write(planned[next].text)
+            end = planned[next].end
+            next += 1
+        }
+        if next == at + 1 {
+            out.push(first)
+        } else {
+            out.push(Splice { start: first.start, end, text: joined.to_str() })
+        }
+        at = next
+    }
+    out
+}
+
+/// Returns the lines the selections touch as spans in ascending order that do not overlap.
+pub fn lines_touched_by(document: rope.Rope, selections: editor.Selection[]) -> LineSpan[] {
+    var spans: LineSpan[] = []
+    for chosen in editor.selections_sorted(selections) {
+        let low = if chosen.anchor < chosen.head { chosen.anchor } else { chosen.head }
+        let high = if chosen.anchor < chosen.head { chosen.head } else { chosen.anchor }
+        let span = lines_selected(document, low, high)
+        let last = spans.len - 1
+        if last >= 0 && span.first < spans[last].end {
+            if span.end > spans[last].end {
+                spans[last].end = span.end
+            }
+        } else {
+            spans.push(span)
+        }
+    }
+    spans
+}
+
+pub fn splices_mapped(planned: Splice[]) -> SpliceMap {
+    var carried: i64[] = []
+    var shift = 0
+    for splice in planned {
+        carried.push(shift)
+        shift += text.char_count(splice.text) - (splice.end - splice.start)
+    }
+    SpliceMap { planned, carried }
+}
+
+/// Returns where the offset `at` lands after the mapped edits are applied, as `splices_moved` does.
+pub fn splice_map_moved(map: SpliceMap, at: i64) -> i64 {
+    var low = 0
+    var high = map.planned.len
+    for low < high {
+        let middle = low + (high - low) / 2
+        if map.planned[middle].start < at {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    if low == 0 {
+        return at
+    }
+    let last = map.planned[low - 1]
+    let reach = if last.end < at { last.end } else { at }
+    let moved = at + map.carried[low - 1] + text.char_count(last.text) - (reach - last.start)
+    if moved < 0 { 0 } else { moved }
+}
+
+/// Returns where the offset `at` lands after the planned edits are applied.
+pub fn splices_moved(planned: Splice[], at: i64) -> i64 {
+    var shift = 0
+    for splice in planned {
+        if splice.start < at {
+            let reach = if splice.end < at { splice.end } else { at }
+            shift += text.char_count(splice.text) - (reach - splice.start)
+        }
+    }
+    let moved = at + shift
+    if moved < 0 { 0 } else { moved }
+}
+
+/// Plans swapping the lines with the line beside them, or returns nothing when there is no such line.
+pub fn lines_moving(document: rope.Rope, lines: LineSpan, down: bool) -> LineShift? {
+    var neighbour = lines.first - 1
+    if down {
+        neighbour = lines.end
+    }
+    if neighbour < 0 || neighbour >= rope.len_lines(document) {
+        return none
+    }
+    let block = chars_between(document, rope.line_to_char(document, lines.first), content_end(document, lines.end - 1))
+    let other = rope_line(document, neighbour)
+    var upper = neighbour
+    var lower = lines.first
+    if down {
+        upper = lines.end - 1
+        lower = neighbour
+    }
+    let ending = chars_between(document, content_end(document, upper), rope.line_to_char(document, lower))
+    let low_line = if lines.first < neighbour { lines.first } else { neighbour }
+    let high_line = if lines.end > neighbour + 1 { lines.end } else { neighbour + 1 }
+    let start = rope.line_to_char(document, low_line)
+    let end = content_end(document, high_line - 1)
+    let distance = text.char_count(other) + text.char_count(ending)
+    if down {
+        return LineShift { splice: Splice { start, end, text: "{other}{ending}{block}" }, by: distance }
+    }
+    LineShift { splice: Splice { start, end, text: "{block}{ending}{other}" }, by: 0 - distance }
+}
+
+/// Plans a copy of the lines above or below them, joined with `ending`.
+pub fn lines_copying(document: rope.Rope, lines: LineSpan, down: bool, ending: str) -> LineShift {
+    let block = chars_between(document, rope.line_to_char(document, lines.first), content_end(document, lines.end - 1))
+    if down {
+        let at = content_end(document, lines.end - 1)
+        let by = text.char_count(ending) + text.char_count(block)
+        return LineShift { splice: Splice { start: at, end: at, text: "{ending}{block}" }, by }
+    }
+    let at = rope.line_to_char(document, lines.first)
+    LineShift { splice: Splice { start: at, end: at, text: "{block}{ending}" }, by: 0 }
+}
+
+fn word_class(code: u32) -> WordClass {
+    if code == '\r' || code == '\n' {
+        return WordClass.Break
+    }
+    if code == ' ' || code == '\t' {
+        return WordClass.Space
+    }
+    if unicode.is_alphanumeric(code) || code == '_' || code == '@' || code == '#' || code == '$' {
+        return WordClass.Word
+    }
+    WordClass.Punctuation
+}
+
+fn step_back(document: rope.Rope, at: i64) -> i64 {
+    if at >= 2 && rope.char(document, at - 1) == '\n' && rope.char(document, at - 2) == '\r' {
+        return at - 2
+    }
+    if at > 0 { at - 1 } else { 0 }
+}
+
+fn step_forward(document: rope.Rope, at: i64) -> i64 {
+    if rope.char(document, at) == '\r' && at + 1 < rope.len_chars(document) && rope.char(document, at + 1) == '\n' {
+        return at + 2
+    }
+    at + 1
+}
+
+/// Returns the offset a word left of `offset` starts at, as Ctrl+Left moves to it.
+pub fn word_before(document: rope.Rope, offset: i64) -> i64 {
+    var at = offset
+    for at > 0 && word_class(rope.char(document, at - 1)) == WordClass.Space {
+        at -= 1
+    }
+    if at == 0 {
+        return 0
+    }
+    let kind = word_class(rope.char(document, at - 1))
+    if kind == WordClass.Break {
+        if at == offset {
+            return step_back(document, at)
+        }
+        return at
+    }
+    for at > 0 && word_class(rope.char(document, at - 1)) == kind {
+        at -= 1
+    }
+    at
+}
+
+/// Returns the offset the word right of `offset` ends at, as Ctrl+Right moves to it.
+pub fn word_after(document: rope.Rope, offset: i64) -> i64 {
+    let length = rope.len_chars(document)
+    if offset >= length {
+        return length
+    }
+    let kind = word_class(rope.char(document, offset))
+    if kind == WordClass.Break {
+        return step_forward(document, offset)
+    }
+    var at = offset
+    if kind != WordClass.Space {
+        for at < length && word_class(rope.char(document, at)) == kind {
+            at += 1
+        }
+    }
+    for at < length && word_class(rope.char(document, at)) == WordClass.Space {
+        at += 1
+    }
+    at
+}

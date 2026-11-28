@@ -1,0 +1,206 @@
+import std/filepath
+import std/text
+
+pub enum Tool {
+    Dump
+    DumpAll
+    Restore
+    Script
+}
+
+pub enum Target {
+    Server
+    Globals
+    Database
+    Schema(name: str)
+    Table(schema: str, name: str)
+}
+
+pub struct Request {
+    pub restoring: bool
+    pub database: str
+    pub target: Target
+    pub read_only: bool
+}
+
+pub enum Format {
+    Custom
+    Directory
+    Tar
+    Plain
+}
+
+pub fn tool_program(tool: Tool) -> str {
+    match tool {
+        Dump => "pg_dump"
+        DumpAll => "pg_dumpall"
+        Restore => "pg_restore"
+        Script => "psql"
+    }
+}
+
+pub fn is_server(target: Target) -> bool {
+    match target {
+        Server => true
+        _ => false
+    }
+}
+
+pub fn request_title(request: Request) -> str {
+    let database = request.database
+    if request.restoring {
+        return match request.target {
+            Server => "Restore onto the server"
+            Globals => "Restore onto the server"
+            Database => "Restore into {database}"
+            Schema(schema) => "Restore schema {schema} into {database}"
+            Table(schema, name) => "Restore {schema}.{name} into {database}"
+        }
+    }
+    match request.target {
+        Server => "Back up the whole server"
+        Globals => "Back up the server's roles and tablespaces"
+        Database => "Back up {database}"
+        Schema(schema) => "Back up schema {schema} of {database}"
+        Table(schema, name) => "Back up {schema}.{name} of {database}"
+    }
+}
+
+fn forbidden_in_names(code: u32) -> bool {
+    if code < 0x20 || (code >= 0x7f && code <= 0x9f) {
+        return true
+    }
+    for forbidden in "<>:\"/\\|?*" {
+        if code == forbidden {
+            return true
+        }
+    }
+    false
+}
+
+pub fn request_stem(request: Request) -> str {
+    let stem = match request.target {
+        Server => "server"
+        Globals => "globals"
+        Database => request.database
+        Schema(schema) => "{request.database}_{schema}"
+        Table(schema, name) => "{request.database}_{schema}_{name}"
+    }
+    var out: u8[] = []
+    for code in stem {
+        text.append_char(mut out, if forbidden_in_names(code) { '_' } else { code })
+    }
+    str(out)
+}
+
+pub fn all_formats() -> Format[] {
+    [Format.Custom, Format.Directory, Format.Tar, Format.Plain]
+}
+
+fn format_flag(format: Format) -> str {
+    match format {
+        Custom => "c"
+        Directory => "d"
+        Tar => "t"
+        Plain => "p"
+    }
+}
+
+pub fn format_extension(format: Format) -> str {
+    match format {
+        Custom => "backup"
+        Directory => ""
+        Tar => "tar"
+        Plain => "sql"
+    }
+}
+
+pub fn format_label(format: Format) -> str {
+    match format {
+        Custom => "Custom"
+        Directory => "Directory"
+        Tar => "Tar"
+        Plain => "Plain SQL"
+    }
+}
+
+pub fn quoted(name: str) -> str {
+    let doubled = text.replace(name, "\"", "\"\"")
+    "\"{doubled}\""
+}
+
+fn unquoted(name: str) -> str {
+    if name.len >= 2 && name[0] == '"' && name[name.len - 1] == '"' {
+        let inner = name[1..name.len - 1]
+        if inner.len > 0 {
+            return text.replace(inner, "\"\"", "\"")
+        }
+    }
+    name
+}
+
+fn split_names(source: str) -> str[] {
+    var items: str[] = []
+    var current: u8[] = []
+    var inside = false
+    var depth = 0
+    for code in source {
+        if code == '"' {
+            inside = !inside
+        } else if code == '(' && !inside {
+            depth += 1
+        } else if code == ')' && !inside {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if (code == ',' || code == '\n' || code == '\r') && !inside && depth == 0 {
+            items.push(str(current))
+            current = []
+            continue
+        }
+        text.append_char(mut current, code)
+    }
+    items.push(str(current))
+    var kept: str[] = []
+    for item in items {
+        let trimmed = text.trim(item)
+        if trimmed.len > 0 {
+            kept.push(trimmed)
+        }
+    }
+    kept
+}
+
+pub fn shown(argument: str) -> str {
+    if text.contains(argument, " ") || text.contains(argument, "\"") {
+        let escaped = text.replace(argument, "\"", "\\\"")
+        return "\"{escaped}\""
+    }
+    argument
+}
+
+pub fn join_folder(folder: str, name: str) -> str {
+    if folder.len == 0 {
+        return name
+    }
+    if filepath.is_separator(folder[folder.len - 1]) {
+        return "{folder}{name}"
+    }
+    "{folder}\\{name}"
+}
+
+pub fn with_extension(location: str, extension: str) -> str {
+    var name_start = 0
+    for at in 0..location.len {
+        if filepath.is_separator(location[at]) {
+            name_start = at + 1
+        }
+    }
+    let name = location[name_start..]
+    let dot = text.last_index_byte(name, '.')
+    let stem = if dot > 0 { location[..name_start + dot] } else { location }
+    if extension.len == 0 {
+        return stem
+    }
+    "{stem}.{extension}"
+}

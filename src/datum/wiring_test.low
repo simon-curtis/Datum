@@ -1,0 +1,140 @@
+import app
+import profiles
+import sql
+import std/file
+import std/testing
+import std/time
+import std/time/duration
+import std/ui
+import std/ui/platform
+
+fn hosted_files(top: str) -> FilesRig {
+    let r = files_rig(initial(), ["datum", top])
+    ui.update(r.state, fn(s: Shell) -> Shell { with_host(s, Host { post: ui.handle(r.cx) }) })
+    r
+}
+
+fn press_files(r: FilesRig, name: str) {
+    files_frame(r)
+    ui.set_focus(r.cx, name)
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(platform.NamedKey.Enter) }))
+}
+
+fn row_of(r: FilesRig, entry: str) -> i64 {
+    let rows = files_texts_of(r)
+    for index, line in rows {
+        if line == entry {
+            return index
+        }
+    }
+    -1
+}
+
+fn files_tabs_awaited(r: FilesRig, count: i64) {
+    for {
+        files_frame(r)
+        if ui.get(r.state).tabs.items.len == count {
+            return
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+}
+
+fn test_activating_a_file_in_the_files_panel_opens_it_in_a_tab(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = hosted_files(top)
+    files_settle(t, r)
+    let index = row_of(r, "0 readme.md")
+    t.is_true(index >= 0)
+    press_files(r, "file-{index}")
+    files_tabs_awaited(r, 1)
+    let tab = ui.get(r.state).tabs.items[0]
+    t.equal(tab.document.title, "readme.md")
+    t.equal(tab.document.path ?? "", files_at(top, "readme.md"))
+    t.equal(tab_line_count(tab), 1)
+    t.equal(ui.get(r.state).tabs.active, 0)
+}
+
+fn test_activating_an_open_file_again_switches_to_its_tab_instead_of_opening_another(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = hosted_files(top)
+    files_settle(t, r)
+    press_files(r, "file-{row_of(r, "0 readme.md")}")
+    files_tabs_awaited(r, 1)
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, tabs_new_query(s.tabs)) })
+    t.equal(ui.get(r.state).tabs.active, 1)
+    press_files(r, "file-{row_of(r, "0 readme.md")}")
+    t.equal(ui.get(r.state).tabs.items.len, 2)
+    t.equal(ui.get(r.state).tabs.active, 0)
+}
+
+fn test_activating_a_folder_opens_no_tab(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = hosted_files(top)
+    files_settle(t, r)
+    press_files(r, "file-{row_of(r, "0 Apple/")}")
+    time.sleep_for(duration.milliseconds(50))
+    files_frame(r)
+    t.equal(ui.get(r.state).tabs.items.len, 0)
+}
+
+fn test_a_file_opens_with_the_connection_last_chosen(t: *testing.T) {
+    let chosen = target_of(profile_of("p", "Staging"))
+    let linked = tabs_targeted(Tabs {}, chosen)
+    let document = app.untitled_document("a.sql", "").document
+    let tabs = tabs_opened(linked, document, "select 1", none)
+    t.equal(status_connection(tabs.items[0]), target_label(chosen))
+}
+
+fn profile_of(id: str, name: str) -> profiles.Profile {
+    profiles.Profile { id, name, kind: profiles.Kind.Postgres, server: "db", port: none, database: "d", user: "u" }
+}
+
+fn loose_label() -> str {
+    target_label(target_of(connection_of("2", "Loose", "db02", "")))
+}
+
+fn loose_row() -> i64 {
+    for at, row in list_rows(sample_list()) {
+        if row.label == "Loose" {
+            return at
+        }
+    }
+    -1
+}
+
+fn test_choosing_a_connection_in_servers_sets_the_open_tabs_target(t: *testing.T) {
+    var s = editing("select 1")
+    s.panel_open = true
+    s.panel = Panel.Servers
+    s.servers = sample_list()
+    let r = rig(s)
+    let index = loose_row()
+    t.is_true(index >= 0)
+    press_row(r, index)
+    let tab = ui.get(r.state).tabs.items[0]
+    t.equal(status_connection(tab), loose_label())
+    t.is_true(tab_dialect(tab) == sql.Dialect.Postgres)
+}
+
+fn test_choosing_a_connection_with_no_tab_open_is_remembered_for_the_next_query(t: *testing.T) {
+    var s = initial()
+    s.servers = sample_list()
+    let r = rig(s)
+    let index = loose_row()
+    press_row(r, index)
+    t.equal(ui.get(r.state).tabs.items.len, 0)
+    ui.update(r.state, fn(c: Shell) -> Shell { with_tabs(c, tabs_new_query(c.tabs)) })
+    t.equal(status_connection(ui.get(r.state).tabs.items[0]), loose_label())
+}
+
+fn test_choosing_a_group_leaves_the_tab_alone(t: *testing.T) {
+    var s = editing("select 1")
+    s.servers = sample_list()
+    let r = rig(s)
+    press_row(r, 0)
+    t.is_none(ui.get(r.state).tabs.items[0].target)
+}

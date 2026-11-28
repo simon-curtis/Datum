@@ -1,0 +1,556 @@
+import core
+import sql
+import islands = std/ui/islands
+import std/testing
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+import std/ui/scene
+
+const spill_rows: i64 = 200
+
+fn cells_of(values: str[]) -> core.Cell[] {
+    var row: core.Cell[] = []
+    for value in values {
+        row.push(core.Cell { value })
+    }
+    row
+}
+
+fn running_shell(body: str) -> Shell {
+    var s = editing(body)
+    s.tabs = tabs_ran(s.tabs, 0, 1)
+    s
+}
+
+fn output_of(s: Shell) -> *core.Output {
+    match tabs_active(s.tabs) {
+        some(tab) => tab.output
+        none => core.new_output()
+    }
+}
+
+fn run_of(s: Shell) -> Run {
+    match tabs_active(s.tabs) {
+        some(tab) => tab.run ?? Run { started: 0 }
+        none => Run { started: 0 }
+    }
+}
+
+fn say(t: *testing.T, output: *core.Output, entry: core.Entry) {
+    core.record(output, entry) catch { e => t.fatal(core.describe_output_error(e)) }
+}
+
+fn fill_rows(t: *testing.T, output: *core.Output, columns: str[], count: i64) -> *core.Results {
+    let results = core.begin(output, columns)
+    var rows: core.Cell[][] = []
+    for n in 0..count {
+        var values: str[] = []
+        for column in 0..columns.len {
+            values.push("{n}")
+        }
+        rows.push(cells_of(values))
+    }
+    core.store_rows(output, results, mut rows) catch { e => t.fatal(core.describe_output_error(e)) }
+    core.finish(results)
+    results
+}
+
+fn stripes_in(sc: scene.Scene) -> scene.Quad[] {
+    var found: scene.Quad[] = []
+    for q in sc.quads {
+        if is_colour(q.background, geometry.rgba(0xffffff05)) {
+            found.push(q)
+        }
+    }
+    found
+}
+
+fn press_output(r: Rig, name: str) {
+    shot(r)
+    ui.set_focus(r.cx, name)
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(platform.NamedKey.Enter) }))
+}
+
+fn test_thousands_are_grouped_in_threes(t: *testing.T) {
+    t.equal(grouped(0), "0")
+    t.equal(grouped(999), "999")
+    t.equal(grouped(1000), "1,000")
+    t.equal(grouped(1234567), "1,234,567")
+    t.equal(grouped(100000), "100,000")
+}
+
+fn test_a_row_count_is_singular_for_one(t: *testing.T) {
+    t.equal(rows_text(1), "1 row")
+    t.equal(rows_text(0), "0 rows")
+    t.equal(rows_text(1234), "1,234 rows")
+}
+
+fn test_a_duration_is_milliseconds_below_a_second_and_seconds_above(t: *testing.T) {
+    t.equal(duration_text(250000000), "250 ms")
+    t.equal(duration_text(0), "0 ms")
+    t.equal(duration_text(1500000000), "1.5 s")
+    t.equal(duration_text(12340000000), "12.3 s")
+}
+
+fn test_a_run_that_has_not_reached_a_batch_is_preparing(t: *testing.T) {
+    let run = Run { started: 0, batches: 3 }
+    t.equal(run_summary(run, core.Summary {}, 500000000), "Preparing · 0 rows · 500 ms")
+}
+
+fn test_a_run_in_a_batch_says_which_of_how_many(t: *testing.T) {
+    let run = Run { started: 0, batches: 3 }
+    let summary = core.Summary { batch: 2, rows: 1234, database: "sales" }
+    t.equal(run_summary(run, summary, 2000000000), "Running batch 2 of 3 · sales · 1,234 rows · 2.0 s")
+}
+
+fn test_a_finished_run_names_its_outcome_errors_and_frozen_time(t: *testing.T) {
+    var run = Run { started: 0, batches: 1 }
+    run.elapsed = 1500000000
+    let done = core.Summary { batch: 1, rows: 1, errors: 1, outcome: core.Outcome.Completed }
+    t.equal(run_summary(run, done, 9000000000), "Completed · 1 row · 1 error · 1.5 s")
+    let many = core.Summary { batch: 1, errors: 1500, outcome: core.Outcome.Cancelled(4) }
+    t.equal(run_summary(run, many, 0), "Cancelled · 0 rows · 1,500 errors · 1.5 s")
+    let lost = core.Summary { batch: 1, outcome: core.Outcome.Lost("gone") }
+    t.equal(run_summary(run, lost, 0), "Stopped · 0 rows · 1.5 s")
+}
+
+fn test_entries_read_as_the_rust_log_does(t: *testing.T) {
+    t.equal(entry_text(core.Entry.Batch(2, 14), false, 0), "Batch 2 at line 14")
+    t.equal(entry_text(core.Entry.Rows(1), false, 0), "1 row returned")
+    t.equal(entry_text(core.Entry.Rows(2500), false, 0), "2,500 rows returned")
+    t.equal(entry_text(core.Entry.Affected(3), false, 0), "3 rows affected")
+    t.equal(entry_text(core.Entry.Finished(core.Outcome.Completed), false, 1500000000), "Completed in 1.5 s")
+    t.equal(entry_text(core.Entry.Finished(core.Outcome.Cancelled(7)), false, 0), "Cancelled at the batch starting on line 7")
+    t.equal(entry_text(core.Entry.Finished(core.Outcome.Lost("link dropped")), false, 0), "Stopped: link dropped")
+}
+
+fn test_a_plain_message_is_flattened_onto_one_line(t: *testing.T) {
+    let note = core.Entry.Message(none, none, "0", 0, "one\r\ntwo\nthree")
+    t.equal(entry_text(note, false, 0), "one  two three")
+}
+
+fn test_a_sql_server_error_names_its_message_level_and_place(t: *testing.T) {
+    let with_line = core.Entry.Message(3, none, "208", 16, "Invalid object name 'x'.")
+    t.equal(entry_text(with_line, false, 0), "Msg 208, Level 16, Line 3: Invalid object name 'x'.")
+    let in_procedure = core.Entry.Message(3, "dbo.load", "50000", 16, "boom")
+    t.equal(entry_text(in_procedure, false, 0), "Msg 50000, Level 16, Procedure dbo.load: boom")
+    let unplaced = core.Entry.Message(none, none, "1", 11, "bare")
+    t.equal(entry_text(unplaced, false, 0), "Msg 1, Level 11: bare")
+    let empty_procedure = core.Entry.Message(9, "", "1", 11, "bare")
+    t.equal(entry_text(empty_procedure, false, 0), "Msg 1, Level 11, Line 9: bare")
+}
+
+fn test_a_postgres_error_names_its_code_and_place(t: *testing.T) {
+    let failed = core.Entry.Message(2, none, "42P01", 20, "relation \"x\" does not exist")
+    t.equal(entry_text(failed, true, 0), "ERROR 42P01, Line 2: relation \"x\" does not exist")
+}
+
+fn test_only_some_entries_point_at_a_line(t: *testing.T) {
+    t.equal(entry_line(core.Entry.Batch(1, 5)) ?? -1, 5)
+    t.equal(entry_line(core.Entry.Message(8, none, "1", 11, "x")) ?? -1, 8)
+    t.equal(entry_line(core.Entry.Finished(core.Outcome.Cancelled(6))) ?? -1, 6)
+    t.is_none(entry_line(core.Entry.Rows(1)))
+    t.is_none(entry_line(core.Entry.Message(none, none, "1", 0, "x")))
+    t.is_none(entry_line(core.Entry.Finished(core.Outcome.Completed)))
+}
+
+fn test_starting_a_run_gives_the_tab_a_fresh_output_and_a_clock(t: *testing.T) {
+    let before = editing("select 1")
+    let old = output_of(before)
+    let after = tabs_ran(before.tabs, 700, 4)
+    let tab = tabs_active(after) ?? tabs_active(before.tabs) ?? before.tabs.items[0]
+    t.is_true(tab.output != old)
+    let run = tab.run ?? Run { started: 0 }
+    t.equal(run.started, 700)
+    t.equal(run.batches, 4)
+    t.equal(run.set, 0)
+}
+
+fn test_a_run_is_timed_once_when_its_output_first_shows_an_outcome(t: *testing.T) {
+    let s = running_shell("select 1")
+    let output = output_of(s)
+    let id = s.tabs.items[0].id
+    let waiting = tabs_observed(s.tabs, id, output, 5000)
+    t.is_none((waiting.items[0].run ?? Run { started: 0 }).elapsed)
+    say(t, output, core.Entry.Finished(core.Outcome.Completed))
+    let timed = tabs_observed(s.tabs, id, output, 5000)
+    t.equal((timed.items[0].run ?? Run { started: 0 }).elapsed ?? -1, 5000)
+    let again = tabs_observed(timed, id, output, 9000)
+    t.equal((again.items[0].run ?? Run { started: 0 }).elapsed ?? -1, 5000)
+}
+
+fn test_an_observation_of_a_replaced_output_changes_nothing(t: *testing.T) {
+    let s = running_shell("select 1")
+    let stale = output_of(s)
+    say(t, stale, core.Entry.Finished(core.Outcome.Completed))
+    let rerun = tabs_ran(s.tabs, 100, 1)
+    let observed = tabs_observed(rerun, s.tabs.items[0].id, stale, 5000)
+    t.is_none((observed.items[0].run ?? Run { started: 0 }).elapsed)
+}
+
+fn test_choosing_a_result_set_stays_within_the_sets_and_resets_the_scroll(t: *testing.T) {
+    var s = running_shell("select 1")
+    s.tabs = tabs_grid_edited(s.tabs, grid_at(100.0))
+    t.is_true(run_of(s).grid.top > 0.0)
+    let next = tabs_set_stepped(s.tabs, 1, 3)
+    t.equal((next.items[0].run ?? Run { started: 0 }).set, 1)
+    t.equal((next.items[0].run ?? Run { started: 0 }).grid.top, 0.0)
+    let capped = tabs_set_stepped(tabs_set_stepped(next, 5, 3), 5, 3)
+    t.equal((capped.items[0].run ?? Run { started: 0 }).set, 2)
+    let floored = tabs_set_stepped(capped, -9, 3)
+    t.equal((floored.items[0].run ?? Run { started: 0 }).set, 0)
+}
+
+fn test_the_log_scroll_stays_within_what_was_stored(t: *testing.T) {
+    var s = running_shell("select 1")
+    s.tabs = tabs_messages_scrolled(s.tabs, 999999.0, 10)
+    same_number(t, run_of(s).messages_top, 9.0 * output_row)
+}
+
+fn grid_at(top: f64) -> fn(islands.SheetState) -> islands.SheetState {
+    fn(g: islands.SheetState) -> islands.SheetState {
+        var next = g
+        next.top = top
+        next
+    }
+}
+
+fn test_the_slices_read_rows_and_entries_across_the_spill_files(t: *testing.T) {
+    let output = core.new_output()
+    defer core.release_output(output)
+    let results = fill_rows(t, output, ["id", "name"], spill_rows)
+    let source = grid_source(results)
+    t.equal(source.total, spill_rows)
+    t.equal_slice(source.columns, ["id", "name"])
+    t.is_true(source.numeric[0])
+    let page = source.read(130, 140, 0, 2)
+    t.equal(page.first, 130)
+    t.equal(page.rows.len, 10)
+    t.equal(page.rows[0][0] ?? "", "130")
+    t.equal(page.rows[9][1] ?? "", "139")
+    t.is_none(page.failure)
+    let narrow = source.read(130, 132, 1, 2)
+    t.equal(narrow.rows.len, 2)
+    t.equal(narrow.rows[1].len, 1)
+    t.equal(narrow.rows[1][0] ?? "", "131")
+    let past = source.read(9000, 9010, 0, 2)
+    t.equal(past.rows.len, 0)
+    t.equal(past.first, spill_rows)
+    for n in 0..5000 {
+        say(t, output, core.Entry.Rows(u64(n)))
+    }
+    let log = log_slice(output, 4090, 10)
+    t.equal(log.total, 5000)
+    t.equal(log.entries.len, 10)
+    t.is_none(log.failure)
+    t.equal(entry_text(log.entries[0], false, 0), "{grouped(4090)} rows returned")
+}
+
+fn test_the_messages_tab_lists_what_the_run_recorded(t: *testing.T) {
+    let look = islands.default_theme()
+    let s = running_shell("select 1")
+    let output = output_of(s)
+    say(t, output, core.Entry.Batch(1, 1))
+    say(t, output, core.Entry.Message(2, none, "208", 16, "bad"))
+    say(t, output, core.Entry.Rows(3))
+    say(t, output, core.Entry.Finished(core.Outcome.Completed))
+    var timed = s
+    timed.tabs = tabs_observed(s.tabs, s.tabs.items[0].id, output, 500000000)
+    let sc = shot(rig(timed))
+    var danger = 0
+    var ok = 0
+    for sprite in sc.sprites {
+        if sprite.bounds.y > 300.0 {
+            if is_colour(sprite.color, look.danger) {
+                danger += 1
+            }
+            if is_colour(sprite.color, look.ok) {
+                ok += 1
+            }
+        }
+    }
+    t.equal(danger, 25)
+    t.equal(ok, 17)
+}
+
+fn rendered_messages(r: Rig, total: i64) -> i64 {
+    var shown = 0
+    for index in 0..total {
+        match ui.bounds_of(r.cx, "output-{index}") {
+            some(_) => { shown += 1 }
+            none => {}
+        }
+    }
+    shown
+}
+
+fn test_the_messages_list_renders_only_the_rows_in_view(t: *testing.T) {
+    let s = running_shell("select 1")
+    let output = output_of(s)
+    for n in 0..3000 {
+        say(t, output, core.Entry.Rows(u64(n)))
+    }
+    let r = rig(s)
+    shot(r)
+    let shown = rendered_messages(r, 3000)
+    t.is_true(shown > 5)
+    t.is_true(shown < 60)
+    t.is_true(ui.bounds_of(r.cx, "output-0") != none)
+    t.is_true(ui.bounds_of(r.cx, "output-2999") == none)
+}
+
+fn test_the_wheel_scrolls_the_messages_list_to_its_last_entry(t: *testing.T) {
+    let s = running_shell("select 1")
+    let output = output_of(s)
+    for n in 0..3000 {
+        say(t, output, core.Entry.Rows(u64(n)))
+    }
+    let r = rig(s)
+    shot(r)
+    ui.dispatch(r.cx, platform.Event.PointerMoved(600.0, 700.0))
+    ui.dispatch(r.cx, platform.Event.Scrolled(0.0, 99999999.0, platform.Modifiers {}))
+    shot(r)
+    t.is_true(ui.bounds_of(r.cx, "output-2999") != none)
+    t.is_true(ui.bounds_of(r.cx, "output-0") == none)
+    t.is_true(rendered_messages(r, 3000) < 60)
+}
+
+fn test_dragging_the_messages_scrollbar_thumb_to_the_end_shows_the_last_entry(t: *testing.T) {
+    let s = running_shell("select 1")
+    let output = output_of(s)
+    for n in 0..3000 {
+        say(t, output, core.Entry.Rows(u64(n)))
+    }
+    let r = rig(s)
+    shot(r)
+    let first = ui.bounds_of(r.cx, "output-0") ?? panic("the messages list is not drawn")
+    let across = first.x + first.width - 5.0
+    ui.dispatch(r.cx, platform.Event.PointerMoved(across, first.y + 4.0))
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Left, x: across, y: first.y + 4.0, clicks: 1 }))
+    ui.dispatch(r.cx, platform.Event.PointerMoved(across, first.y + 10000.0))
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Left, x: across, y: first.y + 10000.0, clicks: 1 }))
+    shot(r)
+    t.is_true(ui.bounds_of(r.cx, "output-2999") != none)
+    t.is_true(ui.bounds_of(r.cx, "output-0") == none)
+}
+
+fn test_a_run_with_no_result_sets_offers_only_the_messages_tab(t: *testing.T) {
+    let r = rig(running_shell("select 1"))
+    press_output(r, "tab-messages")
+    t.equal(run_of(ui.get(r.state)).view, OutputView.Messages)
+    press_output(r, "tab-results")
+    t.equal(run_of(ui.get(r.state)).view, OutputView.Messages)
+}
+
+fn test_a_result_set_opens_the_results_tab_with_its_count(t: *testing.T) {
+    let s = running_shell("select 1")
+    fill_rows(t, output_of(s), ["id"], 5)
+    let r = rig(s)
+    press_output(r, "tab-messages")
+    press_output(r, "tab-results")
+    t.equal(run_of(ui.get(r.state)).view, OutputView.Results)
+    t.equal(shown_view(run_of(s), 1), OutputView.Results)
+    t.equal(shown_view(run_of(s), 0), OutputView.Messages)
+}
+
+fn test_the_grid_draws_a_screenful_of_rows_and_stripes_the_odd_ones(t: *testing.T) {
+    let s = running_shell("select 1")
+    fill_rows(t, output_of(s), ["id", "name"], 500)
+    let sc = shot(rig(s))
+    let stripes = stripes_in(sc)
+    t.is_true(stripes.len > 0)
+    t.is_true(stripes.len <= 20)
+    for i in 1..stripes.len {
+        same_number(t, stripes[i].bounds.y - stripes[i - 1].bounds.y, 2.0 * output_row)
+    }
+}
+
+fn test_the_wheel_moves_the_grid_window_and_the_last_row_can_be_reached(t: *testing.T) {
+    let s = running_shell("select 1")
+    fill_rows(t, output_of(s), ["id"], 500)
+    let r = rig(s)
+    shot(r)
+    ui.dispatch(r.cx, platform.Event.PointerMoved(600.0, 700.0))
+    ui.dispatch(r.cx, platform.Event.Scrolled(0.0, 660.0, platform.Modifiers {}))
+    t.equal(islands.sheet_first_row(run_of(ui.get(r.state)).grid), 30)
+    ui.dispatch(r.cx, platform.Event.Scrolled(0.0, 99999999.0, platform.Modifiers {}))
+    shot(r)
+    let bounds = ui.bounds_of(r.cx, grid_id) ?? geometry.Rect {}
+    t.equal(run_of(ui.get(r.state)).grid.top, 500.0 * 22.0 - f64(bounds.height - islands.sheet_header_height - islands.sheet_bar_width))
+}
+
+fn test_row_numbers_of_two_digits_stay_on_one_line(t: *testing.T) {
+    let s = running_shell("select 1")
+    fill_rows(t, output_of(s), ["id"], 99)
+    let r = rig(s)
+    let sc = shot(r)
+    let bounds = ui.bounds_of(r.cx, grid_id) ?? geometry.Rect {}
+    let edge = bounds.x + islands.ruler_width(islands.ruler(), "0", islands.sheet_text_size) * 2.0 + islands.sheet_cell_padding * 2.0
+    var digits: scene.Sprite[] = []
+    for sprite in sc.sprites {
+        if sprite.bounds.x < edge && sprite.bounds.y > 300.0 && is_colour(sprite.color, islands.default_theme().faint) {
+            digits.push(sprite)
+        }
+    }
+    t.is_true(digits.len > 20)
+    let origin = digits[0].bounds.y
+    for sprite in digits {
+        let rows = (sprite.bounds.y - origin) / output_row
+        same_number(t, rows, floor(rows + 0.5))
+    }
+}
+
+fn test_the_result_chooser_steps_through_the_sets(t: *testing.T) {
+    let s = running_shell("select 1")
+    fill_rows(t, output_of(s), ["a"], 3)
+    fill_rows(t, output_of(s), ["b"], 3)
+    let r = rig(s)
+    press_output(r, "result-next")
+    t.equal(run_of(ui.get(r.state)).set, 1)
+    press_output(r, "result-next")
+    t.equal(run_of(ui.get(r.state)).set, 1)
+    press_output(r, "result-previous")
+    t.equal(run_of(ui.get(r.state)).set, 0)
+}
+
+fn test_a_single_result_set_has_no_chooser(t: *testing.T) {
+    var s = running_shell("select 1")
+    fill_rows(t, output_of(s), ["a"], 300)
+    s.tabs = tabs_grid_edited(s.tabs, grid_at(440.0))
+    let r = rig(s)
+    press_output(r, "result-next")
+    t.equal(run_of(ui.get(r.state)).grid.top, 440.0)
+}
+
+fn test_two_result_sets_have_a_chooser(t: *testing.T) {
+    var s = running_shell("select 1")
+    fill_rows(t, output_of(s), ["a"], 300)
+    fill_rows(t, output_of(s), ["b"], 300)
+    s.tabs = tabs_grid_edited(s.tabs, grid_at(440.0))
+    let r = rig(s)
+    press_output(r, "result-next")
+    t.equal(run_of(ui.get(r.state)).grid.top, 0.0)
+}
+
+fn test_the_header_tabs_switch_between_results_and_messages(t: *testing.T) {
+    let s = running_shell("select 1")
+    fill_rows(t, output_of(s), ["a"], 3)
+    let r = rig(s)
+    press_output(r, "tab-messages")
+    t.equal(run_of(ui.get(r.state)).view, OutputView.Messages)
+    press_output(r, "tab-results")
+    t.equal(run_of(ui.get(r.state)).view, OutputView.Results)
+}
+
+fn test_a_message_with_a_line_scrolls_the_editor_to_it(t: *testing.T) {
+    var s = running_shell(numbered_body(100))
+    say(t, output_of(s), core.Entry.Message(40, none, "208", 16, "bad"))
+    let r = ed_rig(s)
+    shot(r)
+    press_output(r, "output-0")
+    shot(r)
+    t.equal(ui.text_area_top_line(r.cx, editor_key(1)), 39)
+}
+
+fn test_a_batch_row_quotes_the_first_words_of_its_script(t: *testing.T) {
+    let s = running_shell("select 1\r\nfrom  dual\r\ngo\r\nselect 2")
+    t.equal(batch_excerpt(s.tabs.items[0], 1), "select 1 from dual")
+    t.equal(batch_excerpt(s.tabs.items[0], 4), "select 2")
+    t.equal(batch_excerpt(s.tabs.items[0], 3), "")
+}
+
+fn test_the_output_takes_the_lower_share_of_the_editor_column(t: *testing.T) {
+    let s = running_shell("select 1")
+    let sc = shot(rig(s))
+    var tops: f32[] = []
+    for q in sc.quads {
+        if is_colour(q.background, islands.default_theme().border) && near(q.bounds.height, 1.0) && q.bounds.width > 600.0 {
+            tops.push(q.bounds.y)
+        }
+    }
+    t.equal(tops.len, 5)
+    let editor_height = tops[2] - (tops[1] + 1.0)
+    let output_height = tops[4] - tops[2]
+    t.is_true(output_height > editor_height)
+    t.is_true(editor_height > 150.0)
+}
+
+fn test_a_fresh_tab_has_no_output_panel(t: *testing.T) {
+    let sc = shot(rig(editing("select 1")))
+    var wide = 0
+    for q in sc.quads {
+        if is_colour(q.background, islands.default_theme().border) && near(q.bounds.height, 1.0) && q.bounds.width > 600.0 {
+            wide += 1
+        }
+    }
+    t.equal(wide, 3)
+}
+
+fn ran_batches(s: Shell, body: str) -> Shell {
+    var tab = s.tabs.items[0]
+    var run = tab.run ?? Run { started: 0 }
+    run.batch_lines = engine_work_lines(engine_work(sql.Dialect.TSql, body, 1))
+    tab.run = run
+    var next = s
+    next.tabs = tabs_replaced(s.tabs, 0, tab)
+    next
+}
+
+fn faded_with(sc: scene.Scene, colour: geometry.Color) -> i64 {
+    var found = 0
+    for q in sc.quads {
+        let c = q.background
+        if near(c.r, colour.r) && near(c.g, colour.g) && near(c.b, colour.b) && c.a > 0.0 && c.a < colour.a - 0.01 {
+            found += 1
+        }
+    }
+    found
+}
+
+fn flash_rig(s: Shell) -> Rig {
+    let r = ed_rig(s)
+    ui.set_reduced_motion(r.cx, some(false))
+    shot(r)
+    r
+}
+
+fn test_a_batch_row_flashes_the_lines_of_its_batch_then_fades(t: *testing.T) {
+    let look = islands.default_theme()
+    let body = "select 1\r\ngo\r\nselect 2\r\nfrom dual\r\ngo\r\nselect 3"
+    let s = ran_batches(running_shell(body), body)
+    say(t, output_of(s), core.Entry.Batch(2, 3))
+    let r = flash_rig(s)
+    click_centre(r, "output-0")
+    t.equal(count_with(shot(r), look.line_flash), 2)
+    ui.advance_clock(r.cx, islands.flash_hold_ms + islands.flash_fade_ms / 2)
+    let fading = shot(r)
+    t.equal(count_with(fading, look.line_flash), 0)
+    t.equal(faded_with(fading, look.line_flash), 2)
+    ui.advance_clock(r.cx, islands.flash_fade_ms)
+    t.equal(faded_with(shot(r), look.line_flash) + count_with(shot(r), look.line_flash), 0)
+    ui.set_reduced_motion(r.cx, none)
+}
+
+fn test_a_message_row_flashes_only_the_line_it_points_at(t: *testing.T) {
+    let look = islands.default_theme()
+    let s = running_shell(numbered_body(20))
+    say(t, output_of(s), core.Entry.Message(5, none, "208", 16, "bad"))
+    let r = flash_rig(s)
+    click_centre(r, "output-0")
+    t.equal(count_with(shot(r), look.line_flash), 1)
+    ui.set_reduced_motion(r.cx, none)
+}
+
+fn test_after_an_edit_a_batch_row_flashes_only_the_line_it_starts_on(t: *testing.T) {
+    let look = islands.default_theme()
+    let body = "select 1\r\ngo\r\nselect 2\r\nfrom dual\r\ngo\r\nselect 3"
+    let s = ran_batches(running_shell(body), body)
+    say(t, output_of(s), core.Entry.Batch(2, 3))
+    let r = flash_rig(s)
+    ui.set_focus(r.cx, editor_key(1))
+    ed_type(r, "x")
+    click_centre(r, "output-0")
+    t.equal(count_with(shot(r), look.line_flash), 1)
+    ui.set_reduced_motion(r.cx, none)
+}

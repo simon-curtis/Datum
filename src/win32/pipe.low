@@ -1,0 +1,203 @@
+import std/io
+
+extern "kernel32" {
+    fn CreateNamedPipeW(name: ptr, open_mode: u32, pipe_mode: u32, instances: u32, out_size: u32, in_size: u32, timeout: u32, security: ptr) -> i64
+    fn ConnectNamedPipe(pipe: i64, overlapped: ptr) -> i32
+    fn CreateFileW(name: ptr, access: u32, share: u32, security: ptr, disposition: u32, flags: u32, template: i64) -> i64
+    fn CreateEventW(attributes: ptr, manual: i32, initial: i32, name: ptr) -> i64
+    fn ReadFile(handle: i64, buffer: ptr, count: u32, mut done: u32, overlapped: ptr) -> i32
+    fn WriteFile(handle: i64, buffer: ptr, count: u32, mut done: u32, overlapped: ptr) -> i32
+    fn GetOverlappedResult(handle: i64, overlapped: ptr, mut done: u32, wait: i32) -> i32
+    fn CancelIoEx(handle: i64, overlapped: ptr) -> i32
+    fn WaitForSingleObject(handle: i64, millis: u32) -> u32
+}
+
+const access_duplex: u32 = 3
+const flag_overlapped: u32 = 0x40000000
+const flag_first_instance: u32 = 0x80000
+const mode_byte_wait_local: u32 = 8
+const unlimited_instances: u32 = 255
+const pipe_buffer: u32 = 65536
+const generic_read_write: u32 = 0xC0000000
+const open_existing: u32 = 3
+const no_handle: i64 = -1
+const overlapped_size = 32
+const overlapped_event = 24
+const wait_signalled: u32 = 0
+const largest_transfer = 1073741824
+const error_file_not_found: u32 = 2
+const error_path_not_found: u32 = 3
+const error_access_denied: u32 = 5
+const error_broken_pipe: u32 = 109
+const error_pipe_busy: u32 = 231
+const error_no_data: u32 = 232
+const error_pipe_not_connected: u32 = 233
+const error_pipe_connected: u32 = 535
+const error_io_pending: u32 = 997
+
+fn is_closed(code: u32) -> bool {
+    code == error_broken_pipe || code == error_no_data || code == error_pipe_not_connected
+}
+
+fn new_event() -> i64 ! PipeError {
+    let event = CreateEventW(null, 1, 0, null)
+    if event == 0 {
+        fail Failed("CreateEventW", last_error())
+    }
+    event
+}
+
+fn operation_for(event: i64) -> u8[] {
+    let operation = io.buffer(overlapped_size)
+    io.set_le64(operation, overlapped_event, event)
+    operation
+}
+
+fn settle(handle: i64, operation: ptr, event: i64, code: u32, call: str, timeout_ms: i64) -> i64 ! PipeError {
+    var done: u32 = 0
+    if code != 0 {
+        if code != error_io_pending {
+            if is_closed(code) {
+                fail Closed
+            }
+            fail Failed(call, code)
+        }
+        if timeout_ms < 0 {
+            wait_readable(event)
+        } else if WaitForSingleObject(event, u32(timeout_ms)) != wait_signalled {
+            let _ = CancelIoEx(handle, operation)
+            if GetOverlappedResult(handle, operation, mut done, 1) != 0 {
+                return i64(done)
+            }
+            fail TimedOut
+        }
+    }
+    if GetOverlappedResult(handle, operation, mut done, 1) == 0 {
+        let failed = last_error()
+        if is_closed(failed) {
+            fail Closed
+        }
+        fail Failed(call, failed)
+    }
+    i64(done)
+}
+
+pub fn pipe_listen(name: str, first: bool) -> i64 ! PipeError {
+    let units = wide(name)
+    let address = pin(units)
+    defer unpin(address)
+    var open_mode = access_duplex | flag_overlapped
+    if first {
+        open_mode = open_mode | flag_first_instance
+    }
+    let handle = CreateNamedPipeW(address, open_mode, mode_byte_wait_local, unlimited_instances, pipe_buffer, pipe_buffer, 0, null)
+    if handle == no_handle {
+        let code = last_error()
+        if code == error_access_denied {
+            fail Taken
+        }
+        if code == error_pipe_busy {
+            fail Busy
+        }
+        fail Failed("CreateNamedPipeW", code)
+    }
+    handle
+}
+
+pub fn pipe_accept(server: i64) ! PipeError {
+    let event = new_event()?
+    defer {
+        let _ = CloseHandle(event)
+    }
+    let operation = operation_for(event)
+    let kept = pin(operation)
+    defer unpin(kept)
+    if ConnectNamedPipe(server, kept) != 0 {
+        return
+    }
+    let code = last_error()
+    if code == error_pipe_connected {
+        return
+    }
+    settle(server, kept, event, code, "ConnectNamedPipe", -1)?
+}
+
+pub fn pipe_dial(name: str) -> i64 ! PipeError {
+    let units = wide(name)
+    let address = pin(units)
+    defer unpin(address)
+    let handle = CreateFileW(address, generic_read_write, 0, null, open_existing, flag_overlapped, 0)
+    if handle == no_handle {
+        let code = last_error()
+        if code == error_pipe_busy {
+            fail Busy
+        }
+        if code == error_file_not_found || code == error_path_not_found {
+            fail NotFound
+        }
+        fail Failed("CreateFileW", code)
+    }
+    handle
+}
+
+pub fn pipe_read(handle: i64, into: u8[], timeout_ms: i64) -> i64 ! PipeError {
+    if into.len == 0 {
+        return 0
+    }
+    let event = new_event()?
+    defer {
+        let _ = CloseHandle(event)
+    }
+    let operation = operation_for(event)
+    let kept = pin(operation)
+    defer unpin(kept)
+    let data = pin(into)
+    defer unpin(data)
+    var done: u32 = 0
+    var code: u32 = 0
+    if ReadFile(handle, data, u32(into.len), mut done, kept) == 0 {
+        code = last_error()
+    }
+    settle(handle, kept, event, code, "ReadFile", timeout_ms) catch {
+        Closed => return 0
+        error => fail error
+    }
+}
+
+pub fn pipe_write(handle: i64, data: u8[], timeout_ms: i64) ! PipeError {
+    var sent = 0
+    for sent < data.len {
+        let chunk = data[sent..]
+        let count = write_once(handle, chunk, timeout_ms)?
+        sent += count
+    }
+}
+
+fn write_once(handle: i64, chunk: u8[], timeout_ms: i64) -> i64 ! PipeError {
+    let event = new_event()?
+    defer {
+        let _ = CloseHandle(event)
+    }
+    let operation = operation_for(event)
+    let kept = pin(operation)
+    defer unpin(kept)
+    let address = pin(chunk)
+    defer unpin(address)
+    var done: u32 = 0
+    var code: u32 = 0
+    var size = chunk.len
+    if size > largest_transfer {
+        size = largest_transfer
+    }
+    if WriteFile(handle, address, u32(size), mut done, kept) == 0 {
+        code = last_error()
+    }
+    settle(handle, kept, event, code, "WriteFile", timeout_ms) catch {
+        Closed => fail Failed("WriteFile", error_broken_pipe)
+        error => fail error
+    }
+}
+
+pub fn pipe_close(handle: i64) {
+    CloseHandle(handle)
+}

@@ -1,0 +1,136 @@
+import islands = std/ui/islands
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+pub const shell_root_id: str = "shell-root"
+pub const output_split_id: str = "output-split"
+pub const panel_handle_id: str = "panel-resize"
+pub const details_handle_id: str = "details-resize"
+pub const output_handle_id: str = "output-resize"
+const panel_kind: str = "panel-resize"
+const details_kind: str = "details-resize"
+const output_kind: str = "output-resize"
+
+fn with_panes(shell: Shell, panes: Panes) -> Shell {
+    var next = shell
+    next.panes = panes
+    next.widths = panes_widths(panes, shell.widths.viewport, shell.panel_open, shell.details_open)
+    next
+}
+
+fn with_widths(shell: Shell, widths: Widths) -> Shell {
+    var next = shell
+    next.widths = widths
+    next
+}
+
+fn viewport_width(cx: ui.Context) -> f32 {
+    let bounds = ui.bounds_of(cx, shell_root_id) ?? return f32(window_width)
+    if bounds.width < 1.0 {
+        return f32(window_width)
+    }
+    bounds.width
+}
+
+fn widths_same(left: Widths, widths: Widths) -> bool {
+    left.panel == widths.panel && left.details == widths.details && left.overlay == widths.overlay && left.work == widths.work && left.viewport == widths.viewport
+}
+
+/// Fits the panes to the window as the last frame drew it, asking for one more frame when the fit changes, and returns the shell to draw.
+pub fn layout_synced(cx: ui.Context, state: ui.Signal[Shell]) -> Shell {
+    let shell = ui.get(state)
+    let widths = panes_widths(shell.panes, viewport_width(cx), shell.panel_open, shell.details_open)
+    if widths_same(widths, shell.widths) {
+        return shell
+    }
+    ui.update(state, fn(next: Shell) -> Shell { with_widths(next, widths) })
+    ui.get(state)
+}
+
+fn panes_failed(shell: Shell, message: str) -> Shell {
+    with_tabs(with_notice(shell, some(message)), tabs_noticed(shell.tabs, some(message)))
+}
+
+/// Writes the pane sizes to the appearance file when they differ from it, reporting a failure as the shell's notice and in the editor's status bar.
+pub fn panes_kept(shell: Shell) -> Shell {
+    if shell.host.directory.len == 0 || !panes_unsaved(shell) {
+        return shell
+    }
+    panes_saved(shell.panes, shell.host.directory) catch {
+        error => return panes_failed(shell, failure_message(error))
+    }
+    var next = shell
+    next.appearance = panes_written(shell.appearance, shell.panes)
+    next
+}
+
+fn panes_dropped(state: ui.Signal[Shell]) -> fn(ui.DropEvent) {
+    fn(event: ui.DropEvent) {
+        ui.update(state, panes_kept)
+    }
+}
+
+fn panes_released_outside(state: ui.Signal[Shell]) -> fn(ui.MouseUpEvent) {
+    fn(event: ui.MouseUpEvent) {
+        ui.update(state, panes_kept)
+    }
+}
+
+fn panel_dragged(state: ui.Signal[Shell]) -> fn(ui.DragMoveEvent) {
+    fn(event: ui.DragMoveEvent) {
+        let width = event.position.x - islands.rail_width - island_gap / 2.0
+        ui.update(state, fn(shell: Shell) -> Shell { with_panes(shell, panes_with_panel(shell.panes, width)) })
+    }
+}
+
+fn details_dragged(state: ui.Signal[Shell]) -> fn(ui.DragMoveEvent) {
+    fn(event: ui.DragMoveEvent) {
+        ui.update(state, fn(shell: Shell) -> Shell {
+            let right = shell.widths.viewport - islands.rail_width - island_gap / 2.0
+            with_panes(shell, panes_with_details(shell.panes, right - event.position.x))
+        })
+    }
+}
+
+fn output_dragged(state: ui.Signal[Shell]) -> fn(ui.DragMoveEvent) {
+    fn(event: ui.DragMoveEvent) {
+        let height = event.bounds.y + event.bounds.height - event.position.y
+        ui.update(state, fn(shell: Shell) -> Shell { with_panes(shell, panes_with_output(shell.panes, height, event.bounds.height)) })
+    }
+}
+
+/// Returns `root` taking the drags of the panel and details handles wherever the pointer goes, and saving the sizes when any handle is released, inside the window or out of it.
+pub fn panes_resizable(state: ui.Signal[Shell], root: ui.Element) -> ui.Element {
+    let dropped = panes_dropped(state)
+    root.on_drag_move(panel_kind, panel_dragged(state)).on_drag_move(details_kind, details_dragged(state)).on_drop(panel_kind, dropped).on_drop(details_kind, dropped).on_drop(output_kind, dropped).on_mouse_up_out(platform.Button.Left, panes_released_outside(state))
+}
+
+const handle_inset: f32 = (island_gap - islands.resize_strip_width) / 2.0
+
+/// The strip centred on the canvas gap to the right of the side panel.
+pub fn panel_handle() -> ui.Element {
+    islands.resize_strip(panel_handle_id).right(handle_inset).on_drag(panel_kind, "", islands.resize_ghost)
+}
+
+/// The strip centred on the canvas gap to the left of the details pane.
+pub fn details_handle() -> ui.Element {
+    islands.resize_strip(details_handle_id).left(handle_inset).on_drag(details_kind, "", islands.resize_ghost)
+}
+
+/// Stacks the editor over the results, the results taking `share` of the room and never less than the lowest output height, with the strip on their top line that drags the share.
+pub fn output_split(state: ui.Signal[Shell], look: islands.Theme, upper: ui.Element, lower: ui.Element, share: f32) -> ui.Element {
+    let results = share * percent
+    let handle = islands.resize_divider(look, output_handle_id).on_drag(output_kind, "", islands.resize_ghost)
+    let editor = upper.height(0.0).grow(percent - results)
+    let output = ui.column(ui.div()).relative().height(0.0).grow(results).min_height(lowest_output).child(lower.height(0.0).grow(1.0)).child(handle)
+    ui.column(ui.div()).id(output_split_id).grow(1.0).min_height(0.0).overflow_hidden().on_drag_move(output_kind, output_dragged(state)).child(editor).child(output)
+}
+
+/// A toolbar control that shows its label, or only its icon once `bare`.
+pub fn toolbar_tool(look: islands.Theme, bare: bool, name: str, glyph: str, colour: geometry.Color, label: str, clicked: fn()) -> ui.Element {
+    if bare {
+        return islands.tool_icon(look, name, glyph, colour, clicked)
+    }
+    islands.tool_button(look, name, glyph, colour, label, clicked)
+}

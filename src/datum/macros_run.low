@@ -1,0 +1,173 @@
+import app
+import islands = std/ui/islands
+import std/text
+import std/ui
+import std/ui/geometry
+
+pub const macros_menu_id: str = "macros-menu"
+pub const macros_none_yet: str = "No macros yet; add them in Settings, Macros"
+
+/// One macro the toolbar menu lists: its slot and the label it shows.
+pub struct MacroChoice {
+    pub slot: i64
+    pub label: str
+}
+
+pub struct MacrosMenu {
+    pub menu: PanelMenu
+    pub choices: MacroChoice[] = []
+    pub tab: i64 = -1
+}
+
+pub fn macro_action(slot: i64) -> str {
+    "editor.run_macro_{slot + 1}"
+}
+
+pub fn macro_chord(slot: i64) -> str {
+    "ctrl-alt-{slot + 1}"
+}
+
+pub fn macro_empty_notice(slot: i64) -> str {
+    "Macro {slot + 1} is empty; set it in Settings, Macros"
+}
+
+pub fn macro_selection_notice(label: str) -> str {
+    "{label} uses the selection; select some text first"
+}
+
+fn macro_label(slot: i64, chosen: app.Macro) -> str {
+    if text.trim(chosen.name).len == 0 {
+        return "Macro {slot + 1}"
+    }
+    chosen.name
+}
+
+fn macro_blank(chosen: app.Macro) -> bool {
+    text.trim(chosen.sql).len == 0
+}
+
+fn macros_listed(state: ui.Signal[Shell]) -> app.Macro[]? {
+    let shell = ui.get(state)
+    if !settings_has_directory(shell) {
+        return []
+    }
+    let listed = app.load_macros(shell.host.directory) catch {
+        error => {
+            noticed(state, failure_message(error))
+            return none
+        }
+    }
+    some(listed)
+}
+
+fn macro_selected_text(shell: Shell, tab: Tab) -> str {
+    let part = engine_selected(shell, tab) ?? return ""
+    part.text
+}
+
+/// Runs the macro in `slot` for its Control+Alt chord, unless the keyboard layout types a character on that digit with Control and Alt held, as AltGr does; then the chord is left to the text it types, and the action goes on to the focused field.
+pub fn macro_keyed(state: ui.Signal[Shell], slot: i64) {
+    let shell = ui.get(state)
+    let cx = shell.host.context ?? return
+    if shell.host.altgr(slot + 1) {
+        ui.propagate(cx)
+        return
+    }
+    macro_run(state, slot)
+}
+
+/// Runs the macro in `slot` over the active tab's connection, with the selected text where it says `$SELECTION$`. A macro that is empty, or that needs a selection there is none of, says so in the tab's notice instead.
+pub fn macro_run(state: ui.Signal[Shell], slot: i64) {
+    let shell = ui.get(state)
+    let tab = tabs_active(shell.tabs) ?? return
+    let listed = macros_listed(state) ?? return
+    var chosen = app.Macro { name: "", sql: "" }
+    if slot >= 0 && slot < listed.len {
+        chosen = listed[slot]
+    }
+    if macro_blank(chosen) {
+        noticed(state, macro_empty_notice(slot))
+        return
+    }
+    let selection = macro_selected_text(shell, tab)
+    if text.contains(chosen.sql, app.macro_selection) && selection.len == 0 {
+        noticed(state, macro_selection_notice(macro_label(slot, chosen)))
+        return
+    }
+    let expanded = app.expand_macro(chosen.sql, selection)
+    run_part(state, some(EngineSelected { text: expanded, line: 1 }))
+}
+
+fn macro_choices(listed: app.Macro[]) -> MacroChoice[] {
+    var found: MacroChoice[] = []
+    for slot, chosen in listed {
+        if !macro_blank(chosen) {
+            found.push(MacroChoice { slot, label: macro_label(slot, chosen) })
+        }
+    }
+    found
+}
+
+pub fn macros_menu_prepared(cx: ui.Context, state: ui.Signal[Shell]) {
+    let menu = panel_menu_new(cx, macros_menu_id)
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var next = shell
+        next.macros_menu = some(MacrosMenu { menu })
+        next
+    })
+}
+
+/// Lists the macros that have SQL, each with the chord that runs it.
+pub fn macros_menu_items(state: ui.Signal[Shell], choices: MacroChoice[]) -> islands.MenuItem[] {
+    var items: islands.MenuItem[] = []
+    for choice in choices {
+        let slot = choice.slot
+        let item = islands.plain(choice.label, "zap", fn() { macro_run(state, slot) })
+        items.push(islands.hint(item, "Ctrl+Alt+{slot + 1}"))
+    }
+    items
+}
+
+/// Opens the macro menu at `at`, or says in the tab's notice that no macro has SQL yet.
+pub fn macros_opened(state: ui.Signal[Shell], at: geometry.Point) {
+    let current = ui.get(state)
+    let held = current.macros_menu ?? return
+    let tab = tabs_active(current.tabs) ?? return
+    let listed = macros_listed(state) ?? return
+    let choices = macro_choices(listed)
+    if choices.len == 0 {
+        noticed(state, macros_none_yet)
+        return
+    }
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var next = shell
+        next.macros_menu = some(MacrosMenu { menu: held.menu, choices, tab: tab.id })
+        next
+    })
+    panel_menu_opened(held.menu, at)
+}
+
+/// Returns the click handler that opens the macro menu at the pointer.
+pub fn macros_pressed(state: ui.Signal[Shell]) -> fn(ui.ClickEvent) {
+    fn(event: ui.ClickEvent) { macros_opened(state, event.position) }
+}
+
+fn macros_tab_changed(shell: Shell, held: MacrosMenu) -> bool {
+    match tabs_active(shell.tabs) {
+        some(tab) => tab.id != held.tab
+        none => true
+    }
+}
+
+/// Adds the macro menu to `root` while it is open, and closes it when the active tab is no longer the one that opened it.
+pub fn macros_added(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, root: ui.Element) -> ui.Element {
+    let held = shell.macros_menu ?? return root
+    if !islands.menu_is_open(held.menu.menu) {
+        return root
+    }
+    if macros_tab_changed(shell, held) {
+        islands.dismiss_menu(held.menu.menu)
+        return root
+    }
+    root.child(islands.menu_element(look, held.menu.menu, macros_menu_items(state, held.choices)))
+}

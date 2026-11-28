@@ -1,0 +1,240 @@
+import std/file
+import std/json
+import std/testing
+import std/text
+
+fn opened(t: *testing.T, location: str) -> Workspace {
+    load_workspace(location) catch { e => t.unexpected(failure_text(e), Workspace {}) }
+}
+
+fn recalled(t: *testing.T, folder: str) -> Workspace {
+    last_workspace(folder) catch { e => t.unexpected(failure_text(e), Workspace {}) }
+}
+
+fn saved(t: *testing.T, workspace: Workspace, location: str) -> Workspace {
+    var copy = workspace
+    save_workspace(mut copy, location) catch { e => t.fatal(failure_text(e)) }
+    copy
+}
+
+fn remembered(t: *testing.T, workspace: Workspace, folder: str) {
+    remember_workspace(workspace, folder) catch { e => t.fatal(failure_text(e)) }
+}
+
+fn parsed_json(t: *testing.T, content: str) -> json.Value {
+    json.parse(bytes(content)) catch { e => t.unexpected("{content} is not JSON", json.Value.Null) }
+}
+
+fn same_roots(t: *testing.T, got: Root[], want: Root[]) {
+    t.equal(got.len, want.len)
+    if got.len != want.len {
+        return
+    }
+    for i in 0..got.len {
+        t.is_true(same_path(got[i].path, want[i].path))
+        t.equal(got[i].name, want[i].name)
+    }
+}
+
+fn workspace_failure(location: str) -> str {
+    let workspace = load_workspace(location) catch { e => return failure_text(e) }
+    "loaded {workspace.roots.len}"
+}
+
+fn save_failure(location: str) -> str {
+    var workspace = Workspace {}
+    save_workspace(mut workspace, location) catch { e => return failure_text(e) }
+    "saved"
+}
+
+fn last_failure(folder: str) -> str {
+    let workspace = last_workspace(folder) catch { e => return failure_text(e) }
+    "loaded {workspace.roots.len}"
+}
+
+fn test_an_azure_data_studio_workspace_opens_with_its_folders_beside_it(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let location = "{folder}/Workspaces/Harness.code-workspace"
+    write_file(t, location, "{{\n\t\"folders\": [\n\t\t{{ \"path\": \"../Orders\" }},\n\t\t{{ \"path\": \"../Staff\", \"name\": \"Security\" }}, // trailing\n\t],\n\t\"settings\": {{}}\n}}")
+    let workspace = opened(t, location)
+    same_roots(t, workspace.roots, [Root { path: join_path(folder, "Orders"), name: "Orders" }, Root { path: join_path(folder, "Staff"), name: "Security" }])
+    t.equal(workspace_title(workspace), "Harness")
+}
+
+fn test_saving_writes_relative_folders_and_keeps_other_settings(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let location = "{folder}/Workspaces/Mine.code-workspace"
+    write_file(t, location, "{{\"folders\":[],\"settings\":{{\"files.encoding\":\"utf8\"}}}}")
+    var workspace = folder_workspace(join_path(folder, "Warehouse"))
+    t.is_true(add_root(mut workspace, "Z:\\elsewhere\\Scripts"))
+    let written = saved(t, workspace, location)
+    let document = parsed_json(t, read_file(t, location))
+    t.is_true(json.equal(json.field(document, "folders"), parsed_json(t, "[{{\"path\":\"../Warehouse\"}},{{\"path\":\"Z:/elsewhere/Scripts\"}}]")))
+    t.equal(json.text_of(json.field(document, "settings"), "files.encoding"), "utf8")
+    t.equal(written.file, location)
+    same_roots(t, opened(t, location).roots, workspace.roots)
+}
+
+fn test_the_last_workspace_is_remembered_by_file_or_by_folders(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    t.is_true(workspace_is_empty(recalled(t, folder)))
+    t.is_true(recalled(t, folder).file == none)
+    let folders = folder_workspace(join_path(folder, "Databases"))
+    remembered(t, folders, folder)
+    let back = recalled(t, folder)
+    t.is_true(back.file == none)
+    same_roots(t, back.roots, folders.roots)
+    let location = "{folder}/Team.code-workspace"
+    let named = saved(t, folder_workspace(join_path(folder, "Databases")), location)
+    remembered(t, named, folder)
+    t.equal(recalled(t, folder).file, location)
+}
+
+fn test_remembering_writes_the_pretty_record_serde_writes(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    remembered(t, Workspace { file: none, roots: [new_root("C:\\Databases"), new_root("D:\\More")] }, folder)
+    t.equal(read_file(t, "{folder}/workspace.json"), "{{\n  \"folders\": [\n    \"C:\\\\Databases\",\n    \"D:\\\\More\"\n  ]\n}}")
+    remembered(t, Workspace { file: "C:\\Team.code-workspace", roots: [new_root("C:\\Databases")] }, folder)
+    t.equal(read_file(t, "{folder}/workspace.json"), "{{\n  \"file\": \"C:\\\\Team.code-workspace\",\n  \"folders\": []\n}}")
+    t.is_false(file.exists("{folder}/workspace.json.saving"))
+}
+
+fn test_the_records_the_rust_app_writes_recall_folders_and_ignore_what_they_do_not_know(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    write_file(t, "{folder}/workspace.json", "{{\n  \"folders\": [\n    \"C:\\\\Databases\",\n    \"D:\\\\More\"\n  ],\n  \"opened\": 3\n}}")
+    let workspace = recalled(t, folder)
+    t.is_true(workspace.file == none)
+    t.equal(workspace.roots.len, 2)
+    t.equal(workspace.roots[0], Root { path: "C:\\Databases", name: "Databases" })
+    t.equal(workspace.roots[1], Root { path: "D:\\More", name: "More" })
+    write_file(t, "{folder}/workspace.json", "{{\"file\": null}}")
+    t.equal(recalled(t, folder).roots.len, 0)
+    write_file(t, "{folder}/workspace.json", "{{}}")
+    t.is_true(workspace_is_empty(recalled(t, folder)))
+}
+
+fn test_a_remembered_file_that_has_gone_is_a_failure_to_read(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let missing = "{folder}/Gone.code-workspace"
+    write_file(t, "{folder}/workspace.json", "{{\"file\": \"{text.replace(missing, "\\", "\\\\")}\", \"folders\": []}}")
+    t.is_true(text.starts_with(last_failure(folder), "{missing} cannot be read: "))
+}
+
+fn test_a_record_that_is_not_one_is_reported_with_its_path(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    write_file(t, "{folder}/workspace.json", "[1, 2]")
+    t.is_true(text.starts_with(last_failure(folder), "{folder}/workspace.json is not a valid workspace record: "))
+}
+
+fn test_a_file_that_is_not_json_is_not_a_valid_workspace(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let location = "{folder}/Broken.code-workspace"
+    write_file(t, location, "{{\"folders\": [")
+    t.is_true(text.starts_with(workspace_failure(location), "{location} is not a valid workspace: "))
+}
+
+fn test_folders_without_a_path_are_skipped_and_other_shapes_have_no_folders(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let location = "{folder}/Odd.code-workspace"
+    write_file(t, location, "{{\"folders\": [{{\"name\": \"x\"}}, {{\"path\": 3}}, 7, {{\"path\": \"A\"}}]}}")
+    same_roots(t, opened(t, location).roots, [Root { path: join_path(folder, "A"), name: "A" }])
+    write_file(t, location, "[1]")
+    t.equal(opened(t, location).roots.len, 0)
+    write_file(t, location, "{{\"folders\": {{\"path\": \"A\"}}}}")
+    t.equal(opened(t, location).roots.len, 0)
+}
+
+fn test_the_last_of_two_members_with_one_name_wins_as_it_does_in_serde_json(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let location = "{folder}/Twice.code-workspace"
+    write_file(t, location, "{{\"folders\": [{{\"path\": \"A\"}}], \"folders\": [{{\"path\": \"B\", \"path\": \"C\"}}]}}")
+    same_roots(t, opened(t, location).roots, [Root { path: join_path(folder, "C"), name: "C" }])
+}
+
+fn test_saving_a_fresh_file_writes_sorted_keys_and_names_only_where_they_differ(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let location = "{folder}/Fresh.code-workspace"
+    var workspace = folder_workspace(join_path(folder, "Orders"))
+    workspace.roots.push(Root { path: join_path(folder, "Staff"), name: "Security" })
+    saved(t, workspace, location)
+    t.equal(read_file(t, location), "{{\n  \"folders\": [\n    {{\n      \"path\": \"Orders\"\n    }},\n    {{\n      \"name\": \"Security\",\n      \"path\": \"Staff\"\n    }}\n  ],\n  \"settings\": {{}}\n}}")
+}
+
+fn test_saving_keeps_comments_out_but_every_other_member_and_sorts_them(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let location = "{folder}/Rich.code-workspace"
+    write_file(t, location, "{{\n  // editor\n  \"settings\": {{\"b\": [1, 2.5, true, null], \"a\": \"x\",}},\n  \"extensions\": {{\"recommendations\": [\"ms-mssql\"]}},\n}}")
+    saved(t, folder_workspace(join_path(folder, "Orders")), location)
+    t.equal(read_file(t, location), "{{\n  \"extensions\": {{\n    \"recommendations\": [\n      \"ms-mssql\"\n    ]\n  }},\n  \"folders\": [\n    {{\n      \"path\": \"Orders\"\n    }}\n  ],\n  \"settings\": {{\n    \"a\": \"x\",\n    \"b\": [\n      1,\n      2.5,\n      true,\n      null\n    ]\n  }}\n}}")
+}
+
+fn test_an_unreadable_or_non_object_file_is_replaced_by_a_fresh_document(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let location = "{folder}/Old.code-workspace"
+    write_file(t, location, "[1, 2]")
+    saved(t, folder_workspace(join_path(folder, "Orders")), location)
+    let document = parsed_json(t, read_file(t, location))
+    t.is_true(json.equal(json.field(document, "settings"), parsed_json(t, "{{}}")))
+    write_file(t, location, "{{not json")
+    saved(t, Workspace {}, location)
+    t.is_true(json.equal(parsed_json(t, read_file(t, location)), parsed_json(t, "{{\"folders\": [], \"settings\": {{}}}}")))
+}
+
+fn test_saving_where_the_directory_is_missing_is_a_write_failure(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let location = "{folder}/absent/Never.code-workspace"
+    t.is_true(text.starts_with(save_failure(location), "{location} cannot be written: "))
+}
+
+fn test_roots_are_added_once_removed_by_path_and_found_by_the_deepest_match(t: *testing.T) {
+    var workspace = Workspace {}
+    t.is_true(workspace_is_empty(workspace))
+    t.is_true(workspace_title(workspace) == none)
+    t.is_true(add_root(mut workspace, "C:\\Work\\Databases"))
+    t.is_false(add_root(mut workspace, "C:\\Work\\Databases"))
+    t.is_false(add_root(mut workspace, "c:/Work/Databases/"))
+    t.equal(workspace_title(workspace), "Databases")
+    t.is_true(add_root(mut workspace, "C:\\Work\\Databases\\Sales"))
+    t.is_true(add_root(mut workspace, "C:\\Work"))
+    t.equal(workspace_title(workspace), "3 folders")
+    let found = root_of(workspace, "C:\\Work\\Databases\\Sales\\q.sql") ?? Root { path: "", name: "" }
+    t.equal(found.name, "Sales")
+    let wider = root_of(workspace, "C:\\Work\\Other\\q.sql") ?? Root { path: "", name: "" }
+    t.equal(wider.name, "Work")
+    t.is_true(root_of(workspace, "D:\\Work\\q.sql") == none)
+    t.is_true(root_of(workspace, "C:\\Workshop\\q.sql") == none)
+    remove_root(mut workspace, "C:\\Work\\Databases\\")
+    t.equal(workspace.roots.len, 2)
+    t.equal(workspace_title(Workspace { file: "C:\\Teams\\Harness.code-workspace", roots: workspace.roots }), "Harness")
+}
+
+fn test_the_default_name_of_a_root_is_its_last_folder_or_the_whole_path(t: *testing.T) {
+    t.equal(new_root("C:\\Work\\Databases").name, "Databases")
+    t.equal(new_root("C:\\").name, "C:\\")
+    t.equal(new_root("\\\\srv\\share\\Scripts").name, "Scripts")
+}
+
+fn test_device_and_verbatim_prefixes_are_one_component_each(t: *testing.T) {
+    t.equal(new_root("\\\\?\\UNC\\srv\\share\\Scripts").name, "Scripts")
+    t.equal(new_root("\\\\?\\UNC\\srv\\share").name, "\\\\?\\UNC\\srv\\share")
+    t.equal(new_root("\\\\.\\COM1").name, "\\\\.\\COM1")
+    t.equal(new_root("\\\\?\\vol\\Scripts").name, "Scripts")
+    t.is_true(same_path("\\\\?\\c:\\Work", "\\\\?\\C:\\Work"))
+    t.is_false(same_path("\\\\?\\vol\\Work", "\\\\?\\VOL\\Work"))
+    t.is_true(path_starts_with("\\\\?\\vol\\Work\\q.sql", "\\\\?\\vol\\Work"))
+    t.is_false(path_starts_with("\\\\?\\vol\\Work\\q.sql", "\\\\?\\Work"))
+}

@@ -1,0 +1,316 @@
+import git
+import islands = std/ui/islands
+import std/file
+import std/time
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+pub const commits_list_id: str = "git-graph"
+const commits_lane_width: f32 = 12.0
+const commits_line_width: f32 = 1.5
+const commits_dot: f32 = 3.5
+const commits_ring: f32 = 4.5
+const commits_hole: f32 = 2.0
+const commits_lanes_shown: i64 = 12
+
+fn commits_colour(look: islands.Theme, index: i64) -> geometry.Color {
+    let palette = [look.accent, look.ok, look.warn, look.syntax_keyword, look.syntax_string, look.danger, look.syntax_number]
+    palette[index % palette.len]
+}
+
+fn commits_x(lane: i64) -> f32 {
+    f32(lane) * commits_lane_width + commits_lane_width / 2.0
+}
+
+fn commits_link(painter: ui.Painter, look: islands.Theme, link: GraphLink, top: f32, bottom: f32) {
+    let colour = commits_colour(look, link.colour)
+    let top_point = geometry.point(commits_x(link.from), top)
+    let bottom_point = geometry.point(commits_x(link.to), bottom)
+    if link.from == link.to {
+        ui.stroke_line(painter, top_point, bottom_point, commits_line_width, colour)
+        return
+    }
+    let middle = (top + bottom) / 2.0
+    ui.stroke_cubic(painter, top_point, geometry.point(top_point.x, middle), geometry.point(bottom_point.x, middle), bottom_point, commits_line_width, colour)
+}
+
+fn commits_clipped(painted: fn(ui.Painter), row: GraphRow, lanes: i64) -> ui.Element {
+    let canvas = ui.canvas(painted).size(f32(row.width) * commits_lane_width, scm_row_height).shrink(0.0)
+    ui.div().size(f32(lanes) * commits_lane_width, scm_row_height).shrink(0.0).overflow_hidden().child(canvas)
+}
+
+fn commits_dotted(look: islands.Theme, row: GraphRow, lanes: i64, head: bool, merge: bool) -> ui.Element {
+    let painted = fn(painter: ui.Painter) {
+        let middle = painter.height / 2.0
+        for link in row.above {
+            commits_link(painter, look, link, 0.0, middle)
+        }
+        for link in row.below {
+            commits_link(painter, look, link, middle, painter.height)
+        }
+        let centre = geometry.point(commits_x(row.lane), middle)
+        let colour = commits_colour(look, row.colour)
+        if head {
+            ui.fill_circle(painter, centre, commits_ring, colour)
+            ui.fill_circle(painter, centre, commits_hole, look.surface)
+        } else {
+            ui.fill_circle(painter, centre, if merge { commits_hole + 0.5 } else { commits_dot }, colour)
+        }
+    }
+    commits_clipped(painted, row, lanes)
+}
+
+fn commits_passing(look: islands.Theme, row: GraphRow, lanes: i64) -> ui.Element {
+    let painted = fn(painter: ui.Painter) {
+        for link in row.through {
+            commits_link(painter, look, link, 0.0, painter.height)
+        }
+    }
+    commits_clipped(painted, row, lanes)
+}
+
+/// How long ago `then` was, in seconds since 1970, as a few characters: `now`, `5m`, `3h`, `2d`, `4w`, `7mo` or `2y`.
+pub fn commits_age(now: i64, then: i64) -> str {
+    let seconds = now - then
+    if seconds < 60 {
+        return "now"
+    }
+    let minutes = seconds / 60
+    if minutes < 60 {
+        return "{minutes}m"
+    }
+    let hours = minutes / 60
+    if hours < 24 {
+        return "{hours}h"
+    }
+    let days = hours / 24
+    match days {
+        < 14 => "{days}d"
+        < 60 => "{days / 7}w"
+        < 365 => "{days / 30}mo"
+        _ => "{days / 365}y"
+    }
+}
+
+fn commits_badge(look: islands.Theme, ref: git.Ref) -> ui.Element {
+    let glyph = match ref.kind {
+        Tag => "tag"
+        _ => "git-branch"
+    }
+    let tint = match ref.kind {
+        Remote => look.faint
+        _ => look.muted
+    }
+    let colour = if ref.current { look.accent } else { tint }
+    ui.row(ui.div()).height(18.0).shrink(0.0).items_center().gap(3.0).padding_xy(5.0, 0.0).rounded(9.0).background(geometry.with_alpha(colour, 0.14)).text_size(islands.caption_size).text_color(colour).child(islands.small_icon_in(glyph, colour)).child(ui.text(ref.short).nowrap())
+}
+
+fn commits_head_of(commits: CommitsState, commit: git.Commit) -> bool {
+    match commits.head {
+        some(head) => head.len > 0 && git.short_id(commit.id) == git.short_id(head)
+        none => false
+    }
+}
+
+fn commits_menu_opened(state: ui.Signal[Shell], wanted: CommitsMenu, at: geometry.Point) {
+    let chosen = ui.get(state).source_control.menu ?? return
+    commits_update(state, fn(commits: CommitsState) -> CommitsState {
+        var next = commits
+        next.menu = some(wanted)
+        next
+    })
+    panel_menu_opened(chosen, at)
+}
+
+fn commits_commit_row(state: ui.Signal[Shell], commits: CommitsState, lanes: i64, look: islands.Theme, position: i64, at: i64) -> ui.Element {
+    let commit = commits.commits[at]
+    let expanded = commits_listed(commits.expanded, commit.id)
+    let clicked = islands.click(fn() { commits_commit_toggled(state, at) })
+    let subject = ui.row(ui.div()).grow(1.0).min_width(0.0).overflow_hidden().child(ui.text(commit.subject).nowrap().ellipsis().text_color(if expanded { look.text } else { look.muted }))
+    var parts: ui.Element[] = [commits_dotted(look, commits.graph[at], lanes, commits_head_of(commits, commit), commit.parents.len > 1), subject]
+    for ref in commits_refs_at(commits, commit.id) {
+        parts.push(commits_badge(look, ref))
+    }
+    parts.push(ui.text(commits_age(time.now(), commit.time)).shrink(0.0).text_size(islands.small_size).text_color(look.faint))
+    let base = islands.row_with_clicks(look, "git-graph-{position}", false, clicked).height(scm_row_height).gap(islands.step(1.5)).padding_xy(0.0, 0.0).padding_left(islands.step(1.0)).padding_right(islands.step(2.0)).children(parts)
+    let opened = fn(event: ui.MouseDownEvent) { commits_menu_opened(state, CommitsMenu.Commit(commit.id), event.position) }
+    let tip = ["{git.short_id(commit.id)} · {commit.author} <{commit.email}>", commit.subject]
+    islands.tooltip_lines(look, base.on_mouse_down(platform.Button.Right, opened), tip)
+}
+
+fn commits_file_row(state: ui.Signal[Shell], commits: CommitsState, lanes: i64, look: islands.Theme, position: i64, at: i64, file: i64) -> ui.Element {
+    let found = commits_file_at(commits, at, file) ?? return ui.div().height(scm_row_height).shrink(0.0)
+    let commit = commits.commits[at]
+    let selected = commits.selected == some(CommitsPick { commit: commit.id, path: found.path })
+    let clicked = fn(event: ui.ClickEvent) { commits_file_chosen(state, at, file, event.click_count > 1) }
+    let glyph = if scm_is_sql(found.path) { "file-code" } else { "file" }
+    let change = git.Change { area: git.Area.Staged, status: found.status, path: found.path, original: found.original }
+    let detail = scm_detail(change, false) ?? ""
+    let pick = CommitsPick { commit: commit.id, path: found.path }
+    let opened = fn(event: ui.MouseDownEvent) { commits_file_pressed(state, pick, event.position) }
+    let base = islands.row_with_clicks(look, "git-graph-{position}", selected, clicked).height(scm_row_height).gap(islands.step(1.0)).padding_xy(0.0, 0.0).padding_left(islands.step(1.0)).child(commits_passing(look, commits.graph[at], lanes)).child(spacer(islands.step(2.0))).child(islands.small_icon(glyph)).child(ui.text(scm_file_name(found.path)).shrink(0.0)).child(scm_flexible(detail).text_size(islands.small_size).text_color(look.faint)).child(scm_letter_box(look, found.status)).child(spacer(0.0))
+    base.on_mouse_down(platform.Button.Right, opened)
+}
+
+fn commits_file_pressed(state: ui.Signal[Shell], pick: CommitsPick, at: geometry.Point) {
+    commits_update(state, fn(commits: CommitsState) -> CommitsState {
+        var next = commits
+        next.selected = some(pick)
+        next
+    })
+    let tracked = commits_target(ui.get(state).source_control) ?? return
+    commits_menu_opened(state, CommitsMenu.File(pick, file.exists(git.file_path(tracked.repository, pick.path))), at)
+}
+
+fn commits_note_row(commits: CommitsState, lanes: i64, look: islands.Theme, at: i64, message: str, failed: bool) -> ui.Element {
+    var parts: ui.Element[] = []
+    if at >= 0 {
+        parts.push(commits_passing(look, commits.graph[at], lanes))
+    }
+    parts.push(spacer(islands.step(3.0)))
+    parts.push(ui.text(message).grow(1.0).text_color(if failed { look.danger } else { look.faint }))
+    ui.row(ui.div()).height(scm_row_height).shrink(0.0).items_center().padding_left(islands.step(1.0)).text_size(islands.small_size).children(parts)
+}
+
+fn commits_more_row(state: ui.Signal[Shell], look: islands.Theme, position: i64) -> ui.Element {
+    let clicked = islands.click(fn() { commits_more(state) })
+    islands.row_with_clicks(look, "git-graph-{position}", false, clicked).height(scm_row_height).text_size(islands.small_size).child(islands.small_icon("chevron-down")).child(ui.text(commits_more_text))
+}
+
+fn commits_row(state: ui.Signal[Shell], commits: CommitsState, lanes: i64, look: islands.Theme, position: i64, line: CommitsLine) -> ui.Element {
+    match line {
+        Commit(at) => commits_commit_row(state, commits, lanes, look, position, at)
+        File(at, file) => commits_file_row(state, commits, lanes, look, position, at, file)
+        Note(at, message, failed) => commits_note_row(commits, lanes, look, at, message, failed)
+        More => commits_more_row(state, look, position)
+    }
+}
+
+fn commits_rows_between(state: ui.Signal[Shell], commits: CommitsState, lanes: i64, look: islands.Theme, lines: CommitsLine[]) -> fn(i64, i64) -> ui.Element[] {
+    fn(first: i64, end: i64) -> ui.Element[] {
+        var views: ui.Element[] = []
+        for position in first..end {
+            views.push(commits_row(state, commits, lanes, look, position, lines[position]))
+        }
+        views
+    }
+}
+
+fn commits_scope_button(state: ui.Signal[Shell], commits: CommitsState, look: islands.Theme) -> ui.Element {
+    let opened = fn(event: ui.ClickEvent) { commits_menu_opened(state, CommitsMenu.Branches, event.position) }
+    let label = ui.row(ui.div()).min_width(0.0).overflow_hidden().child(ui.text(commits_scope_label(commits)).nowrap().ellipsis())
+    let button = ui.row(ui.div()).id("git-graph-scope").height(22.0).min_width(0.0).shrink(1.0).items_center().gap(islands.step(1.0)).padding_xy(islands.step(1.5), 0.0).rounded(islands.radius).cursor(platform.Cursor.Pointer).text_size(islands.small_size).text_color(look.muted).hover(scm_revealed(look)).on_click(opened).child(islands.small_icon("git-branch")).child(label).child(islands.small_icon("chevron-down"))
+    islands.tooltip(look, button, "Branches to show")
+}
+
+fn commits_header(state: ui.Signal[Shell], commits_state: CommitsState, look: islands.Theme) -> ui.Element {
+    let toggled = fn() {
+        commits_update(state, fn(commits: CommitsState) -> CommitsState {
+            var next = commits
+            next.open = !commits.open
+            next
+        })
+    }
+    var trailing: ui.Element[] = []
+    if commits_state.open {
+        trailing.push(commits_scope_button(state, commits_state, look))
+        trailing.push(ui.div().grow(1.0))
+        let reload = islands.icon_button(look, "git-graph-refresh", "refresh-cw", fn() { commits_reload(state) })
+        trailing.push(islands.tooltip(look, reload, "Refresh graph"))
+    }
+    ui.column(ui.div()).shrink(0.0).child(islands.line(look)).child(islands.section_header(look, "git-graph-toggle", "GRAPH", commits_state.open, toggled, trailing))
+}
+
+/// The Graph section under the changes: its header, and while open the commits of the repository Source control acts on, with their lanes and, under each commit opened, the files it changed.
+pub fn commits_section(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element[] {
+    let history = shell.source_control.log
+    let header = commits_header(state, history, look)
+    if !history.open {
+        return [header]
+    }
+    let lines = commits_lines(history)
+    var lanes = 1
+    for row in history.graph {
+        if row.width > lanes {
+            lanes = row.width
+        }
+    }
+    if lanes > commits_lanes_shown {
+        lanes = commits_lanes_shown
+    }
+    let list = ui.uniform_list(commits_list_id, lines.len, commits_rows_between(state, history, lanes, look, lines)).grow(1.0).padding(islands.step(1.0)).scrollbar(islands.scrollbars(look))
+    match shell.chrome {
+        some(chrome) => [header, list.track_scroll(chrome.graph_scroll)]
+        none => [header, list]
+    }
+}
+
+fn commits_check(on: bool, otherwise: str) -> str {
+    if on { "check" } else { otherwise }
+}
+
+fn commits_branch_items(state: ui.Signal[Shell], commits_state: CommitsState) -> islands.MenuItem[] {
+    var items: islands.MenuItem[] = []
+    for branch in commits_offered(commits_state) {
+        let picked = commits_state.scope == CommitsScope.Picked && commits_listed(commits_state.picked, branch.name)
+        let name = branch.name
+        let toggled = fn() { commits_scope_chosen(state, fn(commits: CommitsState) -> CommitsState { commits_toggled_branch(commits, name) }) }
+        items.push(islands.separated_when(islands.plain(branch.short, if picked { "square-check" } else { "square" }, toggled), items.len == 0))
+    }
+    items
+}
+
+fn commits_file_items(state: ui.Signal[Shell], scm: ScmState, chosen: PanelMenu, pick: CommitsPick, exists: bool) -> islands.MenuItem[] {
+    let history = scm.log
+    let spot = commits_spot(history, pick) ?? return []
+    let found = commits_file_at(history, spot.at, spot.entry) ?? return []
+    let tracked = commits_target(scm) ?? return []
+    let commit = history.commits[spot.at]
+    let place = git.file_path(tracked.repository, found.path)
+    let gone = found.status == git.Status.Deleted
+    var items = [islands.plain("Open changes", "file-diff", fn() { commits_file_chosen(state, spot.at, spot.entry, false) })]
+    if exists {
+        items.push(islands.plain("Open file", "external-link", fn() { open_in_tab(state, place) }))
+    }
+    if !gone {
+        items.push(islands.plain("Compare with working tree", "git-compare", fn() { commits_compared_with_working(state, spot) }))
+    }
+    items.push(islands.plain("Revert changes in this commit", "undo-2", fn() { commits_rewrite(state, spot, false) }))
+    if !gone {
+        items.push(islands.plain("Restore this version", "rotate-ccw", fn() { commits_rewrite(state, spot, true) }))
+    }
+    if exists {
+        items.push(islands.plain("Reveal in File Explorer", "folder-open", fn() { panel_reveal(place) }))
+    }
+    items.push(scm_copy_item(chosen, "Copy path", place))
+    items.push(scm_copy_item(chosen, "Copy relative path", found.path))
+    items.push(scm_copy_item(chosen, "Copy commit ID", commit.id))
+    items
+}
+
+/// The branch picker's items, a commit's, or a commit's file's, for the panel menu opened from the Graph section.
+pub fn commits_menu_items(state: ui.Signal[Shell], scm: ScmState, wanted: CommitsMenu) -> islands.MenuItem[] {
+    let chosen = scm.menu ?? return []
+    let history = scm.log
+    match wanted {
+        Commit(id) => {
+            for commit in history.commits {
+                if commit.id == id {
+                    return [scm_copy_item(chosen, "Copy commit ID", commit.id), scm_copy_item(chosen, "Copy message", commit.subject)]
+                }
+            }
+            []
+        }
+        File(pick, present) => commits_file_items(state, scm, chosen, pick, present)
+        Branches => {
+            let current = fn() { commits_scope_chosen(state, fn(commits: CommitsState) -> CommitsState { commits_scoped(commits, CommitsScope.Current) }) }
+            let all = fn() { commits_scope_chosen(state, fn(commits: CommitsState) -> CommitsState { commits_scoped(commits, CommitsScope.All) }) }
+            var items = [islands.plain("Current branch", commits_check(history.scope == CommitsScope.Current, "git-branch"), current), islands.plain("All branches", commits_check(history.scope == CommitsScope.All, "git-fork"), all)]
+            for item in commits_branch_items(state, history) {
+                items.push(item)
+            }
+            items
+        }
+    }
+}

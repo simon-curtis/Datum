@@ -1,0 +1,226 @@
+import app
+import editor
+import rope
+import std/file
+import std/text
+import std/time
+import std/time/duration
+import std/ui
+
+const read_attempts: i64 = 5
+const read_retry_ms: i64 = 20
+
+/// Whether a check of an open file against the disk is running, whether another is due after it, and whether the file was last found deleted.
+pub struct DiskCheck {
+    pub checking: bool = false
+    pub again: bool = false
+    pub missing: bool = false
+}
+
+enum DiskReading {
+    Unchanged
+    Missing
+    Unreadable(message: str)
+    Same(document: app.Document)
+    Changed(document: app.Document, edit: editor.Edit, applied: Tab)
+}
+
+fn char_start(content: str, at: i64) -> bool {
+    at <= 0 || at >= content.len || (content[at] & 0xC0) != 0x80
+}
+
+/// The one edit that turns `mine` into `disk`: everything between the text they start with and the text they end with.
+pub fn disk_edit(mine: str, disk: str) -> editor.Edit {
+    let shorter = if mine.len < disk.len { mine.len } else { disk.len }
+    var prefix = 0
+    for prefix < shorter && mine[prefix] == disk[prefix] {
+        prefix += 1
+    }
+    for prefix > 0 && (!char_start(mine, prefix) || !char_start(disk, prefix) || mine[prefix - 1] == '\r') {
+        prefix -= 1
+    }
+    var suffix = 0
+    for suffix < shorter - prefix && mine[mine.len - 1 - suffix] == disk[disk.len - 1 - suffix] {
+        suffix += 1
+    }
+    for suffix > 0 && (!char_start(mine, mine.len - suffix) || !char_start(disk, disk.len - suffix) || mine[mine.len - suffix] == '\n') {
+        suffix -= 1
+    }
+    editor.Edit { start: text.char_count(mine[..prefix]), removed: mine[prefix..mine.len - suffix], inserted: disk[prefix..disk.len - suffix] }
+}
+
+fn disk_opened(path: str) -> app.Opened ! app.SettingsError {
+    var opened = app.open_document(path)?
+    for _ in 1..read_attempts {
+        if opened.document.modified != none {
+            break
+        }
+        time.sleep_for(duration.milliseconds(read_retry_ms))
+        opened = app.open_document(path)?
+    }
+    opened
+}
+
+fn disk_read(tab: Tab, path: str, forced: bool) -> DiskReading {
+    if !forced && app.unchanged_on_disk(tab.document, path) {
+        return DiskReading.Unchanged
+    }
+    if !file.exists(path) {
+        return DiskReading.Missing
+    }
+    let opened = disk_opened(path) catch { error => return DiskReading.Unreadable(failure_message(error)) }
+    let mine = rope.to_string(tab.text)
+    let disk = rope.to_string(opened.text)
+    if mine == disk {
+        return DiskReading.Same(opened.document)
+    }
+    let edit = disk_edit(mine, disk)
+    DiskReading.Changed(opened.document, edit, tab_applied(tab, [edit]))
+}
+
+fn disk_stamped(tab: Tab, document: app.Document) -> Tab {
+    var next = tab
+    next.document.modified = document.modified
+    next.document.size = document.size
+    next.document.bom = document.bom
+    next.document.line_ending = document.line_ending
+    next.disk.missing = false
+    next
+}
+
+fn disk_marked_saved(tab: Tab) -> Tab {
+    editor.mark_saved(mut *tab.history, editor.checkpoint(mut *tab.history))
+    tab_marked(tab)
+}
+
+fn disk_noticed(tab: Tab, message: str) -> Tab {
+    var next = tab
+    next.notice = some(message)
+    next
+}
+
+fn disk_missing(tab: Tab, path: str) -> Tab {
+    if tab.disk.missing {
+        return tab
+    }
+    var next = disk_noticed(tab, "{path} was deleted on disk; Save writes it again")
+    next.document.modified = none
+    next.document.size = none
+    next.disk.missing = true
+    next
+}
+
+fn disk_reloaded(state: ui.Signal[Shell], id: i64, document: app.Document, edit: editor.Edit, applied: Tab) {
+    let site = find_site(state, id) ?? return
+    let showing = match tabs_active(ui.get(state).tabs) {
+        some(active) => active.id == id
+        none => false
+    }
+    let before: editor.Selection[] = if showing { site_selections(site) } else { [] }
+    let after = editor.selections_landed(before, [edit])
+    editor.record_replacement(mut *site.tab.history, [edit], before, after)
+    tab_swapped(state, id, fn(current: Tab) -> Tab { (disk_stamped(tab_transplanted(current, applied), document)).disk_marked_saved() })
+    if showing && after.len > 0 {
+        site_selected(state, site, after[0])
+    }
+}
+
+fn disk_changed(state: ui.Signal[Shell], tab: Tab, revision: u64, forced: bool, document: app.Document, edit: editor.Edit, applied: Tab) {
+    let path = tab.document.path ?? return
+    if tab.revision != revision {
+        disk_started(state, tab.id, forced)
+        return
+    }
+    if tab.dirty && !forced {
+        tab_swapped(state, tab.id, fn(current: Tab) -> Tab { disk_noticed(current, "{path} changed on disk; Revert file loads it, and Save leaves it as it is") })
+        return
+    }
+    disk_reloaded(state, tab.id, document, edit, applied)
+}
+
+fn disk_applied(state: ui.Signal[Shell], tab: Tab, revision: u64, forced: bool, reading: DiskReading) {
+    let path = tab.document.path ?? return
+    match reading {
+        Unchanged => {}
+        Missing => tab_swapped(state, tab.id, fn(current: Tab) -> Tab { disk_missing(current, path) })
+        Unreadable(message) => {
+            if forced {
+                tab_swapped(state, tab.id, fn(current: Tab) -> Tab { disk_noticed(current, message) })
+            }
+        }
+        Same(document) => {
+            tab_swapped(state, tab.id, fn(current: Tab) -> Tab {
+                let stamped = disk_stamped(current, document)
+                if current.revision == revision { stamped.disk_marked_saved() } else { stamped }
+            })
+        }
+        Changed(document, edit, applied) => disk_changed(state, tab, revision, forced, document, edit, applied)
+    }
+}
+
+fn disk_settled(state: ui.Signal[Shell], id: i64, revision: u64, stamp: app.SystemTime?, forced: bool, reading: DiskReading) {
+    let fresh = tabs_find(ui.get(state).tabs, id) ?? return
+    let again = fresh.disk.again
+    tab_swapped(state, id, fn(current: Tab) -> Tab {
+        var next = current
+        next.disk.checking = false
+        next.disk.again = false
+        next
+    })
+    let current = tabs_find(ui.get(state).tabs, id) ?? return
+    if current.saving {
+        return
+    }
+    if current.document.modified != stamp {
+        disk_started(state, id, forced)
+        return
+    }
+    disk_applied(state, current, revision, forced, reading)
+    if again {
+        disk_started(state, id, false)
+    }
+}
+
+fn disk_job(post: ui.Handle, state: ui.Signal[Shell], tab: Tab, path: str, forced: bool) {
+    let reading = disk_read(tab, path, forced)
+    ui.post(post, fn() { disk_settled(state, tab.id, tab.revision, tab.document.modified, forced, reading) })
+}
+
+fn disk_started(state: ui.Signal[Shell], id: i64, forced: bool) {
+    let shell = ui.get(state)
+    let tab = tabs_find(shell.tabs, id) ?? return
+    let path = tab.document.path ?? return
+    if tab.saving {
+        return
+    }
+    if tab.disk.checking {
+        tab_swapped(state, id, fn(current: Tab) -> Tab {
+            var next = current
+            next.disk.again = true
+            next
+        })
+        return
+    }
+    tab_swapped(state, id, fn(current: Tab) -> Tab {
+        var next = current
+        next.disk.checking = true
+        next
+    })
+    match shell.host.post {
+        some(post) => {
+            spawn disk_job(post, state, tab, path, forced)
+        }
+        none => disk_settled(state, id, tab.revision, tab.document.modified, forced, disk_read(tab, path, forced))
+    }
+}
+
+/// Compares the tab's file with what the tab holds: a tab with no unsaved changes takes the file's new text as one undo step, one with unsaved changes keeps them and says the file changed, and a deleted file is noted so that Save writes it again.
+pub fn disk_checked(state: ui.Signal[Shell], id: i64) {
+    disk_started(state, id, false)
+}
+
+/// Replaces the text of the tab showing with its file's, unsaved changes included, as one undo step.
+pub fn tab_reverted(state: ui.Signal[Shell]) {
+    let tab = tabs_active(ui.get(state).tabs) ?? return
+    disk_started(state, tab.id, true)
+}

@@ -1,0 +1,361 @@
+import app
+import emblem
+import islands = std/ui/islands
+import std/ui
+
+pub const island_gap: f32 = 4.0
+pub const window_width: i64 = 1360
+pub const window_height: i64 = 860
+
+pub const default_detail: str = "Open a database from Servers, or start a new query."
+pub const nothing_selected_title: str = "Nothing selected"
+pub const nothing_selected_body: str = "Choose a database or an object in Servers to see its properties, SQL, statistics and dependencies."
+
+pub enum Panel {
+    Servers
+    Files
+    Search
+    SourceControl
+}
+
+pub enum Aspect {
+    Properties
+    Sql
+    Statistics
+    Dependencies
+    Dependents
+}
+
+pub struct Shell {
+    pub scheme: str
+    pub panel: Panel
+    pub panel_open: bool
+    pub details_open: bool
+    pub aspect: Aspect
+    pub has_subject: bool
+    pub details: DetailsState = DetailsState {}
+    pub connected: i64
+    pub workspace: str?
+    pub status: str?
+    pub search: SearchState = SearchState {}
+    pub object_searches: [str: SearchPane] = [:]
+    pub tools: [str: ui.Window] = [:]
+    pub dashboards: [str: ui.Signal[Dashboard]] = [:]
+    pub agents: [str: MsAgentPane] = [:]
+    pub folder: str? = none
+    pub source_control: ScmState = ScmState {}
+    pub watching: Watching = Watching {}
+    pub files: Files
+    pub servers: ServerList
+    pub jobs: JobsState = JobsState {}
+    pub tabs: Tabs = Tabs {}
+    pub code_size: i64 = 13
+    pub tab_size: i64 = 5
+    pub appearance: app.Appearance = app.Appearance {}
+    pub settings_failure: str? = none
+    pub settings: SettingsForm = SettingsForm {}
+    pub host: Host = Host {}
+    pub art: islands.Art = islands.Art {}
+    pub face: app.Identity? = none
+    pub connection_menu: islands.OpenMenu? = none
+    pub transactions_menu: islands.OpenMenu? = none
+    pub chrome: RowChrome? = none
+    pub grid: GridChrome? = none
+    pub palette: PaletteState = PaletteState {}
+    pub database_picker: DatabasePicker = DatabasePicker {}
+    pub go_to: GoToLine = GoToLine {}
+    pub find: FindBar = FindBar {}
+    pub panes: Panes = Panes {}
+    pub widths: Widths = Widths {}
+    pub notice: str? = none
+    pub update_ready: str? = none
+    pub recents: app.HistoryRecord[] = []
+    pub text_menu: PanelMenu? = none
+    pub menu_bar: islands.MenuBar? = none
+    pub commands: Command[] = commands()
+    pub history: HistoryState = HistoryState {}
+    pub macros_menu: MacrosMenu? = none
+    pub explain_menu: PanelMenu? = none
+    pub completion: Completion = Completion {}
+    pub nav: NavTyping = NavTyping {}
+    pub line_clip: str? = none
+    pub peek: AnnotatePeek? = none
+}
+
+pub fn initial() -> Shell {
+    Shell {
+        scheme: islands.default_scheme_name
+        panel: Panel.Servers
+        panel_open: true
+        details_open: false
+        aspect: Aspect.Properties
+        has_subject: false
+        connected: 0
+        workspace: none
+        status: none
+        files: Files {}
+        servers: list_initial()
+    }
+}
+
+pub fn panels() -> Panel[] {
+    [Panel.Servers, Panel.Files, Panel.Search, Panel.SourceControl]
+}
+
+pub fn aspects() -> Aspect[] {
+    [Aspect.Properties, Aspect.Sql, Aspect.Statistics, Aspect.Dependencies, Aspect.Dependents]
+}
+
+pub fn panel_shown(shell: Shell, panel: Panel) -> bool {
+    shell.panel_open && shell.panel == panel
+}
+
+pub fn toggled(shell: Shell, panel: Panel) -> Shell {
+    var next = shell
+    if panel_shown(shell, panel) {
+        next.panel_open = false
+    } else {
+        next.panel = panel
+        next.panel_open = true
+    }
+    next
+}
+
+pub fn servers_shown(shell: Shell) -> Shell {
+    var next = shell
+    next.panel = Panel.Servers
+    next.panel_open = true
+    next
+}
+
+pub fn inspected(shell: Shell, aspect: Aspect) -> Shell {
+    var next = shell
+    let closing = shell.details_open && shell.aspect == aspect
+    next.details_open = !closing
+    if !closing {
+        next.aspect = aspect
+    }
+    next
+}
+
+pub fn with_nav(shell: Shell, typing: NavTyping) -> Shell {
+    var next = shell
+    next.nav = typing
+    next
+}
+
+pub fn with_scheme(shell: Shell, name: str) -> Shell {
+    var next = shell
+    next.scheme = name
+    next
+}
+
+pub fn with_art(shell: Shell, art: islands.Art) -> Shell {
+    var next = shell
+    next.art = art
+    next
+}
+
+pub fn with_face(shell: Shell, face: app.Identity?) -> Shell {
+    var next = shell
+    next.face = face
+    next
+}
+
+fn face_art_prepared(cx: ui.Context, art: islands.Art, shell: Shell) -> islands.Art {
+    let identity = shell.face ?? return art
+    var next = islands.art_with_marble(cx, art, identity.device_id, face_digits(identity), islands.mark_size)
+    next = islands.art_with_marble(cx, next, identity.device_id, settings_profile_preview_digits(shell) ?? face_digits(identity), settings_profile_picture_edge)
+    next = islands.art_with_picture(cx, next, identity.picture, islands.mark_size)
+    islands.art_with_picture(cx, next, identity.picture, settings_profile_picture_edge)
+}
+
+pub fn art_prepared(cx: ui.Context, shell: Shell) -> Shell {
+    var art = emblem.art_with_mark(cx, islands.art_for(cx, shell.art, shell.scheme), shell.scheme)
+    art.scale = ui.scale(cx)
+    with_art(shell, face_art_prepared(cx, art, shell))
+}
+
+pub fn art_follows_scale(cx: ui.Context, state: ui.Signal[Shell]) {
+    ui.on_frame(cx, fn() {
+        if ui.scale(cx) != ui.get(state).art.scale {
+            ui.update(state, fn(shell: Shell) -> Shell { art_prepared(cx, shell) })
+        }
+    })
+}
+
+pub fn art_refreshed(shell: Shell) -> Shell {
+    match shell.host.context {
+        some(cx) => art_prepared(cx, shell)
+        none => shell
+    }
+}
+
+pub fn with_code_size(shell: Shell, size: i64) -> Shell {
+    var next = shell
+    next.code_size = size
+    next
+}
+
+pub fn with_appearance(shell: Shell, appearance: app.Appearance) -> Shell {
+    var next = shell
+    next.appearance = appearance
+    next.scheme = appearance.scheme
+    next.code_size = i64(appearance.code_size)
+    next.tab_size = app.clamped_tab_size(i64(appearance.tab_size))
+    next.panes = panes_of(appearance)
+    next
+}
+
+pub fn appearance_of(shell: Shell) -> app.Appearance {
+    let sized = app.appearance_with_code_size(app.appearance_with_scheme(shell.appearance, shell.scheme), u16(shell.code_size))
+    panes_written(app.appearance_with_tab_size(sized, shell.tab_size), shell.panes)
+}
+
+pub fn settings_failed(shell: Shell, failure: str?) -> Shell {
+    var next = shell
+    next.settings_failure = failure
+    next
+}
+
+pub fn with_status(shell: Shell, status: str?) -> Shell {
+    var next = shell
+    next.status = status
+    next
+}
+
+pub fn with_notice(shell: Shell, notice: str?) -> Shell {
+    var next = shell
+    next.notice = notice
+    next
+}
+
+pub fn with_recents(shell: Shell, recents: app.HistoryRecord[]) -> Shell {
+    var next = shell
+    next.recents = recents
+    next
+}
+
+pub fn with_environment(shell: Shell, environment: Environment?) -> Shell {
+    var next = shell
+    next.servers.environment = environment
+    next
+}
+
+pub fn with_tabs(shell: Shell, tabs: Tabs) -> Shell {
+    var next = shell
+    next.tabs = tabs
+    next
+}
+
+pub fn details_idle(shell: Shell) -> bool {
+    !shell.details_open && !shell.has_subject
+}
+
+pub fn panel_name(panel: Panel) -> str {
+    match panel {
+        Servers => "servers"
+        Files => "files"
+        Search => "search"
+        SourceControl => "git"
+    }
+}
+
+pub fn panel_title(panel: Panel) -> str {
+    match panel {
+        Servers => "Servers"
+        Files => "Files"
+        Search => "Search"
+        SourceControl => "Source control"
+    }
+}
+
+pub fn panel_glyph(panel: Panel) -> str {
+    match panel {
+        Servers => "server"
+        Files => "files"
+        Search => "search"
+        SourceControl => "git-branch"
+    }
+}
+
+pub fn aspect_name(aspect: Aspect) -> str {
+    match aspect {
+        Properties => "properties"
+        Sql => "sql"
+        Statistics => "statistics"
+        Dependencies => "dependencies"
+        Dependents => "dependents"
+    }
+}
+
+pub fn aspect_short(aspect: Aspect) -> str {
+    match aspect {
+        Properties => "Properties"
+        Sql => "SQL"
+        Statistics => "Stats"
+        Dependencies => "Uses"
+        Dependents => "Used by"
+    }
+}
+
+pub fn aspect_glyph(aspect: Aspect) -> str {
+    match aspect {
+        Properties => "info"
+        Sql => "code"
+        Statistics => "chart-column"
+        Dependencies => "git-fork"
+        Dependents => "git-merge"
+    }
+}
+
+pub fn panel_tip(panel: Panel) -> str {
+    match panel {
+        Servers => "Servers (Alt+1)"
+        Files => "Files (Alt+2)"
+        Search => "Search (Ctrl+Shift+F)"
+        SourceControl => "Source control (Ctrl+Shift+G)"
+    }
+}
+
+pub const idle_details_tip: str = "Select an object in Servers to see its details"
+
+pub fn aspect_tip(aspect: Aspect) -> str {
+    match aspect {
+        Properties => "Properties"
+        Sql => "SQL definition"
+        Statistics => "Statistics"
+        Dependencies => "Uses: objects this one depends on"
+        Dependents => "Used by: objects that depend on this one"
+    }
+}
+
+pub fn panel_opened(shell: Shell, panel: Panel) -> Shell {
+    var next = shell
+    next.panel = panel
+    next.panel_open = true
+    next
+}
+
+pub fn servers_text(connected: i64) -> str {
+    match connected {
+        0 => "No server connected"
+        1 => "1 server connected"
+        _ => "{connected} servers connected"
+    }
+}
+
+pub fn idle_status(shell: Shell) -> str[] {
+    var items: str[] = [servers_text(shell.connected)]
+    match shell.workspace {
+        some(title) => items.push(title)
+        none => {}
+    }
+    items
+}
+
+pub fn empty_detail(shell: Shell) -> str {
+    shell.status ?? default_detail
+}
+
+pub fn unavailable() {}

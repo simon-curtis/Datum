@@ -1,0 +1,256 @@
+import std/io
+import std/testing
+import std/text
+
+struct Connected {
+    left: *SecureChannel
+    right: *SecureChannel
+    errors: str[]
+}
+
+fn reason_of(e: ChannelError) -> str {
+    match e {
+        Broken(reason) => reason
+    }
+}
+
+fn key_of(byte: u8) -> u8[] {
+    var key: u8[] = []
+    for _ in 0..32 {
+        key.push(byte)
+    }
+    key
+}
+
+fn counted_bytes(start: u8) -> u8[] {
+    var out: u8[] = []
+    for i in 0..32 {
+        out.push(start + u8(i))
+    }
+    out
+}
+
+fn unhex(t: *testing.T, encoded: str) -> u8[] {
+    text.decode_hex(encoded) catch {
+        e => {
+            t.fatal("bad hex {encoded}")
+            no_data()
+        }
+    }
+}
+
+
+fn connect(left_key: u8[], right_key: u8[]) -> Connected {
+    let left = new_channel(left_key, "device-a")
+    let right = new_channel(right_key, "device-b")
+    var errors: str[] = []
+    var to_right: u8[][] = [channel_hello(left)]
+    var to_left: u8[][] = [channel_hello(right)]
+    for to_right.len > 0 || to_left.len > 0 {
+        let for_right = to_right
+        to_right = []
+        for frame in for_right {
+            let event = receive_frame(right, frame) catch {
+                e => {
+                    errors.push("right: {reason_of(e)}")
+                    continue
+                }
+            }
+            match event {
+                Reply(reply) => to_left.push(reply)
+                _ => {}
+            }
+        }
+        let for_left = to_left
+        to_left = []
+        for frame in for_left {
+            let event = receive_frame(left, frame) catch {
+                e => {
+                    errors.push("left: {reason_of(e)}")
+                    continue
+                }
+            }
+            match event {
+                Reply(reply) => to_right.push(reply)
+                _ => {}
+            }
+        }
+    }
+    Connected { left, right, errors }
+}
+
+fn sealed(t: *testing.T, channel: *SecureChannel, data: u8[]) -> u8[] {
+    match seal_data(channel, data) {
+        some(frame) => frame
+        none => {
+            t.fatal("the channel is open")
+            no_data()
+        }
+    }
+}
+
+fn heard(t: *testing.T, channel: *SecureChannel, frame: u8[]) -> ChannelEvent {
+    receive_frame(channel, frame) catch {
+        e => {
+            t.fatal("the frame was refused: {reason_of(e)}")
+            ChannelEvent.KeepAlive
+        }
+    }
+}
+
+fn refusal(channel: *SecureChannel, frame: u8[]) -> str {
+    receive_frame(channel, frame) catch {
+        e => return reason_of(e)
+    }
+    ""
+}
+
+fn expect_data(t: *testing.T, event: ChannelEvent, want: str) {
+    match event {
+        Data(data) => t.equal_slice(data, bytes(want))
+        _ => t.error("expected data {want}")
+    }
+}
+
+fn expect_keep_alive(t: *testing.T, event: ChannelEvent) {
+    match event {
+        KeepAlive => {}
+        _ => t.error("expected a keep-alive")
+    }
+}
+
+fn expect_reply(t: *testing.T, event: ChannelEvent) -> u8[] {
+    match event {
+        Reply(frame) => frame
+        _ => {
+            t.fatal("expected a reply")
+            no_data()
+        }
+    }
+}
+
+fn expect_opened(t: *testing.T, event: ChannelEvent) {
+    match event {
+        Opened => {}
+        _ => t.error("expected the channel to open")
+    }
+}
+
+fn test_devices_holding_the_session_key_open_a_channel_and_exchange_data_both_ways(t: *testing.T) {
+    let c = connect(key_of(7), key_of(7))
+
+    let to_right = sealed(t, c.left, bytes("from a"))
+    let to_left = sealed(t, c.right, bytes("from b"))
+
+    t.equal(c.errors.len, 0)
+    t.equal(channel_peer_id(c.left), "device-b")
+    expect_data(t, heard(t, c.right, to_right), "from a")
+    expect_data(t, heard(t, c.left, to_left), "from b")
+}
+
+fn test_a_device_without_the_session_key_is_refused(t: *testing.T) {
+    let c = connect(key_of(7), key_of(8))
+
+    t.is_false(channel_is_open(c.left) || channel_is_open(c.right))
+    var refused = false
+    for error in c.errors {
+        if text.contains(error, "does not hold this session's key") {
+            refused = true
+        }
+    }
+    t.is_true(refused)
+}
+
+fn test_a_tampered_data_frame_is_refused(t: *testing.T) {
+    let c = connect(key_of(7), key_of(7))
+    var frame = sealed(t, c.left, bytes("secret"))
+    frame[frame.len - 1] ^= 1
+
+    t.is_true(refusal(c.right, frame).len > 0)
+}
+
+fn test_a_replayed_data_frame_is_refused(t: *testing.T) {
+    let c = connect(key_of(7), key_of(7))
+    let frame = sealed(t, c.left, bytes("once"))
+
+    expect_data(t, heard(t, c.right, frame), "once")
+    t.contains(refusal(c.right, frame), "arrived when 1 was due")
+}
+
+fn test_a_channel_that_loops_back_to_its_own_device_is_refused(t: *testing.T) {
+    let left = new_channel(key_of(7), "same")
+    let right = new_channel(key_of(7), "same")
+
+    t.contains(refusal(right, channel_hello(left)), "leads back to this device")
+}
+
+fn test_an_empty_data_frame_keeps_the_channel_alive(t: *testing.T) {
+    let c = connect(key_of(7), key_of(7))
+    let frame = sealed(t, c.left, no_data())
+
+    expect_keep_alive(t, heard(t, c.right, frame))
+}
+
+fn test_a_hello_from_a_peer_with_an_invalid_device_id_is_refused(t: *testing.T) {
+    let channel = new_channel(key_of(7), "device-a")
+    var frame = [hello_frame]
+    io.append(mut frame, counted_bytes(0))
+    frame.push(0xff)
+
+    t.contains(refusal(channel, frame), "is not UTF-8")
+}
+
+fn test_malformed_frames_are_refused_with_their_reason(t: *testing.T) {
+    let channel = new_channel(key_of(7), "device-a")
+    let empty: u8[] = []
+
+    t.contains(refusal(channel, empty), "an empty frame arrived")
+    t.contains(refusal(channel, [9]), "frame type 9 is unknown")
+    t.contains(refusal(channel, [hello_frame, 1, 2, 3]), "the hello is truncated")
+    t.contains(refusal(channel, [proof_frame, 1]), "the proof arrived out of order")
+    t.contains(refusal(channel, [data_frame, 1]), "data arrived before the handshake finished")
+    t.is_false(is_hello(empty))
+    t.is_true(is_hello(channel_hello(channel)))
+    t.is_false(channel_has_greeted(channel))
+}
+
+fn test_a_second_hello_from_the_same_peer_is_refused(t: *testing.T) {
+    let left = new_channel(key_of(7), "device-a")
+    let right = new_channel(key_of(7), "device-b")
+    let hello = channel_hello(left)
+
+    expect_reply(t, heard(t, right, hello))
+
+    t.contains(refusal(right, hello), "said hello twice")
+    t.is_true(channel_has_greeted(right))
+    t.is_false(channel_is_open(right))
+}
+
+fn test_frames_made_by_the_rust_crate_open_in_low_and_low_frames_match_theirs(t: *testing.T) {
+    let key = counted_bytes(1)
+    let hello_a = unhex(t, "01101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f6465766963652d61")
+    let proof_a = unhex(t, "02c010b40660c46d8b9d4a60224447c36892fa4f851b358363f74ac6b7115be938")
+    let proof_b = unhex(t, "0242e6bb4f05fc395ea07e1e39b24f6e0d0c319ca310846801e4bca654e134ad70")
+    let hello_b = unhex(t, "01808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f6465766963652d62")
+    let data_a0 = unhex(t, "0300000000000000008c40d575769f94ffd6ff247748f5e83bbd04dede987f")
+    let data_a1 = unhex(t, "030000000000000001dc03154b81fb176131b4675404018c42")
+    let data_b0 = unhex(t, "03000000000000000018929917bdf44292fde8339780fc5d304fb860562f6a")
+    let data_b1 = unhex(t, "03000000000000000105c88bf788510aaea557632bae6fa22069eebd9a20925dd6118e19add0a5")
+
+    let low_b = channel_with_nonce(key, "device-b", counted_bytes(0x80))
+    t.equal_slice(channel_hello(low_b), hello_b)
+    t.equal_slice(expect_reply(t, heard(t, low_b, hello_a)), proof_b)
+    expect_opened(t, heard(t, low_b, proof_a))
+    expect_data(t, heard(t, low_b, data_a0), "from a")
+    expect_keep_alive(t, heard(t, low_b, data_a1))
+    t.equal_slice(sealed(t, low_b, bytes("from b")), data_b0)
+    t.equal_slice(sealed(t, low_b, bytes("é😀 unicode")), data_b1)
+
+    let low_a = channel_with_nonce(key, "device-a", counted_bytes(0x10))
+    t.equal_slice(channel_hello(low_a), hello_a)
+    t.equal_slice(expect_reply(t, heard(t, low_a, hello_b)), proof_a)
+    expect_opened(t, heard(t, low_a, proof_b))
+    expect_data(t, heard(t, low_a, data_b0), "from b")
+    t.equal_slice(sealed(t, low_a, bytes("from a")), data_a0)
+    t.equal_slice(sealed(t, low_a, no_data()), data_a1)
+}

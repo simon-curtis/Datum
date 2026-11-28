@@ -1,0 +1,789 @@
+import core
+import std/slices
+import std/text
+import std/unicode
+
+pub struct Column {
+    pub name: str
+    pub data_type: str
+    pub collation: str?
+    pub default_value: str?
+    pub generated: str?
+    pub not_null: bool
+}
+
+pub struct Constraint {
+    pub name: str
+    pub definition: str
+}
+
+pub struct Definition {
+    pub kind: core.Kind
+    pub name: str
+    pub qualified: str
+    pub ddl: str
+    pub columns: Column[]
+    pub constraints: Constraint[]
+}
+
+pub struct Snapshot {
+    pub schema: str
+    pub quoted: str
+    pub definitions: Definition[]
+}
+
+fn tabular(kind: core.Kind) -> bool {
+    match kind {
+        Table => true
+        PartitionedTable => true
+        ForeignTable => true
+        Partition => true
+        _ => false
+    }
+}
+
+fn column_declaration(column: Column) -> str {
+    let collation = collation_clause(column)
+    let value = match column.generated {
+        some(generated) => " {generated}"
+        none => match column.default_value {
+            some(default_value) => " DEFAULT {default_value}"
+            none => ""
+        }
+    }
+    let not_null = if column.not_null { " NOT NULL" } else { "" }
+    "{column.name} {column.data_type}{collation}{value}{not_null}"
+}
+
+fn collation_clause(column: Column) -> str {
+    match column.collation {
+        some(collation) => " COLLATE {collation}"
+        none => ""
+    }
+}
+
+fn column_identity(column: Column) -> bool {
+    let generated = column.generated ?? return false
+    text.ends_with(generated, "AS IDENTITY")
+}
+
+fn column_expression(column: Column) -> str? {
+    let generated = column.generated ?? return none
+    if column_identity(column) {
+        return none
+    }
+    let rest = text.strip_prefix(generated, "GENERATED ALWAYS AS ") ?? return none
+    let split = text.last_cut(rest, " ")
+    if !split.found {
+        return none
+    }
+    split.before
+}
+
+fn dollar_tag(ddl: str, at: i64) -> i64? {
+    let first = at + 1
+    if first >= ddl.len {
+        return none
+    }
+    let lead = ddl[first]
+    let valid = lead == '$' || lead == '_' || (lead >= 'a' && lead <= 'z') || (lead >= 'A' && lead <= 'Z')
+    var length = 0
+    for first + length < ddl.len && is_tag_byte(ddl[first + length]) {
+        length += 1
+    }
+    let close = first + length
+    if valid && close < ddl.len && ddl[close] == '$' {
+        return length + 2
+    }
+    none
+}
+
+fn is_tag_byte(byte: u8) -> bool {
+    byte == '_' || (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9')
+}
+
+fn statements(ddl: str) -> str[] {
+    var parts: str[] = []
+    var start = 0
+    var at = 0
+    var dollar = ""
+    var single = false
+    for at < ddl.len {
+        if dollar != "" {
+            if text.starts_with(ddl[at..], dollar) {
+                at += dollar.len
+                dollar = ""
+            } else {
+                at += 1
+            }
+            continue
+        }
+        if single {
+            single = ddl[at] != '\''
+            at += 1
+            continue
+        }
+        match ddl[at] {
+            '\'' => {
+                single = true
+            }
+            '$' => match dollar_tag(ddl, at) {
+                some(length) => {
+                    dollar = ddl[at..at + length]
+                    at += length
+                    continue
+                }
+                none => {}
+            }
+            '\n' => {
+                if text.starts_with(ddl[at..], "\n\n") {
+                    parts.push(trim_white_space(ddl[start..at]))
+                    at += 2
+                    start = at
+                    continue
+                }
+            }
+            _ => {}
+        }
+        at += 1
+    }
+    parts.push(trim_white_space(ddl[start..]))
+    var kept: str[] = []
+    for part in parts {
+        if part != "" {
+            kept.push(part)
+        }
+    }
+    kept
+}
+
+fn kept_statements(ddl: str, options: core.DiffOptions) -> str[] {
+    var kept: str[] = []
+    for original in statements(ddl) {
+        var statement = original
+        let split = text.cut(original, " AUTHORIZATION ")
+        if split.found && options.ignore_owner && text.starts_with(original, "CREATE SCHEMA ") {
+            statement = "{split.before};"
+        }
+        if options.ignore_owner && text.starts_with(statement, "ALTER ") && text.contains(statement, " OWNER TO ") {
+            continue
+        }
+        if options.ignore_grants && text.starts_with(statement, "GRANT ") {
+            continue
+        }
+        kept.push(statement)
+    }
+    kept
+}
+
+fn normalised(value: str, options: core.DiffOptions) -> str {
+    if options.ignore_whitespace {
+        return core.squeeze(value)
+    }
+    value
+}
+
+fn trim_end_commas(line: str) -> str {
+    var end = line.len
+    for end > 0 && line[end - 1] == ',' {
+        end -= 1
+    }
+    line[..end]
+}
+
+fn first_statement(parts: str[]) -> str[] {
+    if parts.len > 1 {
+        return parts[..1]
+    }
+    parts
+}
+
+fn tail(parts: str[]) -> str[] {
+    if parts.len > 1 {
+        return parts[1..]
+    }
+    []
+}
+
+fn signature(kind: core.Kind, parts: str[], options: core.DiffOptions) -> str[] {
+    var out: str[] = []
+    for index, part in parts {
+        if index == 0 && tabular(kind) {
+            var lines: str[] = []
+            for line in text.lines(part) {
+                lines.push(normalised(trim_end_commas(line), options))
+            }
+            slices.sort(mut lines)
+            out.push(text.join(lines, "\n"))
+        } else {
+            out.push(normalised(part, options))
+        }
+    }
+    out
+}
+
+fn same_texts(left: str[], right: str[]) -> bool {
+    if left.len != right.len {
+        return false
+    }
+    for at in 0..left.len {
+        if left[at] != right[at] {
+            return false
+        }
+    }
+    true
+}
+
+fn kind_rank(kind: core.Kind) -> u8 {
+    match kind {
+        Schema => 0
+        Type => 1
+        Domain => 1
+        Sequence => 2
+        Function => 3
+        Procedure => 3
+        TriggerFunction => 3
+        Aggregate => 3
+        Table => 4
+        PartitionedTable => 4
+        ForeignTable => 4
+        Partition => 5
+        View => 6
+        _ => 7
+    }
+}
+
+fn kind_word(kind: core.Kind) -> str {
+    match kind {
+        ForeignTable => "FOREIGN TABLE"
+        View => "VIEW"
+        MaterializedView => "MATERIALIZED VIEW"
+        Sequence => "SEQUENCE"
+        Function => "FUNCTION"
+        TriggerFunction => "FUNCTION"
+        Procedure => "PROCEDURE"
+        Aggregate => "AGGREGATE"
+        Type => "TYPE"
+        Domain => "DOMAIN"
+        Schema => "SCHEMA"
+        _ => "TABLE"
+    }
+}
+
+fn removal(definition: Definition) -> str {
+    "DROP {kind_word(definition.kind)} {definition.qualified};"
+}
+
+fn first_word_after(statement: str, marker: str) -> str? {
+    let split = text.cut(statement, marker)
+    if !split.found {
+        return none
+    }
+    let rest = trim_start_white_space(split.after)
+    for at, code in rest {
+        if unicode.is_space(code) {
+            if at == 0 {
+                return none
+            }
+            return rest[..at]
+        }
+    }
+    if rest == "" {
+        return none
+    }
+    rest
+}
+
+fn undo(statement: str, definition: Definition, schema: str) -> str? {
+    let lines = text.lines(statement)
+    let first = if lines.len > 0 { lines[0] } else { "" }
+    match text.strip_prefix(statement, "GRANT ") {
+        some(rest) => {
+            let split = text.last_cut(rest, " TO ")
+            if !split.found {
+                return none
+            }
+            return "REVOKE {split.before} FROM {split.after}"
+        }
+        none => {}
+    }
+    if text.starts_with(statement, "COMMENT ON ") {
+        let split = text.cut(statement, " IS ")
+        if !split.found {
+            return none
+        }
+        return "{split.before} IS NULL;"
+    }
+    if text.starts_with(statement, "CREATE INDEX ") || text.starts_with(statement, "CREATE UNIQUE INDEX ") {
+        let name = first_word_after(statement, "INDEX ") ?? return none
+        return "DROP INDEX {schema}.{name};"
+    }
+    if text.starts_with(statement, "CREATE TRIGGER ") || text.starts_with(statement, "CREATE CONSTRAINT TRIGGER ") {
+        let name = first_word_after(statement, "TRIGGER ") ?? return none
+        return "DROP TRIGGER {name} ON {definition.qualified};"
+    }
+    if text.starts_with(statement, "CREATE POLICY ") {
+        let name = first_word_after(statement, "POLICY ") ?? return none
+        return "DROP POLICY {name} ON {definition.qualified};"
+    }
+    if text.starts_with(statement, "CREATE RULE ") {
+        let name = first_word_after(statement, "RULE ") ?? return none
+        return "DROP RULE {name} ON {definition.qualified};"
+    }
+    if text.contains(statement, " OWNER TO ") {
+        return none
+    }
+    if text.starts_with(statement, "ALTER SEQUENCE ") && text.contains(statement, " OWNED BY ") {
+        return "ALTER SEQUENCE {definition.qualified} OWNED BY NONE;"
+    }
+    if text.starts_with(statement, "ALTER ") {
+        if text.contains(statement, " ENABLE ROW LEVEL SECURITY;") {
+            return text.replace(statement, " ENABLE ROW LEVEL SECURITY;", " DISABLE ROW LEVEL SECURITY;")
+        }
+        if text.contains(statement, " FORCE ROW LEVEL SECURITY;") {
+            return text.replace(statement, " FORCE ROW LEVEL SECURITY;", " NO FORCE ROW LEVEL SECURITY;")
+        }
+        if text.contains(statement, " DISABLE TRIGGER ") {
+            return text.replace(statement, " DISABLE TRIGGER ", " ENABLE TRIGGER ")
+        }
+    }
+    "-- {first} is only in the target"
+}
+
+fn column_changes(alter: str, source: Column, target: Column) -> str[] {
+    let column = "{alter} ALTER COLUMN {source.name}"
+    var changes: str[] = []
+    if source.data_type != target.data_type || source.collation != target.collation {
+        let collation = collation_clause(source)
+        changes.push("{column} TYPE {source.data_type}{collation} USING {source.name}::{source.data_type};")
+    }
+    if source.generated != target.generated {
+        let source_identity = column_identity(source)
+        let target_identity = column_identity(target)
+        let source_expression = column_expression(source)
+        let target_expression = column_expression(target)
+        let source_generated = source.generated ?? ""
+        if source_identity && target_identity {
+            let mode = if text.contains(source_generated, "ALWAYS") { "ALWAYS" } else { "BY DEFAULT" }
+            changes.push("{column} SET GENERATED {mode};")
+        } else if source_identity && !target_identity && target_expression == none {
+            changes.push("{column} ADD {source_generated};")
+        } else if !source_identity && target_identity && source_expression == none {
+            changes.push("{column} DROP IDENTITY;")
+        } else if !source_identity && !target_identity && source_expression != none && target_expression != none {
+            let expression = source_expression ?? ""
+            changes.push("{column} SET EXPRESSION AS {expression};")
+        } else if !source_identity && !target_identity && source_expression == none && target_expression != none {
+            changes.push("{column} DROP EXPRESSION;")
+        } else {
+            changes.push("{alter} DROP COLUMN {target.name};")
+            changes.push("{alter} ADD COLUMN {column_declaration(source)};")
+            return changes
+        }
+    }
+    if source.generated == none && source.default_value != target.default_value {
+        match source.default_value {
+            some(default_value) => changes.push("{column} SET DEFAULT {default_value};")
+            none => changes.push("{column} DROP DEFAULT;")
+        }
+    }
+    if source.not_null != target.not_null {
+        let action = if source.not_null { "SET" } else { "DROP" }
+        changes.push("{column} {action} NOT NULL;")
+    }
+    changes
+}
+
+fn has_constraint(constraints: Constraint[], wanted: Constraint) -> bool {
+    for constraint in constraints {
+        if constraint.name == wanted.name && constraint.definition == wanted.definition {
+            return true
+        }
+    }
+    false
+}
+
+fn find_column(columns: Column[], name: str) -> Column? {
+    for column in columns {
+        if column.name == name {
+            return column
+        }
+    }
+    none
+}
+
+fn table_changes(source: Definition, target: Definition) -> str[] {
+    let alter = "ALTER {kind_word(target.kind)} {target.qualified}"
+    var drops: str[] = []
+    var changes: str[] = []
+    var adds: str[] = []
+    for constraint in target.constraints {
+        if !has_constraint(source.constraints, constraint) {
+            drops.push("{alter} DROP CONSTRAINT {constraint.name};")
+        }
+    }
+    for constraint in source.constraints {
+        if !has_constraint(target.constraints, constraint) {
+            adds.push("{alter} ADD CONSTRAINT {constraint.name} {constraint.definition};")
+        }
+    }
+    for column in target.columns {
+        if find_column(source.columns, column.name) == none {
+            changes.push("{alter} DROP COLUMN {column.name};")
+        }
+    }
+    for column in source.columns {
+        match find_column(target.columns, column.name) {
+            some(existing) => {
+                for change in column_changes(alter, column, existing) {
+                    changes.push(change)
+                }
+            }
+            none => changes.push("{alter} ADD COLUMN {column_declaration(column)};")
+        }
+    }
+    var all: str[] = []
+    for statement in drops {
+        all.push(statement)
+    }
+    for statement in changes {
+        all.push(statement)
+    }
+    for statement in adds {
+        all.push(statement)
+    }
+    all
+}
+
+fn partition_parent(head: str) -> str? {
+    let split = text.cut(head, "PARTITION OF ")
+    if !split.found {
+        return none
+    }
+    for at, code in split.after {
+        if code == ' ' || code == '\n' {
+            return split.after[..at]
+        }
+    }
+    split.after
+}
+
+fn partition_bound(head: str) -> str? {
+    for line in text.lines(head) {
+        let trimmed = trim_white_space(line)
+        if text.starts_with(trimmed, "FOR VALUES") || text.starts_with(trimmed, "DEFAULT") {
+            var end = trimmed.len
+            for end > 0 && trimmed[end - 1] == ';' {
+                end -= 1
+            }
+            return trimmed[..end]
+        }
+    }
+    none
+}
+
+fn partition_changes(source: str, target: str, qualified: str) -> str[]? {
+    let from = partition_parent(target) ?? return none
+    let to = partition_parent(source) ?? return none
+    let wanted = partition_bound(source) ?? return none
+    let present = partition_bound(target)
+    if present == wanted && from == to {
+        return none
+    }
+    ["ALTER TABLE {from} DETACH PARTITION {qualified};", "ALTER TABLE {to} ATTACH PARTITION {qualified} {wanted};"]
+}
+
+fn labels(head: str) -> str[] {
+    var found: str[] = []
+    for line in text.lines(head) {
+        let trimmed = trim_end_commas(trim_white_space(line))
+        if text.starts_with(trimmed, "'") {
+            found.push(trimmed)
+        }
+    }
+    found
+}
+
+fn enum_changes(source: str, target: str, qualified: str) -> str[]? {
+    if !(text.contains(source, " AS ENUM (") && text.contains(target, " AS ENUM (")) {
+        return none
+    }
+    let wanted = labels(source)
+    let present = labels(target)
+    var kept: str[] = []
+    for label in wanted {
+        if slices.contains(present, label) {
+            kept.push(label)
+        }
+    }
+    if !same_texts(kept, present) {
+        return none
+    }
+    var changes: str[] = []
+    for index, label in wanted {
+        if slices.contains(present, label) {
+            continue
+        }
+        var place = ""
+        if index > 0 {
+            place = " AFTER {wanted[index - 1]}"
+        } else if wanted.len > 1 {
+            place = " BEFORE {wanted[1]}"
+        }
+        changes.push("ALTER TYPE {qualified} ADD VALUE {label}{place};")
+    }
+    changes
+}
+
+fn replacement(source: Definition, target: Definition, head: str, existing: str) -> str[]? {
+    match source.kind {
+        Table => table_replacement(source, target)
+        PartitionedTable => table_replacement(source, target)
+        ForeignTable => table_replacement(source, target)
+        Partition => partition_changes(head, existing, target.qualified)
+        View => [head]
+        Function => [head]
+        Procedure => [head]
+        TriggerFunction => [head]
+        Sequence => {
+            let rest = text.strip_prefix(head, "CREATE SEQUENCE") ?? return none
+            ["ALTER SEQUENCE{rest}"]
+        }
+        Type => enum_changes(head, existing, target.qualified)
+        Schema => {
+            let split = text.cut(head, " AUTHORIZATION ")
+            if !split.found {
+                return none
+            }
+            let owner = text.trim_suffix(split.after, ";")
+            ["ALTER SCHEMA {target.qualified} OWNER TO {owner};"]
+        }
+        _ => none
+    }
+}
+
+fn table_replacement(source: Definition, target: Definition) -> str[] {
+    let changes = table_changes(source, target)
+    if changes.len == 0 {
+        return ["-- {target.qualified}: storage, inheritance or partitioning differ; recreate it to match"]
+    }
+    changes
+}
+
+fn definition_changes(source: Definition, target: Definition, schema: str, options: core.DiffOptions) -> str[] {
+    let wanted = kept_statements(source.ddl, options)
+    let present = kept_statements(target.ddl, options)
+    let head = if wanted.len > 0 { wanted[0] } else { "" }
+    let existing = if present.len > 0 { present[0] } else { "" }
+    let source_tails: [str: bool] = [:]
+    for statement in tail(wanted) {
+        source_tails[normalised(statement, options)] = true
+    }
+    let target_tails: [str: bool] = [:]
+    for statement in tail(present) {
+        target_tails[normalised(statement, options)] = true
+    }
+    var out: str[] = []
+    for statement in tail(present) {
+        if source_tails[normalised(statement, options)] != none {
+            continue
+        }
+        match undo(statement, target, schema) {
+            some(reverted) => out.push(reverted)
+            none => {}
+        }
+    }
+    if !same_texts(signature(source.kind, first_statement(wanted), options), signature(target.kind, first_statement(present), options)) {
+        match replacement(source, target, head, existing) {
+            some(changes) => {
+                for change in changes {
+                    out.push(change)
+                }
+            }
+            none => {
+                var recreated: str[] = [removal(target)]
+                for statement in wanted {
+                    recreated.push(statement)
+                }
+                return recreated
+            }
+        }
+    }
+    for statement in tail(wanted) {
+        if target_tails[normalised(statement, options)] == none {
+            out.push(statement)
+        }
+    }
+    out
+}
+
+fn requalify(definition: Definition, from: str, to: str) -> Definition {
+    if from == to {
+        return definition
+    }
+    let old_prefix = "{from}."
+    let new_prefix = "{to}."
+    var columns: Column[] = []
+    for column in definition.columns {
+        columns.push(Column {
+            name: column.name,
+            data_type: text.replace(column.data_type, old_prefix, new_prefix),
+            collation: column.collation,
+            default_value: swapped(column.default_value, old_prefix, new_prefix),
+            generated: swapped(column.generated, old_prefix, new_prefix),
+            not_null: column.not_null
+        })
+    }
+    var constraints: Constraint[] = []
+    for constraint in definition.constraints {
+        constraints.push(Constraint { name: constraint.name, definition: text.replace(constraint.definition, old_prefix, new_prefix) })
+    }
+    Definition {
+        kind: definition.kind,
+        name: definition.name,
+        qualified: text.replace(definition.qualified, old_prefix, new_prefix),
+        ddl: text.replace(definition.ddl, old_prefix, new_prefix),
+        columns,
+        constraints
+    }
+}
+
+fn swapped(value: str?, old_prefix: str, new_prefix: str) -> str? {
+    let present = value ?? return none
+    text.replace(present, old_prefix, new_prefix)
+}
+
+fn definition_key(definition: Definition) -> str {
+    "{core.kind_code(definition.kind)}|{definition.name}"
+}
+
+fn shown(definition: Definition, options: core.DiffOptions) -> str {
+    text.join(kept_statements(definition.ddl, options), "\n\n")
+}
+
+fn precedes(left: core.Difference, right: core.Difference) -> bool {
+    let left_rank = kind_rank(left.kind)
+    let right_rank = kind_rank(right.kind)
+    if left_rank != right_rank {
+        return left_rank < right_rank
+    }
+    let left_code = core.kind_code(left.kind)
+    let right_code = core.kind_code(right.kind)
+    if left_code != right_code {
+        return left_code < right_code
+    }
+    left.name < right.name
+}
+
+pub fn compare(source: Snapshot, target: Snapshot, options: core.DiffOptions) -> core.Difference[] {
+    let sources: [str: Definition] = [:]
+    for definition in source.definitions {
+        sources[definition_key(definition)] = requalify(definition, source.quoted, target.quoted)
+    }
+    let targets: [str: Definition] = [:]
+    for definition in target.definitions {
+        targets[definition_key(definition)] = definition
+    }
+    let keys: [str: bool] = [:]
+    for key in sources {
+        keys[key] = true
+    }
+    for key in targets {
+        keys[key] = true
+    }
+    var differences: core.Difference[] = []
+    for key in keys {
+        let wanted = sources[key]
+        let present = targets[key]
+        let difference = difference_of(wanted, present, target.quoted, options) ?? continue
+        differences.push(difference)
+    }
+    slices.sort_stable_by(mut differences, precedes)
+    differences
+}
+
+fn difference_of(wanted: Definition?, present: Definition?, schema: str, options: core.DiffOptions) -> core.Difference? {
+    match wanted {
+        some(source) => match present {
+            some(target) => {
+                let same = same_texts(signature(source.kind, kept_statements(source.ddl, options), options), signature(source.kind, kept_statements(target.ddl, options), options))
+                if same {
+                    return core.Difference { kind: source.kind, name: source.name, status: core.DiffStatus.Identical, source: shown(source, options), target: shown(target, options), script: "" }
+                }
+                let script = text.join(definition_changes(source, target, schema, options), "\n\n")
+                core.Difference { kind: source.kind, name: source.name, status: core.DiffStatus.Different, source: shown(source, options), target: shown(target, options), script }
+            }
+            none => core.Difference { kind: source.kind, name: source.name, status: core.DiffStatus.SourceOnly, source: shown(source, options), target: none, script: shown(source, options) }
+        }
+        none => match present {
+            some(target) => core.Difference { kind: target.kind, name: target.name, status: core.DiffStatus.TargetOnly, source: none, target: shown(target, options), script: removal(target) }
+            none => none
+        }
+    }
+}
+
+fn is_deferred_ownership(statement: str) -> bool {
+    text.starts_with(statement, "ALTER SEQUENCE ") && text.contains(statement, " OWNED BY ") && !text.ends_with(statement, "OWNED BY NONE;")
+}
+
+fn is_routine(kind: core.Kind) -> bool {
+    match kind {
+        Function => true
+        Procedure => true
+        TriggerFunction => true
+        _ => false
+    }
+}
+
+pub fn script(differences: core.Difference[]) -> str {
+    var drops: core.Difference[] = []
+    var changes: core.Difference[] = []
+    for difference in differences {
+        match difference.status {
+            TargetOnly => drops.push(difference)
+            SourceOnly => changes.push(difference)
+            Different => changes.push(difference)
+            Identical => {}
+        }
+    }
+    slices.sort_stable_by(mut drops, fn(left: core.Difference, right: core.Difference) -> bool { kind_rank(left.kind) > kind_rank(right.kind) })
+    slices.sort_stable_by(mut changes, fn(left: core.Difference, right: core.Difference) -> bool { kind_rank(left.kind) < kind_rank(right.kind) })
+    var routines = false
+    for difference in changes {
+        if is_routine(difference.kind) {
+            routines = true
+        }
+    }
+    var body: str[] = []
+    var deferred: str[] = []
+    var ordered: core.Difference[] = []
+    for difference in drops {
+        ordered.push(difference)
+    }
+    for difference in changes {
+        ordered.push(difference)
+    }
+    for difference in ordered {
+        for statement in statements(difference.script) {
+            if is_deferred_ownership(statement) {
+                deferred.push(statement)
+            } else {
+                body.push(statement)
+            }
+        }
+    }
+    var lines: str[] = []
+    if routines {
+        lines.push("SET check_function_bodies = false;")
+    }
+    for statement in body {
+        lines.push(statement)
+    }
+    for statement in deferred {
+        lines.push(statement)
+    }
+    if routines {
+        lines.push("RESET check_function_bodies;")
+    }
+    text.join(lines, "\n\n")
+}

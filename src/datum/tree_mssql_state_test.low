@@ -1,0 +1,160 @@
+import core
+import std/testing
+import std/text
+import std/ui
+
+fn ms_labels(detail: str, path: core.Path) -> str[] {
+    menu_labels(tree_mssql_state_entries(detail, path))
+}
+
+fn ms_seeds(sales: str?) -> TreeSeed[] {
+    [TreeSeed { path: core.Path.Server, nodes: [core.new_node(core.Path.Database("Sales"), sales), core.new_node(core.Path.Database("master"), none)] }]
+}
+
+fn ms_states(tr: TreeRig, label: str) -> str[] {
+    var labels: str[] = []
+    for item in pg_menu(tr, label) {
+        labels.push(item.label)
+    }
+    labels
+}
+
+fn ms_filtered(id: str, detail: str?, at: core.Path) -> str[] {
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    tree_connect_with(tr, ms_seeds(detail))
+    let entries = tree_mssql_database_entries(core.Path.Database("Sales"))
+    menu_labels(tree_mssql_offline_filtered(tr.r.state, id, at, entries))
+}
+
+fn test_a_user_database_offers_offline_and_detach_online_and_offline_one_offers_to_bring_it_back(t: *testing.T) {
+    let sales = core.Path.Database("Sales")
+    t.equal_slice(ms_labels("", sales), ["Take offline…", "Detach…"])
+    t.equal_slice(ms_labels("ONLINE", sales), ["Take offline…", "Detach…"])
+    t.equal_slice(ms_labels("offline", sales), ["Bring online"])
+}
+
+fn test_a_database_that_is_restoring_or_suspect_or_a_system_database_offers_no_state_change(t: *testing.T) {
+    let sales = core.Path.Database("Sales")
+    for detail in ["restoring", "recovering", "recovery_pending", "suspect", "emergency", "copying", "offline_secondary"] {
+        t.equal_slice(ms_labels(detail, sales), [])
+    }
+    for system in ["master", "model", "msdb", "tempdb"] {
+        t.equal_slice(ms_labels("", core.Path.Database(system)), [])
+        t.equal_slice(ms_labels("offline", core.Path.Database(system)), [])
+    }
+    t.equal_slice(ms_labels("", core.Path.Server), [])
+    t.equal_slice(ms_labels("", core.Path.Object("Sales", core.Folder.Tables, "dbo", "Orders")), [])
+}
+
+fn test_the_state_items_of_a_database_row_follow_the_state_its_server_listed_it_in(t: *testing.T) {
+    let id = "ms1"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    tree_connect_with(tr, ms_seeds(none))
+    t.equal_slice(ms_states(tr, "Sales"), ["New query", "Generate scripts", "Dashboard", "Index review", "Maintenance…", "Properties…", "Back up…", "Restore…", "Restore files and filegroups…", "Take offline…", "Detach…", "Refresh"])
+}
+
+fn test_an_offline_database_row_offers_to_bring_it_online_in_place_of_offline_and_detach(t: *testing.T) {
+    let id = "ms2"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    tree_connect_with(tr, ms_seeds(some("offline")))
+    t.equal_slice(ms_states(tr, "Sales"), ["New query", "Generate scripts", "Dashboard", "Index review", "Back up…", "Restore…", "Restore files and filegroups…", "Bring online", "Refresh"])
+}
+
+fn test_maintenance_and_properties_are_hidden_for_a_database_its_server_lists_in_any_state_but_online(t: *testing.T) {
+    t.equal_slice(ms_filtered("ms5", none, core.Path.Database("Sales")), ["Maintenance…", "Properties…"])
+    t.equal_slice(ms_filtered("ms6", some("offline"), core.Path.Database("Sales")), [])
+    t.equal_slice(ms_filtered("ms7", some("restoring"), core.Path.Database("Sales")), [])
+    t.equal_slice(ms_filtered("ms8", some("offline"), core.Path.Server), ["Maintenance…", "Properties…"])
+}
+
+fn test_the_offline_form_opens_with_the_rollback_off_so_the_statement_run_waits_for_no_one_and_ticking_it_switches_the_clause(t: *testing.T) {
+    let r = rig(initial())
+    let fields = tree_mssql_offline_fields(r.cx, "Sales")
+    t.is_false(ui.get(fields.rollback))
+    let sales = core.Path.Database("Sales")
+    let waiting = tree_mssql_offline_planned("srv", sales, fields)
+    t.is_true(text.contains(waiting.sql, "NO_WAIT"))
+    t.is_false(text.contains(waiting.sql, "ROLLBACK IMMEDIATE"))
+    ui.set(fields.rollback, true)
+    let rolling = tree_mssql_offline_planned("srv", sales, fields)
+    t.is_true(text.contains(rolling.sql, "ROLLBACK IMMEDIATE"))
+    t.is_false(text.contains(rolling.sql, "NO_WAIT"))
+}
+
+fn test_the_offline_form_takes_the_database_offline_without_dropping_sessions_until_the_rollback_is_ticked(t: *testing.T) {
+    let sales = core.Path.Database("Sales")
+    let waiting = tree_mssql_offline_statement("srv", sales, "Sales", false)
+    t.equal(waiting.sql, "ALTER DATABASE [Sales] SET OFFLINE WITH NO_WAIT;")
+    t.is_true(waiting.after == TreeAfter.Changed)
+    let rolling = tree_mssql_offline_statement("srv", sales, "Sales", true)
+    t.equal(rolling.sql, "ALTER DATABASE [Sales] SET OFFLINE WITH ROLLBACK IMMEDIATE;")
+}
+
+fn test_the_offline_form_opens_with_its_toggle_and_closes_on_run_or_cancel(t: *testing.T) {
+    let id = "ms3"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    tree_connect_with(tr, ms_seeds(none))
+    pg_choose(pg_menu(tr, "Sales"), "Take offline…")
+    shot(tr.r)
+    t.is_true(ui.overlay_open(tr.r.cx, tree_mssql_offline_dialog_id))
+    t.is_true(admin_drawn(tr.r, "mssql-offline-rollback"))
+    click_centre(tr.r, "dialog-cancel")
+    t.is_false(ui.overlay_open(tr.r.cx, tree_mssql_offline_dialog_id))
+    pg_choose(pg_menu(tr, "Sales"), "Take offline…")
+    shot(tr.r)
+    click_centre(tr.r, "mssql-offline-rollback")
+    click_centre(tr.r, "dialog-save")
+    t.is_false(ui.overlay_open(tr.r.cx, tree_mssql_offline_dialog_id))
+}
+
+fn ms_late_properties(tr: TreeRig, id: str, ticket: i64) {
+    let reply = TreeMssqlPropertiesReply { general: mp_answer(1), files: mp_answer(0) }
+    tree_mssql_properties_loaded(tr.r.state, admin_subject(id), core.Path.Database("Sales"), "Sales", ticket, reply)
+    shot(tr.r)
+}
+
+fn test_a_properties_answer_that_arrives_after_take_offline_was_chosen_opens_nothing_over_it(t: *testing.T) {
+    let id = "ms9"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    tree_connect_with(tr, ms_seeds(none))
+    let ticket = tree_form_asked(tr.r.state)
+    pg_choose(pg_menu(tr, "Sales"), "Take offline…")
+    shot(tr.r)
+    ms_late_properties(tr, id, ticket)
+    t.is_true(ui.overlay_open(tr.r.cx, tree_mssql_offline_dialog_id))
+    t.is_false(mp_open(tr.r))
+    t.is_true(ui.get(tr.r.state).servers.tree.status == none)
+}
+
+fn test_a_properties_answer_that_arrives_after_detach_was_chosen_opens_nothing_over_the_question(t: *testing.T) {
+    let id = "ms10"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    tree_connect_with(tr, ms_seeds(none))
+    let ticket = tree_form_asked(tr.r.state)
+    pg_choose(pg_menu(tr, "Sales"), "Detach…")
+    shot(tr.r)
+    ms_late_properties(tr, id, ticket)
+    t.is_true(ui.overlay_open(tr.r.cx, tree_confirm_dialog_id))
+    t.is_false(mp_open(tr.r))
+    t.is_true(ui.get(tr.r.state).servers.tree.status == none)
+}
+
+fn test_detaching_asks_first_and_runs_sp_detach_db_on_the_database(t: *testing.T) {
+    let id = "ms4"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    tree_connect_with(tr, ms_seeds(none))
+    pg_choose(pg_menu(tr, "Sales"), "Detach…")
+    shot(tr.r)
+    let asked = ui.get(tr.r.state).servers.tree.confirming ?? panic("nothing asked")
+    t.equal(asked.verb, "Detach")
+    t.equal(asked.statement.sql, "EXEC master.dbo.sp_detach_db @dbname = N'Sales';")
+    t.is_true(asked.statement.after == TreeAfter.Removed)
+    t.is_true(ui.overlay_open(tr.r.cx, tree_confirm_dialog_id))
+}

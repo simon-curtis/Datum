@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Datum icon</title>
+<style>
+	html, body { margin: 0; background: transparent; }
+</style>
+</head>
+<body>
+<script src="node_modules/three/build/three.min.js"></script>
+<script>
+const AURORA = "4f46e5,3b82f6,22d3ee,6ee7b7";
+const query = new URLSearchParams(location.search);
+const GRADIENT = (query.get("colours") ?? AURORA).split(",").map(hex => [0, 2, 4].map(at => parseInt(hex.slice(at, at + 2), 16)));
+const BADGE = query.get("badge");
+const BADGE_FILL = "#e7e7ea";
+const BADGE_INK = "#16161a";
+const BADGE_HEIGHT = 0.34;
+const BADGE_WIDTH = 0.58;
+const BADGE_GAP = 0.05;
+const BADGE_TEXT_FROM = 32;
+const DOCUMENT = query.get("document");
+const PAGE = { inset: 0.03, width: 0.76, fold: 0.26, corner: 0.05 };
+const PAGE_FILL = "#1c1c21";
+const PAGE_FOLD = "#34343c";
+const PAGE_EDGE = "#5c5c68";
+const COIL = 0.62;
+const COIL_MARGIN = 0.07;
+const LABEL_FROM = 40;
+const LABEL_HEIGHT = 0.2;
+const TURNS = 2;
+const RADIUS = 1;
+const HEIGHT = 1.7;
+const TUBE = { bold: 0.19, fine: 0.17 };
+const BOLD_UNTIL = 48;
+const TEXTURED_FROM = 96;
+const GAP = 0.06;
+const ELEVATION = 24;
+const FOV = 22;
+const DISTANCE = 8;
+const FILL = 0.94;
+const RINGS = 900;
+const SIDES = 28;
+const SUPERSAMPLE = 4;
+const SPLIT = 0.84;
+const BRISTLES = 9;
+const BRISTLE_SPREAD = 0.84;
+const BRISTLE_RADIUS = 0.18;
+const BRISTLE_REACH = 0.9;
+const GRAIN = 24 / 255;
+const SEED = 7;
+
+const colourAt = t => {
+	const scaled = t * (GRADIENT.length - 1);
+	const index = Math.min(Math.floor(scaled), GRADIENT.length - 2);
+	const fraction = scaled - index;
+	return GRADIENT[index].map((channel, k) => (channel + (GRADIENT[index + 1][k] - channel) * fraction) / 255);
+};
+
+const profile = t => Math.min(1, 0.7 + t / 0.06 * 0.3) * Math.max(Math.pow(1 - t, 0.4), 0.22);
+
+const centre = t => {
+	const angle = Math.PI + t * TURNS * Math.PI * 2;
+	return new THREE.Vector3(RADIUS * Math.cos(angle), HEIGHT / 2 - HEIGHT * t, RADIUS * Math.sin(angle));
+};
+
+const camera = new THREE.PerspectiveCamera(FOV, 1, 0.1, 100);
+const elevation = ELEVATION * Math.PI / 180;
+camera.position.set(0, Math.sin(elevation) * DISTANCE, Math.cos(elevation) * DISTANCE);
+camera.lookAt(0, 0, 0);
+camera.updateMatrixWorld();
+
+const tangentAt = t => centre(Math.min(t + 1e-4, 1)).sub(centre(Math.max(t - 1e-4, 0))).normalize();
+
+const sideAt = t => {
+	const towards = camera.position.clone().sub(centre(t)).normalize();
+	return new THREE.Vector3().crossVectors(tangentAt(t), towards).normalize();
+};
+
+const sweep = ({ from, to, offset, radius }) => {
+	const positions = [], colours = [], indices = [];
+	const rings = Math.max(8, Math.round(RINGS * (to - from)));
+	for (let r = 0; r <= rings; r++) {
+		const t = from + (to - from) * r / rings;
+		const point = centre(t).add(offset(t));
+		const tangent = tangentAt(t);
+		const normal = new THREE.Vector3(point.x, 0, point.z).normalize();
+		const binormal = new THREE.Vector3().crossVectors(tangent, normal).normalize();
+		normal.crossVectors(binormal, tangent).normalize();
+		const [red, green, blue] = colourAt(t);
+		for (let s = 0; s < SIDES; s++) {
+			const a = s / SIDES * Math.PI * 2;
+			const ring = normal.clone().multiplyScalar(Math.cos(a) * radius(t)).add(binormal.clone().multiplyScalar(Math.sin(a) * radius(t)));
+			positions.push(point.x + ring.x, point.y + ring.y, point.z + ring.z);
+			colours.push(red, green, blue);
+		}
+	}
+	for (let r = 0; r < rings; r++) {
+		for (let s = 0; s < SIDES; s++) {
+			const a = r * SIDES + s, b = r * SIDES + (s + 1) % SIDES, c = (r + 1) * SIDES + s, d = (r + 1) * SIDES + (s + 1) % SIDES;
+			indices.push(a, b, c, b, d, c);
+		}
+	}
+	const first = centre(from).add(offset(from)), last = centre(to).add(offset(to));
+	const capStart = positions.length / 3;
+	positions.push(first.x, first.y, first.z, last.x, last.y, last.z);
+	colours.push(...colourAt(from), ...colourAt(to));
+	for (let s = 0; s < SIDES; s++) {
+		indices.push(capStart, (s + 1) % SIDES, s);
+		indices.push(capStart + 1, rings * SIDES + s, rings * SIDES + (s + 1) % SIDES);
+	}
+	const geometry = new THREE.BufferGeometry();
+	geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+	geometry.setAttribute("color", new THREE.Float32BufferAttribute(colours, 3));
+	geometry.setIndex(indices);
+	return geometry;
+};
+
+const random = (() => {
+	let state = SEED;
+	return () => (state = (state * 16807) % 2147483647) / 2147483647;
+})();
+
+const strokes = (size, ends) => {
+	const tube = size <= BOLD_UNTIL ? TUBE.bold : TUBE.fine;
+	const width = t => tube * profile(t);
+	const still = () => new THREE.Vector3();
+	if (size < TEXTURED_FROM) {
+		return [{ from: 0, to: 1, offset: still, radius: width, gap: GAP }];
+	}
+	const body = { from: 0, to: SPLIT + 0.04, offset: still, radius: width, gap: GAP, haloTo: SPLIT - 0.02 };
+	const bristles = ends.map((end, index) => {
+		const across = (index / (BRISTLES - 1) - 0.5) * BRISTLE_SPREAD * 2;
+		return { from: SPLIT, to: end, offset: t => sideAt(t).multiplyScalar(across * width(t)), radius: t => width(t) * BRISTLE_RADIUS, gap: 0 };
+	});
+	return [body, ...bristles];
+};
+
+const ends = Array.from({ length: BRISTLES }, () => BRISTLE_REACH + random() * (1 - BRISTLE_REACH));
+
+const scene = size => {
+	const world = new THREE.Scene();
+	for (const stroke of strokes(size, ends)) {
+		if (stroke.gap > 0) {
+			const halo = sweep({ ...stroke, to: stroke.haloTo ?? stroke.to, radius: t => stroke.radius(t) + stroke.gap });
+			world.add(new THREE.Mesh(halo, new THREE.MeshBasicMaterial({ color: 0x000000, side: THREE.BackSide, transparent: true, opacity: 0, blending: THREE.NoBlending })));
+		}
+		world.add(new THREE.Mesh(sweep(stroke), new THREE.MeshBasicMaterial({ vertexColors: true })));
+	}
+	return world;
+};
+
+const bounds = () => {
+	const box = new THREE.Box3();
+	const reach = TUBE.bold + GAP;
+	const steps = [[0, 0, 0], [reach, 0, 0], [-reach, 0, 0], [0, reach, 0], [0, -reach, 0], [0, 0, reach], [0, 0, -reach]];
+	for (let i = 0; i <= 400; i++) {
+		const point = centre(i / 400);
+		for (const [dx, dy, dz] of steps) {
+			box.expandByPoint(point.clone().add(new THREE.Vector3(dx, dy, dz)).project(camera));
+		}
+	}
+	return box;
+};
+
+const frame = () => {
+	camera.zoom = 1;
+	camera.updateProjectionMatrix();
+	const loose = bounds();
+	camera.zoom = 2 * FILL / Math.max(loose.max.x - loose.min.x, loose.max.y - loose.min.y);
+	camera.updateProjectionMatrix();
+	const tight = bounds();
+	camera.projectionMatrix.elements[8] += (tight.max.x + tight.min.x) / 2;
+	camera.projectionMatrix.elements[9] += (tight.max.y + tight.min.y) / 2;
+	camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+};
+frame();
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(1);
+renderer.setClearColor(0x000000, 0);
+
+const downsample = (source, size) => {
+	const large = document.createElement("canvas");
+	large.width = large.height = size * SUPERSAMPLE;
+	const read = large.getContext("2d", { willReadFrequently: true });
+	read.drawImage(source, 0, 0);
+	const pixels = read.getImageData(0, 0, large.width, large.height).data;
+	const output = document.createElement("canvas");
+	output.width = output.height = size;
+	const write = output.getContext("2d");
+	const image = write.createImageData(size, size);
+	const samples = SUPERSAMPLE * SUPERSAMPLE;
+	for (let y = 0; y < size; y++) {
+		for (let x = 0; x < size; x++) {
+			let red = 0, green = 0, blue = 0, alpha = 0;
+			for (let sy = 0; sy < SUPERSAMPLE; sy++) {
+				for (let sx = 0; sx < SUPERSAMPLE; sx++) {
+					const at = ((y * SUPERSAMPLE + sy) * large.width + x * SUPERSAMPLE + sx) * 4;
+					const weight = pixels[at + 3] / 255;
+					red += pixels[at] * weight;
+					green += pixels[at + 1] * weight;
+					blue += pixels[at + 2] * weight;
+					alpha += weight;
+				}
+			}
+			const at = (y * size + x) * 4;
+			image.data[at] = alpha ? red / alpha : 0;
+			image.data[at + 1] = alpha ? green / alpha : 0;
+			image.data[at + 2] = alpha ? blue / alpha : 0;
+			image.data[at + 3] = alpha / samples * 255;
+		}
+	}
+	return { output, write, image };
+};
+
+const grain = image => {
+	let state = SEED;
+	const next = () => (state = (state * 16807) % 2147483647) / 2147483647;
+	for (let at = 0; at < image.data.length; at += 4) {
+		if (image.data[at + 3] === 0) {
+			continue;
+		}
+		const target = next() > 0.5 ? 255 : 0;
+		for (let k = 0; k < 3; k++) {
+			image.data[at + k] += (target - image.data[at + k]) * GRAIN;
+		}
+	}
+};
+
+const badge = (write, size) => {
+	const inset = Math.max(1, size * 0.02);
+	const gap = Math.max(1, size * BADGE_GAP);
+	const height = Math.round(size * BADGE_HEIGHT);
+	const width = Math.round(size * BADGE_WIDTH);
+	const left = size - inset - width, top = size - inset - height;
+	write.globalCompositeOperation = "destination-out";
+	write.beginPath();
+	write.roundRect(left - gap, top - gap, width + gap * 2, height + gap * 2, height / 2 + gap);
+	write.fill();
+	write.globalCompositeOperation = "source-over";
+	write.fillStyle = BADGE_FILL;
+	write.beginPath();
+	write.roundRect(left, top, width, height, height / 2);
+	write.fill();
+	if (size < BADGE_TEXT_FROM) {
+		return;
+	}
+	write.fillStyle = BADGE_INK;
+	write.font = `700 ${Math.round(height * 0.78)}px "Segoe UI"`;
+	write.textAlign = "center";
+	write.textBaseline = "middle";
+	write.fillText(BADGE, left + width / 2, top + height / 2 + height * 0.03);
+};
+
+const coil = size => {
+	renderer.setSize(size * SUPERSAMPLE, size * SUPERSAMPLE, false);
+	renderer.render(scene(size), camera);
+	const { output, write, image } = downsample(renderer.domElement, size);
+	if (size >= TEXTURED_FROM) {
+		grain(image);
+	}
+	write.putImageData(image, 0, 0);
+	return { output, write };
+};
+
+const lightest = () => {
+	const luminance = ([red, green, blue]) => 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+	const [red, green, blue] = GRADIENT.reduce((light, colour) => luminance(colour) > luminance(light) ? colour : light);
+	return `rgb(${red}, ${green}, ${blue})`;
+};
+
+const sheet = size => {
+	const output = document.createElement("canvas");
+	output.width = output.height = size;
+	const write = output.getContext("2d");
+	const edge = Math.max(1, Math.round(size / 64));
+	const inset = Math.max(1, Math.round(size * PAGE.inset));
+	const width = Math.round(size * PAGE.width);
+	const left = Math.round((size - width) / 2) + edge / 2, right = left + width - edge;
+	const top = inset + edge / 2, bottom = size - inset - edge / 2;
+	const fold = Math.round(width * PAGE.fold);
+	const corner = size * PAGE.corner;
+	write.lineWidth = edge;
+	write.lineJoin = "round";
+	write.strokeStyle = PAGE_EDGE;
+	write.beginPath();
+	write.moveTo(left + corner, top);
+	write.lineTo(right - fold, top);
+	write.lineTo(right, top + fold);
+	write.arcTo(right, bottom, left, bottom, corner);
+	write.arcTo(left, bottom, left, top, corner);
+	write.arcTo(left, top, right, top, corner);
+	write.closePath();
+	write.fillStyle = PAGE_FILL;
+	write.fill();
+	write.stroke();
+	write.beginPath();
+	write.moveTo(right - fold, top);
+	write.lineTo(right - fold, top + fold - corner);
+	write.arcTo(right - fold, top + fold, right, top + fold, corner);
+	write.lineTo(right, top + fold);
+	write.closePath();
+	write.fillStyle = PAGE_FOLD;
+	write.fill();
+	write.stroke();
+	const span = Math.round(size * COIL);
+	const drawn = coil(span).output;
+	write.drawImage(drawn, Math.round((size - span) / 2), Math.round(bottom - size * COIL_MARGIN - span));
+	if (size >= LABEL_FROM) {
+		write.fillStyle = lightest();
+		write.font = `800 ${Math.round(size * LABEL_HEIGHT)}px "Segoe UI"`;
+		write.textAlign = "left";
+		write.textBaseline = "top";
+		write.fillText(DOCUMENT, left + size * 0.07, top + size * 0.06);
+	}
+	return { output, write };
+};
+
+window.capture = size => {
+	const { output, write } = DOCUMENT ? sheet(size) : coil(size);
+	if (BADGE) {
+		badge(write, size);
+	}
+	return output.toDataURL("image/png");
+};
+window.ready = true;
+</script>
+</body>
+</html>

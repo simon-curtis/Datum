@@ -1,0 +1,340 @@
+import islands = std/ui/islands
+import profiles
+import std/file
+import std/testing
+import std/ui
+import std/ui/platform
+
+const row_top: f32 = 40.0 + islands.header_height + 3.25
+const row_pitch: f32 = 24.0
+const panel_x: f32 = 41.0
+
+fn connection_of(id: str, name: str, server: str, group: str) -> profiles.Profile {
+    profiles.Profile { id, name, kind: profiles.Kind.Postgres, server, port: none, database: "d", user: "u", group }
+}
+
+fn sample_list() -> ServerList {
+    var list = list_initial()
+    list.loaded = true
+    list.items = [connection_of("1", "Reports", "db01", "Team"), connection_of("2", "Loose", "db02", ""), connection_of("3", "Postgres staging", "pgstage", "Team")]
+    list.groups = ["Archive", "Team"]
+    list
+}
+
+fn crowded_list() -> ServerList {
+    var list = list_initial()
+    list.loaded = true
+    for i in 0..60 {
+        list.items.push(connection_of("c{i}", "Connection {i}", "host{i}", ""))
+    }
+    list
+}
+
+fn shell_with(list: ServerList) -> Shell {
+    with_servers(initial(), list)
+}
+
+fn row_centre(index: i64) -> f32 {
+    row_top + row_pitch * f32(index) + row_pitch / 2.0
+}
+
+fn press_row(r: Rig, index: i64) {
+    shot(r)
+    click(r, panel_x + 150.0, row_centre(index))
+}
+
+fn press_row_times(r: Rig, index: i64, clicks: i64) {
+    shot(r)
+    click_with(r, platform.Button.Left, panel_x + 150.0, row_centre(index), clicks)
+}
+
+fn click_with(r: Rig, button: platform.Button, x: f32, y: f32, clicks: i64) {
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button, x, y, clicks }))
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button, x, y, clicks }))
+}
+
+fn move_to(r: Rig, x: f32, y: f32) {
+    ui.dispatch(r.cx, platform.Event.PointerMoved(x, y))
+}
+
+fn drag_row(r: Rig, index: i64, to_x: f32, to_y: f32) {
+    shot(r)
+    let from_x = panel_x + 150.0
+    let from_y = row_centre(index)
+    move_to(r, from_x, from_y)
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Left, x: from_x, y: from_y }))
+    move_to(r, from_x + 5.0, from_y)
+    shot(r)
+    move_to(r, to_x, to_y)
+    shot(r)
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Left, x: to_x, y: to_y }))
+    shot(r)
+}
+
+fn chrome_of(r: Rig) -> RowChrome {
+    match ui.get(r.state).chrome {
+        some(chrome) => chrome
+        none => panic("the shell made no row chrome")
+    }
+}
+
+fn server_labels(r: Rig) -> str[] {
+    var found: str[] = []
+    for item in server_menu_items(r.state, chrome_of(r), current(r)) {
+        found.push(item.label)
+    }
+    found
+}
+
+const test_service: str = "datum-servers-test"
+
+fn stored_list(t: *testing.T, directory: str, items: profiles.Profile[]) -> ServerList {
+    file.write_text(file.child_path(directory, "connections.json"), profiles.profiles_text(items)) catch { e => t.fatal("the connections were not written") }
+    list_with_loaded(list_initial(), profiles.profiles_load_with(directory, test_service))
+}
+
+fn reloaded(directory: str) -> profiles.Profiles {
+    profiles.profiles_load_with(directory, test_service).store
+}
+
+fn group_on_disk(directory: str, id: str) -> str {
+    for profile in reloaded(directory).items {
+        if profile.id == id {
+            return profile.group
+        }
+    }
+    "missing"
+}
+
+fn ids_on_disk(directory: str) -> str[] {
+    var found: str[] = []
+    for profile in reloaded(directory).items {
+        found.push(profile.id)
+    }
+    found
+}
+
+fn current(r: Rig) -> ServerList {
+    ui.get(r.state).servers
+}
+
+fn labels_of(rows: ServerRow[]) -> str[] {
+    var found: str[] = []
+    for entry in rows {
+        found.push(entry.label)
+    }
+    found
+}
+
+fn scroll_body(r: Rig, amount: f32) {
+    ui.dispatch(r.cx, platform.Event.PointerMoved(panel_x + 150.0, 300.0))
+    ui.dispatch(r.cx, platform.Event.Scrolled(0.0, amount, platform.Modifiers {}))
+}
+
+fn scratch_folder(t: *testing.T) -> str {
+    file.temp_dir("datum-servers-") catch { e => t.unexpected(e, "") }
+}
+
+fn deliver_servers(h: ui.Handle, state: ui.Signal[Shell], directory: str, done: chan[bool]) {
+    load_servers_from(h, state, directory)
+    done <- true
+}
+
+fn load_into(r: Rig, directory: str) {
+    shot(r)
+    let handle = ui.handle(r.cx)
+    let done = chan[bool](1)
+    spawn deliver_servers(handle, r.state, directory, done)
+    <-done
+    shot(r)
+}
+
+fn test_ungrouped_connections_come_first_then_each_group_with_its_members(t: *testing.T) {
+    let rows = list_rows(sample_list())
+    same_texts(t, labels_of(rows), ["Loose", "Archive", "Drag a connection here", "Team", "Reports", "Postgres staging"])
+    t.equal(rows[0].kind, RowKind.Connection)
+    t.equal(rows[0].depth, 0)
+    t.equal(rows[1].kind, RowKind.Group)
+    t.equal(rows[2].kind, RowKind.Note)
+    t.equal(rows[2].depth, 1)
+    t.equal(rows[4].kind, RowKind.Connection)
+    t.equal(rows[4].depth, 1)
+}
+
+fn test_a_collapsed_group_hides_its_members_and_its_note(t: *testing.T) {
+    var list = sample_list()
+    list = list_toggled(list, "Team")
+    list = list_toggled(list, "Archive")
+    same_texts(t, labels_of(list_rows(list)), ["Loose", "Archive", "Team"])
+    t.is_false(list_rows(list)[1].expanded)
+    list = list_toggled(list, "Team")
+    t.equal(list_rows(list).len, 5)
+    t.is_true(group_expanded(list, "Team"))
+}
+
+fn test_connection_details_leave_out_what_the_name_already_says(t: *testing.T) {
+    t.equal(connection_detail(connection_of("1", "Reports", "db01", "")), "Postgres · db01")
+    t.equal(connection_detail(connection_of("1", "Postgres staging", "pgstage", "")), "pgstage")
+    t.equal(connection_detail(connection_of("1", "db01 reports", "db01", "")), "Postgres")
+    t.equal(connection_detail(connection_of("1", "PG db01", "db01", "")), "")
+    var tunnelled = connection_of("1", "Sales", "", "")
+    tunnelled.kind = profiles.Kind.SqlServer
+    tunnelled.options.service = "sales-service"
+    t.equal(connection_detail(tunnelled), "SQL Server · u@service sales-service")
+}
+
+fn test_selecting_marks_the_key_and_leaves_the_groups_open(t: *testing.T) {
+    let selected = list_selected(sample_list(), connection_key("2"))
+    t.equal(selected.selected, "connection:2")
+    t.equal(selected.collapsed.len, 0)
+    let group = list_selected(sample_list(), group_key("Team"))
+    t.equal(group.selected, "group:Team")
+    t.is_true(group_expanded(group, "Team"))
+}
+
+fn test_the_empty_state_shows_only_for_a_loaded_list_without_connections(t: *testing.T) {
+    t.is_false(list_shows_empty(list_initial()))
+    var empty = list_initial()
+    empty.loaded = true
+    t.is_true(list_shows_empty(empty))
+    empty.failure = "unreadable"
+    t.is_false(list_shows_empty(empty))
+    t.is_false(list_shows_empty(sample_list()))
+}
+
+fn test_the_empty_state_and_load_errors_are_drawn_in_the_panel(t: *testing.T) {
+    let loading = shot(rig(shell_with(list_initial()))).sprites.len
+    var empty = list_initial()
+    empty.loaded = true
+    let drawn_empty = shot(rig(shell_with(empty))).sprites.len
+    t.is_true(drawn_empty > loading)
+    var failed = list_initial()
+    failed.loaded = true
+    failed.failure = "connections.json is not a valid connection list"
+    let drawn_failure = shot(rig(shell_with(failed))).sprites.len
+    t.is_true(drawn_failure > loading)
+    let drawn_rows = shot(rig(shell_with(sample_list()))).sprites.len
+    t.is_true(drawn_rows > drawn_empty)
+}
+
+fn test_clicking_a_group_row_selects_it_and_a_double_click_toggles_it(t: *testing.T) {
+    let r = rig(shell_with(sample_list()))
+    press_row(r, 1)
+    t.equal(current(r).selected, "group:Archive")
+    t.is_true(group_expanded(current(r), "Archive"))
+    t.equal(list_rows(current(r)).len, 6)
+    press_row_times(r, 1, 2)
+    t.is_false(group_expanded(current(r), "Archive"))
+    t.equal(list_rows(current(r)).len, 5)
+    press_row(r, 1)
+    press_row_times(r, 1, 2)
+    t.is_true(group_expanded(current(r), "Archive"))
+    t.equal(list_rows(current(r)).len, 6)
+}
+
+fn test_a_double_click_on_a_connection_selects_it_and_changes_nothing_else(t: *testing.T) {
+    let r = rig(shell_with(sample_list()))
+    press_row(r, 0)
+    press_row_times(r, 0, 2)
+    t.equal(current(r).selected, "connection:2")
+    t.equal(current(r).collapsed.len, 0)
+    t.equal(list_rows(current(r)).len, 6)
+}
+
+fn test_clicking_a_connection_row_selects_it_without_toggling(t: *testing.T) {
+    let look = islands.default_theme()
+    let r = rig(shell_with(sample_list()))
+    t.equal(count_with(shot(r), look.selected), 0)
+    press_row(r, 0)
+    t.equal(current(r).selected, "connection:2")
+    t.equal(current(r).collapsed.len, 0)
+    t.equal(count_with(shot(r), look.selected), 1)
+    press_row(r, 4)
+    t.equal(current(r).selected, "connection:1")
+    t.equal(count_with(shot(r), look.selected), 1)
+}
+
+fn test_clicking_the_chevron_toggles_a_group_without_selecting_it(t: *testing.T) {
+    let r = rig(shell_with(sample_list()))
+    shot(r)
+    click(r, panel_x + 19.0, row_centre(3))
+    t.is_false(group_expanded(current(r), "Team"))
+    t.equal(current(r).selected, "")
+}
+
+fn test_the_note_row_is_not_clickable(t: *testing.T) {
+    let r = rig(shell_with(sample_list()))
+    press_row(r, 2)
+    t.equal(current(r).selected, "")
+    t.equal(current(r).collapsed.len, 0)
+}
+
+fn test_the_body_scrolls_when_the_rows_overflow(t: *testing.T) {
+    let r = rig(shell_with(crowded_list()))
+    shot(r)
+    t.equal(ui.scroll_offset(r.cx, "tree").y, 0.0)
+    scroll_body(r, 240.0)
+    shot(r)
+    t.equal(ui.scroll_offset(r.cx, "tree").y, 240.0)
+    scroll_body(r, 100000.0)
+    shot(r)
+    t.is_true(ui.scroll_offset(r.cx, "tree").y > 240.0)
+    t.is_true(ui.scroll_offset(r.cx, "tree").y < 60.0 * row_pitch)
+}
+
+fn test_a_short_list_does_not_scroll(t: *testing.T) {
+    let r = rig(shell_with(sample_list()))
+    shot(r)
+    scroll_body(r, 240.0)
+    shot(r)
+    t.equal(ui.scroll_offset(r.cx, "tree").y, 0.0)
+}
+
+fn test_the_profiles_file_is_loaded_off_the_ui_thread_and_shown(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    let items = [connection_of("1", "Reports", "db01", "Team"), connection_of("2", "Loose", "db02", ""), connection_of("3", "Staging", "db03", "Team")]
+    file.write_text(file.child_path(directory, "connections.json"), profiles.profiles_text(items)) catch { e => t.fatal("the connections were not written") }
+    let r = rig(initial())
+    t.is_false(current(r).loaded)
+    load_into(r, directory)
+    t.is_true(current(r).loaded)
+    t.equal(current(r).failure, none)
+    t.equal(current(r).items.len, 3)
+    same_texts(t, labels_of(list_rows(current(r))), ["Loose", "Team", "Reports", "Staging"])
+}
+
+fn test_an_unreadable_profiles_file_is_reported_in_the_panel(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    file.write_text(file.child_path(directory, "connections.json"), "{{") catch { e => t.fatal("the connections were not written") }
+    let r = rig(initial())
+    load_into(r, directory)
+    t.is_true(current(r).loaded)
+    t.contains(current(r).failure ?? "", "connections.json")
+    t.equal(list_rows(current(r)).len, 0)
+    t.is_false(list_shows_empty(current(r)))
+}
+
+fn test_a_missing_profiles_file_gives_the_empty_state(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    let r = rig(initial())
+    load_into(r, directory)
+    t.is_true(list_shows_empty(current(r)))
+}
+
+fn test_loading_keeps_the_panel_choices(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    file.write_text(file.child_path(directory, "connections.json"), profiles.profiles_text([connection_of("1", "Reports", "db01", "Team")])) catch { e => t.fatal("the connections were not written") }
+    let r = rig(initial())
+    load_into(r, directory)
+    press_row(r, 0)
+    press_row_times(r, 0, 2)
+    t.equal(current(r).selected, "group:Team")
+    t.is_false(group_expanded(current(r), "Team"))
+    load_into(r, directory)
+    t.equal(current(r).selected, "group:Team")
+    t.is_false(group_expanded(current(r), "Team"))
+}

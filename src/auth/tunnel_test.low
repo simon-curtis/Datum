@@ -1,0 +1,222 @@
+import std/file
+import std/io
+import std/net
+import std/os
+import std/testing
+import std/text
+import std/time
+import std/time/duration
+
+fn open_tunnel(t: *testing.T, jump: Jump, host: str, port: i64) -> Tunnel {
+    open(jump, host, port) catch {
+        e => {
+            t.fatal(describe(e))
+            return open(jump, host, port) or panic("unreachable")
+        }
+    }
+}
+
+fn exchange(t: *testing.T, port: i64) {
+    t.equal(answers_postgres(port), u8('N'))
+}
+
+fn test_a_tunnel_carries_several_connections_to_the_target(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let login = make_credentials(t, folder)
+    using h = harness(login.authorized)
+    let jump = jump_to(h, folder, Sign.Key(login.key_path, none))
+    using tunnel = open_tunnel(t, jump, "127.0.0.1", target_port(h))
+    for round in 0..3 {
+        exchange(t, tunnel.port())
+    }
+    t.equal(h.sessions.started, 1)
+}
+
+fn test_a_wrong_password_is_reported_as_refused(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let login = make_credentials(t, folder)
+    using h = harness(login.authorized)
+    let jump = jump_to(h, folder, Sign.Password("not the password"))
+    let refused = failure_text(jump, "localhost", 5432)
+    t.equal(refused, "the SSH server {test_user}@127.0.0.1:{ssh_port(h)} refused the password")
+}
+
+fn test_a_password_signs_in(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let login = make_credentials(t, folder)
+    using h = harness(login.authorized)
+    let jump = jump_to(h, folder, Sign.Password(test_password))
+    using tunnel = open_tunnel(t, jump, "127.0.0.1", target_port(h))
+    exchange(t, tunnel.port())
+}
+
+fn test_a_key_the_server_does_not_know_is_reported_as_refused(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let login = make_credentials(t, folder)
+    let stranger = workspace(t)
+    defer file.remove_all(stranger) or {}
+    let other = make_credentials(t, stranger)
+    using h = harness(login.authorized)
+    let jump = jump_to(h, folder, Sign.Key(other.key_path, none))
+    t.equal(failure_text(jump, "127.0.0.1", target_port(h)), "the SSH server {test_user}@127.0.0.1:{ssh_port(h)} refused the key")
+}
+
+fn test_a_missing_or_garbled_key_file_is_reported_as_unreadable(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let login = make_credentials(t, folder)
+    using h = harness(login.authorized)
+    let missing = "{folder}/absent_key"
+    let from_missing = failure_text(jump_to(h, folder, Sign.Key(missing, none)), "127.0.0.1", target_port(h))
+    t.is_true(text.starts_with(from_missing, "the SSH key {missing} could not be read: "))
+    let garbled = "{folder}/garbled_key"
+    file.write_text(garbled, "not a key") catch { e => t.fatal("{garbled} was not written: {e}") }
+    let from_garbled = failure_text(jump_to(h, folder, Sign.Key(garbled, none)), "127.0.0.1", target_port(h))
+    t.is_true(text.starts_with(from_garbled, "the SSH key {garbled} could not be read: "))
+}
+
+fn closed_port() -> i64 {
+    using listener = net.listen("127.0.0.1", 0) or panic("listener")
+    listener.handle.addr.port
+}
+
+fn test_an_unreachable_server_is_reported(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let port = closed_port()
+    let jump = Jump { host: "127.0.0.1", port, user: test_user, sign: Sign.Password(test_password), known_hosts: "{folder}/known_hosts" }
+    let reported = failure_text(jump, "127.0.0.1", 5432)
+    t.is_true(text.starts_with(reported, "the SSH server {test_user}@127.0.0.1:{port} could not be reached: "))
+}
+
+fn open_then_close(t: *testing.T, jump: Jump, target: i64) -> i64 {
+    using tunnel = open_tunnel(t, jump, "127.0.0.1", target)
+    exchange(t, tunnel.port())
+    tunnel.port()
+}
+
+fn test_dropping_the_tunnel_closes_its_local_port(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let login = make_credentials(t, folder)
+    using h = harness(login.authorized)
+    let jump = jump_to(h, folder, Sign.Key(login.key_path, none))
+    let port = open_then_close(t, jump, target_port(h))
+    t.is_false(accepts(port))
+}
+
+fn accepts(port: i64) -> bool {
+    using socket = net.dial("127.0.0.1", port) catch { e => return false }
+    true
+}
+
+fn test_a_connection_in_flight_outlives_the_dropped_tunnel(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let login = make_credentials(t, folder)
+    using h = harness(login.authorized)
+    let jump = jump_to(h, folder, Sign.Key(login.key_path, none))
+    using client = connect_then_drop(t, jump, target_port(h))
+    net.write_all(client, bytes("ping")) catch { e => t.fatal("write after the drop: {e}") }
+    let reader = io.reader(net.stream(client))
+    let echoed = io.read_exact(reader, 4) catch {
+        e => {
+            t.fatal("no echo after the drop: {e}")
+            return
+        }
+    }
+    t.equal(str(echoed), "ping")
+}
+
+fn connect_then_drop(t: *testing.T, jump: Jump, target: i64) -> net.Conn {
+    using tunnel = open_tunnel(t, jump, "127.0.0.1", target)
+    using client = net.dial("127.0.0.1", tunnel.port()) or panic("the tunnel accepts")
+    net.write_all(client, ssl_request()) or panic("the request is sent")
+    let reader = io.reader(net.stream(client))
+    let answer = io.read_exact(reader, 1) or panic("the target answers")
+    t.equal(answer[0], u8('N'))
+    client
+}
+
+fn test_the_tunnel_reconnects_after_the_ssh_session_ends(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let login = make_credentials(t, folder)
+    using h = harness(login.authorized)
+    let jump = jump_to(h, folder, Sign.Key(login.key_path, none))
+    using tunnel = open_tunnel(t, jump, "127.0.0.1", target_port(h))
+    exchange(t, tunnel.port())
+    h.kill <- true
+    var recovered = false
+    for attempt in 0..retry_attempts {
+        if answers_postgres(tunnel.port()) == u8('N') {
+            recovered = true
+            break
+        }
+        time.sleep_for(duration.milliseconds(50))
+    }
+    t.is_true(recovered)
+    t.equal(h.sessions.started, 2)
+}
+
+fn serve_answers(port: i64, answers: chan[u8]) {
+    answers <- answers_postgres(port)
+}
+
+fn test_concurrent_connections_share_one_tunnel(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let login = make_credentials(t, folder)
+    using h = harness(login.authorized)
+    let jump = jump_to(h, folder, Sign.Key(login.key_path, none))
+    using tunnel = open_tunnel(t, jump, "127.0.0.1", target_port(h))
+    let answers = chan[u8](8)
+    for client in 0..8 {
+        spawn serve_answers(tunnel.port(), answers)
+    }
+    for client in 0..8 {
+        let answer = (<-answers) ?? 0
+        t.equal(answer, u8('N'))
+    }
+}
+
+fn live_variable(t: *testing.T, name: str) -> str {
+    os.env(name) ?? ""
+}
+
+fn live_jump(t: *testing.T, sign: Sign) -> Jump {
+    let address = live_variable(t, "DATUM_TEST_SSH")
+    if address.len == 0 {
+        t.skip("needs DATUM_TEST_SSH (user@host, key in ~/.ssh/id_ed25519) and DATUM_TEST_SSH_TARGET (host:port of a Postgres server it reaches)")
+    }
+    let at = text.index_byte(address, '@')
+    t.fatal_if(at < 0, "DATUM_TEST_SSH is user@host")
+    Jump { host: address[at + 1..], port: 22, user: address[..at], sign }
+}
+
+fn test_a_tunnel_carries_several_connections_to_a_live_target(t: *testing.T) {
+    let target = live_variable(t, "DATUM_TEST_SSH_TARGET")
+    let home = live_variable(t, "USERPROFILE")
+    let key_path = "{home}/.ssh/id_ed25519"
+    let jump = live_jump(t, Sign.Key(key_path, none))
+    t.fatal_if(target.len == 0, "DATUM_TEST_SSH_TARGET is not set")
+    let colon = text.last_index_byte(target, ':')
+    t.fatal_if(colon < 0, "DATUM_TEST_SSH_TARGET is host:port")
+    let target_number = text.parse_int(target[colon + 1..]) or -1
+    t.fatal_if(target_number < 0, "DATUM_TEST_SSH_TARGET carries a port")
+    using tunnel = open_tunnel(t, jump, target[..colon], target_number)
+    for round in 0..3 {
+        let answer = answers_postgres(tunnel.port())
+        t.is_true(answer == u8('S') || answer == u8('N'))
+    }
+}
+
+fn test_a_wrong_password_is_reported_as_refused_by_a_live_server(t: *testing.T) {
+    let jump = live_jump(t, Sign.Password("not the password"))
+    let refused = failure_text(jump, "localhost", 5432)
+    t.is_true(text.contains(refused, "refused the password"))
+}

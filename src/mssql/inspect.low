@@ -1,0 +1,136 @@
+import core
+import std/text
+
+const type_expression = "t.name + CASE WHEN t.name IN ('varchar', 'char', 'varbinary', 'binary') THEN '(' + CASE WHEN c.max_length = -1 THEN 'max' ELSE CAST(c.max_length AS varchar(10)) END + ')' WHEN t.name IN ('nvarchar', 'nchar') THEN '(' + CASE WHEN c.max_length = -1 THEN 'max' ELSE CAST(c.max_length / 2 AS varchar(10)) END + ')' WHEN t.name IN ('decimal', 'numeric') THEN '(' + CAST(c.precision AS varchar(10)) + ',' + CAST(c.scale AS varchar(10)) + ')' WHEN t.name IN ('datetime2', 'time', 'datetimeoffset') THEN '(' + CAST(c.scale AS varchar(10)) + ')' ELSE '' END"
+
+pub enum Query {
+    Pairs(sql: str)
+    Listing(columns: str[], sql: str)
+    Text(sql: str)
+    Definition
+    Note(text: str)
+}
+
+struct Pair {
+    label: str
+    value: str
+}
+
+fn pairs(rows: Pair[]) -> str {
+    var entries: str[] = []
+    for row in rows {
+        entries.push("(N'{row.label}' COLLATE DATABASE_DEFAULT, CAST({row.value} AS nvarchar(4000)) COLLATE DATABASE_DEFAULT)")
+    }
+    text.join(entries, ", ")
+}
+
+fn database_properties(name: str) -> Query {
+    let values = pairs([
+        Pair { label: "Name", value: "d.name" },
+        Pair { label: "ID", value: "d.database_id" },
+        Pair { label: "Owner", value: "SUSER_SNAME(d.owner_sid)" },
+        Pair { label: "Created", value: "CONVERT(nvarchar(30), d.create_date, 120)" },
+        Pair { label: "Collation", value: "d.collation_name" },
+        Pair { label: "Compatibility level", value: "d.compatibility_level" },
+        Pair { label: "Recovery model", value: "d.recovery_model_desc" },
+        Pair { label: "State", value: "d.state_desc" },
+        Pair { label: "Read only", value: "CASE d.is_read_only WHEN 1 THEN 'true' ELSE 'false' END" },
+        Pair { label: "Snapshot isolation", value: "d.snapshot_isolation_state_desc" },
+        Pair { label: "Read committed snapshot", value: "CASE d.is_read_committed_snapshot_on WHEN 1 THEN 'true' ELSE 'false' END" },
+        Pair { label: "Containment", value: "d.containment_desc" }
+    ])
+    Query.Pairs("SELECT v.p, v.v FROM sys.databases d CROSS APPLY (VALUES {values}) v(p, v) WHERE d.name = {name}")
+}
+
+fn database_query(database: str, aspect: core.Aspect) -> Query {
+    let name = literal(database)
+    let scope = identifier(database)
+    match aspect {
+        Properties => database_properties(name)
+        Sql => Query.Text("SELECT N'CREATE DATABASE ' + QUOTENAME(d.name) + N' COLLATE ' + d.collation_name + N';' FROM sys.databases d WHERE d.name = {name}")
+        Statistics => Query.Listing(["File", "Type", "Size", "Path"], "SELECT f.name, f.type_desc, CAST(CAST(f.size AS bigint) * 8 / 1024 AS nvarchar(20)) + N' MB', f.physical_name FROM {scope}.sys.database_files f ORDER BY f.file_id")
+        Dependencies => Query.Note("Choose a table, view, function or procedure to see what it depends on and what depends on it.")
+        Dependents => Query.Note("Choose a table, view, function or procedure to see what it depends on and what depends on it.")
+    }
+}
+
+fn object_properties(scope: str, id: str, is_table: bool) -> Query {
+    let rows = "(SELECT SUM(p.rows) FROM {scope}.sys.partitions p WHERE p.object_id = o.object_id AND p.index_id IN (0, 1))"
+    let description = "(SELECT TOP 1 e.value FROM {scope}.sys.extended_properties e WHERE e.major_id = o.object_id AND e.minor_id = 0 AND e.name = N'MS_Description')"
+    var fields = [
+        Pair { label: "Name", value: "o.name" },
+        Pair { label: "Schema", value: "s.name" },
+        Pair { label: "Type", value: "o.type_desc" },
+        Pair { label: "Object ID", value: "o.object_id" },
+        Pair { label: "Created", value: "CONVERT(nvarchar(30), o.create_date, 120)" },
+        Pair { label: "Modified", value: "CONVERT(nvarchar(30), o.modify_date, 120)" }
+    ]
+    if is_table {
+        fields.push(Pair { label: "Rows", value: rows })
+    }
+    fields.push(Pair { label: "Description", value: description })
+    let values = pairs(fields)
+    Query.Pairs("SELECT v.p, v.v FROM {scope}.sys.objects o JOIN {scope}.sys.schemas s ON s.schema_id = o.schema_id CROSS APPLY (VALUES {values}) v(p, v) WHERE o.object_id = {id}")
+}
+
+fn table_statistics(scope: str, id: str) -> Query {
+    let values = pairs([
+        Pair { label: "Rows", value: "t.rows_" },
+        Pair { label: "Reserved", value: "CAST(t.reserved AS nvarchar(30)) + N' KB'" },
+        Pair { label: "Data", value: "CAST(t.data AS nvarchar(30)) + N' KB'" },
+        Pair { label: "Indexes", value: "CAST(t.used - t.data AS nvarchar(30)) + N' KB'" },
+        Pair { label: "Unused", value: "CAST(t.reserved - t.used AS nvarchar(30)) + N' KB'" }
+    ])
+    Query.Pairs("SELECT v.p, v.v FROM (SELECT SUM(CASE WHEN ps.index_id IN (0, 1) THEN ps.row_count ELSE 0 END) AS rows_, SUM(ps.reserved_page_count) * 8 AS reserved, SUM(ps.used_page_count) * 8 AS used, SUM(CASE WHEN ps.index_id IN (0, 1) THEN ps.in_row_data_page_count + ps.lob_used_page_count + ps.row_overflow_used_page_count ELSE 0 END) * 8 AS data FROM {scope}.sys.dm_db_partition_stats ps WHERE ps.object_id = {id}) t CROSS APPLY (VALUES {values}) v(p, v)")
+}
+
+fn module_statistics(database: str, view: str, id: str) -> Query {
+    let values = pairs([
+        Pair { label: "Executions", value: "ISNULL(x.runs, 0)" },
+        Pair { label: "Total time", value: "CAST(ISNULL(x.elapsed, 0) / 1000 AS nvarchar(30)) + N' ms'" },
+        Pair { label: "Average time", value: "CAST(ISNULL(x.elapsed / NULLIF(x.runs, 0), 0) / 1000 AS nvarchar(30)) + N' ms'" },
+        Pair { label: "Logical reads", value: "ISNULL(x.reads, 0)" },
+        Pair { label: "Last run", value: "CONVERT(nvarchar(30), x.last_run, 120)" }
+    ])
+    let named = literal(database)
+    Query.Pairs("SELECT v.p, v.v FROM (SELECT SUM(s.execution_count) AS runs, SUM(s.total_elapsed_time) AS elapsed, SUM(s.total_logical_reads) AS reads, MAX(s.last_execution_time) AS last_run FROM {view} s WHERE s.database_id = DB_ID({named}) AND s.object_id = {id}) x CROSS APPLY (VALUES {values}) v(p, v)")
+}
+
+fn object_statistics(database: str, scope: str, folder: core.Folder, id: str) -> Query {
+    match folder {
+        Tables => table_statistics(scope, id)
+        Procedures => module_statistics(database, "sys.dm_exec_procedure_stats", id)
+        Functions => module_statistics(database, "sys.dm_exec_function_stats", id)
+        Views => Query.Note("Views keep no statistics of their own; their tables do.")
+    }
+}
+
+fn object_query(database: str, folder: core.Folder, schema: str, name: str, aspect: core.Aspect) -> Query {
+    let scope = identifier(database)
+    let qualified = literal("{scope}.{identifier(schema)}.{identifier(name)}")
+    let id = "OBJECT_ID({qualified})"
+    let is_table = match folder {
+        Tables => true
+        _ => false
+    }
+    match aspect {
+        Properties => object_properties(scope, id, is_table)
+        Sql => {
+            if is_table {
+                return Query.Definition
+            }
+            Query.Text("SELECT m.definition FROM {scope}.sys.sql_modules m WHERE m.object_id = {id}")
+        }
+        Statistics => object_statistics(database, scope, folder, id)
+        Dependencies => Query.Listing(["Object", "Kind"], "SELECT DISTINCT (ISNULL(d.referenced_schema_name + N'.', N'') + d.referenced_entity_name) COLLATE DATABASE_DEFAULT, ISNULL(r.type_desc, d.referenced_class_desc) COLLATE DATABASE_DEFAULT FROM {scope}.sys.sql_expression_dependencies d LEFT JOIN {scope}.sys.objects r ON r.object_id = d.referenced_id WHERE d.referencing_id = {id} UNION SELECT (rs.name + N'.' + rt.name) COLLATE DATABASE_DEFAULT, (N'FOREIGN KEY ' + f.name) COLLATE DATABASE_DEFAULT FROM {scope}.sys.foreign_keys f JOIN {scope}.sys.objects rt ON rt.object_id = f.referenced_object_id JOIN {scope}.sys.schemas rs ON rs.schema_id = rt.schema_id WHERE f.parent_object_id = {id} ORDER BY 1")
+        Dependents => Query.Listing(["Object", "Kind"], "SELECT DISTINCT (os.name + N'.' + o.name) COLLATE DATABASE_DEFAULT, o.type_desc COLLATE DATABASE_DEFAULT FROM {scope}.sys.sql_expression_dependencies d JOIN {scope}.sys.objects o ON o.object_id = d.referencing_id JOIN {scope}.sys.schemas os ON os.schema_id = o.schema_id WHERE d.referenced_id = {id} UNION SELECT (ps.name + N'.' + pt.name) COLLATE DATABASE_DEFAULT, (N'FOREIGN KEY ' + f.name) COLLATE DATABASE_DEFAULT FROM {scope}.sys.foreign_keys f JOIN {scope}.sys.objects pt ON pt.object_id = f.parent_object_id JOIN {scope}.sys.schemas ps ON ps.schema_id = pt.schema_id WHERE f.referenced_object_id = {id} ORDER BY 1")
+    }
+}
+
+pub fn query(path: core.Path, aspect: core.Aspect) -> Query? {
+    match path {
+        Database(database) => database_query(database, aspect)
+        Object(database, folder, schema, name) => object_query(database, folder, schema, name, aspect)
+        _ => none
+    }
+}

@@ -1,0 +1,76 @@
+import std/io
+import std/text
+
+extern "secur32" {
+    fn GetUserNameExW(format: i32, buffer: ptr, mut size: u32) -> u8
+}
+
+extern "advapi32" {
+    fn OpenProcessToken(process: i64, access: u32, mut token: i64) -> i32
+    fn GetTokenInformation(token: i64, class: i32, information: ptr, length: u32, mut returned: u32) -> i32
+    fn ConvertSidToStringSidW(sid: ptr, mut string: ptr) -> i32
+}
+
+extern "kernel32" {
+    fn GetCurrentProcess() -> i64
+    fn CloseHandle(handle: i64) -> i32
+}
+
+const name_display: i32 = 3
+const token_query: u32 = 8
+const token_user: i32 = 1
+const error_insufficient_buffer: u32 = 122
+const error_more_data: u32 = 234
+
+pub fn display_name() -> str ! IdentityError {
+    var length: u32 = 0
+    let _ = GetUserNameExW(name_display, null, mut length)
+    if length == 0 {
+        fail Failed("GetUserNameExW", last_error())
+    }
+    let units = io.buffer(i64(length) * 2)
+    let address = pin(units)
+    defer unpin(address)
+    if GetUserNameExW(name_display, address, mut length) == 0 {
+        fail Failed("GetUserNameExW", last_error())
+    }
+    let name = text.trim(narrow_units(units, i64(length)))
+    if name.len == 0 {
+        fail Absent("display name")
+    }
+    name
+}
+
+fn token_user_sid(token: i64) -> str ! IdentityError {
+    var length: u32 = 0
+    let _ = GetTokenInformation(token, token_user, null, 0, mut length)
+    let needed = last_error()
+    if length == 0 || (needed != error_insufficient_buffer && needed != error_more_data) {
+        fail Failed("GetTokenInformation", needed)
+    }
+    let buffer = io.buffer(i64(length))
+    let address = pin(buffer)
+    defer unpin(address)
+    if GetTokenInformation(token, token_user, address, length, mut length) == 0 {
+        fail Failed("GetTokenInformation", last_error())
+    }
+    let sid = ptr(io.le64(buffer, 0))
+    var string: ptr = null
+    if ConvertSidToStringSidW(sid, mut string) == 0 {
+        fail Failed("ConvertSidToStringSidW", last_error())
+    }
+    let sid_text = narrow(string)
+    release_local(string)
+    sid_text
+}
+
+pub fn user_sid() -> str ! IdentityError {
+    var token: i64 = 0
+    if OpenProcessToken(GetCurrentProcess(), token_query, mut token) == 0 {
+        fail Failed("OpenProcessToken", last_error())
+    }
+    defer {
+        let _ = CloseHandle(token)
+    }
+    token_user_sid(token)
+}

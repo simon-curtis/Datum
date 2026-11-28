@@ -1,0 +1,195 @@
+import islands = std/ui/islands
+import std/builder
+import std/file
+import std/io
+
+const xlsx_text_limit: i64 = 32767
+const xlsx_widest: i64 = 60
+const xlsx_padding: i64 = 2
+const xlsx_pixels_per_character: i64 = 7
+const xlsx_pixel_padding: i64 = 5
+const xlsx_declaration: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+const xlsx_main: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+const xlsx_relationships: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+const xlsx_package_relationships: str = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+fn xlsx_content_types() -> str {
+    "{xlsx_declaration}<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>"
+}
+
+fn xlsx_package_rels() -> str {
+    "{xlsx_declaration}<Relationships xmlns=\"{xlsx_package_relationships}\"><Relationship Id=\"rId1\" Type=\"{xlsx_relationships}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+}
+
+fn xlsx_workbook_rels() -> str {
+    "{xlsx_declaration}<Relationships xmlns=\"{xlsx_package_relationships}\"><Relationship Id=\"rId1\" Type=\"{xlsx_relationships}/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"{xlsx_relationships}/styles\" Target=\"styles.xml\"/></Relationships>"
+}
+
+fn xlsx_workbook() -> str {
+    "{xlsx_declaration}<workbook xmlns=\"{xlsx_main}\" xmlns:r=\"{xlsx_relationships}\"><fileVersion appName=\"xl\" lastEdited=\"4\" lowestEdited=\"4\" rupBuild=\"4505\"/><workbookPr/><bookViews><workbookView xWindow=\"240\" yWindow=\"15\" windowWidth=\"16095\" windowHeight=\"9660\"/></bookViews><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets><calcPr calcId=\"124519\" fullCalcOnLoad=\"1\"/></workbook>"
+}
+
+fn xlsx_styles() -> str {
+    "{xlsx_declaration}<styleSheet xmlns=\"{xlsx_main}\"><fonts count=\"2\"><font><sz val=\"11\"/><name val=\"Calibri\"/><family val=\"2\"/></font><font><b/><sz val=\"11\"/><name val=\"Calibri\"/><family val=\"2\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"2\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/></cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles><dxfs count=\"0\"/><tableStyles count=\"0\" defaultTableStyle=\"TableStyleMedium9\" defaultPivotStyle=\"PivotStyleLight16\"/></styleSheet>"
+}
+
+/// The spreadsheet name of a column: A to Z, then AA, AB and so on.
+pub fn xlsx_column_name(index: i64) -> str {
+    var letters: u8[] = []
+    var rest = index + 1
+    for rest > 0 {
+        rest -= 1
+        letters.push(u8('A' + u8(rest % 26)))
+        rest = rest / 26
+    }
+    var out = builder.builder()
+    var at = letters.len
+    for at > 0 {
+        at -= 1
+        builder.write_byte(mut out, letters[at])
+    }
+    builder.to_str(out)
+}
+
+fn xlsx_decimal(whole: i64, fraction: i64, steps: i64) -> str {
+    var out = builder.builder()
+    builder.write_i64(mut out, whole)
+    if fraction == 0 {
+        return builder.to_str(out)
+    }
+    builder.write_byte(mut out, '.')
+    var rest = fraction
+    for rest > 0 {
+        rest = rest * 10
+        builder.write_byte(mut out, u8('0' + u8(rest / steps)))
+        rest = rest % steps
+    }
+    builder.to_str(out)
+}
+
+/// The width attribute of a column `characters` wide, as Excel stores it: whole 256ths of a character.
+pub fn xlsx_width(characters: i64) -> str {
+    let pixels = characters * xlsx_pixels_per_character + xlsx_pixel_padding
+    let stored = pixels * 256 / xlsx_pixels_per_character
+    xlsx_decimal(stored / 256, stored % 256, 256)
+}
+
+fn xlsx_column_characters(source: islands.SheetSource, column: i64) -> i64 {
+    let measured = if column < source.widths.len { source.widths[column] } else { 0 }
+    let wide = measured + xlsx_padding
+    if wide < xlsx_widest { wide } else { xlsx_widest }
+}
+
+fn xlsx_columns(source: islands.SheetSource, block: islands.SheetBlock) -> str {
+    var out = builder.builder()
+    builder.write(mut out, "<cols>")
+    var first = block.first_column
+    var run = xlsx_column_characters(source, first)
+    for column in block.first_column + 1..block.end_column + 1 {
+        let next = if column < block.end_column { xlsx_column_characters(source, column) } else { -1 }
+        if next == run {
+            continue
+        }
+        let low = first - block.first_column + 1
+        let high = column - block.first_column
+        builder.write(mut out, "<col min=\"{low}\" max=\"{high}\" width=\"{xlsx_width(run)}\" customWidth=\"1\"/>")
+        first = column
+        run = next
+    }
+    builder.write(mut out, "</cols>")
+    builder.to_str(out)
+}
+
+fn xlsx_sheet_head(source: islands.SheetSource, block: islands.SheetBlock) -> str {
+    let last = xlsx_column_name(islands.sheet_block_columns(block) - 1)
+    let rows = islands.sheet_block_rows(block) + 1
+    "{xlsx_declaration}<worksheet xmlns=\"{xlsx_main}\" xmlns:r=\"{xlsx_relationships}\"><dimension ref=\"A1:{last}{rows}\"/><sheetViews><sheetView tabSelected=\"1\" workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/><selection pane=\"bottomLeft\"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight=\"15\"/>{xlsx_columns(source, block)}<sheetData>"
+}
+
+const xlsx_sheet_tail: str = "</sheetData><pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/></worksheet>"
+
+fn xlsx_string_cell(mut out: builder.Builder, place: str, style: str, value: str) {
+    let kept = if value.len > xlsx_text_limit { value[0..export_prefix_end(value, xlsx_text_limit)] } else { value }
+    let edge = kept[0] == ' ' || kept[0] == '\t' || kept[0] == '\n' || kept[kept.len - 1] == ' ' || kept[kept.len - 1] == '\t' || kept[kept.len - 1] == '\n'
+    let preserve = if edge { " xml:space=\"preserve\"" } else { "" }
+    builder.write(mut out, "<c r=\"{place}\"{style} t=\"inlineStr\"><is><t{preserve}>")
+    out.export_sheet_text(kept)
+    builder.write(mut out, "</t></is></c>")
+}
+
+fn xlsx_header_row(mut out: builder.Builder, names: str[], letters: str[]) {
+    builder.write(mut out, "<row r=\"1\">")
+    for column, name in names {
+        if name.len == 0 {
+            builder.write(mut out, "<c r=\"{letters[column]}1\" s=\"1\"/>")
+        } else {
+            out.xlsx_string_cell("{letters[column]}1", " s=\"1\"", name)
+        }
+    }
+    builder.write(mut out, "</row>")
+}
+
+fn xlsx_data_row(mut out: builder.Builder, cells: str?[], letters: str[], line: i64) {
+    var begun = false
+    for column, cell in cells {
+        let value = cell ?? continue
+        if value.len == 0 || column >= letters.len {
+            continue
+        }
+        if !begun {
+            builder.write(mut out, "<row r=\"{line}\">")
+            begun = true
+        }
+        let place = "{letters[column]}{line}"
+        match export_number(value) {
+            some(number) => builder.write(mut out, "<c r=\"{place}\"><v>{number}</v></c>")
+            none => out.xlsx_string_cell(place, "", value)
+        }
+    }
+    if begun {
+        builder.write(mut out, "</row>")
+    }
+}
+
+fn xlsx_part(output: file.File, mut directory: ZipDirectory, name: str, content: str) ! io.Error {
+    let part = zip_open_part(output, name)?
+    part.zip_put(content)?
+    zip_close_part(output, mut directory, part)?
+}
+
+fn xlsx_sheet(output: file.File, mut directory: ZipDirectory, path: str, source: islands.SheetSource, block: islands.SheetBlock) ! ExportError {
+    let names = export_block_columns(source, block)
+    var letters: str[] = []
+    for column in 0..names.len {
+        letters.push(xlsx_column_name(column))
+    }
+    let part = zip_open_part(output, "xl/worksheets/sheet1.xml") catch { error => fail export_write_failure(path, error) }
+    var head = builder.builder()
+    builder.write(mut head, xlsx_sheet_head(source, block))
+    head.xlsx_header_row(names, letters)
+    part.zip_put(builder.to_str(head)) catch { error => fail export_write_failure(path, error) }
+    export_each_row(source, block, fn(cells: str?[], index: i64) ! ExportError {
+        var row = builder.builder()
+        row.xlsx_data_row(cells, letters, index + 2)
+        part.zip_put(builder.to_str(row)) catch { error => fail export_write_failure(path, error) }
+    })?
+    part.zip_put(xlsx_sheet_tail) catch { error => fail export_write_failure(path, error) }
+    zip_close_part(output, mut directory, part) catch { error => fail export_write_failure(path, error) }
+}
+
+fn xlsx_workbook_parts(output: file.File, mut directory: ZipDirectory) ! io.Error {
+    xlsx_part(output, mut directory, "[Content_Types].xml", xlsx_content_types())?
+    xlsx_part(output, mut directory, "_rels/.rels", xlsx_package_rels())?
+    xlsx_part(output, mut directory, "xl/workbook.xml", xlsx_workbook())?
+    xlsx_part(output, mut directory, "xl/_rels/workbook.xml.rels", xlsx_workbook_rels())?
+    xlsx_part(output, mut directory, "xl/styles.xml", xlsx_styles())?
+}
+
+/// Writes `block` as a workbook with one sheet: a bold header row that stays in view, numbers as numbers and everything else as text, streamed into the archive row by row.
+pub fn export_xlsx_file(source: islands.SheetSource, block: islands.SheetBlock, path: str) ! ExportError {
+    using output = file.create(path) catch { error => fail export_write_failure(path, error) }
+    var directory = ZipDirectory { entries: [] }
+    xlsx_workbook_parts(output, mut directory) catch { error => fail export_write_failure(path, error) }
+    xlsx_sheet(output, mut directory, path, source, block)?
+    zip_finish(output, directory) catch { error => fail export_write_failure(path, error) }
+}

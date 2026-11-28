@@ -1,0 +1,320 @@
+import core
+import std/text
+
+pub struct Constraint {
+    pub name: str
+    pub system_named: bool
+    pub body: str
+}
+
+pub struct Identity {
+    pub seed: str
+    pub step: str
+}
+
+pub struct Column {
+    pub name: str
+    pub data_type: str
+    pub nullable: bool
+    pub identity: Identity?
+    pub default_value: Constraint?
+    pub computed: str?
+}
+
+pub struct Index {
+    pub name: str
+    pub head: str
+    pub columns: str
+}
+
+pub struct Table {
+    pub name: str
+    pub qualified: str
+    pub columns: Column[]
+    pub keys: Constraint[]
+    pub checks: Constraint[]
+    pub foreign_keys: Constraint[]
+    pub indexes: Index[]
+}
+
+pub fn cell(row: core.Cell[], index: i64) -> str {
+    if index >= row.len {
+        return ""
+    }
+    row[index].value ?? ""
+}
+
+pub fn flag(row: core.Cell[], index: i64) -> bool {
+    let value = cell(row, index)
+    value == "1" || value == "true"
+}
+
+fn given(row: core.Cell[], index: i64) -> str? {
+    let value = cell(row, index)
+    if value == "" {
+        return none
+    }
+    value
+}
+
+fn constraint_of(row: core.Cell[], body: str) -> Constraint {
+    Constraint { name: cell(row, 1), system_named: flag(row, 2), body }
+}
+
+pub fn constraint_written(constraint: Constraint) -> str {
+    if constraint.system_named {
+        return constraint.body
+    }
+    "CONSTRAINT {identifier(constraint.name)} {constraint.body}"
+}
+
+fn identity_of(row: core.Cell[]) -> Identity? {
+    if !flag(row, 4) {
+        return none
+    }
+    Identity { seed: cell(row, 5), step: cell(row, 6) }
+}
+
+fn default_of(row: core.Cell[]) -> Constraint? {
+    let definition = given(row, 8) ?? return none
+    Constraint { name: cell(row, 7), system_named: flag(row, 9), body: "DEFAULT {definition}" }
+}
+
+pub fn column_of(row: core.Cell[]) -> Column {
+    Column { name: cell(row, 1), data_type: cell(row, 2), nullable: flag(row, 3), identity: identity_of(row), default_value: default_of(row), computed: given(row, 10) }
+}
+
+pub fn column_writable(column: Column) -> bool {
+    column.identity == none && column.computed == none && column.data_type != "timestamp" && column.data_type != "rowversion"
+}
+
+pub fn column_shape(column: Column) -> str {
+    let nullability = if column.nullable { "NULL" } else { "NOT NULL" }
+    "{column.data_type} {nullability}"
+}
+
+fn identity_text(column: Column) -> str {
+    match column.identity {
+        some(seeded) => " IDENTITY({seeded.seed},{seeded.step})"
+        none => ""
+    }
+}
+
+fn default_text(column: Column) -> str {
+    match column.default_value {
+        some(constraint) => " {constraint_written(constraint)}"
+        none => ""
+    }
+}
+
+pub fn column_declaration(column: Column) -> str {
+    let name = identifier(column.name)
+    match column.computed {
+        some(computed) => return "{name} AS {computed}"
+        none => {}
+    }
+    let identity = identity_text(column)
+    let default_clause = default_text(column)
+    let nullability = if column.nullable { "NULL" } else { "NOT NULL" }
+    "{name} {column.data_type}{identity} {nullability}{default_clause}"
+}
+
+pub fn column_placeholder(column: Column) -> str {
+    "<{column.name}, {column.data_type},>"
+}
+
+pub fn index_create(index: Index, table: str) -> str {
+    "CREATE {index.head} INDEX {identifier(index.name)} ON {table} {index.columns};"
+}
+
+pub fn table_create(table: Table) -> str {
+    var lines: str[] = []
+    for column in table.columns {
+        lines.push("    {column_declaration(column)}")
+    }
+    for key in table.keys {
+        lines.push("    {constraint_written(key)}")
+    }
+    for check in table.checks {
+        lines.push("    {constraint_written(check)}")
+    }
+    let body = text.join(lines, ",\n")
+    "CREATE TABLE {table.qualified} (\n{body}\n);"
+}
+
+pub fn table_adding(table: Table, constraint: Constraint) -> str {
+    "ALTER TABLE {table.qualified} ADD {constraint_written(constraint)};"
+}
+
+pub fn table_dropping(table: Table, constraint: Constraint) -> str {
+    "ALTER TABLE {table.qualified} DROP CONSTRAINT {identifier(constraint.name)};"
+}
+
+pub fn table_foreign_key_statements(table: Table) -> str[] {
+    var statements: str[] = []
+    for key in table.foreign_keys {
+        statements.push(table_adding(table, key))
+    }
+    statements
+}
+
+pub fn table_index_statements(table: Table) -> str[] {
+    var statements: str[] = []
+    for index in table.indexes {
+        statements.push(index_create(index, table.qualified))
+    }
+    statements
+}
+
+pub fn table_whole(table: Table) -> str {
+    var parts = [table_create(table)]
+    for statement in table_foreign_key_statements(table) {
+        parts.push(statement)
+    }
+    for statement in table_index_statements(table) {
+        parts.push(statement)
+    }
+    text.join(parts, "\n\n")
+}
+
+pub fn columns_query(scope: str, filter: str) -> str {
+    "SELECT c.object_id, c.name, {type_expression}, c.is_nullable, c.is_identity, CAST(ic.seed_value AS nvarchar(40)), CAST(ic.increment_value AS nvarchar(40)), dc.name, dc.definition, dc.is_system_named, cc.definition FROM {scope}.sys.columns c JOIN {scope}.sys.types t ON t.user_type_id = c.user_type_id LEFT JOIN {scope}.sys.identity_columns ic ON ic.object_id = c.object_id AND ic.column_id = c.column_id LEFT JOIN {scope}.sys.default_constraints dc ON dc.object_id = c.default_object_id LEFT JOIN {scope}.sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id WHERE c.object_id {filter} ORDER BY c.object_id, c.column_id"
+}
+
+fn index_columns(scope: str, included: bool) -> str {
+    var order = "ic.key_ordinal"
+    var direction = " + CASE WHEN ic.is_descending_key = 1 THEN N' DESC' ELSE N'' END"
+    var flag_value = 0
+    if included {
+        order = "ic.index_column_id"
+        direction = ""
+        flag_value = 1
+    }
+    "(SELECT STRING_AGG(QUOTENAME(c.name){direction}, N', ') WITHIN GROUP (ORDER BY {order}) FROM {scope}.sys.index_columns ic JOIN {scope}.sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = {flag_value} AND (ic.is_included_column = 1 OR ic.key_ordinal > 0 OR ic.partition_ordinal = 0))"
+}
+
+fn keys_query(scope: str, filter: str) -> str {
+    let columns = index_columns(scope, false)
+    "SELECT k.parent_object_id, k.name, k.is_system_named, k.type, i.type_desc, {columns} FROM {scope}.sys.key_constraints k JOIN {scope}.sys.indexes i ON i.object_id = k.parent_object_id AND i.index_id = k.unique_index_id WHERE k.parent_object_id {filter} ORDER BY k.parent_object_id, CASE k.type WHEN 'PK' THEN 0 ELSE 1 END, k.name"
+}
+
+fn checks_query(scope: str, filter: str) -> str {
+    "SELECT c.parent_object_id, c.name, c.is_system_named, c.definition FROM {scope}.sys.check_constraints c WHERE c.parent_object_id {filter} ORDER BY c.parent_object_id, c.name"
+}
+
+fn foreign_key_columns(scope: str, side: str) -> str {
+    "(SELECT STRING_AGG(QUOTENAME(c.name), N', ') WITHIN GROUP (ORDER BY k.constraint_column_id) FROM {scope}.sys.foreign_key_columns k JOIN {scope}.sys.columns c ON c.object_id = k.{side}_object_id AND c.column_id = k.{side}_column_id WHERE k.constraint_object_id = f.object_id)"
+}
+
+fn foreign_keys_query(scope: str, filter: str) -> str {
+    let parent = foreign_key_columns(scope, "parent")
+    let referenced = foreign_key_columns(scope, "referenced")
+    "SELECT f.parent_object_id, f.name, f.is_system_named, {parent}, QUOTENAME(rs.name) + N'.' + QUOTENAME(rt.name), {referenced}, f.delete_referential_action_desc, f.update_referential_action_desc FROM {scope}.sys.foreign_keys f JOIN {scope}.sys.objects rt ON rt.object_id = f.referenced_object_id JOIN {scope}.sys.schemas rs ON rs.schema_id = rt.schema_id WHERE f.parent_object_id {filter} ORDER BY f.parent_object_id, f.name"
+}
+
+fn indexes_query(scope: str, filter: str) -> str {
+    let keyed = index_columns(scope, false)
+    let included = index_columns(scope, true)
+    "SELECT i.object_id, i.name, i.is_unique, i.type_desc, {keyed}, {included}, i.filter_definition FROM {scope}.sys.indexes i WHERE i.object_id {filter} AND i.is_primary_key = 0 AND i.is_unique_constraint = 0 AND i.type IN (1, 2) AND i.is_hypothetical = 0 ORDER BY i.object_id, i.name"
+}
+
+fn names_query(scope: str, filter: str) -> str {
+    "SELECT o.object_id, s.name + N'.' + o.name, QUOTENAME(s.name) + N'.' + QUOTENAME(o.name) FROM {scope}.sys.objects o JOIN {scope}.sys.schemas s ON s.schema_id = o.schema_id WHERE o.object_id {filter} ORDER BY s.name, o.name"
+}
+
+pub fn table_queries(scope: str, filter: str) -> str[] {
+    [names_query(scope, filter), columns_query(scope, filter), keys_query(scope, filter), checks_query(scope, filter), foreign_keys_query(scope, filter), indexes_query(scope, filter)]
+}
+
+fn unique_key_of(row: core.Cell[]) -> Constraint {
+    var kind = "UNIQUE"
+    if trim_white_space(cell(row, 3)) == "PK" {
+        kind = "PRIMARY KEY"
+    }
+    constraint_of(row, "{kind} {cell(row, 4)} ({cell(row, 5)})")
+}
+
+fn action_of(row: core.Cell[], label: str, index: i64) -> str {
+    let value = cell(row, index)
+    if value == "NO_ACTION" {
+        return ""
+    }
+    let words = text.replace(value, "_", " ")
+    " ON {label} {words}"
+}
+
+fn foreign_key_of(row: core.Cell[]) -> Constraint {
+    let on_delete = action_of(row, "DELETE", 6)
+    let on_update = action_of(row, "UPDATE", 7)
+    constraint_of(row, "FOREIGN KEY ({cell(row, 3)}) REFERENCES {cell(row, 4)} ({cell(row, 5)}){on_delete}{on_update}")
+}
+
+fn include_of(row: core.Cell[]) -> str {
+    let included = given(row, 5) ?? return ""
+    " INCLUDE ({included})"
+}
+
+fn filter_of(row: core.Cell[]) -> str {
+    let filtered = given(row, 6) ?? return ""
+    " WHERE {filtered}"
+}
+
+fn index_of(row: core.Cell[]) -> Index {
+    var unique = ""
+    if flag(row, 2) {
+        unique = "UNIQUE "
+    }
+    let include = include_of(row)
+    let filter = filter_of(row)
+    Index { name: cell(row, 1), head: "{unique}{cell(row, 3)}", columns: "({cell(row, 4)}){include}{filter}" }
+}
+
+fn rows_of(set: core.Cell[][], id: str) -> core.Cell[][] {
+    var found: core.Cell[][] = []
+    for row in set {
+        if cell(row, 0) == id {
+            found.push(row)
+        }
+    }
+    found
+}
+
+fn set_at(sets: core.Cell[][][], index: i64) -> core.Cell[][] {
+    if index >= sets.len {
+        return []
+    }
+    sets[index]
+}
+
+fn table_row_of(sets: core.Cell[][][], row: core.Cell[]) -> Table {
+    let id = cell(row, 0)
+    var columns: Column[] = []
+    for found in rows_of(set_at(sets, 1), id) {
+        columns.push(column_of(found))
+    }
+    var keys: Constraint[] = []
+    for found in rows_of(set_at(sets, 2), id) {
+        keys.push(unique_key_of(found))
+    }
+    var checks: Constraint[] = []
+    for found in rows_of(set_at(sets, 3), id) {
+        checks.push(constraint_of(found, "CHECK {cell(found, 3)}"))
+    }
+    var foreign_keys: Constraint[] = []
+    for found in rows_of(set_at(sets, 4), id) {
+        foreign_keys.push(foreign_key_of(found))
+    }
+    var indexes: Index[] = []
+    for found in rows_of(set_at(sets, 5), id) {
+        indexes.push(index_of(found))
+    }
+    Table { name: cell(row, 1), qualified: cell(row, 2), columns, keys, checks, foreign_keys, indexes }
+}
+
+pub fn tables_of(sets: core.Cell[][][]) -> Table[] {
+    var tables: Table[] = []
+    for row in set_at(sets, 0) {
+        tables.push(table_row_of(sets, row))
+    }
+    tables
+}

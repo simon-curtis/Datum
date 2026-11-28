@@ -1,0 +1,214 @@
+import core
+import islands = std/ui/islands
+import std/slices
+import std/text
+
+const dashboard_key_separator: str = "\u{1f}"
+
+/// The rows of a dashboard table that its filter keeps, ready for a sheet: the visible columns, and for each row the position it holds in the table the server answered.
+pub struct DashboardRows {
+    pub table: islands.SheetTable
+    pub kept: i64[]
+}
+
+fn dashboard_visible(table: core.Table) -> i64[] {
+    var columns: i64[] = []
+    for at, name in table.columns {
+        if !text.starts_with(name, "_") {
+            columns.push(at)
+        }
+    }
+    columns
+}
+
+fn dashboard_cell(row: core.Cell[], column: i64) -> str? {
+    if column >= row.len {
+        return none
+    }
+    row[column].value
+}
+
+fn dashboard_is_number(value: str) -> bool {
+    text.parse_float(text.trim(value)) catch {
+        error => return false
+    }
+    true
+}
+
+fn dashboard_numeric(table: core.Table, column: i64) -> bool {
+    var seen = false
+    for row in table.rows {
+        let value = dashboard_cell(row, column) ?? continue
+        if !dashboard_is_number(value) {
+            return false
+        }
+        seen = true
+    }
+    seen
+}
+
+fn dashboard_row_text(row: core.Cell[], columns: i64[]) -> str {
+    var parts: str[] = []
+    for column in columns {
+        let value = dashboard_cell(row, column) ?? continue
+        parts.push(text.lower(value))
+    }
+    text.join(parts, dashboard_key_separator)
+}
+
+fn dashboard_row_matches(row: core.Cell[], columns: i64[], words: str[]) -> bool {
+    let lowered = dashboard_row_text(row, columns)
+    for word in words {
+        if !text.contains(lowered, word) {
+            return false
+        }
+    }
+    true
+}
+
+/// The rows of `table` holding every word of `filter` in the cells of its visible columns, whatever the case, which are the columns whose names do not begin with an underscore.
+pub fn dashboard_rows(table: core.Table, filter: str) -> DashboardRows {
+    let columns = dashboard_visible(table)
+    let words = text.fields(text.lower(filter))
+    var names: str[] = []
+    var numeric: bool[] = []
+    for column in columns {
+        names.push(table.columns[column])
+        numeric.push(dashboard_numeric(table, column))
+    }
+    var rows: str?[][] = []
+    var kept: i64[] = []
+    for at, row in table.rows {
+        if !dashboard_row_matches(row, columns, words) {
+            continue
+        }
+        var cells: str?[] = []
+        for column in columns {
+            cells.push(dashboard_cell(row, column))
+        }
+        rows.push(cells)
+        kept.push(at)
+    }
+    DashboardRows { table: islands.SheetTable { columns: names, numeric, rows }, kept }
+}
+
+/// The position in the table the server answered of the row a sheet shows at `shown`, under the sort the sheet holds.
+pub fn dashboard_stored_row(rows: DashboardRows, sort: islands.SheetSort?, shown: i64) -> i64? {
+    let order = islands.sheet_table_order(rows.table, sort)
+    if shown < 0 || shown >= order.len {
+        return none
+    }
+    some(rows.kept[order[shown]])
+}
+
+/// The value of the column called `name` in stored row `row` of `table`.
+pub fn dashboard_value(table: core.Table, row: i64, name: str) -> str? {
+    if row < 0 || row >= table.rows.len {
+        return none
+    }
+    for at, column in table.columns {
+        if column == name {
+            return dashboard_cell(table.rows[row], at)
+        }
+    }
+    none
+}
+
+/// What tells stored row `row` of `table` from the others: the cells of the key columns it has.
+pub fn dashboard_identity(table: core.Table, keys: str[], row: i64) -> str {
+    var parts: str[] = []
+    for key in keys {
+        let value = dashboard_value(table, row, key) ?? continue
+        parts.push(value)
+    }
+    text.join(parts, dashboard_key_separator)
+}
+
+fn dashboard_shown_at(rows: DashboardRows, table: core.Table, keys: str[], sort: islands.SheetSort?, identity: str) -> i64? {
+    let order = islands.sheet_table_order(rows.table, sort)
+    for shown, position in order {
+        if dashboard_identity(table, keys, rows.kept[position]) == identity {
+            return some(shown)
+        }
+    }
+    none
+}
+
+fn dashboard_row_moved(state: islands.SheetState, cell: islands.SheetAt, shown: i64) -> islands.SheetState {
+    var next = state
+    let anchor = state.anchor ?? cell
+    next.cell = islands.SheetAt { row: shown, column: cell.column }
+    next.anchor = islands.SheetAt { row: shown, column: anchor.column }
+    next
+}
+
+fn dashboard_single(state: islands.SheetState, cell: islands.SheetAt) -> bool {
+    let anchor = state.anchor ?? return true
+    anchor.row == cell.row
+}
+
+/// The position in the table the server answered of the one row the sheet has selected, whether by a cell, cells of one row or its row number, or none when nothing is selected or the selection reaches several rows.
+pub fn dashboard_selected(rows: DashboardRows, state: islands.SheetState) -> i64? {
+    let cell = state.cell ?? return none
+    if state.every_row || !dashboard_single(state, cell) {
+        return none
+    }
+    dashboard_stored_row(rows, state.sort, cell.row)
+}
+
+fn dashboard_selection_relocated(state: islands.SheetState, before: core.Table, after: core.Table, rows: DashboardRows, before_rows: DashboardRows, keys: str[]) -> islands.SheetState {
+    let cell = state.cell ?? return state
+    if state.every_row || !dashboard_single(state, cell) {
+        return islands.sheet_cleared(state)
+    }
+    let stored = dashboard_stored_row(before_rows, state.sort, cell.row) ?? return islands.sheet_cleared(state)
+    let identity = dashboard_identity(before, keys, stored)
+    let shown = dashboard_shown_at(rows, after, keys, state.sort, identity) ?? return islands.sheet_cleared(state)
+    dashboard_row_moved(state, cell, shown)
+}
+
+fn dashboard_menu_relocated(state: islands.SheetState, before: core.Table, after: core.Table, rows: DashboardRows, before_rows: DashboardRows, keys: str[]) -> islands.SheetState {
+    let menu = state.menu ?? return state
+    if menu.kind != islands.SheetMenuKind.Cell {
+        return state
+    }
+    var next = state
+    let stored = dashboard_stored_row(before_rows, state.sort, menu.row) ?? {
+        next.menu = none
+        return next
+    }
+    let identity = dashboard_identity(before, keys, stored)
+    let shown = dashboard_shown_at(rows, after, keys, state.sort, identity) ?? {
+        next.menu = none
+        return next
+    }
+    next.menu = some(islands.SheetMenu { kind: menu.kind, row: shown, column: menu.column, at: menu.at })
+    next
+}
+
+/// The sheet state after its table was replaced: the row that was selected stays selected where it now is, and the selection is dropped when that row is gone or several rows were selected. A row menu follows the row it was opened on and is dropped when that row is gone. Pages without key columns keep the positions.
+pub fn dashboard_relocated(state: islands.SheetState, before: core.Table, after: core.Table, rows: DashboardRows, before_rows: DashboardRows, keys: str[]) -> islands.SheetState {
+    if keys.len == 0 {
+        return state
+    }
+    let menu = dashboard_menu_relocated(state, before, after, rows, before_rows, keys)
+    dashboard_selection_relocated(menu, before, after, rows, before_rows, keys)
+}
+
+/// The sheet state a table starts from when its page was left: only the sort and the widths the person chose are kept.
+pub fn dashboard_arranged(state: islands.SheetState) -> islands.SheetState {
+    var next = islands.sheet_state()
+    next.sort = state.sort
+    next.sized = state.sized
+    next
+}
+
+/// A row of `text` on one line, cut to its first 28 characters with an ellipsis when longer.
+pub fn dashboard_excerpt(value: str) -> str {
+    let one = text.join(text.fields(value), " ")
+    let characters = text.chars(one)
+    if characters.len <= 28 {
+        return one
+    }
+    "{text.trim_end(text.join(slices.take(characters, 27), ""))}…"
+}

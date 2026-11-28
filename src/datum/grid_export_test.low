@@ -1,0 +1,143 @@
+import std/archive/zip
+import std/file
+import std/filepath
+import std/testing
+import std/text
+import std/ui
+
+fn grid_export_notice(r: Rig) -> str {
+    let tab = tabs_active(ui.get(r.state).tabs) ?? ui.get(r.state).tabs.items[0]
+    tab.notice ?? ""
+}
+
+fn grid_export_settled(r: Rig) -> bool {
+    for _ in 0..800 {
+        shot(r)
+        let notice = grid_export_notice(r)
+        if notice.len > 0 && !text.starts_with(notice, "Exporting") {
+            return true
+        }
+        sleep(5)
+    }
+    false
+}
+
+fn grid_export_rig(t: *testing.T, answers: Prompted[]) -> GridExportRig {
+    let s = running_shell("select 1")
+    fill_rows(t, output_of(s), ["id", "name"], 3)
+    let r = rig(s)
+    let script = dialogs_scripted(answers)
+    dialogs_attached(r.cx, r.state, script, true)
+    GridExportRig { r, script }
+}
+
+struct GridExportRig {
+    r: Rig
+    script: Scripted
+}
+
+fn grid_export_scratch(t: *testing.T) -> str {
+    file.temp_dir("datum-grid-export-") catch { e => t.unexpected(e, "") }
+}
+
+fn test_the_csv_button_asks_where_to_save_and_writes_every_row(t: *testing.T) {
+    let top = grid_export_scratch(t)
+    defer file.remove_all(top) or {}
+    let path = filepath.join([top, "out.csv"])
+    let g = grid_export_rig(t, [Prompted { paths: [path] }])
+    press_output(g.r, "grid-export-csv")
+    t.is_true(grid_export_settled(g.r))
+    let asked = dialogs_asked_to_save(g.script)
+    t.equal(asked.len, 1)
+    t.equal(asked[0].name, "q.csv")
+    t.equal(asked[0].directory, "")
+    t.equal(grid_export_notice(g.r), "Exported 3 rows to {path}")
+    let data = file.read_file(path) catch { e => t.unexpected(e, bytes("")) }
+    t.equal(str(data[3..]), "id,name\r\n0,0\r\n1,1\r\n2,2\r\n")
+}
+
+fn test_the_other_buttons_write_their_own_formats(t: *testing.T) {
+    let top = grid_export_scratch(t)
+    defer file.remove_all(top) or {}
+    for format in [ExportFormat.Json, ExportFormat.Xml, ExportFormat.Excel] {
+        let path = filepath.join([top, "out.{export_extension(format)}"])
+        let g = grid_export_rig(t, [Prompted { paths: [path] }])
+        press_output(g.r, export_button_id(format))
+        t.is_true(grid_export_settled(g.r))
+        t.equal(grid_export_notice(g.r), "Exported 3 rows to {path}")
+        t.equal(dialogs_asked_to_save(g.script)[0].name, "q.{export_extension(format)}")
+        let data = file.read_file(path) catch { e => t.unexpected(e, bytes("")) }
+        match format {
+            Json => t.is_true(text.starts_with(str(data), "[\r\n  {{\"id\": 0, \"name\": 0}}"))
+            Xml => t.is_true(text.starts_with(str(data), "<?xml version=\"1.0\" encoding=\"utf-8\"?>"))
+            Excel => {
+                let archive = zip.open(data) catch {
+                    e => {
+                        t.fatal("the workbook is not a zip archive")
+                        return
+                    }
+                }
+                t.is_true(text.contains(str(archive.read_entry("xl/worksheets/sheet1.xml") catch { e => t.unexpected(e, bytes("")) }), "<dimension ref=\"A1:B4\"/>"))
+            }
+            _ => {}
+        }
+    }
+}
+
+fn test_a_cancelled_dialog_writes_nothing_and_says_nothing(t: *testing.T) {
+    let top = grid_export_scratch(t)
+    defer file.remove_all(top) or {}
+    let g = grid_export_rig(t, [Prompted {}])
+    press_output(g.r, "grid-export-csv")
+    for _ in 0..40 {
+        shot(g.r)
+        sleep(5)
+    }
+    t.equal(dialogs_asked_to_save(g.script).len, 1)
+    t.equal(grid_export_notice(g.r), "")
+}
+
+fn test_a_dialog_that_cannot_open_is_reported(t: *testing.T) {
+    let g = grid_export_rig(t, [Prompted { failure: some("The save dialog could not open") }])
+    press_output(g.r, "grid-export-csv")
+    t.is_true(grid_export_settled(g.r))
+    t.equal(grid_export_notice(g.r), "The save dialog could not open")
+}
+
+fn test_an_export_without_a_dialog_says_so(t: *testing.T) {
+    let s = running_shell("select 1")
+    fill_rows(t, output_of(s), ["id", "name"], 3)
+    let r = rig(s)
+    press_output(r, "grid-export-csv")
+    t.equal(grid_export_notice(r), prompts_missing_notice)
+}
+
+fn test_a_result_without_rows_has_nothing_to_export(t: *testing.T) {
+    let s = running_shell("select 1")
+    fill_rows(t, output_of(s), ["id", "name"], 0)
+    let r = rig(s)
+    let script = dialogs_scripted([])
+    dialogs_attached(r.cx, r.state, script, true)
+    press_output(r, "grid-export-csv")
+    t.equal(grid_export_notice(r), "Nothing to export")
+    t.equal(dialogs_asked_to_save(script).len, 0)
+}
+
+fn test_an_export_failure_is_reported_and_leaves_no_file(t: *testing.T) {
+    let top = grid_export_scratch(t)
+    defer file.remove_all(top) or {}
+    let path = filepath.join([top, "missing", "out.csv"])
+    let g = grid_export_rig(t, [Prompted { paths: [path] }])
+    press_output(g.r, "grid-export-csv")
+    t.is_true(grid_export_settled(g.r))
+    t.is_true(text.starts_with(grid_export_notice(g.r), "{path} could not be written: "))
+}
+
+fn test_the_file_name_follows_the_document_and_the_result_set(t: *testing.T) {
+    let s = running_shell("select 1")
+    let tab = tabs_active(s.tabs) ?? s.tabs.items[0]
+    t.equal(grid_export_name(tab, 0, ExportFormat.Csv), "q.csv")
+    t.equal(grid_export_name(tab, 1, ExportFormat.Excel), "q 2.xlsx")
+    t.equal(grid_export_name(tab, 2, ExportFormat.Json), "q 3.json")
+    t.equal(grid_export_directory(tab), "")
+}

@@ -1,0 +1,218 @@
+import core
+import profiles
+import std/testing
+
+fn st_schema(name: str) -> core.Path {
+    let schemas = core.path_group(core.Path.Database("sales"), core.Kind.Schema)
+    core.Path.Entry(new(schemas), core.Kind.Schema, 2200, name, "")
+}
+
+fn st_entry(parent: core.Path, group: core.Kind, kind: core.Kind, oid: u32, name: str) -> core.Path {
+    core.Path.Entry(new(core.path_group(parent, group)), kind, oid, name, "")
+}
+
+fn st_table(schema: str, name: str) -> core.Path {
+    st_entry(st_schema(schema), core.Kind.Table, core.Kind.Table, 16385, name)
+}
+
+fn st_sql(commands: TreeCommand[]) -> str[] {
+    var found: str[] = []
+    for command in commands {
+        found.push(command.sql)
+    }
+    found
+}
+
+fn st_labels(commands: TreeCommand[]) -> str[] {
+    var found: str[] = []
+    for command in commands {
+        found.push(command.label)
+    }
+    found
+}
+
+fn test_every_part_of_a_name_is_quoted_and_a_quote_inside_it_is_doubled(t: *testing.T) {
+    t.equal(tree_qualified(st_table("sales", "orders")), "\"sales\".\"orders\"")
+    t.equal(tree_qualified(st_table("Sales Data", "Or\"ders")), "\"Sales Data\".\"Or\"\"ders\"")
+    t.equal(tree_qualified(st_schema("sales")), "\"sales\".\"sales\"")
+}
+
+fn test_a_table_offers_three_truncations_that_ask_first_and_a_reset_that_does_not(t: *testing.T) {
+    let commands = tree_maintenance(core.Kind.Table, st_table("sales", "orders"))
+    t.equal_slice(st_labels(commands), ["Truncate…", "Truncate cascade…", "Truncate and restart identity…", "Reset statistics"])
+    t.equal_slice(st_sql(commands), [
+        "TRUNCATE TABLE \"sales\".\"orders\"",
+        "TRUNCATE TABLE \"sales\".\"orders\" CASCADE",
+        "TRUNCATE TABLE \"sales\".\"orders\" RESTART IDENTITY",
+        "SELECT pg_stat_reset_single_table_counters(16385)",
+    ])
+    t.equal(commands[0].verb ?? "", "Truncate")
+    t.equal(commands[2].verb ?? "", "Truncate")
+    t.is_true(commands[3].verb == none)
+}
+
+fn test_a_partitioned_table_offers_what_a_table_does(t: *testing.T) {
+    let path = st_table("sales", "orders")
+    t.equal_slice(st_labels(tree_maintenance(core.Kind.PartitionedTable, path)), st_labels(tree_maintenance(core.Kind.Table, path)))
+}
+
+fn test_a_materialized_view_refreshes_concurrently_or_empties_without_asking(t: *testing.T) {
+    let path = st_entry(st_schema("sales"), core.Kind.MaterializedView, core.Kind.MaterializedView, 4001, "daily")
+    let commands = tree_maintenance(core.Kind.MaterializedView, path)
+    t.equal_slice(st_labels(commands), ["Refresh data", "Refresh data concurrently", "Empty the data"])
+    t.equal_slice(st_sql(commands), [
+        "REFRESH MATERIALIZED VIEW \"sales\".\"daily\"",
+        "REFRESH MATERIALIZED VIEW CONCURRENTLY \"sales\".\"daily\"",
+        "REFRESH MATERIALIZED VIEW \"sales\".\"daily\" WITH NO DATA",
+    ])
+    for command in commands {
+        t.is_true(command.verb == none)
+    }
+}
+
+fn test_a_trigger_is_enabled_and_disabled_on_the_table_it_hangs_under(t: *testing.T) {
+    let trigger = st_entry(st_table("sales", "orders"), core.Kind.Trigger, core.Kind.Trigger, 7001, "audit \"log\"")
+    let commands = tree_maintenance(core.Kind.Trigger, trigger)
+    t.equal_slice(st_sql(commands), [
+        "ALTER TABLE \"sales\".\"orders\" ENABLE TRIGGER \"audit \"\"log\"\"\"",
+        "ALTER TABLE \"sales\".\"orders\" DISABLE TRIGGER \"audit \"\"log\"\"\"",
+    ])
+    t.equal_slice(st_labels(commands), ["Enable trigger", "Disable trigger"])
+}
+
+fn test_a_trigger_that_hangs_under_nothing_offers_nothing(t: *testing.T) {
+    t.equal(tree_maintenance(core.Kind.Trigger, core.Path.Database("sales")).len, 0)
+    t.equal(tree_maintenance(core.Kind.Index, st_table("sales", "orders")).len, 0)
+}
+
+fn st_partition(parent: core.Path, oid: u32, name: str, schema: str) -> core.Path {
+    core.Path.Entry(new(core.path_group(parent, core.Kind.Partition)), core.Kind.Table, oid, name, schema)
+}
+
+fn st_crossing() -> core.Path {
+    let parent = st_entry(st_schema("s1"), core.Kind.Table, core.Kind.PartitionedTable, 5000, "events")
+    st_partition(parent, 5001, "events_2024", "s2")
+}
+
+fn test_a_partition_detaches_from_its_parent_with_a_confirmation_and_a_table_does_not(t: *testing.T) {
+    let commands = tree_detachments(st_crossing())
+    t.equal_slice(st_labels(commands), ["Detach partition…", "Detach partition concurrently…"])
+    t.equal_slice(st_sql(commands), [
+        "ALTER TABLE \"s1\".\"events\" DETACH PARTITION \"s2\".\"events_2024\"",
+        "ALTER TABLE \"s1\".\"events\" DETACH PARTITION \"s2\".\"events_2024\" CONCURRENTLY",
+    ])
+    t.equal(commands[0].verb ?? "", "Detach")
+    t.equal(commands[1].verb ?? "", "Detach")
+    t.equal(tree_detachments(st_table("sales", "orders")).len, 0)
+}
+
+fn test_a_partition_in_another_schema_than_its_parent_is_addressed_in_its_own_schema(t: *testing.T) {
+    let partition = st_crossing()
+    t.equal(tree_qualified(partition), "\"s2\".\"events_2024\"")
+    t.equal(tree_count_statement(partition).sql, "SELECT count(*) FROM \"s2\".\"events_2024\"")
+    t.equal_slice(st_sql(tree_maintenance(core.Kind.Table, partition)), [
+        "TRUNCATE TABLE \"s2\".\"events_2024\"",
+        "TRUNCATE TABLE \"s2\".\"events_2024\" CASCADE",
+        "TRUNCATE TABLE \"s2\".\"events_2024\" RESTART IDENTITY",
+        "SELECT pg_stat_reset_single_table_counters(5001)",
+    ])
+    t.equal(tree_filter_statement(tree_qualified(partition), "", ""), "SELECT *\nFROM \"s2\".\"events_2024\";")
+}
+
+fn test_the_triggers_and_indexes_of_a_partition_in_another_schema_hang_under_its_own_schema(t: *testing.T) {
+    let partition = st_crossing()
+    let trigger = st_entry(partition, core.Kind.Trigger, core.Kind.Trigger, 7001, "audit")
+    t.equal_slice(st_sql(tree_maintenance(core.Kind.Trigger, trigger)), [
+        "ALTER TABLE \"s2\".\"events_2024\" ENABLE TRIGGER \"audit\"",
+        "ALTER TABLE \"s2\".\"events_2024\" DISABLE TRIGGER \"audit\"",
+    ])
+    let index = st_entry(partition, core.Kind.Index, core.Kind.Index, 9001, "events_2024_pkey")
+    t.equal(core.path_schema(index) ?? "", "s2")
+}
+
+fn test_double_clicking_a_partition_in_another_schema_selects_its_rows_from_its_own_schema(t: *testing.T) {
+    let opening = tree_opening_of(profiles.Kind.Postgres, st_crossing()) ?? panic("a partition opens no query")
+    t.equal(opening.body, tree_select_top(profiles.Kind.Postgres, "s2", "events_2024"))
+    t.equal(opening.database, "sales")
+}
+
+fn test_a_table_in_the_schema_of_its_parent_group_needs_no_schema_of_its_own(t: *testing.T) {
+    t.equal(core.path_schema(st_table("sales", "orders")) ?? "", "sales")
+    let plain = st_partition(st_table("sales", "events"), 5002, "events_2025", "")
+    t.equal(tree_qualified(plain), "\"sales\".\"events_2025\"")
+}
+
+fn test_only_truncates_and_detaches_carry_a_confirmation_verb(t: *testing.T) {
+    var asking: str[] = []
+    let table = st_table("sales", "orders")
+    let view = st_entry(st_schema("sales"), core.Kind.MaterializedView, core.Kind.MaterializedView, 4001, "daily")
+    let trigger = st_entry(table, core.Kind.Trigger, core.Kind.Trigger, 7001, "audit")
+    var every: TreeCommand[] = []
+    for command in tree_maintenance(core.Kind.Table, table) {
+        every.push(command)
+    }
+    for command in tree_maintenance(core.Kind.MaterializedView, view) {
+        every.push(command)
+    }
+    for command in tree_maintenance(core.Kind.Trigger, trigger) {
+        every.push(command)
+    }
+    every.push(tree_reload_command())
+    for command in tree_replay_commands() {
+        every.push(command)
+    }
+    every.push(tree_count_statement(table))
+    for command in tree_detachments(st_crossing()) {
+        every.push(command)
+    }
+    for command in every {
+        if command.verb != none {
+            asking.push(command.label)
+        }
+    }
+    t.equal_slice(asking, ["Truncate…", "Truncate cascade…", "Truncate and restart identity…", "Detach partition…", "Detach partition concurrently…"])
+}
+
+fn test_a_statement_runs_in_the_database_of_its_object_and_a_database_drop_runs_in_none(t: *testing.T) {
+    t.equal(tree_statement_database(core.Path.Database("sales")), "")
+    t.equal(tree_statement_database(st_table("sales", "orders")), "sales")
+    t.equal(tree_statement_database(core.Path.Server), "")
+}
+
+fn test_counting_rows_reads_back_a_count_of_the_qualified_name(t: *testing.T) {
+    let command = tree_count_statement(st_table("sales", "orders"))
+    t.equal(command.sql, "SELECT count(*) FROM \"sales\".\"orders\"")
+    t.equal(command.label, "Count rows")
+    t.is_true(command.verb == none)
+}
+
+fn test_the_server_offers_three_statements_that_ask_for_nothing(t: *testing.T) {
+    var commands = [tree_reload_command()]
+    for command in tree_replay_commands() {
+        commands.push(command)
+    }
+    t.equal_slice(st_labels(commands), ["Reload configuration", "Pause WAL replay", "Resume WAL replay"])
+    t.equal_slice(st_sql(commands), ["SELECT pg_reload_conf()", "SELECT pg_wal_replay_pause()", "SELECT pg_wal_replay_resume()"])
+}
+
+fn test_the_filter_leaves_out_the_clause_of_a_field_left_blank(t: *testing.T) {
+    let table = "\"sales\".\"orders\""
+    t.equal(tree_filter_statement(table, "", ""), "SELECT *\nFROM \"sales\".\"orders\";")
+    t.equal(tree_filter_statement(table, "total > 10", ""), "SELECT *\nFROM \"sales\".\"orders\"\nWHERE total > 10;")
+    t.equal(tree_filter_statement(table, "", "placed DESC"), "SELECT *\nFROM \"sales\".\"orders\"\nORDER BY placed DESC;")
+    t.equal(tree_filter_statement(table, "  total > 10  ", " placed DESC "), "SELECT *\nFROM \"sales\".\"orders\"\nWHERE total > 10\nORDER BY placed DESC;")
+}
+
+fn test_a_count_is_reported_with_the_name_and_any_other_statement_with_its_first_line(t: *testing.T) {
+    let path = st_table("sales", "orders")
+    t.equal(tree_outcome_text(path, "SELECT count(*) FROM \"sales\".\"orders\"", some("42")), "orders has 42 rows")
+    t.equal(tree_outcome_text(path, "SELECT count(*) FROM \"sales\".\"orders\"", none), "Done: SELECT count(*) FROM \"sales\".\"orders\"")
+    t.equal(tree_outcome_text(path, "REFRESH MATERIALIZED VIEW x", some("1")), "Done: REFRESH MATERIALIZED VIEW x")
+    t.equal(tree_outcome_text(path, "DROP TABLE \"sales\".\"orders\";\nDROP TABLE other;", none), "Done: DROP TABLE \"sales\".\"orders\";")
+    t.equal(tree_outcome_text(path, "", none), "Done: ")
+}
+
+fn test_the_confirmation_title_names_the_verb_and_the_object(t: *testing.T) {
+    t.equal(tree_confirm_title("Truncate", st_table("sales", "orders")), "Truncate orders?")
+    t.equal(tree_confirm_title("Drop", core.Path.Database("sales")), "Drop sales?")
+}

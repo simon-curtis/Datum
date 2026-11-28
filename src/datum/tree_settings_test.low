@@ -1,0 +1,99 @@
+import core
+import std/testing
+import std/ui
+
+fn settings_sales() -> TreeSettings {
+    TreeSettings { name: "sa\"les", limit: "-1", allow: true, template: false, parameters: "work_mem = 64MB\ntimezone = UTC" }
+}
+
+fn test_settings_that_are_left_alone_make_no_statement_and_a_blank_limit_keeps_the_limit(t: *testing.T) {
+    let before = settings_sales()
+    t.equal_slice(tree_settings_statements(before, before), [])
+    var blank = before
+    blank.limit = "  "
+    t.equal_slice(tree_settings_statements(before, blank), [])
+}
+
+fn test_the_options_that_changed_share_one_alter_database_and_the_name_is_quoted(t: *testing.T) {
+    let before = settings_sales()
+    var now = before
+    now.limit = " 5 "
+    t.equal_slice(tree_settings_statements(before, now), ["ALTER DATABASE \"sa\"\"les\" WITH CONNECTION LIMIT 5;"])
+    now.allow = false
+    now.template = true
+    t.equal_slice(tree_settings_statements(before, now), ["ALTER DATABASE \"sa\"\"les\" WITH CONNECTION LIMIT 5 ALLOW_CONNECTIONS false IS_TEMPLATE true;"])
+}
+
+fn test_a_changed_or_new_parameter_is_set_and_a_removed_one_is_reset(t: *testing.T) {
+    let before = settings_sales()
+    var now = before
+    now.parameters = "work_mem = 128MB\nsearch_path = public, extra\nstatement_timeout=5000\napplication_name = it's"
+    t.equal_slice(tree_settings_statements(before, now), [
+        "ALTER DATABASE \"sa\"\"les\" SET work_mem = '128MB';",
+        "ALTER DATABASE \"sa\"\"les\" SET search_path = public, extra;",
+        "ALTER DATABASE \"sa\"\"les\" SET statement_timeout = 5000;",
+        "ALTER DATABASE \"sa\"\"les\" SET application_name = 'it''s';",
+        "ALTER DATABASE \"sa\"\"les\" RESET timezone;",
+    ])
+}
+
+fn test_a_parameter_line_with_no_name_or_no_equals_sign_is_ignored_and_clearing_the_box_resets_all(t: *testing.T) {
+    let before = settings_sales()
+    var now = before
+    now.parameters = "work_mem = 64MB\n = 3\nnot a setting\ntimezone = UTC"
+    t.equal_slice(tree_settings_statements(before, now), [])
+    now.parameters = ""
+    t.equal_slice(tree_settings_statements(before, now), ["ALTER DATABASE \"sa\"\"les\" RESET work_mem;", "ALTER DATABASE \"sa\"\"les\" RESET timezone;"])
+}
+
+fn settings_table(cells: str[]) -> core.Table {
+    var row: core.Cell[] = []
+    for cell in cells {
+        row.push(core.Cell { value: some(cell) })
+    }
+    core.Table { columns: [], rows: [row], truncated: false }
+}
+
+fn test_a_pg_database_row_reads_as_settings_with_spaces_around_the_first_equals_of_each_parameter(t: *testing.T) {
+    let read = tree_settings_read("sales", settings_table(["-1", "true", "false", "work_mem=64MB\nsearch_path=a=b"])) ?? TreeSettings {}
+    t.equal(read.name, "sales")
+    t.equal(read.limit, "-1")
+    t.is_true(read.allow)
+    t.is_false(read.template)
+    t.equal(read.parameters, "work_mem = 64MB\nsearch_path = a=b")
+    let template = tree_settings_read("sales", settings_table(["3", "false", "true", ""])) ?? TreeSettings {}
+    t.is_false(template.allow)
+    t.is_true(template.template)
+    t.equal(template.parameters, "")
+    t.is_none(tree_settings_read("sales", core.Table { columns: [], rows: [], truncated: false }))
+}
+
+fn test_the_settings_item_reads_the_database_before_it_opens_and_reports_a_read_that_fails(t: *testing.T) {
+    let id = "as1"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    pg_choose(pg_menu(tr, pg_db), "Settings…")
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_reported(tr.r) }))
+    t.is_true(pg_status(tr.r).failed)
+    t.is_false(ui.overlay_open(tr.r.cx, tree_settings_dialog_id))
+}
+
+fn test_the_settings_form_starts_on_the_limit_waits_for_a_change_then_saves_on_enter_and_reports(t: *testing.T) {
+    let id = "as2"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    tree_settings_shown(tr.r.state, admin_subject(id), core.Path.Database(pg_db), TreeSettings { name: pg_db, limit: "-1", allow: true })
+    shot(tr.r)
+    t.is_true(ui.overlay_open(tr.r.cx, tree_settings_dialog_id))
+    t.equal(ui.focused(tr.r.cx), "{tree_settings_limit_id}-entry")
+    admin_enter(tr.r)
+    click_centre(tr.r, "dialog-save")
+    t.is_true(ui.overlay_open(tr.r.cx, tree_settings_dialog_id))
+    t.is_false(pg_reported(tr.r))
+    click_centre(tr.r, "tree-settings-template")
+    admin_enter(tr.r)
+    t.is_false(ui.overlay_open(tr.r.cx, tree_settings_dialog_id))
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_reported(tr.r) }))
+}

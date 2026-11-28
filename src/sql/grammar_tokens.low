@@ -1,0 +1,172 @@
+enum GrammarKind {
+    Word
+    Name
+    Text
+    Number
+    Variable
+    Symbol
+}
+
+struct GrammarToken {
+    kind: GrammarKind
+    line: i64
+    start: i64
+    end: i64
+    text: str
+    depth: i64
+}
+
+struct GrammarCollector {
+    dialect: Dialect
+    tokens: GrammarToken[]
+    depth: i64
+    problems: Problem[]
+    drain_at: i64
+}
+
+const grammar_drain_tokens: i64 = 4096
+
+fn grammar_collector(dialect: Dialect) -> *GrammarCollector {
+    new(GrammarCollector { dialect, tokens: [], depth: 0, problems: [], drain_at: grammar_drain_tokens })
+}
+
+fn grammar_collect_line(collector: *GrammarCollector, content: str, line: i64, start: State, lexed: Lexed) {
+    var index = 0
+    if start != State.Code {
+        index = 1
+    }
+    for index < lexed.spans.len {
+        let span = lexed.spans[index]
+        match span.token {
+            Comment => {
+                index += 1
+            }
+            Punctuation => {
+                index += collector.grammar_collect_symbol(content, line, lexed.spans, index)
+            }
+            Keyword => {
+                collector.grammar_collect_word(content, line, span)
+                index += 1
+            }
+            Identifier => {
+                collector.grammar_collect_word(content, line, span)
+                index += 1
+            }
+            String => {
+                collector.grammar_push(GrammarKind.Text, content, line, span)
+                index += 1
+            }
+            Number => {
+                collector.grammar_push(GrammarKind.Number, content, line, span)
+                index += 1
+            }
+            Variable => {
+                collector.grammar_push(GrammarKind.Variable, content, line, span)
+                index += 1
+            }
+        }
+    }
+}
+
+fn grammar_push(collector: *GrammarCollector, kind: GrammarKind, content: str, line: i64, span: Span) {
+    collector.tokens.push(GrammarToken { kind, line, start: span.start, end: span.end, text: content[span.start..span.end], depth: collector.depth })
+}
+
+fn grammar_collect_word(collector: *GrammarCollector, content: str, line: i64, span: Span) {
+    let first = content[span.start]
+    var kind = GrammarKind.Word
+    if first == '[' || first == '"' {
+        kind = GrammarKind.Name
+    }
+    collector.grammar_push(kind, content, line, span)
+}
+
+fn grammar_collect_symbol(collector: *GrammarCollector, content: str, line: i64, spans: Span[], index: i64) -> i64 {
+    let first = spans[index]
+    let length = grammar_symbol_length(collector.dialect, content, spans, index)
+    let byte = content[first.start]
+    var depth = collector.depth
+    if length == 1 && byte == '(' {
+        collector.depth += 1
+    } else if length == 1 && byte == ')' {
+        collector.depth -= 1
+        depth = collector.depth
+    }
+    let text = content[first.start..first.start + length]
+    collector.tokens.push(GrammarToken { kind: GrammarKind.Symbol, line, start: first.start, end: first.start + length, text, depth })
+    length
+}
+
+fn grammar_extends(spans: Span[], index: i64, length: i64) -> bool {
+    let at = index + length
+    at < spans.len && spans[at].token == Token.Punctuation && spans[at].start == spans[at - 1].end
+}
+
+fn grammar_symbol_length(dialect: Dialect, content: str, spans: Span[], index: i64) -> i64 {
+    let byte = content[spans[index].start]
+    if byte == ':' {
+        if grammar_extends(spans, index, 1) && content[spans[index + 1].start] == ':' {
+            return 2
+        }
+        return 1
+    }
+    match dialect {
+        TSql => grammar_tsql_length(content, spans, index, byte)
+        Postgres => grammar_postgres_length(content, spans, index, byte)
+    }
+}
+
+fn grammar_tsql_length(content: str, spans: Span[], index: i64, byte: u8) -> i64 {
+    if !grammar_extends(spans, index, 1) {
+        return 1
+    }
+    let second = content[spans[index + 1].start]
+    if second == '=' {
+        if byte == '<' || byte == '>' || byte == '!' || byte == '+' || byte == '-' || byte == '*' || byte == '/' || byte == '%' || byte == '&' || byte == '^' || byte == '|' {
+            return 2
+        }
+        return 1
+    }
+    if byte == '<' && second == '>' {
+        return 2
+    }
+    if byte == '!' && (second == '<' || second == '>') {
+        return 2
+    }
+    1
+}
+
+fn grammar_is_postgres_operator_byte(byte: u8) -> bool {
+    byte == '+' || byte == '-' || byte == '*' || byte == '/' || byte == '<' || byte == '>' || byte == '=' || byte == '~' || byte == '!' || byte == '@' || byte == '#' || byte == '%' || byte == '^' || byte == '&' || byte == '|' || byte == '?'
+}
+
+fn grammar_is_postgres_special_byte(byte: u8) -> bool {
+    byte == '~' || byte == '!' || byte == '@' || byte == '#' || byte == '%' || byte == '^' || byte == '&' || byte == '|' || byte == '?'
+}
+
+fn grammar_postgres_length(content: str, spans: Span[], index: i64, byte: u8) -> i64 {
+    if !grammar_is_postgres_operator_byte(byte) {
+        return 1
+    }
+    var length = 1
+    for length < 4 && grammar_extends(spans, index, length) && grammar_is_postgres_operator_byte(content[spans[index + length].start]) {
+        length += 1
+    }
+    var special = false
+    for at in 0..length {
+        if grammar_is_postgres_special_byte(content[spans[index + at].start]) {
+            special = true
+        }
+    }
+    if special {
+        return length
+    }
+    for length > 1 {
+        let last = content[spans[index + length - 1].start]
+        if last != '+' && last != '-' {
+            break
+        }
+        length -= 1
+    }
+    length
+}

@@ -1,0 +1,97 @@
+import std/json
+import std/testing
+import std/text
+
+fn ping_line(id: i64) -> str {
+    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}"
+}
+
+fn served(t: *testing.T, input: str, step: i64) -> str[] {
+    let sink = sink_new()
+    t.equal(serve(echo_server(), stream_of(input, step), sink_stream(sink)), 0)
+    var lines: str[] = []
+    for line in text.split_str(sink.text, "\n") {
+        if line.len > 0 {
+            lines.push(line)
+        }
+    }
+    lines
+}
+
+fn reply_ids(t: *testing.T, lines: str[]) -> i64[] {
+    var ids: i64[] = []
+    for line in lines {
+        ids.push(json.int_of(parsed(t, line), "id"))
+    }
+    ids
+}
+
+fn test_each_line_is_answered_in_order_with_one_line(t: *testing.T) {
+    let lines = served(t, "{ping_line(1)}\n{ping_line(2)}\n{ping_line(3)}\n", 65536)
+    t.equal_slice(reply_ids(t, lines), [1, 2, 3])
+}
+
+fn test_a_line_split_across_reads_is_answered_once(t: *testing.T) {
+    let lines = served(t, "{ping_line(1)}\n{ping_line(2)}\n", 1)
+    t.equal_slice(reply_ids(t, lines), [1, 2])
+}
+
+fn test_blank_lines_and_carriage_returns_are_ignored(t: *testing.T) {
+    let lines = served(t, "\n  \r\n{ping_line(1)}\r\n\n{ping_line(2)}\r\n", 65536)
+    t.equal_slice(reply_ids(t, lines), [1, 2])
+}
+
+fn test_a_last_line_without_a_terminator_is_answered(t: *testing.T) {
+    let lines = served(t, "{ping_line(1)}\n{ping_line(2)}", 65536)
+    t.equal_slice(reply_ids(t, lines), [1, 2])
+}
+
+fn test_notifications_write_nothing(t: *testing.T) {
+    let lines = served(t, "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}\n{ping_line(4)}\n", 65536)
+    t.equal_slice(reply_ids(t, lines), [4])
+}
+
+fn test_a_message_that_is_not_json_is_answered_and_the_server_carries_on(t: *testing.T) {
+    let lines = served(t, "oops\n{ping_line(5)}\n", 65536)
+    t.equal(lines.len, 2)
+    t.equal(json.int_of(json.field(parsed(t, lines[0]), "error"), "code"), -32700)
+    t.equal(json.int_of(parsed(t, lines[1]), "id"), 5)
+}
+
+fn test_a_line_longer_than_any_read_buffer_is_answered(t: *testing.T) {
+    var long = ""
+    for _ in 0..40000 {
+        long = "{long}ab"
+    }
+    let call = "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{{\"name\":\"echo\",\"arguments\":{{\"text\":\"{long}\"}}}}}}"
+    let lines = served(t, "{call}\n{ping_line(7)}\n", 30000)
+    t.equal(lines.len, 2)
+    let reply = parsed(t, lines[0])
+    let content = json.at(json.field(json.field(reply, "result"), "content"), 0) ?? json.Value.Null
+    t.equal(json.text_of(content, "text").len, 80000)
+    t.equal(json.int_of(parsed(t, lines[1]), "id"), 7)
+}
+
+fn test_text_beyond_ascii_survives_a_read_boundary(t: *testing.T) {
+    let call = "{{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{{\"name\":\"echo\",\"arguments\":{{\"text\":\"café 世界\"}}}}}}"
+    let lines = served(t, "{call}\n", 1)
+    let reply = parsed(t, lines[0])
+    let content = json.at(json.field(json.field(reply, "result"), "content"), 0) ?? json.Value.Null
+    t.equal(json.text_of(content, "text"), "café 世界")
+}
+
+fn test_no_input_ends_with_success_and_no_output(t: *testing.T) {
+    t.equal(served(t, "", 65536).len, 0)
+}
+
+fn test_a_failed_read_ends_with_failure(t: *testing.T) {
+    let sink = sink_new()
+    t.equal(serve(echo_server(), unreadable_stream(), sink_stream(sink)), 1)
+    t.equal(sink.text, "")
+}
+
+fn test_a_failed_write_ends_with_failure(t: *testing.T) {
+    let sink = sink_new()
+    sink.broken = true
+    t.equal(serve(echo_server(), stream_of("{ping_line(1)}\n", 65536), sink_stream(sink)), 1)
+}

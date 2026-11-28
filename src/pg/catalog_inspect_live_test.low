@@ -1,0 +1,303 @@
+import core
+import std/testing
+import std/text
+
+fn inspected_text(t: *testing.T, seeded: Seeded, path: core.Path, aspect: core.Aspect) -> str {
+    let found = catalog_inspect(seeded.catalog, path, aspect) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return ""
+        }
+    }
+    match found {
+        Text(shown) => shown
+        Table(_) => {
+            t.fatal("a table came back where text was expected")
+            ""
+        }
+    }
+}
+
+fn inspected_table(t: *testing.T, seeded: Seeded, path: core.Path, aspect: core.Aspect) -> core.Table {
+    let found = catalog_inspect(seeded.catalog, path, aspect) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return core.Table { columns: [], rows: [], truncated: false }
+        }
+    }
+    match found {
+        Table(shown) => shown
+        Text(_) => {
+            t.fatal("text came back where a table was expected")
+            core.Table { columns: [], rows: [], truncated: false }
+        }
+    }
+}
+
+fn property_of(table: core.Table, name: str) -> str {
+    for row in table.rows {
+        if cell_text(row, 0) == name {
+            return cell_text(row, 1)
+        }
+    }
+    "-- no {name}"
+}
+
+fn scripted_as(t: *testing.T, seeded: Seeded, path: core.Path, script: core.Script) -> str {
+    catalog_script(seeded.catalog, path, script) catch {
+        e => describe_session_error(e)
+    }
+}
+
+fn orders_entry(t: *testing.T, seeded: Seeded) -> core.Path {
+    let schema = seeded_schema_entry(t, seeded)
+    seeded_entry(t, seeded, core.path_group(schema, core.Kind.Table), "orders")
+}
+
+fn orders_part(t: *testing.T, seeded: Seeded, kind: core.Kind, name: str) -> core.Path {
+    seeded_entry(t, seeded, core.path_group(orders_entry(t, seeded), kind), name)
+}
+
+fn test_a_database_shows_its_script_properties_statistics_and_dependencies(t: *testing.T) {
+    let seeded = seeded_open(t)
+    defer seeded_close(seeded)
+    let database = core.Path.Database(seeded.database)
+    t.is_true(text.contains(inspected_text(t, seeded, database, core.Aspect.Sql), "CREATE DATABASE {seeded.database}"))
+    let properties = inspected_table(t, seeded, database, core.Aspect.Properties)
+    t.equal_slice(properties.columns, ["Property", "Value"])
+    t.equal(property_of(properties, "Name"), seeded.database)
+    t.equal(property_of(properties, "Encoding"), "UTF8")
+    let statistics = inspected_table(t, seeded, database, core.Aspect.Statistics)
+    t.equal_slice(statistics.columns, ["Property", "Value"])
+    t.is_true(property_of(statistics, "Size") != "-- no Size")
+    let dependencies = inspected_table(t, seeded, database, core.Aspect.Dependencies)
+    t.equal_slice(dependencies.columns, ["Type", "Object", "Dependency"])
+    let dependents = inspected_table(t, seeded, database, core.Aspect.Dependents)
+    t.equal_slice(dependents.columns, ["Type", "Object", "Dependency"])
+}
+
+fn test_a_table_shows_its_script_properties_statistics_and_dependencies(t: *testing.T) {
+    let seeded = seeded_open(t)
+    defer seeded_close(seeded)
+    let orders = orders_entry(t, seeded)
+    let script = inspected_text(t, seeded, orders, core.Aspect.Sql)
+    t.is_true(text.starts_with(script, "CREATE TABLE {seeded.schema}.orders ("))
+    t.is_true(text.contains(script, "PRIMARY KEY"))
+    t.is_true(text.contains(script, "CREATE INDEX orders_total_idx"))
+    t.is_true(text.contains(script, "CREATE TRIGGER orders_touch"))
+    t.is_true(text.contains(script, "CREATE POLICY orders_policy"))
+    let properties = inspected_table(t, seeded, orders, core.Aspect.Properties)
+    t.equal(property_of(properties, "Name"), "orders")
+    t.equal(property_of(properties, "Schema"), seeded.schema)
+    t.equal(property_of(properties, "Kind"), "table")
+    let statistics = inspected_table(t, seeded, orders, core.Aspect.Statistics)
+    t.equal(property_of(statistics, "Sequential scans"), "0")
+    let dependents = inspected_table(t, seeded, orders, core.Aspect.Dependents)
+    var objects: str[] = []
+    for row in dependents.rows {
+        objects.push(cell_text(row, 1))
+    }
+    t.is_true(objects.len > 0)
+}
+
+fn test_a_column_an_index_a_constraint_and_a_trigger_show_their_own_details(t: *testing.T) {
+    let seeded = seeded_open(t)
+    defer seeded_close(seeded)
+    let total = orders_part(t, seeded, core.Kind.Column, "total")
+    t.is_true(text.starts_with(inspected_text(t, seeded, total, core.Aspect.Sql), "ALTER TABLE {seeded.schema}.orders ADD COLUMN total numeric(10,2) NOT NULL;"))
+    let column = inspected_table(t, seeded, total, core.Aspect.Properties)
+    t.equal(property_of(column, "Type"), "numeric(10,2)")
+    t.equal(property_of(column, "Nullable"), "false")
+    let index = orders_part(t, seeded, core.Kind.Index, "orders_total_idx")
+    t.is_true(text.starts_with(inspected_text(t, seeded, index, core.Aspect.Sql), "CREATE INDEX orders_total_idx ON {seeded.schema}.orders USING btree (total);"))
+    let index_statistics = inspected_table(t, seeded, index, core.Aspect.Statistics)
+    t.equal(property_of(index_statistics, "Index scans"), "0")
+    let check = orders_part(t, seeded, core.Kind.Constraint, "orders_total_check")
+    t.is_true(text.contains(inspected_text(t, seeded, check, core.Aspect.Sql), "CHECK (total >= 0::numeric)"))
+    t.equal(property_of(inspected_table(t, seeded, check, core.Aspect.Properties), "Type"), "check")
+    let trigger = orders_part(t, seeded, core.Kind.Trigger, "orders_touch")
+    t.is_true(text.contains(inspected_text(t, seeded, trigger, core.Aspect.Sql), "CREATE TRIGGER orders_touch BEFORE INSERT"))
+    let policy = orders_part(t, seeded, core.Kind.Policy, "orders_policy")
+    t.equal(property_of(inspected_table(t, seeded, policy, core.Aspect.Properties), "Type"), "policy")
+}
+
+fn test_a_function_and_a_schema_show_their_own_details(t: *testing.T) {
+    let seeded = seeded_open(t)
+    defer seeded_close(seeded)
+    let schema = seeded_schema_entry(t, seeded)
+    let add = seeded_entry(t, seeded, core.path_group(schema, core.Kind.Function), "add")
+    t.is_true(text.contains(inspected_text(t, seeded, add, core.Aspect.Sql), "CREATE OR REPLACE FUNCTION {seeded.schema}.add(a integer, b integer)"))
+    t.equal(property_of(inspected_table(t, seeded, add, core.Aspect.Properties), "Language"), "sql")
+    t.equal(property_of(inspected_table(t, seeded, add, core.Aspect.Statistics), "Calls"), "0")
+    t.is_true(text.starts_with(inspected_text(t, seeded, schema, core.Aspect.Sql), "CREATE SCHEMA IF NOT EXISTS {seeded.schema} AUTHORIZATION"))
+    t.equal(property_of(inspected_table(t, seeded, schema, core.Aspect.Statistics), "Tables"), "5")
+}
+
+fn test_a_role_lists_what_it_owns_beside_what_depends_on_it(t: *testing.T) {
+    let seeded = seeded_open(t)
+    defer seeded_close(seeded)
+    let role = "datum_inspect_owner_{seeded.schema}"
+    catalog_table(seeded.catalog, "", "CREATE ROLE {role}") catch {
+        e => {
+            t.skip("needs a login that may create roles")
+            return
+        }
+    }
+    defer catalog_table(seeded.catalog, "", "DROP OWNED BY {role}; DROP ROLE {role}") or core.Table { columns: [], rows: [], truncated: false }
+    catalog_table(seeded.catalog, "", "ALTER SCHEMA {seeded.schema} OWNER TO {role}") catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    let roles = core.path_group(core.Path.Server, core.Kind.Role)
+    let entry = seeded_entry(t, seeded, roles, role)
+    let dependents = inspected_table(t, seeded, entry, core.Aspect.Dependents)
+    var owned = false
+    for row in dependents.rows {
+        if text.contains(cell_text(row, 1), seeded.schema) {
+            owned = true
+        }
+    }
+    t.is_true(owned)
+}
+
+fn test_anything_that_is_not_a_database_or_an_entry_shows_nothing(t: *testing.T) {
+    let seeded = seeded_open(t)
+    defer seeded_close(seeded)
+    t.equal(inspected_text(t, seeded, core.Path.Server, core.Aspect.Properties), "")
+    t.equal(inspected_text(t, seeded, core.path_group(core.Path.Database(seeded.database), core.Kind.Schema), core.Aspect.Sql), "")
+}
+
+fn test_a_table_scripts_its_rows_through_its_key(t: *testing.T) {
+    let seeded = seeded_open(t)
+    defer seeded_close(seeded)
+    let orders = orders_entry(t, seeded)
+    let name = "{seeded.schema}.orders"
+    t.equal(scripted_as(t, seeded, orders, core.Script.Rows(none, false)), "SELECT *\nFROM {name}\nORDER BY id;")
+    t.equal(scripted_as(t, seeded, orders, core.Script.Rows(some(10), true)), "SELECT *\nFROM {name}\nORDER BY id DESC\nLIMIT 10;")
+    t.equal(scripted_as(t, seeded, orders, core.Script.Select), "SELECT id, total, note\nFROM {name};")
+    t.equal(scripted_as(t, seeded, orders, core.Script.Insert), "INSERT INTO {name} (id, total, note)\nVALUES (?, ?, ?);")
+    t.equal(scripted_as(t, seeded, orders, core.Script.Update), "UPDATE {name}\nSET id = ?, total = ?, note = ?\nWHERE id = ?;")
+    t.equal(scripted_as(t, seeded, orders, core.Script.Delete), "DELETE FROM {name}\nWHERE id = ?;")
+    let keyless = seeded_entry(t, seeded, core.path_group(seeded_schema_entry(t, seeded), core.Kind.Table), "events")
+    t.equal(scripted_as(t, seeded, keyless, core.Script.Rows(none, true)), "SELECT *\nFROM {seeded.schema}.events\nORDER BY 1;")
+    t.equal(scripted_as(t, seeded, keyless, core.Script.Delete), "DELETE FROM {seeded.schema}.events\nWHERE <condition>;")
+}
+
+fn test_drop_scripts_name_each_kind_the_way_the_server_identifies_it(t: *testing.T) {
+    let seeded = seeded_open(t)
+    defer seeded_close(seeded)
+    let name = "{seeded.schema}.orders"
+    t.equal(scripted_as(t, seeded, orders_entry(t, seeded), core.Script.Drop(false)), "DROP TABLE {name};")
+    t.equal(scripted_as(t, seeded, orders_entry(t, seeded), core.Script.Drop(true)), "DROP TABLE {name} CASCADE;")
+    t.equal(scripted_as(t, seeded, orders_part(t, seeded, core.Kind.Column, "note"), core.Script.Drop(false)), "ALTER TABLE {name} DROP COLUMN note;")
+    t.equal(scripted_as(t, seeded, orders_part(t, seeded, core.Kind.Constraint, "orders_total_check"), core.Script.Drop(false)), "ALTER TABLE {name} DROP CONSTRAINT orders_total_check;")
+    t.equal(scripted_as(t, seeded, orders_part(t, seeded, core.Kind.Index, "orders_total_idx"), core.Script.Drop(false)), "DROP INDEX {seeded.schema}.orders_total_idx;")
+    let schema = seeded_schema_entry(t, seeded)
+    t.equal(scripted_as(t, seeded, schema, core.Script.Drop(true)), "DROP SCHEMA {seeded.schema} CASCADE;")
+    let add = seeded_entry(t, seeded, core.path_group(schema, core.Kind.Function), "add")
+    t.equal(scripted_as(t, seeded, add, core.Script.Drop(false)), "DROP FUNCTION {seeded.schema}.add(integer,integer);")
+    t.equal(scripted_as(t, seeded, core.Path.Database("sales"), core.Script.Drop(false)), "DROP DATABASE \"sales\";")
+    t.equal(scripted_as(t, seeded, core.Path.Database("a\"b"), core.Script.Drop(true)), "DROP DATABASE \"a\"\"b\" WITH (FORCE);")
+}
+
+fn test_usage_scripts_exist_for_indexes_and_other_scripts_belong_to_sql_server(t: *testing.T) {
+    let seeded = seeded_open(t)
+    defer seeded_close(seeded)
+    let index = orders_part(t, seeded, core.Kind.Index, "orders_total_idx")
+    t.is_true(text.contains(scripted_as(t, seeded, index, core.Script.Usage), "FROM pg_stat_user_indexes s"))
+    t.equal(scripted_as(t, seeded, orders_entry(t, seeded), core.Script.Usage), "Usage statistics are kept for indexes")
+    t.equal(scripted_as(t, seeded, orders_entry(t, seeded), core.Script.Create), "This script is written for SQL Server objects")
+    t.equal(scripted_as(t, seeded, orders_entry(t, seeded), core.Script.Execute), "This script is written for SQL Server objects")
+    t.equal(scripted_as(t, seeded, core.Path.Server, core.Script.Select), "There is no script for this item")
+}
+
+fn identified(t: *testing.T, seeded: Seeded, path: core.Path) -> core.Identity {
+    catalog_identity(seeded.catalog, path) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            core.Identity {}
+        }
+    }
+}
+
+fn test_identity_names_what_an_object_can_have_changed(t: *testing.T) {
+    let seeded = seeded_open(t)
+    defer seeded_close(seeded)
+    let table = identified(t, seeded, orders_entry(t, seeded))
+    t.equal(table.word, "TABLE")
+    t.equal(table.target, "{seeded.schema}.orders")
+    t.equal(table.name, "orders")
+    t.equal(table.schema, some(seeded.schema))
+    let column = identified(t, seeded, orders_part(t, seeded, core.Kind.Column, "note"))
+    t.equal(column.word, "TABLE COLUMN")
+    t.equal(column.target, "{seeded.schema}.orders.note")
+    let constraint = identified(t, seeded, orders_part(t, seeded, core.Kind.Constraint, "orders_total_check"))
+    t.equal(constraint.word, "TABLE CONSTRAINT")
+    let schema = identified(t, seeded, seeded_schema_entry(t, seeded))
+    t.equal(schema.word, "SCHEMA")
+    t.equal(schema.target, seeded.schema)
+    let database = identified(t, seeded, core.Path.Database(seeded.database))
+    t.equal(database.word, "DATABASE")
+    t.equal(database.target, "\"{seeded.database}\"")
+    t.equal(database.name, seeded.database)
+    t.equal(database.schema, none)
+    catalog_identity(seeded.catalog, core.Path.Server) catch {
+        e => {
+            t.equal(describe_session_error(e), "This item has no properties to change")
+            return
+        }
+    }
+    t.fatal("a server has an identity")
+}
+
+fn test_definitions_read_a_batch_in_the_order_asked_and_name_the_ones_that_are_gone(t: *testing.T) {
+    let seeded = seeded_open(t)
+    defer seeded_close(seeded)
+    let orders = core.path_owner(orders_entry(t, seeded))
+    let one = catalog_definition(seeded.catalog, seeded.database, core.Kind.Table, orders) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    let batch = catalog_definitions(seeded.catalog, seeded.database, core.Kind.Table, [4294967290, orders]) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    t.equal(batch.len, 2)
+    t.equal(batch[0], "-- The object no longer exists.")
+    t.equal(batch[1], one)
+    catalog_definitions(seeded.catalog, seeded.database, core.Kind.Column, [orders]) catch {
+        e => {
+            t.is_true(text.contains(describe_session_error(e), "must take $1 and nothing else"))
+            return
+        }
+    }
+    t.fatal("a column batch was read")
+}
+
+fn described_as(t: *testing.T, seeded: Seeded, sql_text: str) -> str {
+    let editable = catalog_describe(seeded.catalog, seeded.database, sql_text) catch {
+        ReadOnly(reason) => return reason
+        Failed(reason) => return "failed: {reason}"
+    }
+    "{editable.table} {editable.columns} {editable.keys}"
+}
+
+fn test_describe_names_the_table_the_rows_come_from_and_why_they_cannot_be_edited(t: *testing.T) {
+    let seeded = seeded_open(t)
+    defer seeded_close(seeded)
+    let name = "{seeded.schema}.orders"
+    t.equal(described_as(t, seeded, "SELECT id, total FROM {name};"), "{name} [\"id\", \"total\"] [0]")
+    t.equal(described_as(t, seeded, "SELECT total, id * 2 AS twice, id FROM {name}"), "{name} [\"total\", \"\", \"id\"] [2]")
+    t.equal(described_as(t, seeded, "SELECT total FROM {name}"), "the results leave out part of {name}'s primary key")
+    t.equal(described_as(t, seeded, "SELECT 1"), "the results do not come from exactly one table")
+    t.equal(described_as(t, seeded, "SELECT o.id, e.at FROM {name} o JOIN {seeded.schema}.events e ON e.id = o.id"), "the results do not come from exactly one table")
+    t.equal(described_as(t, seeded, "SELECT x FROM {seeded.schema}.\"50xxoff\""), "{seeded.schema}.\"50xxoff\" has no primary key")
+    t.equal(described_as(t, seeded, "SELECT id FROM {seeded.schema}.recent"), "{seeded.schema}.recent is not a table")
+    t.is_true(text.starts_with(described_as(t, seeded, "SELECT nope FROM {name}"), "the query could not be described: "))
+}

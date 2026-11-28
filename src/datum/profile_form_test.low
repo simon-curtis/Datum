@@ -1,0 +1,577 @@
+import profiles
+import std/file
+import std/slices
+import std/testing
+import std/text
+import std/ui
+import std/ui/platform
+
+const profile_form_test_service: str = "datum-profile-form-test"
+
+fn profile_form_service(directory: str) -> str {
+    var tail = directory
+    for part in text.split_str(directory, "datum-servers-") {
+        tail = part
+    }
+    "{profile_form_test_service}-{tail}"
+}
+const profile_form_test_password: str = "pf-test-secret-1"
+const profile_form_test_phrase: str = "pf-test-phrase-2"
+
+fn profile_form_stored(t: *testing.T, directory: str, items: profiles.Profile[]) -> ServerList {
+    file.write_text(file.child_path(directory, "connections.json"), profiles.profiles_text(items)) catch { e => t.fatal("the connections were not written") }
+    list_with_loaded(list_initial(), profiles.profiles_load_with(directory, profile_form_service(directory)))
+}
+
+fn profile_form_reloaded(directory: str) -> profiles.Profiles {
+    profiles.profiles_load_with(directory, profile_form_service(directory)).store
+}
+
+fn profile_form_forget(directory: str) {
+    var store = profile_form_reloaded(directory)
+    for profile in store.items {
+        profiles.profiles_remove(mut store, profile.id) or {}
+    }
+}
+
+fn profile_form_password_of(directory: str, id: str) -> str {
+    let store = profile_form_reloaded(directory)
+    for profile in store.items {
+        if profile.id == id {
+            let found = profiles.profile_password(store, profile) catch { e => return "unreadable" }
+            return found ?? "missing"
+        }
+    }
+    "no profile"
+}
+
+fn profile_form_phrase_of(directory: str, id: str) -> str {
+    let store = profile_form_reloaded(directory)
+    for profile in store.items {
+        if profile.id == id {
+            let found = profiles.profile_ssh_secret(store, profile) catch { e => return "unreadable" }
+            return found ?? "missing"
+        }
+    }
+    "no profile"
+}
+
+fn profile_form_saved_named(directory: str, name: str) -> profiles.Profile? {
+    for profile in profile_form_reloaded(directory).items {
+        if profile.name == name {
+            return profile
+        }
+    }
+    none
+}
+
+fn profile_form_with_values(pairs: str[]) -> ProfileForm {
+    var form = ProfileForm {}
+    var at = 0
+    for at + 1 < pairs.len {
+        form = profile_form_with_text(form, pairs[at], pairs[at + 1])
+        at += 2
+    }
+    form
+}
+
+fn profile_form_refused(form: ProfileForm) -> str {
+    profile_form_built(form) catch {
+        Reason(reason) => return reason
+    }
+    ""
+}
+
+fn profile_form_built_ok(t: *testing.T, form: ProfileForm) -> ProfileBuilt {
+    profile_form_built(form) catch {
+        Reason(reason) => panic("refused: {reason}")
+    }
+}
+
+fn profile_form_full_profile() -> profiles.Profile {
+    let tunnel = profiles.Ssh { host: "jump", port: some(2222), user: "tunnel", method: profiles.SshMethod.Key, key: "id_ed25519" }
+    let options = profiles.Options { ssh: some(tunnel), role: "reader", root_certificate: "root.pem", revocation_list: "crl.pem", client_certificate: "client.pem", client_key: "client.key", passfile: "pgpass", timeout: some(15), setup: "SET a = 1;\nSET b = 2;", databases: ["alpha", "beta"], colour: "#46a758", read_only: true }
+    var created = profiles.profile_new("Warehouse", profiles.Kind.Postgres, "db01", some(5433), "sales", "report", profiles.Tls.Require)
+    created.id = "full1"
+    profiles.profile_with_options(profiles.profile_in_group(created, "Team"), options)
+}
+
+fn test_an_empty_form_asks_for_a_server_and_a_user(t: *testing.T) {
+    t.equal(profile_form_refused(ProfileForm {}), "A server and a user are required, unless a Postgres service names them.")
+    t.equal(profile_form_refused(profile_form_with_values([profile_form_server_id, "db"])), "A server and a user are required, unless a Postgres service names them.")
+    t.equal(profile_form_refused(profile_form_with_values([profile_form_user_id, "app"])), "A server and a user are required, unless a Postgres service names them.")
+}
+
+fn test_a_postgres_service_stands_in_for_the_server_and_user(t: *testing.T) {
+    var form = profile_form_with_values([profile_form_service_id, "warehouse"])
+    form = profile_form_with_kind(form, profiles.Kind.Postgres)
+    let built = profile_form_built_ok(t, form)
+    t.equal(built.profile.name, "@service warehouse")
+    t.equal(built.profile.database, "")
+    t.equal(built.profile.options.service, "warehouse")
+    let sql_server = profile_form_with_kind(form, profiles.Kind.SqlServer)
+    t.equal(profile_form_refused(sql_server), "A server and a user are required, unless a Postgres service names them.")
+}
+
+fn test_ports_and_timeouts_are_checked_in_the_order_rust_checks_them(t: *testing.T) {
+    let base = [profile_form_server_id, "db", profile_form_user_id, "app"]
+    t.equal(profile_form_refused(profile_form_with_values(slices.concat(base, [profile_form_port_id, "0"]))), "The port must be a number from 1 to 65535.")
+    t.equal(profile_form_refused(profile_form_with_values(slices.concat(base, [profile_form_port_id, "65536"]))), "The port must be a number from 1 to 65535.")
+    t.equal(profile_form_refused(profile_form_with_values(slices.concat(base, [profile_form_port_id, "abc"]))), "The port must be a number from 1 to 65535.")
+    t.equal(profile_form_refused(profile_form_with_values(slices.concat(base, [profile_form_port_id, "65535"]))), "")
+    let both = profile_form_with_values(slices.concat(base, [profile_form_port_id, "x", profile_form_timeout_id, "601"]))
+    t.equal(profile_form_refused(both), "The connect timeout must be from 1 to 600 seconds.")
+    t.equal(profile_form_refused(profile_form_with_values(slices.concat(base, [profile_form_timeout_id, "0"]))), "The connect timeout must be from 1 to 600 seconds.")
+    t.equal(profile_form_refused(profile_form_with_values(slices.concat(base, [profile_form_timeout_id, "600"]))), "")
+}
+
+fn test_a_tunnel_needs_its_server_user_and_key(t: *testing.T) {
+    var form = profile_form_with_values([profile_form_server_id, "db", profile_form_user_id, "app"])
+    form = profile_form_with_tunnel(form, true)
+    t.equal(profile_form_refused(form), "An SSH tunnel needs its server and user.")
+    form = profile_form_with_text(form, profile_form_ssh_host_id, "jump")
+    t.equal(profile_form_refused(form), "An SSH tunnel needs its server and user.")
+    form = profile_form_with_text(form, profile_form_ssh_user_id, "me")
+    t.equal(profile_form_refused(form), "")
+    form = profile_form_with_method(form, profiles.SshMethod.Key)
+    t.equal(profile_form_refused(form), "Choose the private key file for the SSH tunnel.")
+    form = profile_form_with_text(form, profile_form_ssh_key_id, "id_ed25519")
+    t.equal(profile_form_refused(form), "")
+    form = profile_form_with_text(form, profile_form_ssh_port_id, "70000")
+    t.equal(profile_form_refused(form), "The SSH port must be a number from 1 to 65535.")
+}
+
+fn test_a_hidden_tunnel_is_not_checked_or_kept(t: *testing.T) {
+    var form = profile_form_with_values([profile_form_server_id, "db", profile_form_user_id, "app", profile_form_ssh_port_id, "nope"])
+    form = profile_form_with_tunnel(form, false)
+    let built = profile_form_built_ok(t, form)
+    t.is_none(built.profile.options.ssh)
+}
+
+fn test_blank_names_and_databases_take_rusts_defaults(t: *testing.T) {
+    let sql_server = profile_form_built_ok(t, profile_form_with_values([profile_form_server_id, " SQL01 ", profile_form_user_id, " app "])).profile
+    t.equal(sql_server.name, "app@SQL01")
+    t.equal(sql_server.database, "master")
+    t.is_none(sql_server.port)
+    t.equal(sql_server.kind, profiles.Kind.SqlServer)
+    t.equal(sql_server.tls, profiles.Tls.Prefer)
+    let postgres = profile_form_built_ok(t, profile_form_with_kind(profile_form_with_values([profile_form_server_id, "pg01", profile_form_user_id, "reader", profile_form_name_id, "Reports", profile_form_group_id, " Team "]), profiles.Kind.Postgres)).profile
+    t.equal(postgres.name, "Reports")
+    t.equal(postgres.database, "postgres")
+    t.equal(postgres.group, "Team")
+}
+
+fn test_postgres_only_options_are_dropped_for_sql_server(t: *testing.T) {
+    let values = [profile_form_server_id, "db", profile_form_user_id, "app", profile_form_role_id, "reader", profile_form_timeout_id, "20", profile_form_setup_id, "SET x = 1;", profile_form_root_id, "root.pem", profile_form_databases_id, " a, b ,,c "]
+    let sql_server = profile_form_built_ok(t, profile_form_with_values(values)).profile
+    t.equal(sql_server.options.role, "")
+    t.is_none(sql_server.options.timeout)
+    t.equal(sql_server.options.setup, "")
+    t.equal(sql_server.options.root_certificate, "")
+    t.equal_slice(sql_server.options.databases, ["a", "b", "c"])
+    let postgres = profile_form_built_ok(t, profile_form_with_kind(profile_form_with_values(values), profiles.Kind.Postgres)).profile
+    t.equal(postgres.options.role, "reader")
+    t.equal(postgres.options.timeout ?? 0, 20)
+    t.equal(postgres.options.setup, "SET x = 1;")
+    t.equal(postgres.options.root_certificate, "root.pem")
+}
+
+fn test_a_new_connection_always_carries_its_password_and_an_edit_keeps_a_blank_one(t: *testing.T) {
+    let values = [profile_form_server_id, "db", profile_form_user_id, "app"]
+    let added = profile_form_built_ok(t, profile_form_with_values(values))
+    t.equal(added.secrets.password ?? "none", "")
+    t.is_none(added.secrets.ssh)
+    let typed_in = profile_form_built_ok(t, profile_form_with_text(profile_form_with_values(values), profile_form_password_id, " spaced "))
+    t.equal(typed_in.secrets.password ?? "none", " spaced ")
+    let edited = profile_form_from(added.profile)
+    let kept = profile_form_built_ok(t, edited)
+    t.is_none(kept.secrets.password)
+    let changed = profile_form_built_ok(t, profile_form_with_text(edited, profile_form_password_id, "new"))
+    t.equal(changed.secrets.password ?? "none", "new")
+}
+
+fn test_editing_an_unchanged_form_rebuilds_the_profile_exactly(t: *testing.T) {
+    let original = profile_form_full_profile()
+    let built = profile_form_built_ok(t, profile_form_from(original))
+    t.is_true(profiles.profile_equal(built.profile, original))
+    t.is_none(built.secrets.ssh)
+}
+
+fn profile_form_open_from_panel(r: Rig) {
+    right_click_at(r, panel_x + 150.0, empty_body_y)
+    click_centre(r, "server-menu-0")
+}
+
+fn profile_form_fill(r: Rig, id: str, entry: str) {
+    ui.set_focus(r.cx, "{id}-entry")
+    typed(r, entry)
+}
+
+fn profile_form_fill_secret(r: Rig, id: str, entry: str) {
+    ui.set_focus(r.cx, id)
+    typed(r, entry)
+}
+
+fn profile_form_press_key(r: Rig, named: platform.NamedKey) {
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(named) }))
+    shot(r)
+}
+
+fn profile_form_select_all(r: Rig, id: str) {
+    ui.set_focus(r.cx, "{id}-entry")
+    let chord = platform.KeyEvent { key: platform.Key.Character("a"), text: "a", modifiers: platform.Modifiers { control: true } }
+    ui.dispatch(r.cx, platform.Event.Key(chord))
+    shot(r)
+}
+
+fn profile_form_open(r: Rig) -> bool {
+    ui.overlay_open(main_context(r), profile_form_dialog_id)
+}
+
+fn test_add_server_in_the_panel_menu_saves_a_sql_server_connection_and_keeps_its_password_out_of_the_file(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    defer profile_form_forget(directory)
+    let r = rig(shell_with(profile_form_stored(t, directory, [])))
+    profile_form_open_from_panel(r)
+    t.is_true(profile_form_open(r))
+    profile_form_fill(r, profile_form_server_id, "SQL01")
+    profile_form_fill(r, profile_form_port_id, "1434")
+    profile_form_fill(r, profile_form_user_id, "app")
+    profile_form_fill_secret(r, profile_form_password_id, profile_form_test_password)
+    click_centre(r, "dialog-save")
+    t.is_false(profile_form_open(r))
+    t.is_none(current(r).failure)
+    let saved = profile_form_saved_named(directory, "app@SQL01") ?? panic("the connection was not written")
+    t.equal(saved.kind, profiles.Kind.SqlServer)
+    t.equal(saved.server, "SQL01")
+    t.equal(saved.port ?? 0, 1434)
+    t.equal(saved.database, "master")
+    let text_on_disk = file.read_text(file.child_path(directory, "connections.json")) catch { e => "" }
+    t.is_true(text_on_disk.len > 0)
+    t.is_false(text.contains(text_on_disk, profile_form_test_password))
+    t.equal(current(r).items.len, 1)
+    same_texts(t, labels_of(list_rows(current(r))), ["app@SQL01"])
+}
+
+fn test_the_title_bar_action_opens_the_same_dialog(t: *testing.T) {
+    let r = rig(shell_with(sample_list()))
+    shot(r)
+    click_centre(r, "add-connection")
+    t.is_true(profile_form_open(r))
+    click_centre(r, "dialog-cancel")
+    t.is_false(profile_form_open(r))
+    t.equal(current(r).items.len, 3)
+}
+
+fn test_the_home_page_add_connection_button_opens_the_same_dialog(t: *testing.T) {
+    let r = rig(shell_with(sample_list()))
+    shot(r)
+    click_centre(r, "start-add-connection")
+    t.is_true(profile_form_open(r))
+    shot(r)
+    t.equal(ui.focused(r.cx), "{profile_form_server_id}-entry")
+    click_centre(r, "dialog-cancel")
+    t.is_false(profile_form_open(r))
+}
+
+fn test_the_form_opens_with_the_server_focused_and_each_page_shows_its_fields(t: *testing.T) {
+    let r = rig(shell_with(sample_list()))
+    profile_form_open_from_panel(r)
+    shot(r)
+    t.equal(ui.focused(r.cx), "{profile_form_server_id}-entry")
+    for id in [profile_form_name_id, profile_form_group_id, profile_form_server_id, profile_form_port_id, profile_form_database_id, profile_form_user_id, profile_form_password_id, "engine-sql-server", "engine-postgres", "access-read-write", "access-read-only", "connection-colour-", "connection-colour-e5484d", "connection-colour-d6409f"] {
+        t.is_some(ui.bounds_of(r.cx, id))
+    }
+    click_centre(r, "page-tls")
+    t.is_none(ui.bounds_of(r.cx, "tls-require"))
+    click_centre(r, "page-ssh")
+    t.is_some(ui.bounds_of(r.cx, "ssh-on"))
+    t.is_none(ui.bounds_of(r.cx, profile_form_ssh_host_id))
+    click_centre(r, "page-advanced")
+    t.is_some(ui.bounds_of(r.cx, profile_form_databases_id))
+    t.is_none(ui.bounds_of(r.cx, profile_form_service_id))
+    click_centre(r, "page-general")
+    click_centre(r, "engine-postgres")
+    click_centre(r, "page-tls")
+    for id in ["tls-disable", "tls-prefer", "tls-require", "tls-verify", profile_form_root_id, profile_form_revocation_id, profile_form_certificate_id, profile_form_key_id] {
+        t.is_some(ui.bounds_of(r.cx, id))
+    }
+    click_centre(r, "page-advanced")
+    for id in [profile_form_databases_id, profile_form_service_id, profile_form_timeout_id, profile_form_role_id, profile_form_passfile_id, profile_form_setup_id] {
+        t.is_some(ui.bounds_of(r.cx, id))
+    }
+    click_centre(r, "page-ssh")
+    click_centre(r, "ssh-on")
+    for id in [profile_form_ssh_host_id, profile_form_ssh_port_id, profile_form_ssh_user_id, "ssh-agent", "ssh-key", "ssh-password"] {
+        t.is_some(ui.bounds_of(r.cx, id))
+    }
+    t.is_none(ui.bounds_of(r.cx, profile_form_ssh_secret_id))
+    click_centre(r, "ssh-password")
+    t.is_some(ui.bounds_of(r.cx, profile_form_ssh_secret_id))
+    click_centre(r, "ssh-key")
+    t.is_some(ui.bounds_of(r.cx, profile_form_ssh_key_id))
+}
+
+fn test_a_postgres_connection_saves_its_tls_tunnel_and_advanced_options(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    defer profile_form_forget(directory)
+    let r = rig(shell_with(profile_form_stored(t, directory, [])))
+    profile_form_open_from_panel(r)
+    click_centre(r, "engine-postgres")
+    profile_form_fill(r, profile_form_name_id, "Warehouse")
+    profile_form_fill(r, profile_form_group_id, "Team")
+    profile_form_fill(r, profile_form_server_id, "pg01")
+    profile_form_fill(r, profile_form_user_id, "reader")
+    profile_form_fill_secret(r, profile_form_password_id, profile_form_test_password)
+    click_centre(r, "connection-colour-0090ff")
+    click_centre(r, "access-read-only")
+    click_centre(r, "page-tls")
+    click_centre(r, "tls-verify")
+    profile_form_fill(r, profile_form_root_id, "root.pem")
+    click_centre(r, "page-ssh")
+    click_centre(r, "ssh-on")
+    click_centre(r, "ssh-key")
+    profile_form_fill(r, profile_form_ssh_host_id, "jump")
+    profile_form_fill(r, profile_form_ssh_user_id, "tunnel")
+    profile_form_fill(r, profile_form_ssh_key_id, "id_ed25519")
+    profile_form_fill_secret(r, profile_form_ssh_secret_id, profile_form_test_phrase)
+    click_centre(r, "page-advanced")
+    profile_form_fill(r, profile_form_databases_id, "alpha, beta")
+    profile_form_fill(r, profile_form_role_id, "reader_role")
+    profile_form_fill(r, profile_form_timeout_id, "15")
+    profile_form_fill(r, profile_form_setup_id, "SET a = 1;")
+    profile_form_press_key(r, platform.NamedKey.Enter)
+    typed(r, "SET b = 2;")
+    t.is_true(profile_form_open(r))
+    click_centre(r, "dialog-save")
+    t.is_false(profile_form_open(r))
+    let saved = profile_form_saved_named(directory, "Warehouse") ?? panic("the connection was not written")
+    t.equal(saved.kind, profiles.Kind.Postgres)
+    t.equal(saved.database, "postgres")
+    t.equal(saved.group, "Team")
+    t.equal(saved.tls, profiles.Tls.VerifyFull)
+    t.equal(saved.options.root_certificate, "root.pem")
+    t.equal(saved.options.colour, "#0090ff")
+    t.is_true(saved.options.read_only)
+    t.equal(saved.options.role, "reader_role")
+    t.equal(saved.options.timeout ?? 0, 15)
+    t.equal(saved.options.setup, "SET a = 1;\nSET b = 2;")
+    t.equal_slice(saved.options.databases, ["alpha", "beta"])
+    let tunnel = saved.options.ssh ?? panic("the tunnel was not written")
+    t.equal(tunnel.host, "jump")
+    t.equal(tunnel.user, "tunnel")
+    t.equal(tunnel.method, profiles.SshMethod.Key)
+    t.equal(tunnel.key, "id_ed25519")
+    t.is_true(slices.contains(current(r).groups, "Team"))
+}
+
+fn test_a_refused_form_stays_open_with_the_message_and_writes_nothing(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    defer profile_form_forget(directory)
+    let r = rig(shell_with(profile_form_stored(t, directory, [])))
+    profile_form_open_from_panel(r)
+    click_centre(r, "dialog-save")
+    t.is_true(profile_form_open(r))
+    profile_form_fill(r, profile_form_server_id, "SQL01")
+    profile_form_fill(r, profile_form_user_id, "app")
+    profile_form_fill(r, profile_form_port_id, "99999")
+    click_centre(r, "dialog-save")
+    t.is_true(profile_form_open(r))
+    t.equal(profile_form_reloaded(directory).items.len, 0)
+    t.equal(current(r).items.len, 0)
+    profile_form_select_all(r, profile_form_port_id)
+    typed(r, "1433")
+    click_centre(r, "dialog-save")
+    t.is_false(profile_form_open(r))
+    t.equal(profile_form_reloaded(directory).items.len, 1)
+}
+
+fn test_enter_saves_but_clicking_a_field_does_not(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    defer profile_form_forget(directory)
+    let r = rig(shell_with(profile_form_stored(t, directory, [])))
+    profile_form_open_from_panel(r)
+    profile_form_fill(r, profile_form_server_id, "SQL01")
+    profile_form_fill(r, profile_form_user_id, "app")
+    click_centre(r, "{profile_form_name_id}-entry")
+    click_centre(r, profile_form_password_id)
+    t.is_true(profile_form_open(r))
+    t.equal(profile_form_reloaded(directory).items.len, 0)
+    profile_form_press_key(r, platform.NamedKey.Enter)
+    t.is_false(profile_form_open(r))
+    t.equal(profile_form_reloaded(directory).items.len, 1)
+}
+
+fn test_cancel_and_escape_add_nothing(t: *testing.T) {
+    let r = rig(shell_with(sample_list()))
+    profile_form_open_from_panel(r)
+    profile_form_fill(r, profile_form_server_id, "SQL01")
+    click_centre(r, "dialog-cancel")
+    t.is_false(profile_form_open(r))
+    profile_form_open_from_panel(r)
+    profile_form_press_key(r, platform.NamedKey.Escape)
+    t.is_false(profile_form_open(r))
+    t.equal(current(r).items.len, 3)
+}
+
+fn test_edit_opens_the_dialog_filled_in_and_saving_it_unchanged_keeps_the_profile(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    defer profile_form_forget(directory)
+    let original = profile_form_full_profile()
+    let r = rig(shell_with(profile_form_stored(t, directory, [original])))
+    right_click_row(r, 1)
+    click_centre(r, "server-menu-0")
+    t.is_true(profile_form_open(r))
+    shot(r)
+    click_centre(r, "dialog-save")
+    t.is_false(profile_form_open(r))
+    let after = profile_form_reloaded(directory)
+    t.equal(after.items.len, 1)
+    t.is_true(profiles.profile_equal(after.items[0], original))
+}
+
+fn test_edit_saves_changes_in_place(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    defer profile_form_forget(directory)
+    let loose = profile_form_full_profile()
+    var other = loose
+    other.id = "other"
+    other.name = "Other"
+    other.group = ""
+    let r = rig(shell_with(profile_form_stored(t, directory, [other, loose])))
+    right_click_row(r, 2)
+    click_centre(r, "server-menu-0")
+    t.is_true(profile_form_open(r))
+    shot(r)
+    profile_form_select_all(r, profile_form_name_id)
+    typed(r, "Renamed")
+    profile_form_fill_secret(r, profile_form_password_id, profile_form_test_password)
+    click_centre(r, "page-ssh")
+    click_centre(r, "ssh-off")
+    click_centre(r, "dialog-save")
+    t.is_false(profile_form_open(r))
+    let after = profile_form_reloaded(directory)
+    t.equal(after.items.len, 2)
+    t.equal(after.items[0].name, "Other")
+    t.equal(after.items[1].id, "full1")
+    t.equal(after.items[1].name, "Renamed")
+    t.is_none(after.items[1].options.ssh)
+    same_texts(t, labels_of(list_rows(current(r))), ["Other", "Team", "Renamed"])
+}
+
+fn profile_form_edit_first_row(r: Rig) {
+    right_click_row(r, 0)
+    click_centre(r, "server-menu-0")
+    shot(r)
+}
+
+fn test_the_secrets_follow_the_form_through_add_and_two_edits(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    defer profile_form_forget(directory)
+    let r = rig(shell_with(profile_form_stored(t, directory, [])))
+    profile_form_open_from_panel(r)
+    click_centre(r, "engine-postgres")
+    profile_form_fill(r, profile_form_server_id, "pg01")
+    profile_form_fill(r, profile_form_user_id, "reader")
+    profile_form_fill_secret(r, profile_form_password_id, profile_form_test_password)
+    click_centre(r, "page-ssh")
+    click_centre(r, "ssh-on")
+    click_centre(r, "ssh-key")
+    profile_form_fill(r, profile_form_ssh_host_id, "jump")
+    profile_form_fill(r, profile_form_ssh_user_id, "tunnel")
+    profile_form_fill(r, profile_form_ssh_key_id, "id_ed25519")
+    profile_form_fill_secret(r, profile_form_ssh_secret_id, profile_form_test_phrase)
+    click_centre(r, "dialog-save")
+    t.is_false(profile_form_open(r))
+    let saved = profile_form_saved_named(directory, "reader@pg01") ?? panic("the connection was not written")
+    t.equal(profile_form_password_of(directory, saved.id), profile_form_test_password)
+    t.equal(profile_form_phrase_of(directory, saved.id), profile_form_test_phrase)
+    profile_form_edit_first_row(r)
+    t.is_true(profile_form_open(r))
+    click_centre(r, "dialog-save")
+    t.is_false(profile_form_open(r))
+    t.equal(profile_form_password_of(directory, saved.id), profile_form_test_password)
+    t.equal(profile_form_phrase_of(directory, saved.id), profile_form_test_phrase)
+    profile_form_edit_first_row(r)
+    profile_form_fill_secret(r, profile_form_password_id, profile_form_test_phrase)
+    click_centre(r, "page-ssh")
+    click_centre(r, "ssh-off")
+    click_centre(r, "dialog-save")
+    t.is_false(profile_form_open(r))
+    t.equal(profile_form_password_of(directory, saved.id), profile_form_test_phrase)
+    t.equal(profile_form_phrase_of(directory, saved.id), "missing")
+}
+
+fn test_the_group_menu_renames_a_group_and_moves_its_connections_with_it(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    let r = rig(shell_with(profile_form_stored(t, directory, [connection_of("1", "Reports", "db01", "Team"), connection_of("2", "Loose", "db02", ""), connection_of("3", "Staging", "db03", "Team")])))
+    right_click_row(r, 1)
+    click_centre(r, "server-menu-0")
+    t.is_true(ui.overlay_open(r.cx, group_form_dialog_id))
+    t.equal(ui.focused(r.cx), "{group_form_name_id}-entry")
+    profile_form_select_all(r, group_form_name_id)
+    typed(r, "  Production ")
+    click_centre(r, "dialog-save")
+    t.is_false(ui.overlay_open(r.cx, group_form_dialog_id))
+    same_texts(t, current(r).groups, ["Production"])
+    same_texts(t, labels_of(list_rows(current(r))), ["Loose", "Production", "Reports", "Staging"])
+    t.equal(current(r).selected, "group:Production")
+    let after = profile_form_reloaded(directory)
+    same_texts(t, after.groups, ["Production"])
+    t.equal(after.items[0].group, "Production")
+    t.equal(after.items[1].group, "")
+    t.equal(after.items[2].group, "Production")
+}
+
+fn test_renaming_a_group_keeps_it_collapsed_and_allows_a_change_of_case(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    var list = profile_form_stored(t, directory, [connection_of("1", "Reports", "db01", "Team")])
+    list = list_toggled(list, "Team")
+    let r = rig(shell_with(list))
+    right_click_row(r, 0)
+    click_centre(r, "server-menu-0")
+    profile_form_select_all(r, group_form_name_id)
+    typed(r, "TEAM")
+    click_centre(r, "dialog-save")
+    t.is_false(ui.overlay_open(r.cx, group_form_dialog_id))
+    same_texts(t, current(r).groups, ["TEAM"])
+    t.is_false(group_expanded(current(r), "TEAM"))
+    same_texts(t, labels_of(list_rows(current(r))), ["TEAM"])
+}
+
+fn test_the_rename_dialog_refuses_an_empty_name_and_another_groups_name_and_stays_open(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    let r = rig(shell_with(profile_form_stored(t, directory, [connection_of("1", "Reports", "db01", "Team"), connection_of("2", "Old", "db02", "Archive")])))
+    right_click_row(r, 2)
+    click_centre(r, "server-menu-0")
+    t.is_true(ui.overlay_open(r.cx, group_form_dialog_id))
+    profile_form_select_all(r, group_form_name_id)
+    profile_form_press_key(r, platform.NamedKey.Backspace)
+    click_centre(r, "dialog-save")
+    t.is_true(ui.overlay_open(r.cx, group_form_dialog_id))
+    typed(r, "archive")
+    click_centre(r, "dialog-save")
+    t.is_true(ui.overlay_open(r.cx, group_form_dialog_id))
+    same_texts(t, profile_form_reloaded(directory).groups, ["Archive", "Team"])
+    click_centre(r, "dialog-cancel")
+    t.is_false(ui.overlay_open(r.cx, group_form_dialog_id))
+    same_texts(t, current(r).groups, ["Archive", "Team"])
+}
+
+fn test_group_refusals_name_the_group_as_the_add_dialog_does(t: *testing.T) {
+    let list = sample_list()
+    t.equal(group_form_refusal(list, "Team", "") ?? "", "A group needs a name.")
+    t.equal(group_form_refusal(list, "Team", "archive") ?? "", "A group called archive already exists.")
+    t.is_none(group_form_refusal(list, "Team", "TEAM"))
+    t.is_none(group_form_refusal(list, "Team", "Other"))
+}

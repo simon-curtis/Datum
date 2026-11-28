@@ -1,0 +1,287 @@
+import core
+import std/sql
+import std/text
+import std/unicode
+
+const forbidden = " ALTER BACKUP BEGIN BULK CHECKPOINT COMMIT CREATE DBCC DECLARE DELETE DENY DISABLE DROP ENABLE EXEC EXECUTE GRANT INSERT INTO KILL MERGE MOVE NEXT OPENDATASOURCE OPENQUERY OPENROWSET OPENXML RAISERROR READTEXT RECEIVE RECONFIGURE RESTORE REVOKE ROLLBACK SAVE SEND SET SHUTDOWN TRUNCATE UPDATE USE WAITFOR "
+
+/// The sessions a login can see running, for a tool that lists them.
+pub const sessions: str = "SELECT r.session_id, s.login_name AS login, DB_NAME(r.database_id) AS [database], s.program_name AS application_name, r.status, r.command, r.wait_type, r.blocking_session_id, r.total_elapsed_time / 1000 AS running_seconds FROM sys.dm_exec_requests r JOIN sys.dm_exec_sessions s ON s.session_id = r.session_id WHERE s.is_user_process = 1 AND r.session_id <> @@SPID ORDER BY r.total_elapsed_time DESC"
+
+pub enum ReadError {
+    Refused(reason: str)
+}
+
+
+pub enum Token {
+    Word(text: str, at: i64)
+    End
+    Other
+}
+
+struct Cursor {
+    text: str
+    at: i64
+}
+
+fn peek(cursor: *Cursor) -> u32? {
+    let rune = unicode.decode_rune(cursor.text, cursor.at)
+    if rune.size == 0 {
+        return none
+    }
+    rune.code
+}
+
+fn advance(cursor: *Cursor) -> u32? {
+    let rune = unicode.decode_rune(cursor.text, cursor.at)
+    if rune.size == 0 {
+        return none
+    }
+    cursor.at += rune.size
+    rune.code
+}
+
+fn skip_comment(cursor: *Cursor) ! ReadError {
+    var depth = 1
+    var previous: u32 = ' '
+    for depth > 0 {
+        let code = cursor.advance() ?? fail ReadError.Refused("the query has a comment that never closes")
+        if previous == '/' && code == '*' {
+            depth += 1
+            previous = ' '
+        } else if previous == '*' && code == '/' {
+            depth -= 1
+            previous = ' '
+        } else {
+            previous = code
+        }
+    }
+}
+
+fn skip_quoted(cursor: *Cursor, close: u32) ! ReadError {
+    for {
+        let code = cursor.advance() ?? fail ReadError.Refused("the query has a string or quoted name that never closes")
+        if code != close {
+            continue
+        }
+        if peek(cursor) == close {
+            cursor.advance()
+        } else {
+            return
+        }
+    }
+}
+
+fn skip_line(cursor: *Cursor) {
+    for {
+        let code = cursor.advance() ?? return
+        if code == '\n' {
+            return
+        }
+    }
+}
+
+fn starts_word(code: u32) -> bool {
+    unicode.is_letter(code) || code == '_' || code == '@' || code == '#'
+}
+
+fn continues_word(code: u32) -> bool {
+    unicode.is_alphanumeric(code) || code == '_' || code == '@' || code == '#' || code == '$'
+}
+
+pub fn tokenize(sql: str) -> Token[] ! ReadError {
+    let cursor = new(Cursor { text: sql, at: 0 })
+    var found: Token[] = []
+    for {
+        let offset = cursor.at
+        let code = cursor.advance() ?? break
+        let next = peek(cursor)
+        if code == '-' && next == '-' {
+            cursor.skip_line()
+        } else if code == '/' && next == '*' {
+            let _ = cursor.advance()
+            cursor.skip_comment()?
+        } else if code == '\'' {
+            cursor.skip_quoted('\'')?
+            found.push(Token.Other)
+        } else if code == '"' {
+            cursor.skip_quoted('"')?
+            found.push(Token.Other)
+        } else if code == '[' {
+            cursor.skip_quoted(']')?
+            found.push(Token.Other)
+        } else if code == ';' {
+            found.push(Token.End)
+        } else if starts_word(code) {
+            var word: u8[] = []
+            text.append_char(mut word, code)
+            for {
+                let following = peek(cursor) ?? break
+                if !continues_word(following) {
+                    break
+                }
+                text.append_char(mut word, following)
+                cursor.advance()
+            }
+            found.push(Token.Word(unicode.upper(str(word)), offset))
+        } else if !unicode.is_space(code) {
+            found.push(Token.Other)
+        }
+    }
+    found
+}
+
+fn is_end(token: Token) -> bool {
+    match token {
+        End => true
+        _ => false
+    }
+}
+
+pub fn classify(sql: str) ! ReadError {
+    let tokens = tokenize(sql)?
+    var last = tokens.len - 1
+    for last >= 0 && is_end(tokens[last]) {
+        last -= 1
+    }
+    if last < 0 {
+        fail ReadError.Refused("the query is empty")
+    }
+    let statement = tokens[..last + 1]
+    for token in statement {
+        if is_end(token) {
+            fail ReadError.Refused("Only one statement can run at a time.")
+        }
+    }
+    match statement[0] {
+        Word(first, _) => {
+            if first != "SELECT" && first != "WITH" {
+                fail ReadError.Refused("Only a SELECT, or a WITH query ending in SELECT, can run: agents only read.")
+            }
+        }
+        _ => fail ReadError.Refused("Only a SELECT, or a WITH query ending in SELECT, can run: agents only read.")
+    }
+    for token in statement {
+        match token {
+            Word(word, _) => {
+                if text.contains(forbidden, " {word} ") {
+                    let lowered = text.lower(word)
+                    fail ReadError.Refused("{word} is not allowed because agents only read. If it names a column or table, put it in brackets, such as [{lowered}].")
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+const cancelled_reason = "it was cancelled"
+
+struct Collected {
+    tables: core.Table[]
+    names: str[]
+    columns: sql.Column[]
+    rows: core.Cell[][]
+    open: bool
+}
+
+fn failure_text(error: sql.Error) -> str {
+    match error {
+        Server(errors) => {
+            var lines: str[] = []
+            for diagnostic in errors {
+                lines.push("Msg {diagnostic.code}, Level {diagnostic.class}: {diagnostic.message}")
+            }
+            text.join(lines, "\n")
+        }
+        _ => core.describe_sql_error(error)
+    }
+}
+
+fn collected_finish(found: *Collected, limit: i64) {
+    if !found.open {
+        return
+    }
+    found.tables.push(core.capped_table(found.names, found.rows, limit))
+    found.open = false
+    found.rows = []
+}
+
+fn collected_event(found: *Collected, event: sql.Event, limit: i64) {
+    match event {
+        Columns(columns) => {
+            found.collected_finish(limit)
+            found.columns = columns
+            found.names = column_names(columns)
+            found.rows = []
+            found.open = true
+        }
+        Row(values) => {
+            if found.open {
+                found.rows.push(cells_of(values, found.columns))
+            }
+        }
+        Done(_) => found.collected_finish(limit)
+    }
+}
+
+/// Runs the text on the connection and returns every result set it produced, each kept to `limit` rows. A statement that returns no rows adds no table.
+pub fn query_tables(handle: sql.ConnectionHandle, sql_text: str, limit: i64) -> core.Table[] ! SessionError {
+    let found = new(Collected { tables: [], names: [], columns: [], rows: [], open: false })
+    handle.stream(sql_text, [], fn(event: sql.Event) -> bool {
+        found.collected_event(event, limit)
+        true
+    }) catch {
+        error => fail SessionError.Failed(failure_text(error))
+    }
+    found.tables
+}
+
+fn refused_as_failed(error: ReadError) -> SessionError {
+    match error {
+        Refused(reason) => SessionError.Failed(reason)
+    }
+}
+
+fn read_opened(target: Target, cancel: *core.Cancel) -> Session ! SessionError {
+    using session = session_open(target)?
+    core.cancel_attach(cancel, session.connection.handle)
+    if core.cancel_requested(cancel) {
+        fail SessionError.Failed(cancelled_reason)
+    }
+    session
+}
+
+/// Reads the first result set of a single SELECT on a connection of its own, kept to `limit` rows with `truncated` set when there were more. Cancelling stops it.
+pub fn read(target: Target, sql_text: str, limit: i64, cancel: *core.Cancel) -> core.Table ! SessionError {
+    classify(sql_text) catch refused_as_failed
+    using session = read_opened(target, cancel)?
+    let _ = query_tables(session.connection.handle, "SET ROWCOUNT {limit + 1}", limit)?
+    let tables = query_tables(session.connection.handle, sql_text, limit)?
+    if tables.len == 0 {
+        return core.Table { columns: [], rows: [], truncated: false }
+    }
+    tables[0]
+}
+
+/// Asks the server for the plan of a single SELECT without running it, one line per row of the plan.
+pub fn explain(target: Target, sql_text: str, cancel: *core.Cancel) -> str ! SessionError {
+    classify(sql_text) catch refused_as_failed
+    using session = read_opened(target, cancel)?
+    let _ = query_tables(session.connection.handle, "SET SHOWPLAN_TEXT ON", core.unlimited_rows)?
+    let tables = query_tables(session.connection.handle, sql_text, core.unlimited_rows)?
+    var lines: str[] = []
+    for index, table in tables {
+        if index == 0 {
+            continue
+        }
+        for row in table.rows {
+            if row.len > 0 {
+                match row[0].value {
+                    some(line) => lines.push(line)
+                    none => {}
+                }
+            }
+        }
+    }
+    text.join(lines, "\n")
+}

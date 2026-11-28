@@ -1,0 +1,129 @@
+import core
+import islands = std/ui/islands
+import std/ui
+import std/ui/geometry
+
+const search_objects_width: f32 = 800.0
+const search_objects_height: f32 = 620.0
+const search_objects_hint: str = "Part of a name; Enter searches"
+const search_objects_kind_tip: str = "Limit the search to one type"
+const search_objects_kind_column: f32 = 130.0
+const search_objects_location_column: f32 = 220.0
+const search_objects_list_id: str = "search-objects-results"
+
+fn search_objects_kind_pressed(pane: SearchPane) -> fn() {
+    fn() {
+        if islands.menu_is_open(pane.menu) {
+            islands.dismiss_menu(pane.menu)
+            return
+        }
+        islands.show_menu(pane.menu, geometry.Point {})
+    }
+}
+
+fn search_objects_input(look: islands.Theme, pane: SearchPane) -> ui.Element {
+    let edited = fn(value: str) { ui.set(pane.words, value) }
+    islands.form_input(look, search_objects_words_id, ui.get(pane.words), search_objects_hint, edited).grow(1.0).min_width(0.0)
+}
+
+fn search_objects_controls(state: ui.Signal[Shell], look: islands.Theme, pane: SearchPane) -> ui.Element {
+    let label = search_objects_kind_label(ui.get(pane.kind))
+    let kind = islands.tool_button(look, search_objects_kind_id, "chevron-down", look.faint, label, search_objects_kind_pressed(pane))
+    let tipped = islands.tooltip(look, kind, search_objects_kind_tip)
+    let go = islands.button(look, "search-objects-go", "Search", islands.ButtonKind.Primary, fn() { search_objects_run(state, pane) })
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(2.0)).child(search_objects_input(look, pane)).child(tipped).child(go)
+}
+
+fn search_objects_row(state: ui.Signal[Shell], look: islands.Theme, pane: SearchPane, index: i64, node: core.Node) -> ui.Element {
+    let kind = ui.div().width(search_objects_kind_column).shrink(0.0).text_size(islands.small_size).text_color(look.faint).child(ui.text(search_objects_kind_name(node)))
+    let name = ui.row(ui.div()).grow(1.0).min_width(0.0).overflow_hidden().text_color(look.text).child(ui.text(search_objects_name(node)).nowrap().ellipsis())
+    let place = ui.row(ui.div()).width(search_objects_location_column).shrink(0.0).overflow_hidden().text_size(islands.small_size).text_color(look.muted).child(ui.text(search_objects_location(node.path)).nowrap().ellipsis())
+    islands.row(look, "search-object-{index}", false, search_objects_hit_chosen(state, pane, node.path)).children([kind, name, place])
+}
+
+fn search_objects_rows(state: ui.Signal[Shell], look: islands.Theme, pane: SearchPane, nodes: core.Node[]) -> fn(i64, i64) -> ui.Element[] {
+    fn(start: i64, end: i64) -> ui.Element[] {
+        var elements: ui.Element[] = []
+        for index in start..end {
+            elements.push(search_objects_row(state, look, pane, index, nodes[index]))
+        }
+        elements
+    }
+}
+
+fn search_objects_hits(state: ui.Signal[Shell], look: islands.Theme, pane: SearchPane, nodes: core.Node[]) -> ui.Element {
+    if nodes.len == 0 {
+        return islands.empty(look, search_objects_empty_note)
+    }
+    let summary = ui.div().shrink(0.0).text_size(islands.small_size).text_color(look.faint).child(ui.text(search_objects_summary(nodes.len)))
+    let list = ui.uniform_list(search_objects_list_id, nodes.len, search_objects_rows(state, look, pane, nodes)).grow(1.0).min_height(0.0).scrollbar(islands.scrollbars(look))
+    ui.column(ui.div()).grow(1.0).min_height(0.0).gap(islands.step(1.0)).child(summary).child(list)
+}
+
+fn search_objects_results(state: ui.Signal[Shell], look: islands.Theme, pane: SearchPane) -> ui.Element {
+    match ui.get(pane.found) {
+        Idle => {
+            let note = if ui.get(pane.searching) { search_objects_searching_note } else { search_objects_idle_note }
+            islands.empty(look, note)
+        }
+        Failed(reason) => ui.div().text_color(look.danger).child(ui.text(reason).wrapping())
+        Hits(nodes) => search_objects_hits(state, look, pane, nodes)
+    }
+}
+
+fn search_objects_body(state: ui.Signal[Shell], look: islands.Theme, pane: SearchPane) -> ui.Element {
+    let results = ui.column(ui.div()).grow(1.0).min_height(0.0).child(search_objects_results(state, look, pane))
+    let menu = islands.menu_element(look, pane.menu, search_objects_kind_items(state, pane))
+    let run = fn() { search_objects_run(state, pane) }
+    ui.column(ui.div()).id("{search_objects_window_id}-body").grow(1.0).min_width(0.0).padding(islands.step(4.0)).gap(islands.step(3.0)).on_key(islands.enter_key(run)).child(search_objects_controls(state, look, pane)).child(results).child(menu)
+}
+
+fn search_objects_window(cx: ui.Context, state: ui.Signal[Shell], pane: SearchPane) -> ui.Element {
+    let shell = ui.get(state)
+    let look = islands.theme(shell.scheme)
+    let window = islands.ToolDialog { id: search_objects_window_id, title: search_objects_title(pane.database), width: search_objects_width, height: search_objects_height }
+    islands.tool_dialog(cx, look, shell.art, shell.scheme, window, brand(look, shell), search_objects_body(state, look, pane))
+}
+
+fn search_objects_pane_made(cx: ui.Context, server: str, database: str) -> SearchPane {
+    SearchPane {
+        server
+        database
+        words: ui.signal(cx, "")
+        kind: ui.signal(cx, -1)
+        found: ui.signal(cx, SearchFound.Idle)
+        searching: ui.signal(cx, false)
+        ticket: ui.signal(cx, 0)
+        menu: islands.open_menu_below(cx, "{search_objects_window_id}-kind-menu", search_objects_kind_id)
+    }
+}
+
+fn search_objects_key(server: str, database: str) -> str {
+    "{server.len}:{server}/{database}"
+}
+
+/// The state of the Search objects window of a database: the words, the type and the answer it last had, kept so that opening the window again shows them.
+pub fn search_objects_pane(state: ui.Signal[Shell], cx: ui.Context, server: str, database: str) -> SearchPane {
+    let key = search_objects_key(server, database)
+    let kept = ui.get(state).object_searches[key]
+    match kept {
+        some(pane) => return pane
+        none => {}
+    }
+    let pane = search_objects_pane_made(cx, server, database)
+    ui.update(state, fn(shell: Shell) -> Shell {
+        let next = shell
+        next.object_searches[key] = pane
+        next
+    })
+    pane
+}
+
+/// Opens the Search objects window on a PostgreSQL database, with the query field focused.
+pub fn search_objects_opened(state: ui.Signal[Shell], server: str, database: str) {
+    let shell = ui.get(state)
+    let cx = shell.host.context ?? return
+    let pane = search_objects_pane(state, cx, server, database)
+    ui.open_dialog(cx, search_objects_window_id, fn() -> ui.Element { search_objects_window(cx, state, pane) })
+    ui.set_focus(cx, "{search_objects_words_id}-entry")
+}

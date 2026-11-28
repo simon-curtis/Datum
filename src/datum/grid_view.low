@@ -1,0 +1,160 @@
+import app
+import core
+import islands = std/ui/islands
+import std/sync
+import std/text
+import std/ui
+
+pub const grid_menu_id: str = "grid-menu"
+pub const grid_id: str = "grid"
+
+pub struct GridChrome {
+    pub cx: ui.Context
+    pub menu: islands.OpenMenu
+}
+
+pub fn with_grid_chrome(shell: Shell, chrome: GridChrome) -> Shell {
+    var next = shell
+    next.grid = chrome
+    next
+}
+
+pub fn grid_installed(cx: ui.Context, state: ui.Signal[Shell]) {
+    let chrome = GridChrome { cx, menu: islands.open_menu(cx, grid_menu_id) }
+    ui.update(state, fn(shell: Shell) -> Shell { with_grid_chrome(shell, chrome) })
+}
+
+fn grid_cells(row: core.Cell[], first: i64, end: i64) -> str?[] {
+    var out: str?[] = []
+    for column in first..end {
+        if column < row.len {
+            out.push(row[column].value)
+        } else {
+            out.push(none)
+        }
+    }
+    out
+}
+
+fn grid_read(results: *core.Results) -> fn(i64, i64, i64, i64) -> islands.SheetPage {
+    fn(first: i64, end: i64, first_column: i64, end_column: i64) -> islands.SheetPage {
+        sync.lock(results.lock)
+        defer sync.unlock(results.lock)
+        let set = results.set
+        let total = core.result_len(set)
+        let start = if first > total { total } else { first }
+        let stop = if end < total { end } else { total }
+        var failure: str? = none
+        var rows: str?[][] = []
+        if start < stop {
+            let read = core.result_read(set, start, stop) catch {
+                error => {
+                    failure = "The rows could not be read: {app.describe_io(error)}"
+                    []
+                }
+            }
+            for row in read {
+                rows.push(grid_cells(row, first_column, end_column))
+            }
+        }
+        islands.SheetPage { first: start, first_column, rows, failure }
+    }
+}
+
+/// The rows of a result set as a sheet reads them, with the row count and the widths as they stand now.
+pub fn grid_source(results: *core.Results) -> islands.SheetSource {
+    sync.lock(results.lock)
+    defer sync.unlock(results.lock)
+    let set = results.set
+    let columns = core.result_columns(set)
+    var numeric: bool[] = []
+    for column in 0..columns.len {
+        numeric.push(core.result_is_numeric(set, column))
+    }
+    islands.SheetSource { columns, widths: core.result_widths(set), numeric, total: core.result_len(set), read: grid_read(results) }
+}
+
+/// How many rows the result set holds.
+pub fn grid_stored_count(results: *core.Results) -> i64 {
+    sync.lock(results.lock)
+    defer sync.unlock(results.lock)
+    core.result_len(results.set)
+}
+
+/// The values of one stored row, or none when the row is not there or cannot be read.
+pub fn grid_stored_row(results: *core.Results, row: i64) -> str?[]? {
+    sync.lock(results.lock)
+    defer sync.unlock(results.lock)
+    let set = results.set
+    if row < 0 || row >= core.result_len(set) {
+        return none
+    }
+    let read = core.result_read(set, row, row + 1) catch {
+        error => return none
+    }
+    if read.len == 0 {
+        return none
+    }
+    some(grid_cells(read[0], 0, read[0].len))
+}
+
+/// The column names of the result set joined by tabs, which is the first line of a copy with headers.
+pub fn grid_header_line(results: *core.Results) -> str {
+    sync.lock(results.lock)
+    defer sync.unlock(results.lock)
+    text.join(core.result_columns(results.set), "\t")
+}
+
+pub fn grid_state_of(shell: Shell) -> islands.SheetState {
+    let tab = tabs_active(shell.tabs) ?? return islands.sheet_state()
+    let run = tab.run ?? return islands.sheet_state()
+    run.grid
+}
+
+fn grid_edited(state: ui.Signal[Shell]) -> fn(fn(islands.SheetState) -> islands.SheetState) {
+    fn(change: fn(islands.SheetState) -> islands.SheetState) {
+        ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, tabs_grid_edited(shell.tabs, change)) })
+    }
+}
+
+fn grid_noticed(state: ui.Signal[Shell]) -> fn(str) {
+    fn(message: str) {
+        ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, tabs_noticed(shell.tabs, message)) })
+    }
+}
+
+pub fn grid_host(state: ui.Signal[Shell], chrome: GridChrome, results: *core.Results) -> islands.SheetHost {
+    islands.SheetHost {
+        id: grid_id
+        cx: chrome.cx
+        menu: chrome.menu
+        mode: islands.SheetMode.Results
+        read: fn() -> islands.SheetState { grid_state_of(ui.get(state)) }
+        edit: grid_edited(state)
+        notice: grid_noticed(state)
+        exports: grid_exports(state, chrome, results)
+        begin_edit: fn(row: i64, column: i64) -> str? { grid_edit_begin(state, results, row, column) }
+        commit_edit: fn(row: i64, column: i64, typed: str) { grid_edit_commit(state, results, row, column, typed) }
+    }
+}
+
+pub fn grid_frame(state: ui.Signal[Shell], chrome: GridChrome, ruler: islands.Ruler, results: *core.Results) -> islands.SheetFrame {
+    islands.SheetFrame { host: grid_host(state, chrome, results), source: grid_source(results), char_width: islands.ruler_width(ruler, "0", islands.sheet_text_size) }
+}
+
+/// The frame of the rows the grid shows, with the active run's edits laid over them.
+pub fn grid_frame_edited(state: ui.Signal[Shell], chrome: GridChrome, ruler: islands.Ruler, results: *core.Results) -> islands.SheetFrame {
+    var frame = grid_frame(state, chrome, ruler, results)
+    let tab = tabs_active(ui.get(state).tabs) ?? return frame
+    let run = tab.run ?? return frame
+    frame.source = edits_source(frame.source, run.edits)
+    frame
+}
+
+pub fn results_grid(state: ui.Signal[Shell], look: islands.Theme, ruler: islands.Ruler, chrome: GridChrome, results: *core.Results, run: Run) -> ui.Element {
+    islands.sheet_view(look, ruler, grid_host(state, chrome, results), edits_source(grid_source(results), run.edits), run.grid)
+}
+
+pub fn grid_copy_everything(state: ui.Signal[Shell], chrome: GridChrome, ruler: islands.Ruler, results: *core.Results) -> fn() {
+    fn() { islands.sheet_copy_everything(grid_frame(state, chrome, ruler, results)) }
+}

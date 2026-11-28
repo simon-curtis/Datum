@@ -1,0 +1,58 @@
+import core
+import std/testing
+import std/text
+
+fn identity(word: str, target: str, name: str, schema: str?, owner: str?) -> core.Identity {
+    core.Identity { word, target, name, schema, owner, comment: "old" }
+}
+
+fn renamed(source: core.Identity, name: str, comment: str?) -> core.Identity {
+    core.Identity { word: source.word, target: source.target, name, schema: source.schema, owner: source.owner, comment }
+}
+
+fn entry_row(kind: str, oid: str, name: str) -> core.Cell[] {
+    [core.Cell { value: kind }, core.Cell { value: oid }, core.Cell { value: name }]
+}
+
+fn entry_path(t: *testing.T, group: core.Path, row: core.Cell[]) -> core.Path {
+    match core.node_entry(group, row) {
+        some(node) => node.path
+        none => {
+            t.fatal("expected an entry")
+            group
+        }
+    }
+}
+
+fn test_changed_properties_become_statements_in_a_safe_order(t: *testing.T) {
+    let table = identity("TABLE", "shop.orders", "orders", "shop", "postgres")
+    let wanted = core.Identity { word: table.word, target: table.target, name: "sales", schema: "archive", owner: "reader", comment: "it's" }
+    t.equal_slice(alterations(table, wanted), [
+        "COMMENT ON TABLE shop.orders IS 'it''s';",
+        "ALTER TABLE shop.orders OWNER TO \"reader\";",
+        "ALTER TABLE shop.orders SET SCHEMA \"archive\";",
+        "ALTER TABLE \"archive\".orders RENAME TO \"sales\";"
+    ])
+    let column = identity("TABLE COLUMN", "shop.orders.customer", "customer", "shop", none)
+    t.equal_slice(alterations(column, renamed(column, "client", none)), [
+        "COMMENT ON COLUMN shop.orders.customer IS NULL;",
+        "ALTER TABLE shop.orders RENAME COLUMN \"customer\" TO \"client\";"
+    ])
+    let constraint = identity("TABLE CONSTRAINT", "orders_pkey on shop.orders", "orders_pkey", "shop", none)
+    t.equal_slice(alterations(constraint, renamed(constraint, "orders_key", "old")), [
+        "ALTER TABLE shop.orders RENAME CONSTRAINT \"orders_pkey\" TO \"orders_key\";"
+    ])
+    t.equal(alterations(table, table).len, 0)
+}
+
+fn test_templates_name_the_schema_and_table_they_belong_to(t: *testing.T) {
+    let schemas = core.path_group(core.Path.Database("sales"), core.Kind.Schema)
+    let schema = entry_path(t, schemas, entry_row("schema", "2200", "Order Data"))
+    let tables = core.path_group(schema, core.Kind.Table)
+    t.is_true(text.starts_with(template(core.Kind.View, core.path_group(schema, core.Kind.View)), "CREATE OR REPLACE VIEW \"Order Data\".new_view"))
+    let orders = entry_path(t, tables, entry_row("table", "16400", "orders"))
+    t.contains(template(core.Kind.Index, core.path_group(orders, core.Kind.Index)), "ON \"Order Data\".orders (column_name)")
+    t.equal(quoted("orders"), "orders")
+    t.equal(quoted("Orders"), "\"Orders\"")
+    t.equal(quoted("a\"b"), "\"a\"\"b\"")
+}

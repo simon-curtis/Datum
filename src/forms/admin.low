@@ -1,0 +1,477 @@
+import core
+import std/text
+
+/// The key of the field before which the table form draws its column rows.
+pub const admin_columns_before: str = "partition_by"
+
+/// A role as the catalog holds it: the seven flags in the order of `role_flags`, the connection limit and valid until as text, the roles it belongs to and its comment, empty when it has none.
+pub struct RoleState {
+    pub name: str
+    pub flags: bool[]
+    pub limit: str
+    pub valid: str
+    pub members: str[]
+    pub comment: str
+}
+
+/// A column row of the table form.
+pub struct TableColumn {
+    pub name: str
+    pub kind: str
+    pub default: str
+    pub required: bool
+    pub key: bool
+}
+
+/// A form that is not an object form: what it creates or changes and the name of the thing it acts on.
+pub enum AdminForm {
+    Schema
+    Role
+    RoleEdit(role: RoleState)
+    Table(schema: str)
+    Partition(parent: str, schema: str, attach: bool)
+    Inherit(table: str)
+    Reassign(role: str)
+}
+
+struct RoleFlag {
+    key: str
+    word: str
+    label: str
+    on: bool
+}
+
+fn role_flags() -> RoleFlag[] {
+    [
+        RoleFlag { key: "login", word: "LOGIN", label: "Can log in", on: true },
+        RoleFlag { key: "superuser", word: "SUPERUSER", label: "Superuser", on: false },
+        RoleFlag { key: "createdb", word: "CREATEDB", label: "Create databases", on: false },
+        RoleFlag { key: "createrole", word: "CREATEROLE", label: "Create roles", on: false },
+        RoleFlag { key: "inherit", word: "INHERIT", label: "Inherit privileges", on: true },
+        RoleFlag { key: "replication", word: "REPLICATION", label: "Replication", on: false },
+        RoleFlag { key: "bypassrls", word: "BYPASSRLS", label: "Bypass row level security", on: false },
+    ]
+}
+
+/// The query that reads the role with `oid` for its edit form: its name, the seven flags as `true` or `false`, the connection limit, valid until, the roles it belongs to joined by commas and its comment, which is NULL when it has none.
+pub fn admin_role_query(oid: u32) -> str {
+    "SELECT r.rolname::text, r.rolcanlogin::text, r.rolsuper::text, r.rolcreatedb::text, r.rolcreaterole::text, r.rolinherit::text, r.rolreplication::text, r.rolbypassrls::text, r.rolconnlimit::text, coalesce(r.rolvaliduntil::text, ''), coalesce((SELECT string_agg(g.rolname::text, ',' ORDER BY g.rolname) FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid WHERE m.member = r.oid), ''), shobj_description(r.oid, 'pg_authid') FROM pg_roles r WHERE r.oid = {oid}"
+}
+
+fn role_cell(row: core.Cell[], at: i64) -> str {
+    if at >= row.len {
+        return ""
+    }
+    row[at].value ?? ""
+}
+
+/// The role a row of `admin_role_query` describes.
+pub fn admin_role_state(row: core.Cell[]) -> RoleState {
+    var flags: bool[] = []
+    for at in 1..8 {
+        flags.push(role_cell(row, at) == "true")
+    }
+    RoleState { name: role_cell(row, 0), flags, limit: role_cell(row, 8), valid: role_cell(row, 9), members: listed(role_cell(row, 10)), comment: role_cell(row, 11) }
+}
+
+/// The column rows a new table starts with.
+pub fn admin_table_columns() -> TableColumn[] {
+    [TableColumn { name: "id", kind: "bigint GENERATED ALWAYS AS IDENTITY", default: "", required: true, key: true }]
+}
+
+fn hinted(field: Field, hint: str) -> Field {
+    var out = field
+    out.hint = hint
+    out
+}
+
+fn secret_field(key: str, label: str, hint: str) -> Field {
+    Field { key, label, input: Input.Secret, default: "", hint }
+}
+
+fn flag_fields() -> Field[] {
+    var fields: Field[] = []
+    for flag in role_flags() {
+        fields.push(check_field(flag.key, flag.label, flag.on))
+    }
+    fields
+}
+
+fn membership_fields() -> Field[] {
+    [
+        check_field("member_admin", "Memberships added with admin option", false),
+        check_field("member_inherit", "Memberships added inherit privileges", true),
+        check_field("member_set", "Memberships added can SET ROLE", true),
+    ]
+}
+
+fn role_fields(editing: bool) -> Field[] {
+    var fields: Field[] = []
+    if !editing {
+        fields.push(hinted(name_field(), "Name"))
+    }
+    for flag in flag_fields() {
+        fields.push(flag)
+    }
+    fields.push(secret_field("password", "Password", "Password (optional)"))
+    fields.push(hinted(line_field("limit", "Connection limit", ""), "-1 for no limit"))
+    fields.push(hinted(line_field("valid", "Valid until", ""), "Valid until, such as 2027-12-31 (optional)"))
+    fields.push(hinted(line_field("members", "Member of", ""), "Member of, comma separated (optional)"))
+    for membership in membership_fields() {
+        fields.push(membership)
+    }
+    fields.push(hinted(code_field("comment", "Comment", ""), "Comment (optional)"))
+    fields
+}
+
+fn comment_area() -> Field {
+    hinted(code_field("comment", "Comment", ""), "Comment (optional)")
+}
+
+fn owner_field() -> Field {
+    hinted(line_field("owner", "Owner", ""), "Owner (optional)")
+}
+
+fn bound_field() -> Field {
+    hinted(line_field("bound", "Bound", ""), "FOR VALUES FROM (...) TO (...), IN (...) or WITH (...); empty for DEFAULT")
+}
+
+fn partition_by_field() -> Field {
+    hinted(line_field("partition_by", "Partition by", ""), "Such as RANGE (placed_at) (optional)")
+}
+
+/// The title of the form.
+pub fn admin_title(form: AdminForm) -> str {
+    match form {
+        Schema => "Create a schema"
+        Role => "Create a login or group role"
+        RoleEdit(role) => "Role {role.name}"
+        Table(_) => "Create a table"
+        Partition(parent, _, attach) => if attach { "Attach a partition to {parent}" } else { "Create a partition of {parent}" }
+        Inherit(table) => "Inheritance of {table}"
+        Reassign(role) => "Reassign or drop what {role} owns"
+    }
+}
+
+/// The fields of the form in the order they stand.
+pub fn admin_fields(form: AdminForm) -> Field[] {
+    match form {
+        Schema => [hinted(name_field(), "Name"), owner_field(), comment_area()]
+        Role => role_fields(false)
+        RoleEdit(_) => role_fields(true)
+        Table(_) => [hinted(name_field(), "Name"), owner_field(), hinted(schema_field(), "Schema"), partition_by_field(), hinted(line_field("inherits", "Inherits", ""), "Parent tables, comma separated (optional)"), comment_area()]
+        Partition(_, _, attach) => {
+            if attach {
+                return [hinted(line_field("name", "Table", ""), "Table"), bound_field()]
+            }
+            [hinted(name_field(), "Name"), owner_field(), hinted(schema_field(), "Schema"), bound_field(), partition_by_field(), comment_area()]
+        }
+        Inherit(_) => [choice_field("direction", "", ["Inherit", "No inherit"]), hinted(line_field("name", "Parent table", ""), "Parent table")]
+        Reassign(_) => [hinted(line_field("target", "Reassign to", ""), "Role, or PUBLIC"), check_field("drop", "Then drop what is left", false), check_field("cascade", "Cascade", false)]
+    }
+}
+
+fn role_flag_on(role: RoleState, key: str) -> str {
+    for at, flag in role_flags() {
+        if flag.key == key && at < role.flags.len {
+            return flag_word(role.flags[at])
+        }
+    }
+    "false"
+}
+
+/// What the field holds when the form opens.
+pub fn admin_value(form: AdminForm, field: Field) -> str {
+    match form {
+        RoleEdit(role) => {
+            for flag in role_flags() {
+                if flag.key == field.key {
+                    return role_flag_on(role, field.key)
+                }
+            }
+            if field.key == "limit" {
+                return role.limit
+            }
+            if field.key == "valid" {
+                return role.valid
+            }
+            if field.key == "members" {
+                return text.join(role.members, ", ")
+            }
+            if field.key == "comment" {
+                return role.comment
+            }
+            field.default
+        }
+        Table(schema) => if field.key == "schema" { schema } else { field.default }
+        Partition(_, schema, attach) => if field.key == "schema" && !attach { schema } else { field.default }
+        _ => field.default
+    }
+}
+
+/// What the preview shows while the fields make no statement.
+pub fn admin_empty(form: AdminForm) -> str {
+    match form {
+        Partition(_, _, attach) => if attach { "-- Name the table" } else { "-- Nothing to change" }
+        Inherit(_) => "-- Name the table"
+        Reassign(_) => "-- Choose a role and at least one privilege"
+        _ => "-- Nothing to change"
+    }
+}
+
+fn raw_text(values: Values, key: str) -> str {
+    values.entries[key] ?? ""
+}
+
+fn commented(statements: str[], values: Values, word: str, target: str) -> str[] {
+    var out = statements
+    if present(values, "comment") {
+        let quoted = literal(value_text(values, "comment"))
+        out.push("COMMENT ON {word} {target} IS {quoted};")
+    }
+    out
+}
+
+fn owned(statements: str[], values: Values, table: str) -> str[] {
+    var out = statements
+    if present(values, "owner") {
+        let owner = identifier(value_text(values, "owner"))
+        out.push("ALTER TABLE {table} OWNER TO {owner};")
+    }
+    out
+}
+
+fn schema_statements(values: Values) -> str[] ! FormError {
+    let required = needed(values, "name", "A name")?
+    let name = identifier(required)
+    var sql = "CREATE SCHEMA {name}"
+    if present(values, "owner") {
+        let owner = identifier(value_text(values, "owner"))
+        sql = "{sql} AUTHORIZATION {owner}"
+    }
+    commented(["{sql};"], values, "SCHEMA", name)
+}
+
+fn password_clause(values: Values, reveal: bool) -> str {
+    let shown = if reveal { literal(raw_text(values, "password")) } else { "'{masked_secret}'" }
+    "PASSWORD {shown}"
+}
+
+fn membership_options(values: Values) -> str {
+    var options: str[] = []
+    if value_on(values, "member_admin") {
+        options.push("ADMIN TRUE")
+    }
+    if !value_on(values, "member_inherit") {
+        options.push("INHERIT FALSE")
+    }
+    if !value_on(values, "member_set") {
+        options.push("SET FALSE")
+    }
+    if options.len == 0 {
+        return ""
+    }
+    let joined = text.join(options, ", ")
+    " WITH {joined}"
+}
+
+fn identifiers(items: str[]) -> str {
+    var quoted: str[] = []
+    for item in items {
+        quoted.push(identifier(item))
+    }
+    text.join(quoted, ", ")
+}
+
+fn role_statements(values: Values, reveal: bool) -> str[] ! FormError {
+    let required = needed(values, "name", "A name")?
+    let name = identifier(required)
+    var options: str[] = []
+    for flag in role_flags() {
+        options.push(if value_on(values, flag.key) { flag.word } else { "NO{flag.word}" })
+    }
+    if raw_text(values, "password").len > 0 {
+        options.push(password_clause(values, reveal))
+    }
+    if present(values, "limit") {
+        let limit = connection_limit(value_text(values, "limit"))?
+        options.push("CONNECTION LIMIT {limit}")
+    }
+    if present(values, "valid") {
+        let valid = literal(value_text(values, "valid"))
+        options.push("VALID UNTIL {valid}")
+    }
+    let joined = text.join(options, "\n    ")
+    var statements = ["CREATE ROLE {name} WITH\n    {joined};"]
+    let members = listed(value_text(values, "members"))
+    if members.len > 0 {
+        let granted = identifiers(members)
+        let membership = membership_options(values)
+        statements.push("GRANT {granted} TO {name}{membership};")
+    }
+    commented(statements, values, "ROLE", name)
+}
+
+fn without(items: str[], other: str[]) -> str[] {
+    var kept: str[] = []
+    for item in items {
+        if !is_listed(other, item) {
+            kept.push(item)
+        }
+    }
+    kept
+}
+
+fn role_edit_statements(role: RoleState, values: Values, reveal: bool) -> str[] ! FormError {
+    let name = identifier(role.name)
+    var options: str[] = []
+    for at, flag in role_flags() {
+        let before = at < role.flags.len && role.flags[at]
+        let now = value_on(values, flag.key)
+        if now != before {
+            options.push(if now { flag.word } else { "NO{flag.word}" })
+        }
+    }
+    if raw_text(values, "password").len > 0 {
+        options.push(password_clause(values, reveal))
+    }
+    let limit = value_text(values, "limit")
+    if limit != role.limit && limit.len > 0 {
+        let written = connection_limit(limit)?
+        options.push("CONNECTION LIMIT {written}")
+    }
+    let valid = value_text(values, "valid")
+    if valid != role.valid {
+        let quoted = if valid.len == 0 { "'infinity'" } else { literal(valid) }
+        options.push("VALID UNTIL {quoted}")
+    }
+    var statements: str[] = []
+    if options.len > 0 {
+        let joined = text.join(options, " ")
+        statements.push("ALTER ROLE {name} WITH {joined};")
+    }
+    let wanted = listed(value_text(values, "members"))
+    let added = without(wanted, role.members)
+    let removed = without(role.members, wanted)
+    if added.len > 0 {
+        let granted = identifiers(added)
+        let membership = membership_options(values)
+        statements.push("GRANT {granted} TO {name}{membership};")
+    }
+    if removed.len > 0 {
+        let revoked = identifiers(removed)
+        statements.push("REVOKE {revoked} FROM {name};")
+    }
+    let comment = value_text(values, "comment")
+    if comment != text.trim(role.comment) {
+        let target = if comment.len == 0 { "NULL" } else { literal(comment) }
+        statements.push("COMMENT ON ROLE {name} IS {target};")
+    }
+    if statements.len == 0 {
+        fail FormError.Message("Nothing has changed")
+    }
+    statements
+}
+
+fn column_line(column: TableColumn) -> str {
+    let name = identifier(column.name)
+    var line = "{name} {column.kind}"
+    if column.required {
+        line = "{line} NOT NULL"
+    }
+    if column.default.len > 0 {
+        line = "{line} DEFAULT {column.default}"
+    }
+    line
+}
+
+fn table_statements(values: Values, columns: TableColumn[]) -> str[] ! FormError {
+    let table = qualified(values)?
+    var lines: str[] = []
+    var keys: str[] = []
+    for column in columns {
+        let name = text.trim(column.name)
+        let kind = text.trim(column.kind)
+        if name.len == 0 || kind.len == 0 {
+            continue
+        }
+        lines.push(column_line(TableColumn { name, kind, default: text.trim(column.default), required: column.required, key: column.key }))
+        if column.key {
+            keys.push(name)
+        }
+    }
+    if keys.len > 0 {
+        let primary = identifiers(keys)
+        lines.push("PRIMARY KEY ({primary})")
+    }
+    var tail = ""
+    if present(values, "inherits") {
+        let parents = value_text(values, "inherits")
+        tail = "\nINHERITS ({parents})"
+    }
+    if present(values, "partition_by") {
+        let key = value_text(values, "partition_by")
+        tail = "{tail}\nPARTITION BY {key}"
+    }
+    let body = text.join(lines, ",\n    ")
+    let statements = owned(["CREATE TABLE {table} (\n    {body}\n){tail};"], values, table)
+    commented(statements, values, "TABLE", table)
+}
+
+fn bound_text(values: Values) -> str {
+    let bound = value_text(values, "bound")
+    if bound.len == 0 { "DEFAULT" } else { bound }
+}
+
+fn partition_statements(parent: str, attach: bool, values: Values) -> str[] ! FormError {
+    if attach {
+        let name = needed(values, "name", "A table")?
+        let bound = bound_text(values)
+        return ["ALTER TABLE {parent} ATTACH PARTITION {name} {bound};"]
+    }
+    let table = qualified(values)?
+    var split = ""
+    if present(values, "partition_by") {
+        let key = value_text(values, "partition_by")
+        split = "\nPARTITION BY {key}"
+    }
+    let bound = bound_text(values)
+    let statements = owned(["CREATE TABLE {table} PARTITION OF {parent}\n{bound}{split};"], values, table)
+    commented(statements, values, "TABLE", table)
+}
+
+fn inherit_statements(table: str, values: Values) -> str[] ! FormError {
+    let name = needed(values, "name", "A table")?
+    let word = if value_text(values, "direction") == "No inherit" { "NO " } else { "" }
+    ["ALTER TABLE {table} {word}INHERIT {name};"]
+}
+
+fn reassign_statements(role: str, values: Values) -> str[] ! FormError {
+    let owner = identifier(role)
+    var statements: str[] = []
+    if present(values, "target") {
+        let target = identifier(value_text(values, "target"))
+        statements.push("REASSIGN OWNED BY {owner} TO {target};")
+    }
+    if value_on(values, "drop") {
+        let cascade = if value_on(values, "cascade") { " CASCADE" } else { "" }
+        statements.push("DROP OWNED BY {owner}{cascade};")
+    }
+    if statements.len == 0 {
+        fail FormError.Message("Name a role to take over, or drop what is left")
+    }
+    statements
+}
+
+/// The statements the form makes from its fields, one per entry. A password is written as asterisks unless `reveal` is set, so the text can be shown; only the text that runs reveals it.
+pub fn admin_statements(form: AdminForm, values: Values, columns: TableColumn[], reveal: bool) -> str[] ! FormError {
+    match form {
+        Schema => schema_statements(values)?
+        Role => role_statements(values, reveal)?
+        RoleEdit(role) => role_edit_statements(role, values, reveal)?
+        Table(_) => table_statements(values, columns)?
+        Partition(parent, _, attach) => partition_statements(parent, attach, values)?
+        Inherit(table) => inherit_statements(table, values)?
+        Reassign(role) => reassign_statements(role, values)?
+    }
+}

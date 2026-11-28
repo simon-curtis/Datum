@@ -1,0 +1,58 @@
+import core
+import std/testing
+import std/text
+
+fn indexes_of_orders() -> core.Path {
+    let table = core.Path.Object("SHOP", core.Folder.Tables, "dbo", "Inbox")
+    core.Path.Part(new(table), core.Part.Indexes)
+}
+
+fn index_item(name: str) -> core.Path {
+    core.Path.Item(new(indexes_of_orders()), name)
+}
+
+fn indexed_or_fail(t: *testing.T, path: core.Path) -> Indexed {
+    indexed_of(path) ?? {
+        t.fatal("the path is not an index row")
+        return Indexed { database: "", schema: "", table: "", index: none }
+    }
+}
+
+fn scripted(t: *testing.T, indexed: Indexed, name: str, row: core.Cell[], script: core.Script) -> str {
+    index_statement(indexed, name, row, script) catch {
+        e => {
+            return describe_session_error(e)
+        }
+    }
+}
+
+fn test_index_rows_script_as_indexes_or_as_the_constraints_that_own_them(t: *testing.T) {
+    let indexed = indexed_or_fail(t, index_item("IX_Inbox_MessageId"))
+    let plain = row_of(["7", "IX_Inbox_MessageId", "0", "NONCLUSTERED", "[MessageId]", "[CreatedOn]", "", "0", "0", "2", "[ByMonth]([ReceivedOn])"])
+    t.equal(scripted(t, indexed, "IX_Inbox_MessageId", plain, core.Script.Create), "CREATE NONCLUSTERED INDEX [IX_Inbox_MessageId] ON [dbo].[Inbox] ([MessageId]) INCLUDE ([CreatedOn]) ON [ByMonth]([ReceivedOn]);")
+    t.equal(scripted(t, indexed, "IX_Inbox_MessageId", plain, core.Script.Drop(false)), "DROP INDEX [IX_Inbox_MessageId] ON [dbo].[Inbox];")
+    let key = row_of(["7", "PK_Inbox", "1", "CLUSTERED", "[Id]", "", "", "1", "0", "1"])
+    t.equal(scripted(t, indexed, "PK_Inbox", key, core.Script.Create), "ALTER TABLE [dbo].[Inbox] ADD CONSTRAINT [PK_Inbox] PRIMARY KEY CLUSTERED ([Id]);")
+    t.equal(scripted(t, indexed, "PK_Inbox", key, core.Script.Drop(false)), "ALTER TABLE [dbo].[Inbox] DROP CONSTRAINT [PK_Inbox];")
+    let columnstore = row_of(["7", "CCI", "0", "CLUSTERED COLUMNSTORE", "", "", "", "0", "0", "5"])
+    t.contains(scripted(t, indexed, "CCI", columnstore, core.Script.Create), "clustered columnstore")
+}
+
+fn test_usage_reads_one_index_by_its_quoted_names(t: *testing.T) {
+    let indexed = indexed_or_fail(t, index_item("IDX_O'Brien"))
+    let usage = index_usage(indexed, "IDX_O'Brien")
+    t.is_true(text.starts_with(usage, "USE [SHOP]"))
+    t.contains(usage, "OBJECT_ID(N'[dbo].[Inbox]')")
+    t.contains(usage, "INDEXPROPERTY(@Object, N'IDX_O''Brien', 'IndexID')")
+    t.contains(usage, "LIKE N'%[^A-Za-z0-9_@#$]IDX[_]O''Brien[^A-Za-z0-9_@#$]%'")
+}
+
+fn test_only_index_rows_and_their_folder_are_indexed(t: *testing.T) {
+    let folder = indexed_or_fail(t, indexes_of_orders())
+    t.is_true(folder.index == none)
+    t.contains(indexed_template(folder), "ON [dbo].[Inbox]")
+    let table = core.Path.Object("SHOP", core.Folder.Tables, "dbo", "Inbox")
+    let trigger = core.Path.Item(new(core.Path.Part(new(table), core.Part.Triggers)), "TR_MS")
+    t.is_true(indexed_of(trigger) == none)
+    t.is_true(indexed_of(table) == none)
+}

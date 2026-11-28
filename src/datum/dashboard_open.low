@@ -1,0 +1,109 @@
+import core
+import islands = std/ui/islands
+import std/ui
+
+const dashboard_menu_count: i64 = 4
+
+fn dashboard_key(server: str, database: str?) -> str {
+    match database {
+        some(name) => "dashboard:{server}:{name}"
+        none => "dashboard:{server}"
+    }
+}
+
+fn dashboard_title_of(shell: Shell, server: str, database: str?) -> str {
+    var name = server
+    let profile = profile_keyed(shell.servers, connection_key(server))
+    match profile {
+        some(held) => {
+            name = held.name
+        }
+        none => {}
+    }
+    match database {
+        some(place) => "{name} · {place}"
+        none => name
+    }
+}
+
+fn dashboard_opening(title: str) -> islands.ToolWindow {
+    islands.ToolWindow { title: "Dashboard - {title}", width: dashboard_window_width, height: dashboard_window_height }
+}
+
+fn dashboard_menus_of(cx: ui.Context) -> islands.OpenMenu[] {
+    var menus: islands.OpenMenu[] = []
+    for index in 0..dashboard_menu_count {
+        menus.push(islands.open_menu(cx, "dashboard-menu-{index}"))
+    }
+    menus
+}
+
+fn dashboard_view_of(state: ui.Signal[Shell], dash: ui.Signal[Dashboard]) -> fn(ui.Window) -> ui.Element {
+    fn(window: ui.Window) -> ui.Element { dashboard_window(state, dash, window) }
+}
+
+fn dashboard_window_started(state: ui.Signal[Shell], dash: ui.Signal[Dashboard], key: str, window: ui.Window) {
+    let cx = ui.window_context(window)
+    let menus = dashboard_menus_of(cx)
+    ui.update(dash, fn(dashboard: Dashboard) -> Dashboard {
+        var next = dashboard
+        next.menus = menus
+        return next
+    })
+    ui.set_focus(cx, dashboard_body_id)
+    dashboard_looped(state, dash, key, window)
+    dashboard_tick_now(state, dash)
+}
+
+fn dashboard_window_created(state: ui.Signal[Shell], server: str, database: str?, page: DashboardPage) {
+    let current = ui.get(state)
+    let chrome = current.chrome ?? return
+    let source = tree_source(current.servers, server) ?? return
+    let key = dashboard_key(server, database)
+    let title = dashboard_title_of(current, server, database)
+    let dash = ui.signal(chrome.cx, dashboard_new(server, title, source.kind, database, page))
+    ui.update(state, fn(shell: Shell) -> Shell {
+        let next = shell
+        next.dashboards[key] = dash
+        return next
+    })
+    let window = tool_opened(state, key, dashboard_opening(title), dashboard_view_of(state, dash)) ?? {
+        ui.update(state, fn(shell: Shell) -> Shell {
+            var next = shell
+            next.dashboards.delete(key)
+            return next
+        })
+        return
+    }
+    dashboard_window_started(state, dash, key, window)
+}
+
+/// Opens the dashboard of a connection, or of one database of it, on `page`. A dashboard that is already open for the same place is brought forward and shows `page`.
+pub fn dashboard_opened(state: ui.Signal[Shell], server: str, database: str?, page: DashboardPage) {
+    let shell = ui.get(state)
+    let key = dashboard_key(server, database)
+    let shown = tool_shown(shell, key)
+    let held = shell.dashboards[key]
+    match shown {
+        some(window) => {
+            let dash = held ?? return
+            ui.activate_window(window)
+            dashboard_page_chosen(state, dash, page)
+        }
+        none => dashboard_window_created(state, server, database, page)
+    }
+}
+
+fn dashboard_database_of(path: core.Path) -> str? {
+    match path {
+        Database(name) => some(name)
+        _ => none
+    }
+}
+
+/// The action of a menu item that opens the dashboard on `page` for the connection or database it was chosen on.
+pub fn dashboard_entry(page: DashboardPage) -> fn(ui.Signal[Shell], TreeSubject, core.Path) {
+    fn(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+        dashboard_opened(state, subject.server, dashboard_database_of(path), page)
+    }
+}

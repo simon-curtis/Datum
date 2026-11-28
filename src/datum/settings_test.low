@@ -1,0 +1,252 @@
+import app
+import emblem
+import islands = std/ui/islands
+import std/file
+import std/testing
+import std/text
+import std/ui
+import std/ui/geometry
+import std/ui/scene
+
+fn settings_shell(directory: str) -> Shell {
+    var s = initial()
+    s.panel_open = false
+    settings_form_opened(with_host(s, Host { directory }), settings_appearance_page)
+}
+
+fn settings_window_of(state: ui.Signal[Shell]) -> ui.Window {
+    tool_shown(ui.get(state), settings_window_key) ?? panic("Settings is not open")
+}
+
+fn settings_rig_of(main: Rig) -> Rig {
+    let w = settings_window_of(main.state)
+    Rig { cx: ui.window_context(w), state: main.state, paint: settings_painter(main.state) }
+}
+
+fn settings_rig(s: Shell) -> Rig {
+    let main = rig(s)
+    settings_window_opened(main.state)
+    settings_rig_of(main)
+}
+
+fn main_context(r: Rig) -> ui.Context {
+    ui.window_context(ui.main_window(r.cx))
+}
+
+fn settings_shown(r: Rig) -> bool {
+    shot(r)
+    settings_open(ui.get(r.state))
+}
+
+fn working_folder(t: *testing.T) -> str {
+    file.temp_dir("datum-settings-") catch { e => t.unexpected(e, "") }
+}
+
+fn stored_appearance(t: *testing.T, folder: str) -> app.Appearance {
+    app.load_appearance(folder) catch { e => t.unexpected("{e}", app.Appearance {}) }
+}
+
+fn rings_in(sc: scene.Scene, colour: geometry.Color) -> i64 {
+    var found = 0
+    for q in sc.quads {
+        if near(q.bounds.width, 26.0) && is_colour(q.border_color, colour) {
+            found += 1
+        }
+    }
+    found
+}
+
+fn test_the_gear_opens_one_settings_window_and_closing_it_clears_it(t: *testing.T) {
+    var s = initial()
+    s.panel_open = false
+    let r = rig(s)
+    shot(r)
+    click(r, 24.0, f32(window_height) - 22.0)
+    t.is_true(settings_shown(r))
+    let first = settings_window_of(r.state)
+    click(r, 24.0, f32(window_height) - 22.0)
+    t.is_true(settings_window_of(r.state) == first)
+    ui.close_window(first)
+    t.is_false(settings_shown(r))
+    t.is_none(ui.get(r.state).tools[settings_window_key])
+}
+
+fn test_asking_for_a_page_while_settings_is_open_shows_it_in_the_same_window(t: *testing.T) {
+    let r = settings_rig(settings_shell(""))
+    let first = settings_window_of(r.state)
+    settings_shown_at(r.state, settings_macros_page)
+    t.equal(ui.get(r.state).settings.page, settings_macros_page)
+    t.is_true(settings_window_of(r.state) == first)
+}
+
+fn test_settings_opens_in_its_own_window_beside_the_editor(t: *testing.T) {
+    let main = rig(settings_shell(""))
+    settings_window_opened(main.state)
+    let r = settings_rig_of(main)
+    shot(main)
+    shot(r)
+    t.is_some(ui.bounds_of(r.cx, settings_body_id))
+    t.is_none(ui.bounds_of(r.cx, "start-new-query"))
+    t.is_some(ui.bounds_of(main.cx, "start-new-query"))
+    t.is_none(ui.bounds_of(main.cx, settings_body_id))
+    t.equal(ui.focused(r.cx), settings_body_id)
+}
+
+fn test_reopening_settings_reloads_what_is_stored(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    var s = initial()
+    s.panel_open = false
+    let r = rig(with_host(s, Host { directory: folder }))
+    shot(r)
+    settings_shown_at(r.state, settings_appearance_page)
+    t.is_true(settings_shown(r))
+    ui.update(r.state, fn(c: Shell) -> Shell { settings_failed(c, some("stale")) })
+    ui.close_window(settings_window_of(r.state))
+    t.is_false(settings_shown(r))
+    settings_shown_at(r.state, settings_macros_page)
+    t.is_true(settings_shown(r))
+    t.equal(ui.get(r.state).settings.page, settings_macros_page)
+    t.is_none(ui.get(r.state).settings_failure)
+}
+
+fn test_appearance_offers_every_scheme_and_size(t: *testing.T) {
+    let r = settings_rig(settings_shell(""))
+    let sc = shot(r)
+    t.equal(rings_in(sc, islands.default_theme().accent), 1)
+    for scheme in islands.schemes() {
+        press(r, "scheme-{scheme.name}")
+        t.equal(ui.get(r.state).scheme, scheme.name)
+    }
+}
+
+fn test_choosing_a_scheme_sets_the_icon_of_the_main_and_settings_windows_without_a_notice(t: *testing.T) {
+    let r = settings_rig(settings_shell(""))
+    shot(r)
+    press(r, "scheme-teal")
+    t.is_none(ui.get(r.state).notice)
+}
+
+fn test_the_main_window_opens_with_the_app_icon_of_the_stored_scheme(t: *testing.T) {
+    let o = main_options(with_scheme(initial(), "blue"))
+    t.is_some(o.icon)
+    let icon = o.icon ?? []
+    let expected = emblem.app_icon_frames("blue")
+    t.equal(icon.len, expected.len)
+    for i, frame in icon {
+        t.equal(frame.size, expected[i].size)
+        t.is_true(frame.png == expected[i].png)
+    }
+}
+
+fn test_a_scheme_is_applied_to_the_whole_window_at_once(t: *testing.T) {
+    let r = settings_rig(settings_shell(""))
+    press(r, "scheme-teal")
+    t.equal(ui.get(r.state).scheme, "teal")
+    let look = islands.theme("teal")
+    let sc = shot(r)
+    t.is_true(count_with(sc, look.accent) >= 1)
+    t.equal(rings_in(sc, look.accent), 1)
+}
+
+fn test_the_text_size_is_chosen_from_the_six_sizes(t: *testing.T) {
+    let r = settings_rig(settings_shell(""))
+    t.equal_slice(code_sizes(), [12, 13, 14, 15, 16, 18])
+    press(r, "code-size-16")
+    t.equal(ui.get(r.state).code_size, 16)
+    press(r, "code-size-12")
+    t.equal(ui.get(r.state).code_size, 12)
+    let look = islands.default_theme()
+    ui.scroll_to(r.cx, "settings-content", geometry.point(0.0, 100000.0))
+    shot(r)
+    let sc = shot(r)
+    let chip = ui.bounds_of(r.cx, "code-size-12") ?? panic("the text sizes are not drawn")
+    var lit = false
+    for q in sc.quads {
+        if is_colour(q.background, look.rail_selected) && q.bounds.x - chip.x < 1.0 && chip.x - q.bounds.x < 1.0 && q.bounds.y - chip.y < 1.0 && chip.y - q.bounds.y < 1.0 {
+            lit = true
+        }
+    }
+    t.is_true(lit)
+}
+
+fn test_a_choice_is_written_to_the_appearance_file_and_keeps_the_other_fields(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    app.save_appearance(app.Appearance { code_font: "consolas", panel_width: 280, show_whitespace: true }, folder) catch { e => t.fatal("{e}") }
+    var s = settings_shell(folder)
+    s = with_appearance(s, stored_appearance(t, folder))
+    let r = settings_rig(s)
+    press(r, "scheme-amber")
+    press(r, "code-size-18")
+    let back = stored_appearance(t, folder)
+    t.equal(back.scheme, "amber")
+    t.equal(back.code_size, 18)
+    t.equal(back.code_font, "consolas")
+    t.equal(back.panel_width, 280)
+    t.is_true(back.show_whitespace)
+    t.is_none(ui.get(r.state).settings_failure)
+}
+
+fn test_without_a_data_folder_a_choice_is_kept_in_memory_only(t: *testing.T) {
+    let r = settings_rig(settings_shell(""))
+    press(r, "scheme-green")
+    t.equal(ui.get(r.state).scheme, "green")
+    t.is_none(ui.get(r.state).settings_failure)
+}
+
+fn test_a_folder_that_cannot_be_written_is_reported_on_the_page(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    let blocker = file.child_path(folder, "blocker")
+    file.write_text(blocker, "x") catch { e => t.fatal("{e}") }
+    let r = settings_rig(settings_shell(file.child_path(blocker, "Datum")))
+    ui.update(r.state, fn(s: Shell) -> Shell { settings_failed(s, none) })
+    let quiet = shot(r)
+    press(r, "scheme-rose")
+    t.equal(ui.get(r.state).scheme, "rose")
+    t.is_true(text.starts_with(ui.get(r.state).settings_failure ?? "", "The appearance could not be saved: "))
+    let loud = shot(r)
+    t.is_true(count_glyphs(loud, islands.default_theme().muted) > count_glyphs(quiet, islands.default_theme().muted))
+}
+
+fn test_a_loaded_appearance_sets_the_scheme_and_text_size(t: *testing.T) {
+    let loaded = with_appearance(initial(), app.Appearance { scheme: "blue", code_size: 15, code_font: "consolas", tab_size: 7 })
+    t.equal(loaded.scheme, "blue")
+    t.equal(loaded.code_size, 15)
+    t.equal(loaded.tab_size, 7)
+    t.equal(appearance_of(loaded).tab_size, 7)
+    t.equal(initial().tab_size, 5)
+    t.equal(with_appearance(initial(), app.Appearance { tab_size: 0 }).tab_size, 1)
+    t.equal(with_appearance(initial(), app.Appearance { tab_size: 40 }).tab_size, 8)
+    let saved = appearance_of(with_code_size(with_scheme(loaded, "lime"), 12))
+    t.equal(saved.scheme, "lime")
+    t.equal(saved.code_size, 12)
+    t.equal(saved.code_font, "consolas")
+}
+
+fn count_glyphs(sc: scene.Scene, colour: geometry.Color) -> i64 {
+    var found = 0
+    for sprite in sc.sprites {
+        if is_colour(sprite.color, colour) {
+            found += 1
+        }
+    }
+    found
+}
+
+fn test_the_shell_starts_with_the_stored_appearance_or_the_defaults(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    t.equal(start_shell(folder).scheme, "pink")
+    app.save_appearance(app.Appearance { scheme: "teal", code_size: 16 }, folder) catch { e => t.fatal("{e}") }
+    let started = start_shell(folder)
+    t.equal(started.scheme, "teal")
+    t.equal(started.code_size, 16)
+    t.equal(start_shell(file.child_path(folder, "missing")).scheme, "pink")
+    t.is_none(start_shell(file.child_path(folder, "missing")).settings_failure)
+    file.write_text(app.appearance_path(folder), "not json") catch { e => t.fatal("{e}") }
+    let damaged = start_shell(folder)
+    t.equal(damaged.scheme, "pink")
+    t.is_true((damaged.settings_failure ?? "").len > 0)
+}

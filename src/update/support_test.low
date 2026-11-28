@@ -1,0 +1,142 @@
+import release
+import std/file
+import std/http
+import std/io
+import std/net
+import std/testing
+
+struct Hits {
+    manifests: i64
+    downloads: i64
+}
+
+struct Server {
+    feed: str
+    hits: *Hits
+    stop: fn()
+}
+
+struct Release {
+    keys: release.KeyPair
+    manifest: release.Manifest
+    executable: str
+}
+
+struct Workspace {
+    folder: str
+    current: str
+}
+
+fn no_version() -> str? {
+    none
+}
+
+fn nothing() {
+}
+
+fn unsigned(version: str) -> release.Manifest {
+    release.Manifest { version, channel: "stable", file: "", sha256: "", size: 0, signature: "" }
+}
+
+fn empty_content() -> release.Content {
+    release.Content { sha256: "", size: 0 }
+}
+
+fn sign(t: *testing.T, keys: release.KeyPair, version: str, executable: str) -> release.Manifest {
+    let reader = io.bytes_reader(bytes(executable))
+    let content = release.digest(reader) catch { e => t.unexpected(e, empty_content()) }
+    let key = release.signing_key(keys.secret) catch {
+        e => {
+            t.error(release.describe(e))
+            return unsigned(version)
+        }
+    }
+    release.signed(version, "stable", "v{version}/datum.exe", content, key)
+}
+
+fn offer(t: *testing.T, version: str, executable: str) -> Release {
+    let keys = release.generate()
+    Release { keys, manifest: sign(t, keys, version, executable), executable }
+}
+
+fn answer(hits: *Hits, manifest: str, executable: str, req: http.Request) -> http.Response {
+    match req.path {
+        "/latest.json" => {
+            hits.manifests += 1
+            http.response(200, manifest)
+        }
+        "/v0.2.0/datum.exe" => {
+            hits.downloads += 1
+            http.response(200, executable)
+        }
+        _ => http.response(404, "no route {req.path}")
+    }
+}
+
+fn serve(t: *testing.T, manifest: str, executable: str) -> Server {
+    let hits = new(Hits { manifests: 0, downloads: 0 })
+    using var socket = net.listen("127.0.0.1", 0) catch {
+        e => {
+            t.fatal("no loopback listener: {e}")
+            return Server { feed: "", hits, stop: nothing }
+        }
+    }
+    let listener = net.detach_listener(mut socket)
+    let handler = fn(req: http.Request) -> http.Response { answer(hits, manifest, executable, req) }
+    spawn fn() { http.serve_on(listener, handler) or {} }()
+    let stop = fn() { net.close_listener_on(listener) }
+    Server { feed: "http://127.0.0.1:{listener.addr.port}", hits, stop }
+}
+
+fn workspace(t: *testing.T, running: str) -> Workspace {
+    let folder = file.temp_dir("datum-update") catch { e => t.unexpected(e, "") }
+    let current = file.child_path(folder, "datum.exe")
+    file.write_text(current, running) catch { e => t.error("{current} was not written: {e}") }
+    Workspace { folder, current }
+}
+
+fn configure(server: Server, offered: Release, space: Workspace, version: str) -> Config {
+    Config {
+        version
+        manifest: "{server.feed}/latest.json"
+        downloads: server.feed
+        key: offered.keys.public
+        folder: file.child_path(space.folder, "updates")
+        current: space.current
+    }
+}
+
+fn staged_path(c: Config, version: str) -> str {
+    file.child_path(c.folder, "datum-{version}.exe")
+}
+
+fn recorded_path(c: Config) -> str {
+    file.child_path(c.folder, "ready.json")
+}
+
+fn checked(t: *testing.T, c: Config) -> str? {
+    check(c) catch { e => t.unexpected(describe(e), no_version()) }
+}
+
+fn installed(t: *testing.T, c: Config) -> str? {
+    install(c) catch { e => t.unexpected(describe(e), no_version()) }
+}
+
+fn check_failure(c: Config) -> str {
+    check(c) catch { e => return describe(e) }
+    ""
+}
+
+fn install_failure(c: Config) -> str {
+    install(c) catch { e => return describe(e) }
+    ""
+}
+
+fn relaunch_failure(c: Config) -> str {
+    relaunch(c, []) catch { e => return describe(e) }
+    ""
+}
+
+fn text_of(t: *testing.T, location: str) -> str {
+    file.read_text(location) catch { e => t.unexpected(e, "") }
+}

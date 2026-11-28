@@ -1,0 +1,88 @@
+import core
+import mssql
+import std/time
+import std/time/duration
+
+const engine_poll_milliseconds = 10
+const engine_open_polls = 6000
+const engine_enter_polls = 6000
+const engine_open_timeout_reason = "The connection did not open"
+const engine_enter_timeout_reason = "The server did not answer"
+
+/// Waits for a link to leave Opening and answers why it cannot be used, or none once it is open.
+pub fn engine_awaited(link: *EngineLink) -> str? {
+    for _ in 0..engine_open_polls {
+        if engine_link_closed(link) {
+            let status = engine_link_status(link)
+            if status.failure.len > 0 {
+                return some(status.failure)
+            }
+            return some(engine_closed_reason)
+        }
+        let status = engine_link_status(link)
+        match status.phase {
+            Open => return none
+            Failed => return some(status.failure)
+            Opening => time.sleep_for(duration.milliseconds(engine_poll_milliseconds))
+        }
+    }
+    some(engine_open_timeout_reason)
+}
+
+fn engine_entered_entries(log: *core.Log) -> core.Entry[] {
+    core.log_read(log, 0, core.log_len(log)) catch {
+        error => []
+    }
+}
+
+fn engine_entered_refusal(output: *core.Output) -> str? {
+    for entry in core.with_log(output, engine_entered_entries) {
+        match entry {
+            Message(_, _, _, _, text) => {
+                if core.entry_is_error(entry) {
+                    return some(text)
+                }
+            }
+            _ => {}
+        }
+    }
+    none
+}
+
+fn engine_entered_loss(output: *core.Output) -> str? {
+    let summary = core.with_log(output, core.log_summary)
+    let outcome = summary.outcome ?? return none
+    match outcome {
+        Lost(reason) => some(reason)
+        _ => none
+    }
+}
+
+/// Moves the live session of a SQL Server link to `database` with USE, keeping its transactions, temporary tables and SET options. Answers why the server refused, or none once the session is there.
+pub fn engine_entered(link: *EngineLink, database: str) -> str? {
+    let waited = engine_awaited(link)
+    match waited {
+        some(reason) => return some(reason)
+        none => {}
+    }
+    let output = core.new_output()
+    let batch = mssql.Batch { text: "USE {mssql.identifier(database)}", line: 1, repeat: 1 }
+    let job = EngineJob { work: EngineWork.Batches([batch]), output, cancel: core.new_cancel() }
+    let refused = engine_submit(link, job)
+    match refused {
+        some(reason) => return some(reason)
+        none => {}
+    }
+    for _ in 0..engine_enter_polls {
+        let summary = core.with_log(output, core.log_summary)
+        if summary.outcome != none {
+            let lost = output.engine_entered_loss()
+            match lost {
+                some(reason) => return some(reason)
+                none => return output.engine_entered_refusal()
+            }
+        }
+        time.sleep_for(duration.milliseconds(engine_poll_milliseconds))
+    }
+    some(engine_enter_timeout_reason)
+}

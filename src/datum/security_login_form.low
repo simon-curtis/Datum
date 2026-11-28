@@ -1,0 +1,509 @@
+import core
+import islands = std/ui/islands
+import mssql
+import std/slices
+import std/text
+import std/ui
+
+pub const security_login_dialog_id: str = "security-login-dialog"
+pub const security_login_name_id: str = "security-login-name"
+pub const security_login_drop_dialog_id: str = "security-login-drop-dialog"
+
+pub struct SecurityLoginModel {
+    pub creating: bool
+    pub is_sa: bool
+    pub original: mssql.LoginSpec
+    pub roles: str[]
+    pub databases: str[]
+    pub database_roles: str[][]
+}
+
+pub struct SecurityLoginValues {
+    pub name: str
+    pub windows: bool
+    pub password: str
+    pub confirm: str
+    pub policy: bool
+    pub expiration: bool
+    pub must_change: bool
+    pub database: str
+    pub language: str
+    pub disabled: bool
+    pub roles: bool[]
+    pub mapped: bool[]
+    pub mapped_roles: bool[][]
+}
+
+pub enum SecurityLoginFlag {
+    Policy
+    Expiration
+    MustChange
+    Disabled
+}
+
+fn security_roles_by_database(databases: str[], table: core.Table) -> str[][] {
+    var lists: str[][] = []
+    for database in databases {
+        var names: str[] = []
+        for row in table.rows {
+            if security_cell(row, 0) == database {
+                names.push(security_cell(row, 1))
+            }
+        }
+        lists.push(names)
+    }
+    lists
+}
+
+/// The users a login has, one for each database, with the database roles of each and whether the login owns the database, from the rows of `security_login_mappings_statement`.
+pub fn security_mappings_of(table: core.Table) -> mssql.UserMapping[] {
+    var mappings: mssql.UserMapping[] = []
+    for row in table.rows {
+        let database = security_cell(row, 0)
+        let role = security_cell(row, 2)
+        var at = -1
+        for position, mapping in mappings {
+            if mapping.database == database {
+                at = position
+            }
+        }
+        var roles: str[] = []
+        if role != "" {
+            roles.push(role)
+        }
+        if at < 0 {
+            mappings.push(mssql.UserMapping { database, user: security_cell(row, 1), roles, owner: security_flag(row, 3) })
+            continue
+        }
+        mappings[at] = mssql.UserMapping { database, user: mappings[at].user, roles: security_with(mappings[at].roles, roles), owner: mappings[at].owner }
+    }
+    mappings
+}
+
+fn security_login_original(table: core.Table, roles: core.Table, mappings: core.Table) -> mssql.LoginSpec? {
+    if table.rows.len == 0 {
+        return none
+    }
+    let row = table.rows[0]
+    let kind = if security_cell(row, 1) == "S" { mssql.LoginKind.Sql } else { mssql.LoginKind.Windows }
+    var spec = mssql.security_login_new(security_cell(row, 0), kind)
+    spec.disabled = security_flag(row, 2)
+    spec.default_database = security_cell(row, 3)
+    spec.default_language = security_cell(row, 4)
+    spec.check_policy = security_flag(row, 5)
+    spec.check_expiration = security_flag(row, 6)
+    spec.server_roles = security_column(roles, 0)
+    spec.mappings = security_mappings_of(mappings)
+    some(spec)
+}
+
+/// What the form needs to know about the server: the tables of a new login's reads are the server roles, the databases and their database roles, and an existing login's come first, as the login, its server roles and its users. None for a login that is gone.
+pub fn security_login_model(creating: bool, tables: core.Table[]) -> SecurityLoginModel? {
+    let shift = if creating { 0 } else { 3 }
+    let roles = security_column(tables[shift], 0)
+    let databases = security_column(tables[shift + 1], 0)
+    let database_roles = security_roles_by_database(databases, tables[shift + 2])
+    var original = mssql.security_login_new("", mssql.LoginKind.Sql)
+    var is_sa = false
+    if !creating {
+        original = security_login_original(tables[0], tables[1], tables[2]) ?? return none
+        is_sa = security_flag(tables[0].rows[0], 7)
+    }
+    some(SecurityLoginModel { creating, is_sa, original, roles, databases, database_roles })
+}
+
+/// The values a form starts with: SSMS's defaults for a new login, and what the server holds for an existing one.
+pub fn security_login_values(model: SecurityLoginModel) -> SecurityLoginValues {
+    var mapped: bool[] = []
+    var mapped_roles: bool[][] = []
+    for position, database in model.databases {
+        var roles: str[] = []
+        var present = false
+        for mapping in model.original.mappings {
+            if mapping.database == database {
+                present = true
+                roles = mapping.roles
+            }
+        }
+        mapped.push(present)
+        mapped_roles.push(security_flags_of(model.database_roles[position], roles))
+    }
+    let original = model.original
+    return SecurityLoginValues {
+        name: original.name,
+        windows: original.kind == mssql.LoginKind.Windows && !model.creating,
+        password: "",
+        confirm: "",
+        policy: original.check_policy,
+        expiration: original.check_expiration,
+        must_change: false,
+        database: if model.creating { "master" } else { original.default_database },
+        language: original.default_language,
+        disabled: original.disabled,
+        roles: security_flags_of(model.roles, original.server_roles),
+        mapped,
+        mapped_roles
+    }
+}
+
+/// `values` with the check `flag` turned over, and the checks that cannot hold without it turned off or on with it: expiration needs the policy, and a forced change needs both.
+pub fn security_login_flipped(values: SecurityLoginValues, flag: SecurityLoginFlag) -> SecurityLoginValues {
+    var next = values
+    match flag {
+        Policy => {
+            next.policy = !values.policy
+            if !next.policy {
+                next.expiration = false
+                next.must_change = false
+            }
+        }
+        Expiration => {
+            next.expiration = !values.expiration
+            if next.expiration {
+                next.policy = true
+            } else {
+                next.must_change = false
+            }
+        }
+        MustChange => {
+            next.must_change = !values.must_change
+            if next.must_change {
+                next.policy = true
+                next.expiration = true
+            }
+        }
+        Disabled => {
+            next.disabled = !values.disabled
+        }
+    }
+    next
+}
+
+/// `values` with the mapping of the database at `at` turned over; unmapping it clears the roles chosen there.
+pub fn security_login_database_flipped(values: SecurityLoginValues, model: SecurityLoginModel, at: i64) -> SecurityLoginValues {
+    var next = values
+    next.mapped = tree_admin_flipped(values.mapped, at)
+    if !next.mapped[at] {
+        next.mapped_roles = slice_replaced(values.mapped_roles, at, security_flags_of(model.database_roles[at], []))
+    }
+    next
+}
+
+/// `values` with the role at `role` of the database at `at` turned over; choosing a role maps the database.
+pub fn security_login_role_flipped(values: SecurityLoginValues, at: i64, role: i64) -> SecurityLoginValues {
+    var next = values
+    next.mapped_roles = slice_replaced(values.mapped_roles, at, tree_admin_flipped(values.mapped_roles[at], role))
+    if next.mapped_roles[at][role] {
+        next.mapped = slice_replaced(values.mapped, at, true)
+    }
+    next
+}
+
+fn security_login_mapping_in(model: SecurityLoginModel, database: str) -> mssql.UserMapping? {
+    for existing in model.original.mappings {
+        if existing.database == database {
+            return some(existing)
+        }
+    }
+    none
+}
+
+fn security_login_owns(model: SecurityLoginModel, database: str) -> bool {
+    let held = security_login_mapping_in(model, database) ?? return false
+    held.owner
+}
+
+/// The login the values describe.
+pub fn security_login_spec(model: SecurityLoginModel, values: SecurityLoginValues) -> mssql.LoginSpec {
+    let kind = if model.creating { if values.windows { mssql.LoginKind.Windows } else { mssql.LoginKind.Sql } } else { model.original.kind }
+    let name = if model.creating { text.trim(values.name) } else { model.original.name }
+    var spec = mssql.security_login_new(name, kind)
+    spec.password = values.password
+    spec.check_policy = values.policy
+    spec.check_expiration = values.expiration
+    spec.must_change = values.must_change
+    spec.default_database = text.trim(values.database)
+    spec.default_language = text.trim(values.language)
+    spec.disabled = values.disabled
+    spec.server_roles = if model.is_sa { model.original.server_roles } else { security_chosen(model.roles, values.roles) }
+    var mappings: mssql.UserMapping[] = []
+    for position, database in model.databases {
+        let held = security_login_mapping_in(model, database) ?? mssql.UserMapping { database, user: "", roles: [], owner: false }
+        if held.owner {
+            mappings.push(held)
+            continue
+        }
+        if !values.mapped[position] {
+            continue
+        }
+        mappings.push(mssql.UserMapping { database, user: held.user, roles: security_chosen(model.database_roles[position], values.mapped_roles[position]), owner: false })
+    }
+    spec.mappings = mappings
+    spec
+}
+
+/// The steps the values save and the reason they cannot save yet.
+pub fn security_login_plan(model: SecurityLoginModel, values: SecurityLoginValues) -> SecurityPlan {
+    let spec = security_login_spec(model, values)
+    var problem = mssql.security_login_error(spec, values.confirm, model.creating)
+    let moved = model.creating || spec.default_database != model.original.default_database
+    if problem == none && moved && spec.default_database != "" && !slices.contains(model.databases, spec.default_database) {
+        problem = some("The default database {spec.default_database} is not open to this connection")
+    }
+    var steps: mssql.SecurityStep[] = []
+    if model.creating {
+        steps = mssql.security_login_create(spec)
+    } else {
+        steps = mssql.security_login_alter(model.original, spec)
+    }
+    SecurityPlan { steps, problem }
+}
+
+fn security_login_with_name(values: SecurityLoginValues, name: str) -> SecurityLoginValues {
+    var next = values
+    next.name = name
+    next
+}
+
+fn security_login_with_windows(values: SecurityLoginValues, windows: bool) -> SecurityLoginValues {
+    var next = values
+    next.windows = windows
+    next
+}
+
+fn security_login_with_password(values: SecurityLoginValues, password: str) -> SecurityLoginValues {
+    var next = values
+    next.password = password
+    next
+}
+
+fn security_login_with_confirm(values: SecurityLoginValues, confirm: str) -> SecurityLoginValues {
+    var next = values
+    next.confirm = confirm
+    next
+}
+
+fn security_login_with_database(values: SecurityLoginValues, database: str) -> SecurityLoginValues {
+    var next = values
+    next.database = database
+    next
+}
+
+fn security_login_with_language(values: SecurityLoginValues, language: str) -> SecurityLoginValues {
+    var next = values
+    next.language = language
+    next
+}
+
+fn security_login_with_server_role(values: SecurityLoginValues, at: i64) -> SecurityLoginValues {
+    var next = values
+    next.roles = tree_admin_flipped(values.roles, at)
+    next
+}
+
+fn security_login_text(look: islands.Theme, values: ui.Signal[SecurityLoginValues], id: str, label: str, current: str, hint: str, edit: fn(SecurityLoginValues, str) -> SecurityLoginValues) -> ui.Element {
+    islands.form_field(look, id, label, current, hint, fn(entered: str) { ui.update(values, fn(security_login_values: SecurityLoginValues) -> SecurityLoginValues { edit(security_login_values, entered) }) })
+}
+
+fn security_login_secret(cx: ui.Context, look: islands.Theme, values: ui.Signal[SecurityLoginValues], id: str, label: str, hint: str, read: fn(SecurityLoginValues) -> str, edit: fn(SecurityLoginValues, str) -> SecurityLoginValues) -> ui.Element {
+    islands.form_secret(look, cx, id, label, hint, fn() -> str { read(ui.get(values)) }, fn(entered: str) { ui.update(values, fn(security_login_values: SecurityLoginValues) -> SecurityLoginValues { edit(security_login_values, entered) }) })
+}
+
+fn security_login_check(look: islands.Theme, values: ui.Signal[SecurityLoginValues], id: str, label: str, on: bool, flag: SecurityLoginFlag) -> ui.Element {
+    islands.checkbox(look, id, label, on, fn() { ui.update(values, fn(security_login_values: SecurityLoginValues) -> SecurityLoginValues { security_login_flipped(security_login_values, flag) }) })
+}
+
+fn security_login_kind(look: islands.Theme, values: ui.Signal[SecurityLoginValues]) -> ui.Element {
+    let current = ui.get(values)
+    let windows = islands.segment(look, "security-login-windows", "Windows authentication", current.windows, fn() { ui.update(values, fn(security_login_values: SecurityLoginValues) -> SecurityLoginValues { security_login_with_windows(security_login_values, true) }) })
+    let sql = islands.segment(look, "security-login-sql", "SQL Server authentication", !current.windows, fn() { ui.update(values, fn(security_login_values: SecurityLoginValues) -> SecurityLoginValues { security_login_with_windows(security_login_values, false) }) })
+    ui.row(ui.div()).child(islands.segmented(look, [windows, sql]))
+}
+
+fn security_login_password(cx: ui.Context, look: islands.Theme, model: SecurityLoginModel, values: ui.Signal[SecurityLoginValues]) -> ui.Element[] {
+    let current = ui.get(values)
+    let hint = if model.creating { "Password" } else { "Leave blank to keep the current password" }
+    let password = security_login_secret(cx, look, values, "security-login-password", "Password", hint, fn(security_login_values: SecurityLoginValues) -> str { security_login_values.password }, security_login_with_password)
+    let confirm = security_login_secret(cx, look, values, "security-login-confirm", "Confirm password", "Confirm password", fn(security_login_values: SecurityLoginValues) -> str { security_login_values.confirm }, security_login_with_confirm)
+    let policy = security_login_check(look, values, "security-login-policy", "Enforce password policy", current.policy, SecurityLoginFlag.Policy)
+    let expiration = security_login_check(look, values, "security-login-expiration", "Enforce password expiration", current.expiration, SecurityLoginFlag.Expiration)
+    let change = security_login_check(look, values, "security-login-must-change", "Change the password at the next login", current.must_change, SecurityLoginFlag.MustChange)
+    [tree_admin_row([password, confirm]), ui.row(ui.div()).flex_wrap().gap(islands.step(3.0)).children([policy, expiration, change])]
+}
+
+fn security_login_mappings(look: islands.Theme, model: SecurityLoginModel, values: ui.Signal[SecurityLoginValues]) -> ui.Element[] {
+    let current = ui.get(values)
+    var selectable: i64[] = []
+    var labels: str[] = []
+    var flags: bool[] = []
+    var owned: str[] = []
+    for position, database in model.databases {
+        if security_login_owns(model, database) {
+            owned.push(database)
+            continue
+        }
+        selectable.push(position)
+        labels.push(database)
+        flags.push(current.mapped[position])
+    }
+    let flipped = fn(at: i64) { ui.update(values, fn(security_login_values: SecurityLoginValues) -> SecurityLoginValues { security_login_database_flipped(security_login_values, model, selectable[at]) }) }
+    var parts: ui.Element[] = [security_heading(look, "User mapping"), islands.check_group(look, "security-login-map", labels, flags, flipped)]
+    for database in owned {
+        parts.push(islands.form_caption(look, "Owner of {database}"))
+    }
+    for position in selectable {
+        let database = model.databases[position]
+        if !current.mapped[position] {
+            continue
+        }
+        let at = position
+        let chosen = fn(role: i64) { ui.update(values, fn(security_login_values: SecurityLoginValues) -> SecurityLoginValues { security_login_role_flipped(security_login_values, at, role) }) }
+        parts.push(islands.form_caption(look, "Database roles in {database}"))
+        parts.push(islands.check_group(look, "security-login-roles-{position}", model.database_roles[position], current.mapped_roles[position], chosen))
+    }
+    parts
+}
+
+fn security_login_fields(cx: ui.Context, look: islands.Theme, model: SecurityLoginModel, values: ui.Signal[SecurityLoginValues]) -> ui.Element[] {
+    let current = ui.get(values)
+    var fields: ui.Element[] = []
+    if model.creating {
+        let hint = if current.windows { "DOMAIN\\user" } else { "Login name" }
+        fields.push(security_login_text(look, values, security_login_name_id, "Login name", current.name, hint, security_login_with_name))
+        fields.push(security_login_kind(look, values))
+    } else {
+        fields.push(islands.form_caption(look, model.original.name))
+    }
+    let sql = if model.creating { !current.windows } else { model.original.kind == mssql.LoginKind.Sql }
+    if sql {
+        for field in security_login_password(cx, look, model, values) {
+            fields.push(field)
+        }
+    }
+    let database = security_login_text(look, values, "security-login-database", "Default database", current.database, "master", security_login_with_database)
+    let language = security_login_text(look, values, "security-login-language", "Default language", current.language, "us_english", security_login_with_language)
+    fields.push(tree_admin_row([database, language]))
+    fields.push(security_login_check(look, values, "security-login-disabled", "Login is disabled", current.disabled, SecurityLoginFlag.Disabled))
+    if !model.is_sa {
+        let toggled = fn(at: i64) { ui.update(values, fn(security_login_values: SecurityLoginValues) -> SecurityLoginValues { security_login_with_server_role(security_login_values, at) }) }
+        fields.push(security_heading(look, "Server roles"))
+        fields.push(islands.check_group(look, "security-login-server-roles", model.roles, current.roles, toggled))
+    }
+    for part in security_login_mappings(look, model, values) {
+        fields.push(part)
+    }
+    fields
+}
+
+fn security_login_saved(cx: ui.Context, run: fn(TreeStatement), server: str, path: core.Path, model: SecurityLoginModel, values: ui.Signal[SecurityLoginValues]) -> fn() {
+    fn() {
+        let plan = security_login_plan(model, ui.get(values))
+        let name = security_login_spec(model, ui.get(values)).name
+        let after = if model.creating { TreeAfter.Added } else { TreeAfter.Changed }
+        security_saved(cx, run, security_login_dialog_id, server, path, plan.steps, after, "Saved login {mssql.identifier(name)}")
+    }
+}
+
+fn security_login_card(cx: ui.Context, look: islands.Theme, run: fn(TreeStatement), server: str, path: core.Path, model: SecurityLoginModel, values: ui.Signal[SecurityLoginValues]) -> ui.Element {
+    let plan = security_login_plan(model, ui.get(values))
+    let title = if model.creating { "New login" } else { "Login properties" }
+    let save = security_login_saved(cx, run, server, path, model, values)
+    security_card(cx, look, security_login_dialog_id, title, "Save", plan, security_login_fields(cx, look, model, values), save)
+}
+
+/// Opens the login form on `model`, saving through `run`.
+pub fn security_login_shown(state: ui.Signal[Shell], run: fn(TreeStatement), server: str, path: core.Path, model: SecurityLoginModel) {
+    let cx = ui.get(state).host.context ?? return
+    let values = ui.signal(cx, security_login_values(model))
+    let card = fn(context: ui.Context, look: islands.Theme) -> ui.Element { security_login_card(context, look, run, server, path, model, values) }
+    let focus = if model.creating { security_login_name_id } else { "" }
+    security_shown(state, security_login_dialog_id, focus, card)
+}
+
+fn security_login_read_shown(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path, creating: bool, tables: core.Table[]) {
+    let model = security_login_model(creating, tables) ?? return security_refused(state, "{core.path_name(path)} no longer exists")
+    security_login_shown(state, security_run(state), subject.server, path, model)
+}
+
+fn security_login_shared_reads() -> str[] {
+    [mssql.security_server_roles_statement, mssql.security_databases_statement(), mssql.security_database_roles_statement()]
+}
+
+/// Opens the form that creates a login, once the server roles and databases it offers are read.
+pub fn security_login_new_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let shown = fn(tables: core.Table[]) { security_login_read_shown(state, subject, path, true, tables) }
+    security_read_opened(state, subject.server, security_login_shared_reads(), shown)
+}
+
+/// Opens the form that edits the login at `path`, once it, its server roles and its users are read.
+pub fn security_login_edit_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let name = core.path_name(path)
+    let own = [mssql.security_login_statement(name), mssql.security_login_roles_statement(name), mssql.security_login_mappings_statement(name)]
+    let shown = fn(tables: core.Table[]) { security_login_read_shown(state, subject, path, false, tables) }
+    security_read_opened(state, subject.server, slices.concat(own, security_login_shared_reads()), shown)
+}
+
+fn security_login_toggled(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path, enabled: bool) {
+    let name = core.path_name(path)
+    let step = mssql.security_login_enabled(name, enabled)
+    security_run(state)(security_statement(subject.server, path, [step], TreeAfter.Changed, step.shown))
+}
+
+/// Enables the login at `path`.
+pub fn security_login_enable_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    security_login_toggled(state, subject, path, true)
+}
+
+/// Disables the login at `path`.
+pub fn security_login_disable_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    security_login_toggled(state, subject, path, false)
+}
+
+/// The sentence that says which users a dropped login leaves without one, or none when it leaves none.
+pub fn security_login_orphans(mappings: mssql.UserMapping[]) -> str? {
+    if mappings.len == 0 {
+        return none
+    }
+    var users: str[] = []
+    for mapping in mappings {
+        users.push("{mapping.user} in {mapping.database}")
+    }
+    some("These database users are left without a login: {text.join(users, ", ")}")
+}
+
+/// The databases the mappings show the login owning, which the server will not let it be dropped while it does.
+pub fn security_login_owned(mappings: mssql.UserMapping[]) -> str[] {
+    var databases: str[] = []
+    for mapping in mappings {
+        if mapping.owner {
+            databases.push(mapping.database)
+        }
+    }
+    databases
+}
+
+fn security_login_drop_shown(state: ui.Signal[Shell], run: fn(TreeStatement), server: str, path: core.Path, tables: core.Table[]) {
+    let name = core.path_name(path)
+    if tables[0].rows.len == 0 {
+        return security_refused(state, "{name} no longer exists")
+    }
+    if security_flag(tables[0].rows[0], 7) {
+        return security_refused(state, "{name} is the sa login and cannot be dropped")
+    }
+    let mappings = security_mappings_of(tables[1])
+    let owned = security_login_owned(mappings)
+    if owned.len > 0 {
+        return security_refused(state, "{name} owns {text.join(owned, ", ")}. Change the owner before dropping the login")
+    }
+    let orphans = security_login_orphans(mappings)
+    let note = orphans ?? "No database user is left without a login"
+    let step = mssql.security_login_drop(name)
+    security_confirm_opened(state, run, security_login_drop_dialog_id, "Drop login {name}", "Drop", note, server, path, [step], TreeAfter.Removed, step.shown)
+}
+
+/// Opens the confirm that drops the login at `path`, naming the database users it leaves without one.
+pub fn security_login_drop_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let name = core.path_name(path)
+    let shown = fn(tables: core.Table[]) { security_login_drop_shown(state, security_run(state), subject.server, path, tables) }
+    security_read_opened(state, subject.server, [mssql.security_login_statement(name), mssql.security_login_mappings_statement(name)], shown)
+}

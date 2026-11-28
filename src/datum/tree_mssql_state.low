@@ -1,0 +1,150 @@
+import core
+import islands = std/ui/islands
+import mssql
+import profiles
+import std/text
+import std/ui
+
+pub const tree_mssql_offline_dialog_id: str = "tree-mssql-offline-dialog"
+pub const tree_mssql_offline_label: str = "Take offline…"
+pub const tree_mssql_online_label: str = "Bring online"
+pub const tree_mssql_detach_label: str = "Detach…"
+
+fn tree_mssql_database_name(path: core.Path) -> str? {
+    match path {
+        Database(name) => some(name)
+        _ => none
+    }
+}
+
+fn tree_mssql_is_online(detail: str) -> bool {
+    detail == "" || text.equal_fold(detail, "online")
+}
+
+/// The items that change the state of the SQL Server database at `path`, given the state its server listed it in (empty for online): Take offline and Detach while it is online, Bring online while it is offline, and none for a system database or a state a statement cannot move it out of.
+pub fn tree_mssql_state_entries(detail: str, path: core.Path) -> TreeMenuEntry[] {
+    let name = tree_mssql_database_name(path) ?? return []
+    if tree_system_database(profiles.Kind.SqlServer, name) {
+        return []
+    }
+    if tree_mssql_is_online(detail) {
+        return [tree_entry_tool(tree_mssql_offline_label, "power-off", tree_mssql_offline_opened), tree_entry_tool(tree_mssql_detach_label, "unplug", tree_mssql_detach_asked)]
+    }
+    if text.equal_fold(detail, "offline") {
+        return [tree_entry_tool(tree_mssql_online_label, "power", tree_mssql_online_run)]
+    }
+    []
+}
+
+fn tree_mssql_listed_state(state: ui.Signal[Shell], server: str, name: str) -> str {
+    let load = tree_load_of(ui.get(state).servers.tree, server, core.Path.Server) ?? return ""
+    match load {
+        Loaded(nodes) => {
+            for node in nodes {
+                match node.path {
+                    Database(listed) => {
+                        if listed == name {
+                            return node.detail ?? ""
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+/// `entries` of the SQL Server database at `path` without Maintenance and Properties while its server lists it in a state other than online, because neither DBCC, UPDATE STATISTICS, ALTER INDEX nor ALTER DATABASE options reach a database that is not online.
+pub fn tree_mssql_offline_filtered(state: ui.Signal[Shell], server: str, path: core.Path, entries: TreeMenuEntry[]) -> TreeMenuEntry[] {
+    let name = tree_mssql_database_name(path) ?? return entries
+    if tree_mssql_is_online(tree_mssql_listed_state(state, server, name)) {
+        return entries
+    }
+    var kept: TreeMenuEntry[] = []
+    for entry in entries {
+        if entry.label != tree_mssql_properties_label && entry.label != tree_mssql_maintain_label {
+            kept.push(entry)
+        }
+    }
+    kept
+}
+
+/// The state items of the database a right-click landed on, from what its server listed, for a SQL Server connection only.
+pub fn tree_mssql_state_items(state: ui.Signal[Shell], kind: profiles.Kind, subject: TreeSubject, path: core.Path) -> islands.MenuItem[] {
+    var items: islands.MenuItem[] = []
+    let name = tree_mssql_database_name(path) ?? return items
+    if kind != profiles.Kind.SqlServer {
+        return items
+    }
+    let detail = tree_mssql_listed_state(state, subject.server, name)
+    for entry in tree_mssql_state_entries(detail, path) {
+        items.push(tree_menu_item(state, subject, path, entry))
+    }
+    items
+}
+
+/// The statement that takes the database at `path` offline on the connection under `server`.
+pub fn tree_mssql_offline_statement(server: str, path: core.Path, name: str, rollback: bool) -> TreeStatement {
+    TreeStatement { server, path, sql: mssql.properties_offline(name, rollback), after: TreeAfter.Changed }
+}
+
+struct TreeMssqlOfflineFields {
+    name: str
+    rollback: ui.Signal[bool]
+}
+
+fn tree_mssql_offline_fields(cx: ui.Context, name: str) -> TreeMssqlOfflineFields {
+    TreeMssqlOfflineFields { name, rollback: ui.signal(cx, false) }
+}
+
+fn tree_mssql_offline_planned(server: str, path: core.Path, fields: TreeMssqlOfflineFields) -> TreeStatement {
+    tree_mssql_offline_statement(server, path, fields.name, ui.get(fields.rollback))
+}
+
+fn tree_mssql_offline_saved(state: ui.Signal[Shell], server: str, path: core.Path, fields: TreeMssqlOfflineFields) -> fn() {
+    fn() {
+        let cx = ui.get(state).host.context ?? return
+        let statement = tree_mssql_offline_planned(server, path, fields)
+        ui.close_overlay(cx, tree_mssql_offline_dialog_id)
+        tree_statement_run(state, statement)
+    }
+}
+
+fn tree_mssql_offline_card(cx: ui.Context, look: islands.Theme, tree_mssql_offline_fields: TreeMssqlOfflineFields, save: fn()) -> ui.Element {
+    let sql = mssql.properties_offline(tree_mssql_offline_fields.name, ui.get(tree_mssql_offline_fields.rollback))
+    let card = islands.FormCard { id: tree_mssql_offline_dialog_id, title: "Take {tree_mssql_offline_fields.name} offline", verb: "Take offline", verb_id: "dialog-save", preview: sql }
+    var fields = [tree_admin_toggle(look, "mssql-offline-rollback", "Roll back open transactions and disconnect other sessions", tree_mssql_offline_fields.rollback)]
+    if ui.get(tree_mssql_offline_fields.rollback) {
+        fields.push(islands.form_failure(look, "Every other session on {tree_mssql_offline_fields.name} is disconnected and its open transaction is rolled back."))
+    } else {
+        fields.push(islands.form_note(look, "Fails at once while another session is using {tree_mssql_offline_fields.name}."))
+    }
+    islands.form_card(cx, look, card, fields, save, dialog_kept).focusable()
+}
+
+/// Opens the form that takes the database at `path` offline, with the rollback of other sessions off until it is ticked. Asking for it overtakes a properties read still on its way.
+pub fn tree_mssql_offline_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let name = tree_mssql_database_name(path) ?? return
+    let cx = ui.get(state).host.context ?? return
+    let _ = tree_form_asked(state)
+    let fields = tree_mssql_offline_fields(cx, name)
+    let save = tree_mssql_offline_saved(state, subject.server, path, fields)
+    tree_admin_shown(state, tree_mssql_offline_dialog_id, "", fn(host: ui.Context, look: islands.Theme) -> ui.Element { tree_mssql_offline_card(host, look, fields, save) })
+}
+
+/// Brings the database at `path` online and reloads its connection's databases.
+pub fn tree_mssql_online_run(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let name = tree_mssql_database_name(path) ?? return
+    let sql = mssql.properties_online(name)
+    tree_statement_run(state, TreeStatement { server: subject.server, path, sql, after: TreeAfter.Changed })
+}
+
+/// Asks before detaching the database at `path`, then detaches it and reloads its connection's databases. Asking overtakes a properties read still on its way.
+pub fn tree_mssql_detach_asked(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let name = tree_mssql_database_name(path) ?? return
+    let _ = tree_form_asked(state)
+    let sql = mssql.properties_detach(name)
+    tree_statement_offered(state, TreeStatement { server: subject.server, path, sql, after: TreeAfter.Removed }, some("Detach"))
+}

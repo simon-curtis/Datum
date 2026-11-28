@@ -1,0 +1,158 @@
+import std/slices
+import std/testing
+import std/text
+
+const heard_within_millis = 5000
+
+struct Heard {
+    link: i64
+    message: Message
+}
+
+fn next_event(events: chan[LinkEvent]) -> LinkEvent? {
+    select {
+        event = <-events => event
+        after(heard_within_millis) => none
+    }
+}
+
+fn opened_link(t: *testing.T, events: chan[LinkEvent]) -> i64 {
+    let event = next_event(events) ?? LinkEvent.Closed(-1, "no event arrived")
+    match event {
+        Opened(link) => link
+        _ => {
+            t.fatal("expected an opened link, got {event}")
+            -1
+        }
+    }
+}
+
+fn heard_message(t: *testing.T, events: chan[LinkEvent]) -> Heard {
+    let event = next_event(events) ?? LinkEvent.Closed(-1, "no event arrived")
+    match event {
+        Delivered(link, message) => Heard { link, message }
+        _ => {
+            t.fatal("expected a message, got {event}")
+            Heard { link: -1, message: Message.Left(-1) }
+        }
+    }
+}
+
+fn closed_reason(t: *testing.T, events: chan[LinkEvent], expected_link: i64) -> str {
+    let event = next_event(events) ?? LinkEvent.Opened(-1)
+    match event {
+        Closed(link, reason) => {
+            t.equal(link, expected_link)
+            reason
+        }
+        _ => {
+            t.fatal("expected the link to close, got {event}")
+            ""
+        }
+    }
+}
+
+fn expect_left(t: *testing.T, heard: Heard, from: i64, replica: i64) {
+    t.equal(heard.link, from)
+    match heard.message {
+        Left(who) => t.equal(who, replica)
+        _ => t.error("expected a departure")
+    }
+}
+
+fn expect_refusal(t: *testing.T, heard: Heard, from: i64, reason: str) {
+    t.equal(heard.link, from)
+    match heard.message {
+        Refused(why) => t.equal(why, reason)
+        _ => t.error("expected a refusal")
+    }
+}
+
+fn test_a_guest_holding_the_code_reaches_the_host_and_a_wrong_key_is_turned_away(t: *testing.T) {
+    let host_events = chan[LinkEvent](16)
+    var invite = new_invite(["127.0.0.1"], 0)
+    using host = listen(invite.key, "host", host_events) catch {
+        e => {
+            t.fatal("the host could not listen: {e}")
+            return
+        }
+    }
+    invite.port = host.handle.port
+    let guest_events = chan[LinkEvent](16)
+    using guest = dial(invite, "guest", guest_events)
+    t.equal(opened_link(t, guest_events), 0)
+    let link = opened_link(t, host_events)
+
+    send_outgoing(guest.handle, [Outgoing { to: Target.Everyone, message: Message.Left(7) }])
+    expect_left(t, heard_message(t, host_events), link, 7)
+    send_outgoing(host.handle, [Outgoing { to: Target.Only(link), message: Message.Refused("full") }])
+    expect_refusal(t, heard_message(t, guest_events), 0, "full")
+
+    var wrong = invite
+    var key = slices.clone(invite.key)
+    key[0] = key[0] ^ 1
+    wrong.key = key
+    let stranger_events = chan[LinkEvent](16)
+    using stranger = dial(wrong, "stranger", stranger_events)
+    let reason = closed_reason(t, stranger_events, 0)
+    t.is_true(text.contains(reason, "key") || text.contains(reason, "left"))
+}
+
+fn test_a_host_with_no_listener_behind_its_address_reports_every_attempt(t: *testing.T) {
+    let events = chan[LinkEvent](16)
+    using guest = dial(new_invite(["127.0.0.1"], 1), "guest", events)
+
+    let reason = closed_reason(t, events, 0)
+
+    t.is_true(text.starts_with(reason, "The host could not be reached on port 1 (127.0.0.1: "))
+    t.is_true(text.ends_with(reason, ")"))
+}
+
+fn test_closing_a_link_ends_it_on_both_sides(t: *testing.T) {
+    let host_events = chan[LinkEvent](16)
+    var invite = new_invite(["127.0.0.1"], 0)
+    using host = listen(invite.key, "host", host_events) catch {
+        e => {
+            t.fatal("the host could not listen: {e}")
+            return
+        }
+    }
+    invite.port = host.handle.port
+    let guest_events = chan[LinkEvent](16)
+    using guest = dial(invite, "guest", guest_events)
+    opened_link(t, guest_events)
+    let link = opened_link(t, host_events)
+
+    close_link(host.handle, link)
+
+    t.equal(closed_reason(t, host_events, link), "The link closed")
+    closed_reason(t, guest_events, 0)
+}
+
+fn test_a_message_reaches_every_link_but_the_one_it_skips(t: *testing.T) {
+    let host_events = chan[LinkEvent](16)
+    var invite = new_invite(["127.0.0.1"], 0)
+    using host = listen(invite.key, "host", host_events) catch {
+        e => {
+            t.fatal("the host could not listen: {e}")
+            return
+        }
+    }
+    invite.port = host.handle.port
+    let first_events = chan[LinkEvent](16)
+    using first = dial(invite, "first", first_events)
+    opened_link(t, first_events)
+    let first_link = opened_link(t, host_events)
+    let second_events = chan[LinkEvent](16)
+    using second = dial(invite, "second", second_events)
+    opened_link(t, second_events)
+    let second_link = opened_link(t, host_events)
+
+    send_outgoing(host.handle, [Outgoing { to: Target.Except(first_link), message: Message.Left(3) }])
+    expect_left(t, heard_message(t, second_events), 0, 3)
+    send_outgoing(host.handle, [Outgoing { to: Target.Everyone, message: Message.Refused("done") }])
+
+    expect_refusal(t, heard_message(t, first_events), 0, "done")
+    expect_refusal(t, heard_message(t, second_events), 0, "done")
+    t.is_true(first_link != second_link)
+}

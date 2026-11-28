@@ -1,0 +1,154 @@
+import islands = std/ui/islands
+import search
+import std/filepath
+import std/ui
+import std/ui/platform
+
+pub const search_include_id: str = "search-include"
+pub const search_collapse_id: str = "search-collapse"
+pub const search_scope_clear_id: str = "search-scope-clear"
+pub const search_list_id: str = "search-results"
+const search_toggle_size: f32 = 22.0
+const search_query_hint: str = "Search"
+const search_include_hint: str = "Files to include, such as *.sql, Tables/**"
+const search_box_height: f32 = 26.0
+const search_hit_indent: f32 = 36.0
+const search_row_height: f32 = islands.control_height - 4.0
+
+fn search_entered(state: ui.Signal[Shell]) -> fn(platform.KeyEvent) -> bool {
+    fn(event: platform.KeyEvent) -> bool {
+        if !event.pressed {
+            return false
+        }
+        match event.key {
+            Named(named) => {
+                if named != platform.NamedKey.Enter {
+                    return false
+                }
+                search_start(state)
+                true
+            }
+            Character(_) => false
+        }
+    }
+}
+
+fn search_entry(look: islands.Theme, name: str, value: str, hint: str, em: f32, changed: fn(str), entered: fn(platform.KeyEvent) -> bool) -> ui.Element {
+    let entry = ui.field(value).id(name).grow(1.0).text_size(em).placeholder(hint).placeholder_color(look.faint).on_change(changed).on_key(entered)
+    ui.row(ui.div()).grow(1.0).items_center().child(entry)
+}
+
+fn search_option(state: ui.Signal[Shell], look: islands.Theme, name: str, glyph: str, tip: str, on: bool, flip: fn(SearchState) -> SearchState) -> ui.Element {
+    islands.tooltip(look, islands.toggle_button(look, name, glyph, on, search_toggle_size, search_option_toggled(state, flip)), tip)
+}
+
+fn search_query_box(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let entry = search_entry(look, search_field_id, shell.search.query, search_query_hint, islands.body_size, search_query_typed(state), search_entered(state))
+    let case = search_option(state, look, "search-case", "case-sensitive", "Match case", shell.search.case, search_case_toggled)
+    let word = search_option(state, look, "search-word", "whole-word", "Match whole word", shell.search.word, search_word_toggled)
+    let pattern = search_option(state, look, "search-regex", "regex", "Use regular expression", shell.search.regex, search_regex_toggled)
+    let options = ui.row(ui.div()).items_center().children([case, word, pattern, spacer(islands.step(1.0))])
+    let left = ui.row(ui.div()).grow(1.0).items_center().child(spacer(islands.step(2.0))).child(entry)
+    ui.row(ui.div()).height(search_box_height).items_center().gap(islands.step(1.0)).rounded(islands.radius).background(look.control).child(left).child(options)
+}
+
+fn search_include_box(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let entry = search_entry(look, search_include_id, shell.search.include, search_include_hint, islands.small_size, search_include_typed(state), search_entered(state))
+    ui.row(ui.div()).height(search_box_height).items_center().padding_xy(islands.step(2.0), 0.0).rounded(islands.radius).background(look.control).text_size(islands.small_size).child(entry)
+}
+
+fn search_scope_row(state: ui.Signal[Shell], look: islands.Theme, folder: str) -> ui.Element {
+    let shown = ui.row(ui.div()).grow(1.0).min_width(0.0).overflow_hidden().child(ui.text(folder).nowrap().ellipsis())
+    let clear = islands.tooltip(look, islands.icon_button(look, search_scope_clear_id, "x", search_scope_cleared(state)), search_whole_workspace_tip)
+    ui.row(ui.div()).items_center().gap(islands.step(1.0)).text_size(islands.small_size).text_color(look.muted).child(islands.small_icon_in("folder-search", look.faint)).child(shown).child(clear)
+}
+
+fn search_summary_row(look: islands.Theme, search: SearchState, summary: str) -> ui.Element {
+    let colour = if search_failed(search) { look.danger } else { look.faint }
+    ui.row(ui.div()).min_width(0.0).text_size(islands.small_size).text_color(colour).child(ui.text(summary))
+}
+
+fn search_form(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    var rows: ui.Element[] = [search_query_box(state, shell, look), search_include_box(state, shell, look)]
+    match shell.search.scope {
+        some(folder) => rows.push(search_scope_row(state, look, folder))
+        none => {}
+    }
+    match search_summary(shell.search) {
+        some(summary) => rows.push(search_summary_row(look, shell.search, summary))
+        none => {}
+    }
+    let fields = ui.column(ui.div()).shrink(0.0).gap(islands.step(2.0)).padding(islands.step(2.0)).children(rows)
+    ui.column(ui.div()).shrink(0.0).child(fields).child(islands.line(look))
+}
+
+fn search_marked_text(look: islands.Theme, shown: str) -> ui.Element {
+    ui.text(shown).nowrap().shrink(0.0).background(look.find_match).text_color(look.text)
+}
+
+fn search_plain_text(shown: str) -> ui.Element {
+    ui.text(shown).nowrap().shrink(0.0)
+}
+
+fn search_hit_parts(look: islands.Theme, hit: search.Hit) -> ui.Element[] {
+    var parts: ui.Element[] = []
+    var at = 0
+    for mark in hit.marks {
+        if mark.start < at || mark.end > hit.shown.len {
+            continue
+        }
+        if mark.start > at {
+            parts.push(search_plain_text(hit.shown[at..mark.start]))
+        }
+        parts.push(search_marked_text(look, hit.shown[mark.start..mark.end]))
+        at = mark.end
+    }
+    if at < hit.shown.len {
+        parts.push(search_plain_text(hit.shown[at..]))
+    }
+    parts
+}
+
+fn search_file_row(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, index: i64, file: i64) -> ui.Element {
+    let found = shell.search.results[file]
+    let chevron = islands.small_icon_in(if search_is_collapsed(shell.search, found.path) { "chevron-right" } else { "chevron-down" }, look.faint)
+    let folder = ui.row(ui.div()).grow(1.0).min_width(0.0).overflow_hidden().text_size(islands.small_size).text_color(look.faint).child(ui.text(search_folder_text(shell.files.tree.workspace, found.path)).nowrap().ellipsis())
+    islands.row(look, "search-row-{index}", false, search_file_clicked(state, found.path)).height(search_row_height).gap(islands.step(1.0)).child(chevron).child(islands.small_icon("file-code")).child(ui.text(filepath.base(found.path)).nowrap().shrink(0.0)).child(folder).child(islands.kbd(look, "{found.hits.len}"))
+}
+
+fn search_hit_row(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, index: i64, file: i64, position: i64) -> ui.Element {
+    let found = shell.search.results[file]
+    let hit = found.hits[position]
+    let number = ui.text("{hit.line}").nowrap().shrink(0.0).text_size(islands.caption_size).text_color(look.faint)
+    let content = ui.row(ui.div()).grow(1.0).min_width(0.0).items_center().overflow_hidden().font_family(islands.code_font).text_size(islands.small_size).children(search_hit_parts(look, hit))
+    islands.row(look, "search-row-{index}", search_is_chosen(shell.search, found.path, position), search_hit_clicked(state, file, position)).height(search_row_height).padding_left(search_hit_indent).gap(islands.step(2.0)).child(number).child(content)
+}
+
+fn search_row_view(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, index: i64, row: SearchRow) -> ui.Element {
+    match row {
+        File(file) => search_file_row(state, shell, look, index, file)
+        Hit(file, position) => search_hit_row(state, shell, look, index, file, position)
+    }
+}
+
+fn search_rows_between(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, rows: SearchRow[]) -> fn(i64, i64) -> ui.Element[] {
+    fn(first: i64, end: i64) -> ui.Element[] {
+        var views: ui.Element[] = []
+        for index in first..end {
+            views.push(search_row_view(state, shell, look, index, rows[index]))
+        }
+        views
+    }
+}
+
+fn search_list(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let rows = search_rows(shell.search)
+    ui.uniform_list(search_list_id, rows.len, search_rows_between(state, shell, look, rows)).grow(1.0).padding(islands.step(1.0)).scrollbar(islands.scrollbars(look))
+}
+
+pub fn search_panel(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let collapse = islands.tooltip(look, islands.icon_button(look, search_collapse_id, "chevrons-down-up", search_collapsed_all(state)), "Collapse results")
+    let header = islands.panel_header(look, islands.panel_title(look, panel_title(Panel.Search)), [collapse])
+    let column = ui.column(ui.div()).grow(1.0).overflow_hidden().child(header).child(search_form(state, shell, look)).child(search_list(state, shell, look))
+    search_keys_handled(state, column)
+}

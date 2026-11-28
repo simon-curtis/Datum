@@ -1,0 +1,299 @@
+import core
+import std/testing
+import std/text
+
+fn agent_flags_of(t: *testing.T, value: str, size: i64, first: i64) -> str {
+    agent_flags(value, size, first) catch {
+        Invalid(reason) => {
+            t.fatal("expected {value} to be accepted: {reason}")
+            ""
+        }
+    }
+}
+
+fn agent_flags_failure(value: str, size: i64, first: i64) -> str {
+    var failure = ""
+    agent_flags(value, size, first) catch {
+        Invalid(reason) => {
+            failure = reason
+            ""
+        }
+    }
+    failure
+}
+
+fn agent_flag_marks(literal: str) -> str[] {
+    let inner = text.trim_suffix(text.trim_prefix(literal, "'{{"), "}}'::boolean[]")
+    text.split(inner, ',')
+}
+
+fn agent_flag_positions(literal: str, first: i64) -> i64[] {
+    var on: i64[] = []
+    for at, mark in agent_flag_marks(literal) {
+        if mark == "t" {
+            on.push(at + first)
+        }
+    }
+    on
+}
+
+fn agent_cells(values: str[]) -> core.Cell[] {
+    var row: core.Cell[] = []
+    for value in values {
+        row.push(core.Cell { value: some(value) })
+    }
+    row
+}
+
+fn agent_table(rows: str[][]) -> core.Table {
+    var made: core.Cell[][] = []
+    for row in rows {
+        made.push(agent_cells(row))
+    }
+    core.Table { columns: [], rows: made, truncated: false }
+}
+
+fn agent_blank_draft() -> AgentDraft {
+    AgentDraft { id: none, name: "Nightly", class: "Routine", description: "", host: "", enabled: true, steps: [], schedules: [], removed_steps: [], removed_schedules: [] }
+}
+
+fn agent_sql_step(id: i64?) -> AgentStep {
+    AgentStep { id, name: "Vacuum", database: "sales", code: "VACUUM", sql: true, on_error: "f", enabled: true }
+}
+
+fn agent_statements_failure(draft: AgentDraft) -> str {
+    var failure = ""
+    agent_statements(draft) catch {
+        Invalid(reason) => {
+            failure = reason
+            ""
+        }
+    }
+    failure
+}
+
+fn agent_statements_of(t: *testing.T, draft: AgentDraft) -> str {
+    agent_statements(draft) catch {
+        Invalid(reason) => {
+            t.fatal("expected the draft to save: {reason}")
+            ""
+        }
+    }
+}
+
+fn test_an_empty_list_switches_every_position_off(t: *testing.T) {
+    t.equal(agent_flag_positions(agent_flags_of(t, "", 12, 1), 1).len, 0)
+    t.equal(agent_flag_marks(agent_flags_of(t, " * ", 12, 1)).len, 12)
+    t.equal(agent_flag_positions(agent_flags_of(t, " * ", 12, 1), 1).len, 0)
+}
+
+fn test_a_list_of_numbers_and_ranges_switches_those_positions_on(t: *testing.T) {
+    t.equal_slice(agent_flag_positions(agent_flags_of(t, "0, 6-7, 23", 24, 0), 0), [0, 6, 7, 23])
+    t.equal_slice(agent_flag_positions(agent_flags_of(t, "1,3", 12, 1), 1), [1, 3])
+}
+
+fn test_last_names_the_32nd_day_and_only_there(t: *testing.T) {
+    let days = agent_flags_of(t, "1,last", 32, 1)
+    t.equal(agent_flag_marks(days).len, 32)
+    t.equal_slice(agent_flag_positions(days, 1), [1, 32])
+    t.equal(agent_flags_failure("last", 12, 1), "last is not a number or range")
+}
+
+fn test_a_list_that_is_not_numbers_or_is_out_of_range_says_which_part(t: *testing.T) {
+    t.equal(agent_flags_failure("24", 24, 0), "24 is outside 0 to 23")
+    t.equal(agent_flags_failure("0", 12, 1), "0 is outside 1 to 12")
+    t.equal(agent_flags_failure("x", 60, 0), "x is not a number or range")
+    t.equal(agent_flags_failure("1-y", 60, 0), "1-y is not a number or range")
+    t.equal(agent_flags_failure("-5", 60, 0), "-5 is not a number or range")
+}
+
+fn test_a_range_that_runs_backwards_is_refused_and_says_how_to_write_it(t: *testing.T) {
+    t.equal(agent_flags_failure("22-2", 24, 0), "22-2 runs backwards; write 22-23, 0-2")
+    t.equal(agent_flags_failure("0, 30-10", 60, 0), "30-10 runs backwards; write 30-59, 0-10")
+    t.equal(agent_flags_failure("25-2", 31, 1), "25-2 runs backwards; write 25-31, 1-2")
+    t.equal(agent_flags_failure("5-5", 24, 0), "")
+}
+
+fn test_a_new_job_is_inserted_with_its_step_and_schedule_and_its_next_run_is_cleared(t: *testing.T) {
+    var draft = agent_blank_draft()
+    draft.description = "it's nightly"
+    draft.steps = [agent_sql_step(none)]
+    var schedule = agent_new_schedule()
+    schedule.name = "Daily"
+    schedule.hours = "2"
+    draft.schedules = [schedule]
+    let sql = agent_statements_of(t, draft)
+    let expected = "DO $pgagent$\nDECLARE\n    job integer;\nBEGIN\n    INSERT INTO pgagent.pga_job (jobjclid, jobname, jobdesc, jobhostagent, jobenabled) VALUES ((SELECT jclid FROM pgagent.pga_jobclass WHERE jclname = 'Routine'), 'Nightly', 'it''s nightly', '', true) RETURNING jobid INTO job;\n    INSERT INTO pgagent.pga_jobstep (jstjobid, jstname, jstkind, jstdbname, jstcode, jstonerror, jstenabled) VALUES (job, 'Vacuum', 's', 'sales', 'VACUUM', 'f', true);\n    INSERT INTO pgagent.pga_schedule (jscjobid, jscname, jscenabled, jscstart, jscend, jscminutes, jschours, jscweekdays, jscmonthdays, jscmonths) VALUES (job, 'Daily', true, now(), NULL, "
+    t.is_true(text.starts_with(sql, expected))
+    t.is_true(text.ends_with(sql, "UPDATE pgagent.pga_job SET jobnextrun = NULL WHERE jobid = job;\nEND\n$pgagent$;"))
+}
+
+fn test_a_schedule_is_saved_with_its_flags_weekdays_and_timestamps(t: *testing.T) {
+    var draft = agent_blank_draft()
+    var schedule = agent_new_schedule()
+    schedule.minutes = "0,30"
+    schedule.hours = "6-7"
+    schedule.monthdays = "1,last"
+    schedule.months = "12"
+    schedule.start = "2026-11-01 00:00"
+    schedule.end = "2027-01-01 00:00"
+    schedule.weekdays = [false, true, false, false, false, false, true]
+    draft.schedules = [schedule]
+    let sql = agent_statements_of(t, draft)
+    t.is_true(text.contains(sql, "'2026-11-01 00:00'::timestamptz, '2027-01-01 00:00'::timestamptz"))
+    let lists = "{agent_flags_of(t, "0,30", 60, 0)}, {agent_flags_of(t, "6-7", 24, 0)}, '{{f,t,f,f,f,f,t}}'::boolean[], {agent_flags_of(t, "1,last", 32, 1)}, '{{f,f,f,f,f,f,f,f,f,f,f,t}}'::boolean[]"
+    t.is_true(text.contains(sql, lists))
+}
+
+fn test_an_existing_job_is_updated_and_the_steps_and_schedules_taken_away_are_deleted(t: *testing.T) {
+    var draft = agent_blank_draft()
+    draft.id = some(7)
+    draft.enabled = false
+    draft.removed_steps = [11, 12]
+    draft.removed_schedules = [21]
+    var batch = agent_sql_step(some(10))
+    batch.sql = false
+    batch.on_error = "i"
+    batch.enabled = false
+    draft.steps = [batch]
+    var schedule = agent_new_schedule()
+    schedule.id = some(20)
+    draft.schedules = [schedule]
+    let sql = agent_statements_of(t, draft)
+    t.is_true(text.contains(sql, "job := 7;\n    UPDATE pgagent.pga_job SET jobname = 'Nightly', jobjclid = (SELECT jclid FROM pgagent.pga_jobclass WHERE jclname = 'Routine'), jobdesc = '', jobhostagent = '', jobenabled = false, jobchanged = now() WHERE jobid = job;"))
+    t.is_true(text.contains(sql, "DELETE FROM pgagent.pga_jobstep WHERE jstid = 11;\n    DELETE FROM pgagent.pga_jobstep WHERE jstid = 12;\n    DELETE FROM pgagent.pga_schedule WHERE jscid = 21;"))
+    t.is_true(text.contains(sql, "UPDATE pgagent.pga_jobstep SET jstname = 'Vacuum', jstkind = 'b', jstdbname = '', jstcode = 'VACUUM', jstonerror = 'i', jstenabled = false WHERE jstid = 10;"))
+    t.is_true(text.contains(sql, "UPDATE pgagent.pga_schedule SET jscname = 'Schedule', jscenabled = true, jscstart = now(), jscend = NULL"))
+    t.is_true(text.contains(sql, "WHERE jscid = 20;"))
+}
+
+fn test_a_draft_that_cannot_be_saved_says_what_to_put_right_in_order(t: *testing.T) {
+    var draft = agent_blank_draft()
+    draft.name = "  "
+    t.equal(agent_statements_failure(draft), "The job needs a name")
+    draft.name = "Nightly"
+    var step = agent_sql_step(none)
+    step.name = " "
+    draft.steps = [step]
+    t.equal(agent_statements_failure(draft), "Every step needs a name")
+    step.name = "Vacuum"
+    step.database = ""
+    draft.steps = [step]
+    t.equal(agent_statements_failure(draft), "Vacuum runs SQL, so it needs a database")
+    step.database = "sales"
+    step.code = " \n"
+    draft.steps = [step]
+    t.equal(agent_statements_failure(draft), "Vacuum has no code to run")
+    t.equal(agent_blank_step(draft) ?? -1, 0)
+    step.code = "VACUUM"
+    draft.steps = [step]
+    t.is_none(agent_blank_step(draft))
+    var schedule = agent_new_schedule()
+    schedule.name = ""
+    draft.schedules = [schedule]
+    t.equal(agent_statements_failure(draft), "Every schedule needs a name")
+    schedule.name = "Daily"
+    schedule.minutes = "60"
+    draft.schedules = [schedule]
+    t.equal(agent_statements_failure(draft), "Minutes: 60 is outside 0 to 59")
+    schedule.minutes = "0"
+    schedule.hours = "x"
+    draft.schedules = [schedule]
+    t.equal(agent_statements_failure(draft), "Hours: x is not a number or range")
+    schedule.hours = ""
+    schedule.monthdays = "33"
+    draft.schedules = [schedule]
+    t.equal(agent_statements_failure(draft), "Days of the month: 33 is outside 1 to 32")
+    schedule.monthdays = ""
+    schedule.months = "13"
+    draft.schedules = [schedule]
+    t.equal(agent_statements_failure(draft), "Months: 13 is outside 1 to 12")
+}
+
+fn test_a_batch_step_needs_no_database(t: *testing.T) {
+    var draft = agent_blank_draft()
+    var step = agent_sql_step(none)
+    step.sql = false
+    step.database = ""
+    draft.steps = [step]
+    t.is_true(text.contains(agent_statements_of(t, draft), "'b', '', 'VACUUM'"))
+}
+
+fn test_a_new_job_starts_in_the_miscellaneous_class_with_one_step_and_a_daily_schedule(t: *testing.T) {
+    let draft = agent_new_draft(["Maintenance", "Miscellaneous", "Routine"], "sales")
+    t.equal(draft.class, "Miscellaneous")
+    t.equal(draft.steps.len, 1)
+    t.equal(draft.steps[0].name, "Step 1")
+    t.equal(draft.steps[0].database, "sales")
+    t.equal(draft.schedules[0].name, "Daily")
+    t.equal(draft.schedules[0].hours, "2")
+    t.equal(agent_new_draft(["Routine", "Zeta"], "sales").class, "Routine")
+    t.equal(agent_new_draft([], "sales").class, "")
+}
+
+fn test_jobs_are_read_from_their_rows_whether_booleans_come_as_t_or_true(t: *testing.T) {
+    let jobs = agent_jobs_of(agent_table([
+        ["3", "Backup", "Routine", "t", "2026-11-18 02:00", "2026-11-19 02:00", "s", "Nightly backup", "host1"],
+        ["4", "Report", "Misc", "false", "", "", "", "", ""],
+    ]))
+    t.equal(jobs.len, 2)
+    t.equal(jobs[0].id, 3)
+    t.is_true(jobs[0].enabled)
+    t.equal(jobs[0].host, "host1")
+    t.is_false(jobs[1].enabled)
+    t.equal(agent_job_summary(jobs[0]), "Routine · enabled · last 2026-11-18 02:00 · next 2026-11-19 02:00")
+    t.equal(agent_job_summary(jobs[1]), "Misc · disabled · last never · next not scheduled")
+}
+
+fn test_a_missing_cell_reads_as_blank(t: *testing.T) {
+    let jobs = agent_jobs_of(core.Table { columns: [], rows: [[core.Cell { value: some("9") }, core.Cell { value: none }]], truncated: false })
+    t.equal(jobs[0].id, 9)
+    t.equal(jobs[0].name, "")
+    t.equal(jobs[0].status, "")
+}
+
+fn test_steps_and_schedules_are_read_back_as_the_draft_holds_them(t: *testing.T) {
+    let steps = agent_steps_of(agent_table([["5", "Vacuum", "sales", "VACUUM", "s", "i", "t"], ["6", "Copy", "", "copy a b", "b", "f", "f"]]))
+    t.equal(steps[0].id ?? -1, 5)
+    t.is_true(steps[0].sql)
+    t.equal(steps[0].on_error, "i")
+    t.is_false(steps[1].sql)
+    t.is_false(steps[1].enabled)
+    let schedules = agent_schedules_of(agent_table([["8", "Daily", "2026-11-01 00:00", "", "0,30", "2", "1,last", "", "1,6", "t"]]))
+    t.equal(schedules[0].id ?? -1, 8)
+    t.equal(schedules[0].monthdays, "1,last")
+    t.equal_slice(schedules[0].weekdays, [false, true, false, false, false, false, true])
+    t.is_true(schedules[0].enabled)
+}
+
+fn test_the_classes_name_the_database_the_jobs_were_read_from(t: *testing.T) {
+    let classes = agent_classes_of(agent_table([["Maintenance", "postgres"], ["Routine", "postgres"]]))
+    t.equal_slice(classes.names, ["Maintenance", "Routine"])
+    t.equal(classes.database, "postgres")
+    t.equal(agent_classes_of(agent_table([])).database, "")
+}
+
+fn test_the_latest_run_of_a_job_reads_as_its_status(t: *testing.T) {
+    t.equal(agent_run_label(agent_run_of("s")), "Succeeded")
+    t.equal(agent_run_label(agent_run_of("f")), "Failed")
+    t.equal(agent_run_label(agent_run_of("i")), "Failed")
+    t.equal(agent_run_label(agent_run_of("r")), "Running")
+    t.equal(agent_run_label(agent_run_of("d")), "Aborted")
+    t.equal(agent_run_label(agent_run_of("")), "Not run")
+}
+
+fn test_run_now_and_delete_act_on_the_job_by_id(t: *testing.T) {
+    t.equal(agent_run_sql(7), "UPDATE pgagent.pga_job SET jobnextrun = now() WHERE jobid = 7")
+    t.equal(agent_delete_sql(7), "DELETE FROM pgagent.pga_job WHERE jobid = 7")
+}
+
+fn test_the_per_job_queries_name_the_job(t: *testing.T) {
+    t.is_true(text.contains(agent_steps_sql(7), "WHERE jstjobid = 7 ORDER BY"))
+    t.is_true(text.contains(agent_schedules_sql(7), "WHERE jscjobid = 7 ORDER BY"))
+    t.is_true(text.contains(agent_history_sql(7), "WHERE l.jlgjobid = 7 ORDER BY"))
+}
+
+fn test_a_server_without_the_pgagent_schema_gets_the_install_hint(t: *testing.T) {
+    t.equal(agent_failure("schema \"pgagent\" does not exist"), agent_missing_text)
+    t.equal(agent_failure("connection refused"), "connection refused")
+}

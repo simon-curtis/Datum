@@ -1,0 +1,332 @@
+pub enum State {
+    Code
+    Comment(u8)
+    String
+    Escaped
+    Dollar(u64)
+    Bracket
+    Quoted
+}
+
+pub enum Token {
+    Keyword
+    String
+    Number
+    Comment
+    Variable
+    Identifier
+    Punctuation
+}
+
+pub struct Span {
+    pub start: i64
+    pub end: i64
+    pub token: Token
+}
+
+pub struct LineInfo {
+    pub start: State = Code
+    pub separator: bool = false
+}
+
+pub struct Lexed {
+    pub spans: Span[]
+    pub end: State
+}
+
+pub struct Terminators {
+    pub positions: i64[]
+    pub end: State
+}
+
+struct Lexer {
+    body: str
+    position: i64
+    state: State
+    dialect: Dialect
+    collected: Span[]
+    collect: bool
+}
+
+fn tag_hash(tag: str) -> u64 {
+    var hash: u64 = 0xcbf2_9ce4_8422_2325
+    for at in 0..tag.len {
+        hash = (hash ^ u64(tag[at])) * 0x0100_0000_01b3
+    }
+    hash
+}
+
+pub fn spans(line: str, state: State, dialect: Dialect) -> Lexed {
+    let lexer = new(Lexer { body: line, position: 0, state, dialect, collected: [], collect: true })
+    lexer.run()
+    Lexed { spans: lexer.collected, end: lexer.state }
+}
+
+pub fn end_state(line: str, state: State, dialect: Dialect) -> State {
+    let lexer = new(Lexer { body: line, position: 0, state, dialect, collected: [], collect: false })
+    lexer.run()
+    lexer.state
+}
+
+fn run(lexer: *Lexer) {
+    for lexer.position < lexer.body.len {
+        let start = lexer.position
+        let found: Token? = match lexer.state {
+            Code => lexer.code()
+            Comment(depth) => lexer.comment(depth)
+            String => lexer.delimited('\'', Token.String)
+            Escaped => lexer.escaped()
+            Dollar(tag) => lexer.dollar(tag)
+            Bracket => lexer.delimited(']', Token.Identifier)
+            Quoted => lexer.delimited('"', Token.Identifier)
+        }
+        match found {
+            some(token) => {
+                if lexer.collect {
+                    lexer.collected.push(Span { start, end: lexer.position, token })
+                }
+            }
+            none => {}
+        }
+    }
+}
+
+fn peek(lexer: *Lexer, offset: i64) -> u8? {
+    let at = lexer.position + offset
+    lexer.body[at] when at < lexer.body.len
+}
+
+fn peek_is(lexer: *Lexer, offset: i64, expected: u8) -> bool {
+    let at = lexer.position + offset
+    at < lexer.body.len && lexer.body[at] == expected
+}
+
+fn advance_while_word(lexer: *Lexer, dialect: Dialect) {
+    for lexer.position < lexer.body.len && is_word(dialect, lexer.body[lexer.position]) {
+        lexer.position += 1
+    }
+}
+
+fn advance_while_digit(lexer: *Lexer) {
+    for lexer.position < lexer.body.len && is_digit(lexer.body[lexer.position]) {
+        lexer.position += 1
+    }
+}
+
+fn advance_while_number(lexer: *Lexer) {
+    for lexer.position < lexer.body.len && (is_alphanumeric(lexer.body[lexer.position]) || lexer.body[lexer.position] == '.') {
+        lexer.position += 1
+    }
+}
+
+fn advance_while_whitespace(lexer: *Lexer) {
+    for lexer.position < lexer.body.len && is_ascii_whitespace(lexer.body[lexer.position]) {
+        lexer.position += 1
+    }
+}
+
+fn code(lexer: *Lexer) -> Token? {
+    let byte = lexer.body[lexer.position]
+    let postgres = lexer.dialect == Dialect.Postgres
+    if is_ascii_whitespace(byte) {
+        lexer.advance_while_whitespace()
+        return none
+    }
+    if byte == '-' && peek_is(lexer, 1, '-') {
+        lexer.position = lexer.body.len
+        return Token.Comment
+    }
+    if byte == '/' && peek_is(lexer, 1, '*') {
+        lexer.position += 2
+        return lexer.comment(1)
+    }
+    if (byte == 'N' || byte == 'n') && peek_is(lexer, 1, '\'') {
+        lexer.position += 2
+        return lexer.delimited('\'', Token.String)
+    }
+    if postgres && (byte == 'E' || byte == 'e') && peek_is(lexer, 1, '\'') {
+        lexer.position += 2
+        return lexer.escaped()
+    }
+    if byte == '\'' {
+        lexer.position += 1
+        return lexer.delimited('\'', Token.String)
+    }
+    if byte == '[' && !postgres {
+        lexer.position += 1
+        return lexer.delimited(']', Token.Identifier)
+    }
+    if byte == '"' {
+        lexer.position += 1
+        return lexer.delimited('"', Token.Identifier)
+    }
+    if byte == '@' && !postgres {
+        lexer.advance_while_word(Dialect.TSql)
+        return Token.Variable
+    }
+    if byte == '$' && postgres {
+        let next = peek(lexer, 1) ?? 0
+        if is_digit(next) {
+            lexer.position += 1
+            lexer.advance_while_digit()
+            return Token.Variable
+        }
+        match tag_length(lexer) {
+            some(length) => {
+                let tag = tag_hash(lexer.body[lexer.position..lexer.position + length])
+                lexer.position += length
+                return lexer.dollar(tag)
+            }
+            none => {}
+        }
+    }
+    if is_digit(byte) {
+        lexer.advance_while_number()
+        return Token.Number
+    }
+    if is_word(lexer.dialect, byte) {
+        return lexer.word()
+    }
+    lexer.position += 1
+    Token.Punctuation
+}
+
+fn tag_length(lexer: *Lexer) -> i64? {
+    let rest = lexer.position + 1
+    var name = 0
+    for rest + name < lexer.body.len && is_tag_byte(lexer.body[rest + name]) {
+        name += 1
+    }
+    let starts_well = rest < lexer.body.len && !is_digit(lexer.body[rest])
+    let close = rest + name
+    if close < lexer.body.len && lexer.body[close] == '$' && (name == 0 || starts_well) {
+        return name + 2
+    }
+    none
+}
+
+fn is_tag_byte(byte: u8) -> bool {
+    is_alphanumeric(byte) || byte == '_' || byte >= 0x80
+}
+
+fn dollar(lexer: *Lexer, tag: u64) -> Token? {
+    for lexer.position < lexer.body.len {
+        if lexer.body[lexer.position] == '$' {
+            let length = tag_length(lexer) ?? 0
+            if length > 0 && tag_hash(lexer.body[lexer.position..lexer.position + length]) == tag {
+                lexer.position += length
+                lexer.state = State.Code
+                return Token.String
+            }
+        }
+        lexer.position += 1
+    }
+    lexer.state = State.Dollar(tag)
+    Token.String
+}
+
+fn word(lexer: *Lexer) -> Token {
+    let start = lexer.position
+    lexer.advance_while_word(lexer.dialect)
+    if !lexer.collect {
+        return Token.Identifier
+    }
+    if is_keyword(lexer.dialect, lexer.body[start..lexer.position]) {
+        return Token.Keyword
+    }
+    Token.Identifier
+}
+
+fn comment(lexer: *Lexer, opened: u8) -> Token? {
+    var depth = opened
+    for lexer.position < lexer.body.len {
+        if peek_is(lexer, 0, '*') && peek_is(lexer, 1, '/') {
+            lexer.position += 2
+            depth -= 1
+            if depth == 0 {
+                lexer.state = State.Code
+                return Token.Comment
+            }
+        } else if peek_is(lexer, 0, '/') && peek_is(lexer, 1, '*') {
+            lexer.position += 2
+            if depth < 255 {
+                depth += 1
+            }
+        } else {
+            lexer.position += 1
+        }
+    }
+    lexer.state = State.Comment(depth)
+    Token.Comment
+}
+
+fn escaped(lexer: *Lexer) -> Token? {
+    for lexer.position < lexer.body.len {
+        let byte = lexer.body[lexer.position]
+        if byte == '\\' {
+            lexer.position += 2
+            if lexer.position > lexer.body.len {
+                lexer.position = lexer.body.len
+            }
+        } else if byte == '\'' && peek_is(lexer, 1, '\'') {
+            lexer.position += 2
+        } else if byte == '\'' {
+            lexer.position += 1
+            lexer.state = State.Code
+            return Token.String
+        } else {
+            lexer.position += 1
+        }
+    }
+    lexer.state = State.Escaped
+    Token.String
+}
+
+fn delimited(lexer: *Lexer, close: u8, token: Token) -> Token? {
+    for lexer.position < lexer.body.len {
+        let byte = lexer.body[lexer.position]
+        lexer.position += 1
+        if byte == close {
+            if peek_is(lexer, 0, close) {
+                lexer.position += 1
+                continue
+            }
+            lexer.state = State.Code
+            return token
+        }
+    }
+    lexer.state = match close {
+        '\'' => State.String
+        ']' => State.Bracket
+        _ => State.Quoted
+    }
+    token
+}
+
+pub fn terminators(line: str, start: State, dialect: Dialect) -> Terminators {
+    let lexed = spans(line, start, dialect)
+    var positions: i64[] = []
+    for span in lexed.spans {
+        if span.token == Token.Punctuation && line[span.start] == ';' {
+            positions.push(span.start)
+        }
+    }
+    Terminators { positions, end: lexed.end }
+}
+
+pub fn is_batch_separator(line: str, start: State, dialect: Dialect) -> bool {
+    if start != State.Code || dialect != Dialect.TSql {
+        return false
+    }
+    let trimmed_line = trim_whitespace(line)
+    if trimmed_line.len < 2 || trimmed_line[0] | 0x20 != 'g' || trimmed_line[1] | 0x20 != 'o' {
+        return false
+    }
+    var rest = trim_whitespace_start(trimmed_line[2..])
+    var digits = 0
+    for digits < rest.len && is_digit(rest[digits]) {
+        digits += 1
+    }
+    rest = trim_whitespace_start(rest[digits..])
+    rest.len == 0 || rest.len >= 2 && rest[0] == '-' && rest[1] == '-'
+}

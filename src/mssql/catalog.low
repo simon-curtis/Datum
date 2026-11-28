@@ -1,0 +1,151 @@
+import core
+import std/sql
+import std/sql/pool
+import std/text
+import std/time/duration
+
+pub const column_type: str = "t.name + CASE WHEN t.name IN ('varchar', 'char', 'varbinary', 'binary') THEN '(' + CASE WHEN c.max_length = -1 THEN 'max' ELSE CAST(c.max_length AS varchar(10)) END + ')' WHEN t.name IN ('nvarchar', 'nchar') THEN '(' + CASE WHEN c.max_length = -1 THEN 'max' ELSE CAST(c.max_length / 2 AS varchar(10)) END + ')' WHEN t.name IN ('decimal', 'numeric') THEN '(' + CAST(c.precision AS varchar(10)) + ',' + CAST(c.scale AS varchar(10)) + ')' WHEN t.name IN ('datetime2', 'time', 'datetimeoffset') THEN '(' + CAST(c.scale AS varchar(10)) + ')' ELSE '' END + CASE WHEN c.is_nullable = 1 THEN ', null' ELSE ', not null' END"
+
+pub fn identifier(name: str) -> str {
+    "[{text.replace(name, "]", "]]")}]"
+}
+
+pub fn literal(value: str) -> str {
+    "N'{text.replace(value, "'", "''")}'"
+}
+
+/// A connection that answers catalog and tool queries: it opens on first use, stays open between requests, and is closed when a request fails.
+pub struct Catalog {
+    target: Target
+    kept: sql.ConnectionHandle?
+    locks: duration.Duration?
+    cancel: *core.Cancel
+}
+
+pub fn catalog_new(target: Target) -> *Catalog {
+    new(Catalog { target, kept: none, locks: none, cancel: core.new_cancel() })
+}
+
+/// Sets how long a query waits for a lock before the server gives up, on connections opened from now on.
+pub fn catalog_bound(catalog: *Catalog, locks: duration.Duration?) {
+    catalog.locks = locks
+}
+
+fn catalog_opened(catalog: *Catalog) -> sql.ConnectionHandle ! SessionError {
+    let options = options_of(catalog.target)?
+    using var connection = connect_session(catalog.target, options)?
+    let handle = pool.detach(mut connection)
+    match catalog.locks {
+        some(limit) => statement(handle, "SET LOCK_TIMEOUT {duration.ceil_millis(limit)}") catch {
+            error => {
+                handle.close()
+                fail error
+            }
+        }
+        none => {}
+    }
+    handle
+}
+
+fn catalog_handle(catalog: *Catalog) -> sql.ConnectionHandle ! SessionError {
+    let handle = match catalog.kept {
+        some(held) => held
+        none => catalog_opened(catalog)?
+    }
+    catalog.kept = none
+    core.cancel_attach(catalog.cancel, handle)
+    if core.cancel_requested(catalog.cancel) {
+        handle.close()
+        fail SessionError.Failed("it was cancelled")
+    }
+    handle
+}
+
+fn catalog_sets(catalog: *Catalog, sql_text: str) -> core.Table[] ! SessionError {
+    let handle = catalog.catalog_handle()?
+    let tables = query_tables(handle, sql_text, core.unlimited_rows) catch {
+        error => {
+            handle.close()
+            fail error
+        }
+    }
+    core.cancel_detach(catalog.cancel)
+    catalog.kept = some(handle)
+    tables
+}
+
+/// The first result set of the text, whole. The connection is kept for the next request when the text succeeds and closed when it fails.
+pub fn catalog_table(catalog: *Catalog, sql_text: str) -> core.Table ! SessionError {
+    let tables = catalog.catalog_sets(sql_text)?
+    if tables.len == 0 {
+        return core.Table { columns: [], rows: [], truncated: false }
+    }
+    tables[0]
+}
+
+/// Every result set of the statements, run as one batch, one for each statement and in their order. A server that answers fewer fails the request.
+pub fn catalog_tables(catalog: *Catalog, statements: str[]) -> core.Table[] ! SessionError {
+    let tables = catalog.catalog_sets(text.join(statements, ";\n"))?
+    if tables.len != statements.len {
+        fail SessionError.Failed("The catalog answered {tables.len} of {statements.len} queries")
+    }
+    tables
+}
+
+fn objects_of(table: core.Table) -> core.Node[] {
+    var nodes: core.Node[] = []
+    for row in table.rows {
+        match core.node_object(row) {
+            some(node) => nodes.push(node)
+            none => {}
+        }
+    }
+    nodes
+}
+
+fn children_of(path: core.Path, table: core.Table) -> core.Node[] {
+    var nodes: core.Node[] = []
+    for row in table.rows {
+        let name = cell_value(row, 0) ?? continue
+        let child = core.path_child(path, name) ?? continue
+        nodes.push(core.new_node(child, cell_value(row, 1)))
+    }
+    nodes
+}
+
+/// The tables, views, procedures and functions of the connection's database, in schema and name order.
+pub fn catalog_names(catalog: *Catalog) -> core.Node[] ! SessionError {
+    let table = catalog.catalog_table(names_in_statement(none))?
+    objects_of(table)
+}
+
+/// The same objects for another database of the server, named in full.
+pub fn catalog_names_in(catalog: *Catalog, database: str) -> core.Node[] ! SessionError {
+    let table = catalog.catalog_table(names_in_statement(some(database)))?
+    objects_of(table)
+}
+
+/// What sits directly under the path. A path with nothing to look up on the server answers its fixed children.
+pub fn catalog_children(catalog: *Catalog, path: core.Path) -> core.Node[] ! SessionError {
+    let text = path_statement(path) ?? {
+        return core.path_fixed(path) ?? []
+    }
+    let table = catalog.catalog_table(text)?
+    match path {
+        Folder(_, _) => objects_of(table)
+        _ => children_of(path, table)
+    }
+}
+
+/// Stops the statement the catalog is running, if any, and refuses every request after it.
+pub fn catalog_abandon(catalog: *Catalog) {
+    core.cancel_request(catalog.cancel)
+}
+
+pub fn catalog_close(catalog: *Catalog) {
+    match catalog.kept {
+        some(held) => held.close()
+        none => {}
+    }
+    catalog.kept = none
+}

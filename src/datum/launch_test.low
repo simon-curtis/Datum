@@ -1,0 +1,76 @@
+import app
+import std/file
+import std/testing
+import win32
+
+const launch_test_base = "Software\\Datum low test launch"
+
+fn launch_name(launch: Launch) -> str {
+    match launch {
+        Window(path) => "window {path ?? "-"}"
+        Register => "register"
+        Unregister => "unregister"
+        Run => "run"
+        Mcp => "mcp"
+    }
+}
+
+fn launched(arguments: str[]) -> str {
+    launch_name(launch_of(arguments))
+}
+
+fn test_only_the_first_argument_after_the_program_names_a_command(t: *testing.T) {
+    t.equal(launched(["datum.exe"]), "window -")
+    t.equal(launched(["datum.exe", "register"]), "register")
+    t.equal(launched(["datum.exe", "unregister"]), "unregister")
+    t.equal(launched(["datum.exe", "run", "script.sql", "--profile", "x"]), "run")
+    t.equal(launched(["datum.exe", "mcp"]), "mcp")
+    t.equal(launched(["datum.exe", "C:\\scripts\\a.sql", "run"]), "window C:\\scripts\\a.sql")
+    t.equal(launched(["datum.exe", "Run"]), "window {files_absolute("Run")}")
+    t.equal(launched(["datum.exe", "register.sql"]), "window {files_absolute("register.sql")}")
+}
+
+fn test_a_path_argument_is_made_absolute_and_clean(t: *testing.T) {
+    t.equal(launched(["datum.exe", "C:\\scripts\\..\\data\\a.sql"]), "window C:\\data\\a.sql")
+    let relative = launch_of(["datum.exe", "a.sql"])
+    match relative {
+        Window(path) => t.is_true(files_absolute("a.sql") == (path ?? ""))
+        _ => t.fatal("a file name is a window launch")
+    }
+}
+
+fn test_run_is_left_to_the_headless_runner(t: *testing.T) {
+    match command_of(Launch.Run) {
+        Headless => {}
+        _ => t.fatal("run starts the headless runner")
+    }
+}
+
+fn test_mcp_is_served_from_standard_input_and_never_opened_as_a_path(t: *testing.T) {
+    match command_of(Launch.Mcp) {
+        Serve => {}
+        _ => t.fatal("mcp starts the stdio server")
+    }
+    match command_of(Launch.Window(none)) {
+        Open => {}
+        _ => t.fatal("a window launch opens the window")
+    }
+}
+
+fn test_register_and_unregister_report_what_they_changed(t: *testing.T) {
+    win32.remove_user_tree(launch_test_base) or {}
+    let folder = file.temp_dir("datum-launch-") catch { e => t.unexpected(e, "") }
+    let place = app.ExplorerPlace { classes: launch_test_base, icons: file.child_path(folder, "icons") }
+    let added = cli_register(place, "teal")
+    let program = app.explorer_program() catch { e => t.unexpected(failure_message(e), "") }
+    t.equal(added.code, 0)
+    t.equal(added.message, "Added {program} to File Explorer for .sql and .code-workspace files and for folders.")
+    t.equal(app.explorer_registered(launch_test_base) ?? "missing", program)
+    t.is_true(file.exists(file.child_path(place.icons, "teal-script.ico")))
+    let removed = cli_unregister(place)
+    t.equal(removed.code, 0)
+    t.equal(removed.message, "Removed Datum from File Explorer.")
+    t.is_true(app.explorer_registered(launch_test_base) == none)
+    t.is_false(file.exists(place.icons))
+    win32.remove_user_tree(launch_test_base) or {}
+}

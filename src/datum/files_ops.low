@@ -1,0 +1,257 @@
+import app
+import std/file
+import std/filepath
+import std/slices
+import std/text
+
+pub const files_name_needed: str = "A name is needed."
+const files_reserved: str = "\\/:*?\"<>|"
+const files_copy_suffix: str = " copy"
+
+pub fn files_valid_name(name: str) -> bool {
+    if text.ends_with(name, ".") || text.ends_with(name, " ") {
+        return false
+    }
+    for index in 0..name.len {
+        let byte = name[index]
+        if byte < 32 || byte == 127 || text.index_byte(files_reserved, byte) >= 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// Why `name` cannot be given to an entry of `parent`, or none when it can. `renaming` is the path of the entry being renamed, which may take a name that differs from its own only by case.
+pub fn files_refusal(parent: str, name: str, renaming: str?) -> str? {
+    if name.len == 0 {
+        return files_name_needed
+    }
+    if !files_valid_name(name) {
+        return "{name} is not a valid file or folder name."
+    }
+    let target = filepath.join([parent, name])
+    match renaming {
+        some(old) => {
+            if files_same_path(old, target) {
+                return none
+            }
+        }
+        none => {}
+    }
+    if file.exists(target) {
+        return "{name} already exists in {filepath.base(parent)}."
+    }
+    none
+}
+
+/// The name a copy of `name` starts with: `report copy.sql` for `report.sql`, and `data copy` for the folder `data`.
+pub fn files_copy_name(name: str, folder: bool) -> str {
+    if folder {
+        return "{name}{files_copy_suffix}"
+    }
+    let extension = filepath.ext(name)
+    let stem = name[..name.len - extension.len]
+    if stem.len == 0 {
+        return "{name}{files_copy_suffix}"
+    }
+    "{stem}{files_copy_suffix}{extension}"
+}
+
+/// Where the selection over `name` ends when a dialog offers it for editing: before a file's extension, and over the whole of a folder's name.
+pub fn files_name_selected(name: str, folder: bool) -> i64? {
+    if folder {
+        return none
+    }
+    let stem = name.len - filepath.ext(name).len
+    if stem == 0 {
+        return none
+    }
+    stem
+}
+
+fn files_cache_key(tree: FilesTree, path: str) -> str {
+    for cached, _ in tree.cache {
+        if files_same_path(cached, path) {
+            return cached
+        }
+    }
+    path
+}
+
+/// Reads the folder `path` again, whatever it showed before, unless a read of it is already queued.
+pub fn files_reloaded(tree: FilesTree, path: str) -> FilesTree {
+    let key = files_cache_key(tree, path)
+    if slices.contains(tree.queued, key) {
+        return tree
+    }
+    files_begun(tree, key)
+}
+
+/// `tree` once `path` was created in the folder `folder`: the folder is read again and open, and `path` is selected.
+pub fn files_created(tree: FilesTree, folder: str, path: str) -> FilesTree {
+    let reloaded = files_reloaded(tree, folder)
+    var next = files_expanded(reloaded, folder)
+    next.selected = path
+    next
+}
+
+/// `tree` once `path` appeared beside what it was copied from: its folder is read again and `path` is selected.
+pub fn files_placed(tree: FilesTree, path: str) -> FilesTree {
+    var next = files_reloaded(tree, filepath.dir(path))
+    next.selected = path
+    next
+}
+
+fn files_rebased(path: str, old: str, new: str) -> str? {
+    if !app.path_starts_with(path, old) || !text.starts_with_fold(path, old) {
+        return none
+    }
+    "{new}{path[old.len..]}"
+}
+
+fn files_rebased_or(path: str, old: str, new: str) -> str {
+    files_rebased(path, old, new) ?? path
+}
+
+fn files_rebased_optional(path: str?, old: str, new: str) -> str? {
+    let current = path ?? return none
+    files_rebased_or(current, old, new)
+}
+
+fn files_rebased_entry(entry: FileEntry, old: str, new: str) -> FileEntry {
+    FileEntry { path: files_rebased_or(entry.path, old, new), name: entry.name, folder: entry.folder }
+}
+
+fn files_rebased_load(load: FileLoad, old: str, new: str) -> FileLoad {
+    match load {
+        Loaded(entries) => {
+            var moved: FileEntry[] = []
+            for entry in entries {
+                moved.push(files_rebased_entry(entry, old, new))
+            }
+            FileLoad.Loaded(moved)
+        }
+        _ => load
+    }
+}
+
+fn files_is_loading(load: FileLoad) -> bool {
+    match load {
+        Loading => true
+        _ => false
+    }
+}
+
+fn files_moved_cache(cache: [str: FileLoad], old: str, new: str) -> [str: FileLoad] {
+    let moved: [str: FileLoad] = [:]
+    for key, load in cache {
+        let placed = files_rebased(key, old, new)
+        match placed {
+            some(at) => {
+                moved[at] = files_rebased_load(load, old, new)
+            }
+            none => {
+                moved[key] = load
+            }
+        }
+    }
+    moved
+}
+
+fn files_moved_reads(cache: [str: FileLoad], old: str, new: str) -> str[] {
+    var reads: str[] = []
+    for key, load in cache {
+        let placed = files_rebased(key, old, new) ?? continue
+        if files_is_loading(load) {
+            reads.push(placed)
+        }
+    }
+    reads
+}
+
+fn files_moved_expanded(expanded: [str: bool], old: str, new: str) -> [str: bool] {
+    let moved: [str: bool] = [:]
+    for open, _ in expanded {
+        moved[files_rebased_or(open, old, new)] = true
+    }
+    moved
+}
+
+fn files_moved_queue(queue: str[], old: str, new: str) -> str[] {
+    var moved: str[] = []
+    for waiting in queue {
+        moved.push(files_rebased_or(waiting, old, new))
+    }
+    moved
+}
+
+/// `tree` once the entry `old` was renamed to `new`: every listing, open folder, queued read and the compared file below `old` follow it, its folder is read again and `new` is selected.
+pub fn files_renamed(tree: FilesTree, old: str, new: str) -> FilesTree {
+    var next = tree
+    next.cache = files_moved_cache(tree.cache, old, new)
+    next.expanded = files_moved_expanded(tree.expanded, old, new)
+    next.queued = files_moved_queue(tree.queued, old, new)
+    next.compared = files_rebased_optional(tree.compared, old, new)
+    for key in files_moved_reads(tree.cache, old, new) {
+        next = files_reloaded(next, key)
+    }
+    next.selected = new
+    files_reloaded(next, filepath.dir(old))
+}
+
+/// `tree` after `files_renamed` when it lists the folder `old` was in, and unchanged when that folder is not in view.
+pub fn files_renamed_where_shown(tree: FilesTree, old: str, new: str) -> FilesTree {
+    let parent = filepath.dir(old)
+    for cached, _ in tree.cache {
+        if files_same_path(cached, parent) {
+            return files_renamed(tree, old, new)
+        }
+    }
+    tree
+}
+
+fn files_forgotten(path: str?, base: str) -> str? {
+    let current = path ?? return none
+    if app.path_starts_with(current, base) {
+        return none
+    }
+    current
+}
+
+/// `tree` once the entry `path` was deleted: its listings, open folders, selection and compared file are dropped and its folder is read again.
+pub fn files_deleted(tree: FilesTree, path: str) -> FilesTree {
+    var next = files_pruned(tree, path)
+    next.selected = files_forgotten(tree.selected, path)
+    next.compared = files_forgotten(tree.compared, path)
+    files_reloaded(next, filepath.dir(path))
+}
+
+fn files_tab_rebased(path: str, old: str, new: str) -> str? {
+    if !text.starts_with_fold(path, old) {
+        return none
+    }
+    if path.len > old.len && path[old.len] != 92 && path[old.len] != 47 {
+        return none
+    }
+    "{new}{path[old.len..]}"
+}
+
+fn files_tab_moved(tab: Tab, old: str, new: str) -> Tab {
+    let current = tab.document.path ?? return tab
+    let moved = files_tab_rebased(current, old, new) ?? return tab
+    var next = tab
+    next.document.path = moved
+    next.document.title = filepath.base(moved)
+    next
+}
+
+/// `tabs` with every tab whose file is `old`, or lies below it, pointing at the same file under `new`.
+pub fn files_retargeted(tabs: Tabs, old: str, new: str) -> Tabs {
+    var items: Tab[] = []
+    for tab in tabs.items {
+        items.push(files_tab_moved(tab, old, new))
+    }
+    var next = tabs
+    next.items = items
+    next
+}

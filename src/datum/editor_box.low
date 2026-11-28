@@ -1,0 +1,176 @@
+import editor
+import rope
+import std/math
+import std/ui
+
+fn box_selections_same(previous: editor.Selection[], selection: editor.Selection[]) -> bool {
+    if previous.len != selection.len {
+        return false
+    }
+    let left = editor.selections_sorted(previous)
+    let right = editor.selections_sorted(selection)
+    for at in 0..left.len {
+        let one = selection_normal(left[at])
+        let other = selection_normal(right[at])
+        if one.anchor != other.anchor || one.head != other.head {
+            return false
+        }
+    }
+    true
+}
+
+fn box_character_start(byte: u8) -> bool {
+    (byte & 0xC0) != 0x80
+}
+
+fn box_stop_after(column: i64, byte: u8, size: i64) -> i64 {
+    if byte == '\t' {
+        return (column / size + 1) * size
+    }
+    column + 1
+}
+
+fn box_column_of(content: str, characters: i64, size: i64) -> i64 {
+    var column = 0
+    var seen = 0
+    for at in 0..content.len {
+        let byte = content[at]
+        if !box_character_start(byte) {
+            continue
+        }
+        if seen == characters {
+            return column
+        }
+        seen += 1
+        column = box_stop_after(column, byte, size)
+    }
+    column
+}
+
+fn box_characters_at(content: str, column: i64, size: i64) -> i64 {
+    var reached = 0
+    var characters = 0
+    for at in 0..content.len {
+        let byte = content[at]
+        if !box_character_start(byte) {
+            continue
+        }
+        let next = box_stop_after(reached, byte, size)
+        if next > column {
+            return characters
+        }
+        characters += 1
+        reached = next
+    }
+    characters
+}
+
+fn box_seeded(document: rope.Rope, primary: editor.Selection, size: i64) -> BoxSelect {
+    let anchor_line = rope.char_to_line(document, primary.anchor)
+    let head_line = rope.char_to_line(document, primary.head)
+    let anchor_in = primary.anchor - rope.line_to_char(document, anchor_line)
+    let head_in = primary.head - rope.line_to_char(document, head_line)
+    BoxSelect {
+        anchor_line,
+        anchor_column: box_column_of(rope_line(document, anchor_line), anchor_in, size),
+        head_line,
+        head_column: box_column_of(rope_line(document, head_line), head_in, size),
+        chosen: [primary]
+    }
+}
+
+fn box_held(site: EditorSite, all: editor.Selection[], size: i64) -> BoxSelect {
+    let held = site.tab.trail.box
+    match held {
+        some(box) => {
+            if box_selections_same(box.chosen, all) {
+                return box
+            }
+        }
+        none => {}
+    }
+    box_seeded(site.tab.text, cursors_primary(site.tab, all), size)
+}
+
+
+fn box_widest(document: rope.Rope, first: i64, last: i64, size: i64) -> i64 {
+    var widest = 0
+    for line in first..last + 1 {
+        let content = rope_line(document, line)
+        let width = box_column_of(content, content.len, size)
+        if width > widest {
+            widest = width
+        }
+    }
+    widest
+}
+
+fn box_chosen(document: rope.Rope, box: BoxSelect, size: i64) -> editor.Selection[] {
+    let first = if box.anchor_line < box.head_line { box.anchor_line } else { box.head_line }
+    let last = if box.anchor_line < box.head_line { box.head_line } else { box.anchor_line }
+    var chosen: editor.Selection[] = []
+    for line in first..last + 1 {
+        let start = rope.line_to_char(document, line)
+        let content = rope_line(document, line)
+        let from = box_characters_at(content, box.anchor_column, size)
+        let to = box_characters_at(content, box.head_column, size)
+        chosen.push(editor.Selection { anchor: start + from, head: start + to })
+    }
+    chosen
+}
+
+fn box_moved(state: ui.Signal[Shell], lines: i64, columns: i64) {
+    let site = editor_site(state) ?? return
+    let size = ui.get(state).tab_size
+    let document = site.tab.text
+    let box = box_held(site, site_selections(site), size)
+    let last_line = rope.len_lines(document) - 1
+    let head_line = math.clamp(box.head_line + lines, 0, last_line)
+    let first = if box.anchor_line < head_line { box.anchor_line } else { head_line }
+    let last = if box.anchor_line < head_line { head_line } else { box.anchor_line }
+    var head_column = box.head_column
+    if columns != 0 {
+        let widest = box_widest(document, first, last, size)
+        let column = math.clamp(box.head_column, 0, widest)
+        head_column = math.clamp(column + columns, 0, widest)
+    }
+    var next = box
+    next.head_line = head_line
+    next.head_column = head_column
+    next.chosen = box_chosen(document, next, size)
+    site.tab.trail.box = some(next)
+    var occurrence = site.tab.occurrence
+    occurrence.seed = []
+    occurrence.newest = []
+    cursors_kept_at(state, site, next.chosen, occurrence, next.chosen[head_line - first].head)
+}
+
+/// Ctrl+Shift+Alt+Left. Moves the head of the box selection one column left, selecting that column on every line it spans.
+pub fn box_extended_left(state: ui.Signal[Shell]) {
+    box_moved(state, 0, -1)
+}
+
+/// Ctrl+Shift+Alt+Right. Moves the head of the box selection one column right, as far as the longest line it spans goes.
+pub fn box_extended_right(state: ui.Signal[Shell]) {
+    box_moved(state, 0, 1)
+}
+
+/// Ctrl+Shift+Alt+Up. Moves the head of the box selection one line up and keeps the column it was dragged to, so a short line holds a caret or a shorter selection at its end and the next longer line takes the full column again.
+pub fn box_extended_up(state: ui.Signal[Shell]) {
+    box_moved(state, -1, 0)
+}
+
+/// Ctrl+Shift+Alt+Down. Moves the head of the box selection one line down and keeps the column it was dragged to, so a short line holds a caret or a shorter selection at its end and the next longer line takes the full column again.
+pub fn box_extended_down(state: ui.Signal[Shell]) {
+    box_moved(state, 1, 0)
+}
+
+/// Ctrl+Shift+Alt+PgUp. Moves the head of the box selection up by a page of lines.
+pub fn box_extended_page_up(state: ui.Signal[Shell]) {
+    box_moved(state, -editor_page_lines(ui.get(state)), 0)
+}
+
+/// Ctrl+Shift+Alt+PgDn. Moves the head of the box selection down by a page of lines.
+pub fn box_extended_page_down(state: ui.Signal[Shell]) {
+    box_moved(state, editor_page_lines(ui.get(state)), 0)
+}

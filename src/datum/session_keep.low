@@ -1,0 +1,241 @@
+import app
+import editor
+import rope
+import std/atomic
+import std/file
+import std/text
+import std/ui
+
+const session_delay_ms: i64 = 2000
+const session_folder: str = "session"
+const session_repair: str = "Open tabs are not kept until it is repaired or removed."
+
+pub struct Keeper {
+    pub session: app.Session
+    pub stopped: atomic.Flag
+    pub ready: bool = false
+    pub pending: str[] = []
+}
+
+pub struct Restoration {
+    pub tabs: Tabs
+    pub ids: u64[]
+    pub unlinked: str[]
+    pub first: i64
+}
+
+struct Relinked {
+    target: Target? = none
+    lost: bool = false
+}
+
+pub fn keeper_new(directory: str) -> *Keeper {
+    new(Keeper { session: app.new_session(file.child_path(directory, session_folder)), stopped: atomic.flag() })
+}
+
+fn relinked_profile(servers: ServerList, id: str, database: str?) -> Relinked {
+    let profile = engine_profile(servers, id) ?? return Relinked { lost: true }
+    var target = target_of(profile)
+    target.database = database ?? target.database
+    Relinked { target: some(target) }
+}
+
+fn relinked_environment(servers: ServerList, label: str, database: str?) -> Relinked {
+    let environment = servers.environment ?? return Relinked { lost: true }
+    if environment.target.label != label {
+        return Relinked { lost: true }
+    }
+    var target = environment.target
+    target.database = database ?? target.database
+    Relinked { target: some(target) }
+}
+
+fn relinked(servers: ServerList, held: app.Tab) -> Relinked {
+    let label = held.connection ?? return Relinked {}
+    match held.profile {
+        some(id) => relinked_profile(servers, id, held.database)
+        none => relinked_environment(servers, label, held.database)
+    }
+}
+
+/// Appends the tabs a session held after the tabs already open, relinking each to its saved connection by profile id or, for the environment connection, by label.
+pub fn tabs_restored(tabs: Tabs, servers: ServerList, loaded: app.Loaded) -> Restoration {
+    var next = tabs
+    var ids: u64[] = []
+    for restored in loaded.tabs {
+        ids.push(restored.tab.id)
+        if i64(restored.tab.id) > next.last_id {
+            next.last_id = i64(restored.tab.id)
+        }
+    }
+    var items: Tab[] = []
+    for existing in tabs.items {
+        next.last_id += 1
+        var renumbered = existing
+        renumbered.id = next.last_id
+        items.push(renumbered)
+    }
+    let first = items.len
+    var unlinked: str[] = []
+    for restored in loaded.tabs {
+        let held = restored.tab
+        let link = relinked(servers, held)
+        if link.lost {
+            unlinked.push("{held.title} ({held.connection ?? ""})")
+        }
+        var tab = tab_new(i64(held.id), restored.opened.document, rope.to_string(restored.opened.text), link.target)
+        tab.dirty = held.dirty
+        if held.dirty {
+            editor.mark_unsaved(mut *tab.history)
+        }
+        items.push(tab)
+    }
+    next.items = items
+    next.recent_files = recent_files_merged(tabs.recent_files, loaded.recent)
+    Restoration { tabs: tabs_selected(next, first + loaded.active), ids, unlinked, first }
+}
+
+fn restoration_notice(loaded: app.Loaded, unlinked: str[]) -> str? {
+    var problems = loaded.problems
+    if unlinked.len > 0 {
+        problems.push("Reopened without their connections, which are no longer saved: {text.join(unlinked, ", ")}")
+    }
+    if problems.len == 0 {
+        return none
+    }
+    text.join(problems, "\n")
+}
+
+fn restoration_selected(cx: ui.Context, restoration: Restoration, loaded: app.Loaded) {
+    for index, restored in loaded.tabs {
+        let tab = restoration.tabs.items[restoration.first + index]
+        let anchor = tab_place(tab, i64(restored.tab.selection[0]))
+        let caret = tab_place(tab, i64(restored.tab.selection[1]))
+        ui.set_text_area_selection(cx, editor_key(tab.id), anchor, caret)
+    }
+}
+
+/// Puts the tabs a session held back into the shell and lets the session start writing.
+pub fn keeper_resumed(state: ui.Signal[Shell], keeper: *Keeper, loaded: app.Loaded) {
+    let shell = ui.get(state)
+    let restoration = tabs_restored(shell.tabs, shell.servers, loaded)
+    let notice = restoration_notice(loaded, restoration.unlinked)
+    ui.update(state, fn(current: Shell) -> Shell {
+        let restored = with_tabs(current, restoration.tabs)
+        if notice == none {
+            return restored
+        }
+        with_notice(restored, notice)
+    })
+    match shell.host.context {
+        some(cx) => restoration_selected(cx, restoration, loaded)
+        none => {}
+    }
+    app.session_resume(mut keeper.session, restoration.ids)
+}
+
+pub fn keeper_unreadable(state: ui.Signal[Shell], message: str) {
+    ui.update(state, fn(shell: Shell) -> Shell { with_notice(shell, "{message}. {session_repair}") })
+}
+
+fn keeper_selection(shell: Shell, tab: Tab) -> u64[] {
+    let cx = shell.host.context ?? return [0, 0]
+    let live = ui.text_area_selection(cx, editor_key(tab.id))
+    [u64(tab_offset(tab, live.anchor)), u64(tab_offset(tab, live.caret))]
+}
+
+fn keeper_held(shell: Shell, tab: Tab) -> app.Tab {
+    var profile: str? = none
+    var connection: str? = none
+    var database: str? = none
+    match tab.target {
+        some(target) => {
+            connection = target.label
+            database = target.database
+            if target.id != environment_id {
+                profile = target.id
+            }
+        }
+        none => {}
+    }
+    var modified: app.SystemTime? = none
+    if tab.document.path != none {
+        modified = tab.document.modified
+    }
+    app.Tab { id: u64(tab.id), title: tab.document.title, path: tab.document.path, modified, dirty: tab.dirty, profile, connection, database, selection: keeper_selection(shell, tab) }
+}
+
+/// Builds what has to be written for the tabs as they stand, or nothing when the session is not resumed or nothing changed since the last write.
+pub fn keeper_job(keeper: *Keeper, shell: Shell) -> app.Job? {
+    var snapshots: app.Snapshot[] = []
+    for tab in shell.tabs.items {
+        snapshots.push(app.Snapshot { tab: keeper_held(shell, tab), revision: tab.revision, text: tab.text })
+    }
+    app.session_job(mut keeper.session, snapshots, shell.tabs.active, untitled_highest(shell.tabs), shell.tabs.recent_files)
+}
+
+fn keeper_written(post: ui.Handle, state: ui.Signal[Shell], keeper: *Keeper, job: app.Job) {
+    app.write_job(job) catch {
+        error => {
+            let message = failure_message(error)
+            ui.post(post, fn() {
+                app.session_forget(mut keeper.session)
+                ui.update(state, fn(shell: Shell) -> Shell { with_notice(shell, message) })
+            })
+        }
+    }
+}
+
+pub fn keeper_flush(state: ui.Signal[Shell], keeper: *Keeper) {
+    let shell = ui.get(state)
+    let post = shell.host.post ?? return
+    let job = keeper.keeper_job(shell) ?? return
+    spawn keeper_written(post, state, keeper, job)
+}
+
+/// Asks for a write every couple of seconds until the keeper is stopped; the write itself is skipped when nothing changed.
+pub fn keeper_tick(post: ui.Handle, state: ui.Signal[Shell], keeper: *Keeper) {
+    for {
+        sleep(session_delay_ms)
+        if atomic.is_set(keeper.stopped) {
+            return
+        }
+        ui.post(post, fn() { keeper_flush(state, keeper) })
+    }
+}
+
+/// Writes the session now, whatever was written before, and returns why it could not.
+pub fn keeper_saved(state: ui.Signal[Shell], keeper: *Keeper) -> str? {
+    let _ = atomic.set(keeper.stopped)
+    app.session_forget(mut keeper.session)
+    let job = keeper.keeper_job(ui.get(state)) ?? return none
+    app.write_job(job) catch {
+        error => return some(failure_message(error))
+    }
+    none
+}
+
+/// Opens `path` now, or once the session has been restored so that the restored tabs keep their place.
+pub fn keeper_visited(state: ui.Signal[Shell], keeper: *Keeper, path: str) {
+    if !keeper.ready {
+        keeper.pending.push(path)
+        return
+    }
+    files_visit(state, path)
+}
+
+pub fn keeper_settled(state: ui.Signal[Shell], keeper: *Keeper, launched: str?) {
+    keeper.ready = true
+    var waiting: str[] = []
+    match launched {
+        some(path) => waiting.push(path)
+        none => {}
+    }
+    for path in keeper.pending {
+        waiting.push(path)
+    }
+    keeper.pending = []
+    for path in waiting {
+        files_visit(state, path)
+    }
+}

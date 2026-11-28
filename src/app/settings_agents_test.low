@@ -1,0 +1,97 @@
+import std/file
+import std/testing
+import std/text
+
+fn loaded_agents(t: *testing.T, folder: str) -> Agents {
+    load_agents(folder) catch { e => t.unexpected(failure_text(e), agents_default()) }
+}
+
+fn agents_failure(folder: str) -> str {
+    let loaded = load_agents(folder) catch { e => return failure_text(e) }
+    "loaded {loaded.row_limit}"
+}
+
+fn limits_failure(agents: Agents, row_limit: str, masked: str) -> str {
+    let changed = agents_with_limits(agents, row_limit, masked) catch { e => return failure_text(e) }
+    "accepted {changed.row_limit}"
+}
+
+fn test_agents_without_a_file_give_the_defaults(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let agents = loaded_agents(t, folder)
+    t.equal(agents.connections.len, 0)
+    t.equal(agents.masked.len, 20)
+    t.equal(agents.masked[0], "email")
+    t.equal(agents.masked[19], "cardnumber")
+    t.equal(agents.row_limit, 200)
+}
+
+fn test_the_agents_file_is_camel_case_indented_by_two_in_the_rust_field_order(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let agents = Agents { connections: ["b"], masked: ["email", "phone"], row_limit: 50 }
+    save_agents(agents, folder) catch { e => t.fatal(failure_text(e)) }
+    let expected = "{{\n  \"connections\": [\n    \"b\"\n  ],\n  \"masked\": [\n    \"email\",\n    \"phone\"\n  ],\n  \"rowLimit\": 50\n}}"
+    t.equal(read_file(t, agents_path(folder)), expected)
+}
+
+fn test_a_saved_agents_file_loads_back_with_every_field(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    save_agents(Agents { connections: ["a", "b"], masked: ["iban"], row_limit: 75 }, folder) catch { e => t.fatal(failure_text(e)) }
+    let back = loaded_agents(t, folder)
+    t.equal_slice(back.connections, ["a", "b"])
+    t.equal_slice(back.masked, ["iban"])
+    t.equal(back.row_limit, 75)
+}
+
+fn test_a_missing_masked_list_means_the_defaults_and_an_empty_one_means_none(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    write_file(t, agents_path(folder), "{{}}")
+    let bare = loaded_agents(t, folder)
+    t.equal(bare.masked.len, 20)
+    t.equal(bare.row_limit, 200)
+    t.equal(bare.connections.len, 0)
+    write_file(t, agents_path(folder), "{{ \"masked\": [], \"rowLimit\": 5 }}")
+    let cleared = loaded_agents(t, folder)
+    t.equal(cleared.masked.len, 0)
+    t.equal(cleared.row_limit, 5)
+    t.equal(cleared.connections.len, 0)
+}
+
+fn test_an_agents_file_that_is_not_json_is_reported_with_its_place(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    write_file(t, agents_path(folder), "not json")
+    let reported = agents_failure(folder)
+    t.is_true(text.contains(reported, "agents.json is not valid agent settings"))
+}
+
+fn test_a_connection_is_allowed_once_and_removed_by_switching_it_off(t: *testing.T) {
+    var agents = agents_default()
+    agents = agents_allow(agents, "a", true)
+    agents = agents_allow(agents, "b", true)
+    agents = agents_allow(agents, "a", true)
+    t.equal_slice(agents.connections, ["b", "a"])
+    t.is_true(agents_allows(agents, "a"))
+    agents = agents_allow(agents, "a", false)
+    t.is_false(agents_allows(agents, "a"))
+    t.is_true(agents_allows(agents, "b"))
+}
+
+fn test_limits_take_a_whole_number_from_one_to_the_maximum_and_a_comma_list_of_terms(t: *testing.T) {
+    let changed = agents_with_limits(agents_default(), " 50 ", " Email , ,date_of_birth,") catch { e => t.unexpected(failure_text(e), agents_default()) }
+    t.equal(changed.row_limit, 50)
+    t.equal_slice(changed.masked, ["Email", "date_of_birth"])
+    t.equal(agents_masked_text(changed), "Email, date_of_birth")
+    let message = "The row limit must be a whole number from 1 to 10000."
+    t.equal(limits_failure(agents_default(), "0", ""), message)
+    t.equal(limits_failure(agents_default(), "10001", ""), message)
+    t.equal(limits_failure(agents_default(), "5.5", ""), message)
+    t.equal(limits_failure(agents_default(), "-3", ""), message)
+    t.equal(limits_failure(agents_default(), "", ""), message)
+    t.equal(limits_failure(agents_default(), "many", ""), message)
+    t.equal(limits_failure(agents_default(), "10000", ""), "accepted 10000")
+}

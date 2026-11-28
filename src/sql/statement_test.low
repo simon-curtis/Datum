@@ -1,0 +1,83 @@
+import std/testing
+import std/text
+
+fn pieces(body: str, dialect: Dialect) -> str[] {
+    var found: str[] = []
+    for range in statements(source_of(body), dialect) {
+        found.push(body[range.start..range.end])
+    }
+    found
+}
+
+fn statement_at(marked: str, marker: str, dialect: Dialect) -> str {
+    let caret = text.index(marked, marker)
+    let body = text.replace(marked, marker, "")
+    let syntax = pending(dialect)
+    syntax.install(syntax.version(), index_lines(source_of(body), dialect))
+    let range = around(source_of(body), syntax, caret)
+    body[range.start..range.end]
+}
+
+fn test_postgres_scripts_split_into_their_statements(t: *testing.T) {
+    t.equal_slice(
+        pieces("SELECT ';' -- ; here\n, 2;\n\nCREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END $$ LANGUAGE sql;\n;\n", Dialect.Postgres),
+        ["SELECT ';' -- ; here\n, 2;", "CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END $$ LANGUAGE sql;"],
+    )
+    t.equal_slice(statements(source_of("  SELECT 1  "), Dialect.Postgres), [Range { start: 2, end: 10 }])
+}
+
+fn test_postgres_statements_end_at_semicolons_outside_strings_comments_and_bodies(t: *testing.T) {
+    let script = "SELECT 1;\n\nSELECT ';' -- ; not here\n  , 2|;\nCREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END $$ LANGUAGE plpgsql;\n"
+    t.equal(statement_at(script, "|", Dialect.Postgres), "SELECT ';' -- ; not here\n  , 2;")
+    let function = text.replace(text.replace(script, "RETURN 1;", "RETURN| 1;"), "2|;", "2;")
+    t.equal(statement_at(function, "|", Dialect.Postgres), "CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END $$ LANGUAGE plpgsql;")
+    t.equal(statement_at("SELECT 1;\nSELECT 2;\n|\n", "|", Dialect.Postgres), "SELECT 2;")
+    t.equal(statement_at("|SELECT 1", "|", Dialect.Postgres), "SELECT 1")
+}
+
+fn test_sql_server_statements_are_the_batch_between_go_lines(t: *testing.T) {
+    let script = "USE A\nGO\nSELECT 1\nSELECT| 2\nGO\nSELECT 3\n"
+    t.equal(statement_at(script, "|", Dialect.TSql), "SELECT 1\nSELECT 2")
+    t.equal(statement_at("SELECT 1\nGO|\nSELECT 2", "|", Dialect.TSql), "SELECT 1")
+    t.equal(statement_at("SELECT 1\nGO\n|SELECT 2", "|", Dialect.TSql), "SELECT 2")
+}
+
+fn test_statements_report_byte_offsets_on_non_ascii_input(t: *testing.T) {
+    let body = "SELECT 'é;ü' AS ñ;\n  SELECT 日本;  "
+    t.equal_slice(pieces(body, Dialect.Postgres), ["SELECT 'é;ü' AS ñ;", "SELECT 日本;"])
+    t.equal_slice(statements(source_of(body), Dialect.Postgres), [Range { start: 0, end: 21 }, Range { start: 24, end: 38 }])
+}
+
+fn test_statements_trim_unicode_whitespace_and_drop_blank_pieces(t: *testing.T) {
+    let space = "\u3000"
+    let body = space + "SELECT 1;" + space + ";" + space + "SELECT 2" + space
+    t.equal_slice(pieces(body, Dialect.Postgres), ["SELECT 1;", "SELECT 2"])
+    t.equal_slice(pieces(" ; ;\n", Dialect.Postgres), [])
+    t.equal_slice(pieces("", Dialect.Postgres), [])
+}
+
+fn test_trimmed_collapses_an_all_blank_range_to_its_end(t: *testing.T) {
+    let body = "  ab  "
+    t.equal(trimmed(body, Range { start: 0, end: 6 }), Range { start: 2, end: 4 })
+    t.equal(trimmed(body, Range { start: 0, end: 2 }), Range { start: 2, end: 2 })
+    t.equal(trimmed(body, Range { start: 4, end: 6 }), Range { start: 6, end: 6 })
+}
+
+fn test_a_caret_after_the_last_terminator_selects_the_previous_statement(t: *testing.T) {
+    t.equal(statement_at("SELECT 1;|", "|", Dialect.Postgres), "SELECT 1;")
+    t.equal(statement_at("SELECT 1;\n\n|", "|", Dialect.Postgres), "SELECT 1;")
+    t.equal(statement_at("|", "|", Dialect.Postgres), "")
+}
+
+fn test_a_syntax_without_indexed_lines_still_finds_the_statement(t: *testing.T) {
+    let body = "SELECT 1;\nSELECT 2;"
+    let syntax = pending(Dialect.Postgres)
+    let range = around(source_of(body), syntax, 12)
+    t.equal(body[range.start..range.end], "SELECT 2;")
+}
+
+fn test_sql_server_batches_handle_leading_and_trailing_separators(t: *testing.T) {
+    t.equal(statement_at("GO\n|SELECT 1\nGO", "|", Dialect.TSql), "SELECT 1")
+    t.equal(statement_at("|GO\nSELECT 1", "|", Dialect.TSql), "")
+    t.equal(statement_at("SELECT 1\n/*\nGO\n*/|\nSELECT 2", "|", Dialect.TSql), "SELECT 1\n/*\nGO\n*/\nSELECT 2")
+}

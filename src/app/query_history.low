@@ -1,0 +1,172 @@
+import std/file
+import std/io
+import std/json
+import std/os
+import std/slices
+import std/text
+import std/time
+import std/time/duration
+
+const history_file = "history.jsonl"
+const history_lock_suffix = ".lock"
+const history_lock_wait_nanos = 30000000000
+const history_lock_retry_millis = 2
+const history_kept = 2000
+const history_trim_at = 8 * 1024 * 1024
+const history_kept_bytes = 4 * 1024 * 1024
+pub const history_longest = 256 * 1024
+
+pub struct HistoryRecord {
+    pub at: u64
+    pub connection: str
+    pub database: str?
+    pub text: str
+    pub millis: u64
+    pub rows: u64
+    pub errors: u64
+    pub outcome: str
+}
+
+pub fn now_seconds() -> u64 {
+    let seconds = time.now()
+    if seconds < 0 {
+        return 0
+    }
+    u64(seconds)
+}
+
+fn history_path(directory: str) -> str {
+    file.child_path(directory, history_file)
+}
+
+fn trim_history(location: str) ! SettingsError {
+    let content = file.read_text(location) catch {
+        error => fail SettingsError.Message("the query history could not be read: {describe_io(error)}")
+    }
+    let lines = text.lines(content)
+    var bytes_kept = 0
+    var newest = 0
+    var index = lines.len - 1
+    for index >= 0 && newest < history_kept {
+        bytes_kept += lines[index].len + 1
+        if bytes_kept > history_kept_bytes {
+            break
+        }
+        newest += 1
+        index -= 1
+    }
+    let kept = text.join(lines[lines.len - newest..], "\n")
+    let temporary = "{location}.{os.pid()}.{time.now_nanos()}.saving"
+    file.write_text(temporary, "{kept}\n") catch {
+        error => fail SettingsError.Message("the query history could not be written: {describe_io(error)}")
+    }
+    file.rename(temporary, location) catch {
+        error => {
+            file.remove(temporary) or {}
+            fail SettingsError.Message("the query history could not be replaced: {describe_io(error)}")
+        }
+    }
+}
+
+fn wait_for_history_lock(guard: file.File, lock: str) ! SettingsError {
+    let deadline = time.monotonic() + history_lock_wait_nanos
+    for time.monotonic() < deadline {
+        let taken = file.try_lock(guard, true) catch {
+            error => fail SettingsError.Message("the query history lock {lock} could not be taken: {describe_io(error)}")
+        }
+        if taken {
+            return
+        }
+        time.sleep_for(duration.milliseconds(history_lock_retry_millis))
+    }
+    fail SettingsError.Message("the query history lock {lock} is held by another run of Datum")
+}
+
+fn append_line(location: str, line: str) ! io.Error {
+    using opened = file.append(location)?
+    file.write_str(opened, "{line}\n")?
+}
+
+pub fn append_history(directory: str, record: HistoryRecord) ! SettingsError {
+    file.mkdir_all(directory) catch { error => fail SettingsError.Message("{directory} cannot be created: {describe_io(error)}") }
+    let location = history_path(directory)
+    let line = json.serialize(record)
+    let lock = "{location}{history_lock_suffix}"
+    using guard = file.update(lock) catch {
+        error => fail SettingsError.Message("the query history lock {lock} could not be opened: {describe_io(error)}")
+    }
+    wait_for_history_lock(guard, lock)?
+    append_line(location, line) catch {
+        error => fail SettingsError.Message("the query history could not be written: {describe_io(error)}")
+    }
+    let info = file.stat(location) catch { error => return }
+    if info.size > history_trim_at {
+        trim_history(location)?
+    }
+}
+
+fn read_history(directory: str) -> str? ! SettingsError {
+    read_if_present(history_path(directory)) catch {
+        error => fail SettingsError.Message("the query history could not be read: {describe_io(error)}")
+    }
+}
+
+fn parse_record(line: str) -> HistoryRecord? {
+    json.deserialize[HistoryRecord](bytes(line)) or none
+}
+
+pub fn load_history(directory: str, connection: str, database: str?) -> HistoryRecord[] ! SettingsError {
+    let content = read_history(directory)? ?? return []
+    var records: HistoryRecord[] = []
+    for line in text.lines(content) {
+        let record = parse_record(line) ?? continue
+        if record.connection == connection && record.database == database {
+            records.push(record)
+        }
+    }
+    records.reverse()
+    records
+}
+
+fn same_place(history_record: HistoryRecord, record: HistoryRecord) -> bool {
+    history_record.connection == record.connection && history_record.database == record.database
+}
+
+fn already_listed(listed: HistoryRecord[], record: HistoryRecord) -> bool {
+    for seen in listed {
+        if same_place(seen, record) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn latest_history(directory: str, count: i64) -> HistoryRecord[] ! SettingsError {
+    let content = read_history(directory)? ?? return []
+    let lines = text.lines(content)
+    var latest: HistoryRecord[] = []
+    var index = lines.len - 1
+    for index >= 0 {
+        let record = parse_record(lines[index])
+        index -= 1
+        let found = record ?? continue
+        if latest.len == count {
+            break
+        }
+        if !already_listed(latest, found) {
+            latest.push(found)
+        }
+    }
+    latest
+}
+
+pub fn history_age(at: u64, now: u64) -> str {
+    let seconds = if now > at { now - at } else { 0 }
+    match seconds {
+        < 60 => "just now"
+        < 3600 => "{seconds / 60} min ago"
+        < 86400 => "{seconds / 3600} h ago"
+        < 172800 => "yesterday"
+        _ => "{seconds / 86400} days ago"
+    }
+}

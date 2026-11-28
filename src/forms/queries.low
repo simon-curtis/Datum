@@ -1,0 +1,52 @@
+import core
+import std/text
+
+fn tablespace_columns() -> str {
+    var columns: str[] = []
+    for option in space_options() {
+        columns.push("coalesce((SELECT option_value FROM pg_options_to_table(spcoptions) WHERE option_name = '{option}'), '') AS {option}")
+    }
+    text.join(columns, ", ")
+}
+
+pub fn edit_query(kind: core.Kind, oid: u32, owner: u32) -> str? {
+    match kind {
+        View => some("SELECT pg_get_viewdef({oid}) AS definition")
+        MaterializedView => some("SELECT pg_get_viewdef({oid}) AS definition")
+        Function => some("SELECT pg_get_functiondef({oid}) AS definition")
+        Procedure => some("SELECT pg_get_functiondef({oid}) AS definition")
+        TriggerFunction => some("SELECT pg_get_functiondef({oid}) AS definition")
+        Rule => some("SELECT pg_get_ruledef({oid}) AS definition")
+        Trigger => some("SELECT pg_get_triggerdef({oid}) AS definition")
+        Index => some("SELECT pg_get_indexdef({oid}) AS definition")
+        Sequence => some("SELECT seqincrement::text AS increment, seqmin::text AS minimum, seqmax::text AS maximum, seqcache::text AS cache, seqcycle::text AS cycle FROM pg_sequence WHERE seqrelid = {oid}")
+        Domain => some("SELECT coalesce(typdefault, '') AS \"default\", typnotnull::text AS not_null FROM pg_type WHERE oid = {oid}")
+        Type => some("SELECT t.typtype::text AS form, coalesce((SELECT string_agg(enumlabel, ', ' ORDER BY enumsortorder) FROM pg_enum WHERE enumtypid = t.oid), '') AS labels, coalesce((SELECT string_agg(attname || ' ' || format_type(atttypid, atttypmod), E'\\n' ORDER BY attnum) FROM pg_attribute WHERE attrelid = t.typrelid AND attnum > 0 AND NOT attisdropped), '') AS attributes FROM pg_type t WHERE t.oid = {oid}")
+        FtsDictionary => some("SELECT coalesce(dictinitoption, '') AS options FROM pg_ts_dict WHERE oid = {oid}")
+        Table => some(table_query(oid))
+        PartitionedTable => some(table_query(oid))
+        ForeignTable => some("SELECT coalesce(array_to_string(ftoptions, ', '), '') AS options FROM pg_foreign_table WHERE ftrelid = {oid}")
+        Extension => some("SELECT e.extversion AS version, n.nspname AS schema FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.oid = {oid}")
+        Policy => some("SELECT array_to_string(ARRAY(SELECT CASE WHEN r = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(r)) END FROM unnest(polroles) r), ', ') AS roles, coalesce(pg_get_expr(polqual, polrelid), '') AS using, coalesce(pg_get_expr(polwithcheck, polrelid), '') AS with_check FROM pg_policy WHERE oid = {oid}")
+        Publication => some("SELECT array_to_string(ARRAY(SELECT format('%I.%I', schemaname, tablename) FROM pg_publication_tables t WHERE t.pubname = p.pubname ORDER BY 1), ', ') AS tables, concat_ws(', ', CASE WHEN pubinsert THEN 'insert' END, CASE WHEN pubupdate THEN 'update' END, CASE WHEN pubdelete THEN 'delete' END, CASE WHEN pubtruncate THEN 'truncate' END) AS publish, puballtables::text AS all_tables FROM pg_publication p WHERE oid = {oid}")
+        Subscription => some("SELECT subenabled::text AS enabled, '' AS connection, array_to_string(subpublications, ', ') AS publications FROM pg_subscription WHERE oid = {oid}")
+        EventTrigger => some("SELECT CASE evtenabled WHEN 'D' THEN 'disabled' WHEN 'R' THEN 'replica' WHEN 'A' THEN 'always' ELSE 'enabled' END AS enabled FROM pg_event_trigger WHERE oid = {oid}")
+        ForeignServer => some("SELECT coalesce(array_to_string(srvoptions, ', '), '') AS options, coalesce(srvversion, '') AS version FROM pg_foreign_server WHERE oid = {oid}")
+        ForeignDataWrapper => some("SELECT coalesce(array_to_string(fdwoptions, ', '), '') AS options FROM pg_foreign_data_wrapper WHERE oid = {oid}")
+        UserMapping => some("SELECT array_to_string(ARRAY(SELECT CASE WHEN split_part(o, '=', 1) IN ('password', 'sslpassword') THEN split_part(o, '=', 1) || '=********' ELSE o END FROM unnest(umoptions) o), ', ') AS options FROM pg_user_mapping WHERE oid = {oid}")
+        Column => some("SELECT format_type(a.atttypid, a.atttypmod) AS type, coalesce(pg_get_expr(d.adbin, d.adrelid), '') AS \"default\", a.attnotnull::text AS not_null FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE a.attrelid = {owner} AND a.attnum = {oid}")
+        Constraint => some("SELECT convalidated::text AS validated, condeferrable::text AS deferrable, condeferred::text AS deferred FROM pg_constraint WHERE oid = {oid}")
+        Tablespace => {
+            let columns = tablespace_columns()
+            some("SELECT {columns} FROM pg_tablespace WHERE oid = {oid}")
+        }
+        FtsConfiguration => some("SELECT coalesce(string_agg(format('%s: %s', t.alias, d.dicts), E'\\n' ORDER BY t.tokid), '') AS mappings FROM ts_token_type((SELECT cfgparser FROM pg_ts_config WHERE oid = {oid})) t JOIN (SELECT maptokentype, string_agg(mapdict::regdictionary::text, ', ' ORDER BY mapseqno) AS dicts FROM pg_ts_config_map WHERE mapcfg = {oid} GROUP BY maptokentype) d ON d.maptokentype = t.tokid HAVING EXISTS (SELECT 1 FROM pg_ts_config WHERE oid = {oid})")
+        Operator => some("SELECT format('%I.%s (%s, %s)', n.nspname, o.oprname, CASE WHEN o.oprleft = 0 THEN 'NONE' ELSE format_type(o.oprleft, NULL) END, format_type(o.oprright, NULL)) AS signature, CASE WHEN o.oprrest = 0 THEN '' ELSE o.oprrest::regproc::text END AS \"restrict\", CASE WHEN o.oprjoin = 0 THEN '' ELSE o.oprjoin::regproc::text END AS \"join\" FROM pg_operator o JOIN pg_namespace n ON n.oid = o.oprnamespace WHERE o.oid = {oid}")
+        Collation => some("SELECT coalesce(collversion, '') AS version, coalesce(pg_collation_actual_version(oid), '') AS actual FROM pg_collation WHERE oid = {oid}")
+        _ => none
+    }
+}
+
+fn table_query(oid: u32) -> str {
+    "SELECT c.relrowsecurity::text AS rls, c.relforcerowsecurity::text AS force_rls, coalesce(t.spcname, '') AS tablespace, (c.relpersistence = 'u')::text AS unlogged, coalesce((SELECT option_value FROM pg_options_to_table(c.reloptions) WHERE option_name = 'fillfactor'), '') AS fillfactor FROM pg_class c LEFT JOIN pg_tablespace t ON t.oid = c.reltablespace WHERE c.oid = {oid}"
+}

@@ -1,0 +1,546 @@
+import app
+import islands = std/ui/islands
+import std/file
+import std/image
+import std/os
+import std/testing
+import std/text
+import std/ui
+import std/ui/geometry
+import std/ui/gpu
+import std/ui/platform
+import std/ui/scene
+import win32
+
+const settings_pages_registry_base: str = "Software\\Datum low test settings view"
+
+fn settings_pages_shell(directory: str, page: str) -> Shell {
+    let opened = with_servers(settings_shell(directory), sample_list())
+    settings_page_shown(opened, page)
+}
+
+fn settings_pages_profile_rig(folder: str, identity: app.Identity) -> Rig {
+    var s = initial()
+    s.panel_open = false
+    settings_rig(settings_form_opened(with_face(with_host(s, Host { directory: folder }), some(identity)), settings_profile_page))
+}
+
+fn settings_pages_rig(directory: str, page: str) -> Rig {
+    settings_rig(settings_pages_shell(directory, page))
+}
+
+fn settings_pages_text(t: *testing.T, location: str) -> str {
+    file.read_text(location) catch { e => t.unexpected("{e}", "") }
+}
+
+fn settings_pages_write(t: *testing.T, location: str, content: str) {
+    file.write_text(location, content) catch { e => t.fatal("{e}") }
+}
+
+fn settings_pages_enter(r: Rig, id: str, value: str) {
+    shot(r)
+    ui.set_focus(r.cx, id)
+    typed(r, value)
+}
+
+fn settings_pages_escape(r: Rig) {
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(platform.NamedKey.Escape) }))
+}
+
+fn settings_pages_shown(r: Rig, id: str) -> bool {
+    shot(r)
+    ui.bounds_of(r.cx, id) != none
+}
+
+fn settings_pages_matching(search: str) -> str[] {
+    var found: str[] = []
+    for page in settings_pages() {
+        if settings_page_matches(page, search) {
+            found.push(page.id)
+        }
+    }
+    found
+}
+
+fn settings_pages_status(r: Rig) -> str {
+    ui.get(r.state).settings_failure ?? ""
+}
+
+fn settings_pages_identity(t: *testing.T, folder: str) -> app.Identity {
+    let identity = app.Identity { device_id: "device-one", name: "Ann", colour: "#0090ff", picture: [] }
+    app.save_identity(identity, folder) catch { e => t.fatal("{e}") }
+    identity
+}
+
+fn settings_pages_stored_identity(t: *testing.T, folder: str) -> app.Identity {
+    app.load_identity(folder) catch { e => t.unexpected("{e}", app.Identity { device_id: "", name: "", colour: "", picture: [] }) }
+}
+
+fn settings_pages_stored_agents(t: *testing.T, folder: str) -> app.Agents {
+    app.load_agents(folder) catch { e => t.unexpected("{e}", app.agents_default()) }
+}
+
+fn settings_pages_stored_tools(t: *testing.T, folder: str) -> app.Tools {
+    app.load_tools(folder) catch { e => t.unexpected("{e}", app.Tools {}) }
+}
+
+fn settings_pages_stored_ai(t: *testing.T, folder: str) -> app.AiSettings {
+    app.load_ai(folder) catch { e => t.unexpected("{e}", app.ai_default()) }
+}
+
+fn settings_pages_stored_macros(t: *testing.T, folder: str) -> app.Macro[] {
+    var none_saved: app.Macro[] = []
+    app.load_macros(folder) catch { e => t.unexpected("{e}", none_saved) }
+}
+
+fn test_the_navigation_lists_the_eight_pages_in_order_and_each_opens_its_page(t: *testing.T) {
+    let ids = ["appearance", "profile", "connections", "agents", "ai", "explorer", "macros", "shortcuts"]
+    let titles = ["Appearance", "Profile", "Connections", "AI agents", "AI assistant", "File Explorer", "Macros", "Keyboard shortcuts"]
+    let pages = settings_pages()
+    t.equal(pages.len, 8)
+    for index, page in pages {
+        t.equal(page.id, ids[index])
+        t.equal(page.title, titles[index])
+    }
+    let r = settings_rig(settings_shell(""))
+    for id in ids {
+        press(r, "settings-{id}")
+        t.equal(ui.get(r.state).settings.page, id)
+    }
+}
+
+fn test_the_search_matches_titles_keywords_and_shortcut_actions_in_any_case(t: *testing.T) {
+    t.equal(settings_pages_matching("").len, 8)
+    t.equal_slice(settings_pages_matching("colour"), ["appearance", "profile"])
+    t.equal_slice(settings_pages_matching("  COLOUR "), ["appearance", "profile"])
+    t.equal_slice(settings_pages_matching("mcp"), ["agents"])
+    t.equal_slice(settings_pages_matching("matching bracket"), ["shortcuts"])
+    t.equal_slice(settings_pages_matching("macros"), ["macros"])
+    t.equal(settings_pages_matching("zzzz").len, 0)
+}
+
+fn test_typing_in_the_search_field_hides_pages_that_do_not_match_and_keeps_the_open_one(t: *testing.T) {
+    let r = settings_rig(settings_shell(""))
+    t.is_true(settings_pages_shown(r, "settings-macros"))
+    settings_pages_enter(r, "settings-search", "matching bracket")
+    t.equal(ui.get(r.state).settings.search, "matching bracket")
+    t.is_true(settings_pages_shown(r, "settings-shortcuts"))
+    t.is_false(settings_pages_shown(r, "settings-macros"))
+    t.is_false(settings_pages_shown(r, "settings-appearance"))
+    t.equal(ui.get(r.state).settings.page, "appearance")
+    settings_pages_enter(r, "settings-search", "qq")
+    t.is_false(settings_pages_shown(r, "settings-shortcuts"))
+}
+
+fn test_escape_closes_the_settings_page_from_the_search_field(t: *testing.T) {
+    let r = settings_rig(settings_shell(""))
+    shot(r)
+    ui.set_focus(r.cx, "settings-search")
+    settings_pages_escape(r)
+    t.is_false(settings_shown(r))
+}
+
+fn test_escape_closes_the_settings_page_just_after_the_gear_opened_it(t: *testing.T) {
+    var closed = initial()
+    closed.panel_open = false
+    let r = rig(closed)
+    ui.update(r.state, fn(s: Shell) -> Shell { with_host(s, Host { context: some(r.cx) }) })
+    shot(r)
+    click(r, 24.0, f32(window_height) - 22.0)
+    t.is_true(settings_shown(r))
+    let settings = settings_rig_of(r)
+    shot(settings)
+    settings_pages_escape(settings)
+    t.is_false(settings_shown(r))
+}
+
+fn test_the_header_names_the_open_page_and_a_page_change_clears_the_status(t: *testing.T) {
+    let r = settings_rig(settings_shell(""))
+    settings_said(r.state, "Something to read")
+    t.equal(settings_pages_status(r), "Something to read")
+    press(r, "settings-macros")
+    t.equal(settings_pages_status(r), "")
+    t.equal(settings_page_of(ui.get(r.state).settings.page).title, "Macros")
+}
+
+fn test_a_font_smoothing_and_whitespace_choice_is_written_in_the_rust_field_names(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    let r = settings_pages_rig(folder, "appearance")
+    press(r, "code-font-consolas")
+    press(r, "text-smoothing-cleartype")
+    press(r, "settings-whitespace")
+    let back = stored_appearance(t, folder)
+    t.equal(back.code_font, "consolas")
+    t.equal(back.text_smoothing, "cleartype")
+    t.is_true(back.show_whitespace)
+    t.equal(settings_code_family(ui.get(r.state)), "Consolas")
+    press(r, "settings-whitespace")
+    t.is_false(stored_appearance(t, folder).show_whitespace)
+    t.is_none(ui.get(r.state).settings_failure)
+}
+
+fn test_a_tab_size_choice_applies_at_once_and_is_written_as_tab_size(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    let r = settings_pages_rig(folder, "appearance")
+    t.equal(ui.get(r.state).tab_size, 5)
+    press(r, "tab-size-3")
+    t.equal(ui.get(r.state).tab_size, 3)
+    t.equal(stored_appearance(t, folder).tab_size, 3)
+    press(r, "tab-size-8")
+    t.equal(ui.get(r.state).tab_size, 8)
+    t.equal(stored_appearance(t, folder).tab_size, 8)
+    t.equal_slice(tab_sizes(), [2, 3, 4, 5, 6, 7, 8])
+    t.is_none(ui.get(r.state).settings_failure)
+}
+
+fn test_a_change_starts_from_the_file_on_disk_so_the_other_app_keeps_its_fields(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    let r = settings_pages_rig(folder, "appearance")
+    app.save_appearance(app.Appearance { panel_width: 280, output_share: 40, details_width: 360 }, folder) catch { e => t.fatal("{e}") }
+    press(r, "code-size-16")
+    let back = stored_appearance(t, folder)
+    t.equal(back.code_size, 16)
+    t.equal(back.panel_width, 280)
+    t.equal(back.output_share, 40)
+    t.equal(back.details_width, 360)
+}
+
+fn test_the_chosen_code_font_family_is_applied_to_the_editor_and_defaults_to_cascadia(t: *testing.T) {
+    t.equal(settings_code_family(initial()), "Cascadia Mono")
+    t.equal(settings_code_family(with_appearance(initial(), app.Appearance { code_font: "ia-mono" })), "iA Writer Mono S")
+    t.equal(settings_code_family(with_appearance(initial(), app.Appearance { code_font: "jetbrains" })), "JetBrains Mono")
+    t.equal(settings_code_family(with_appearance(initial(), app.Appearance { code_font: "unknown" })), "Cascadia Mono")
+}
+
+fn test_the_profile_is_saved_to_the_profile_file_and_updates_the_rail_identity(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    let identity = settings_pages_identity(t, folder)
+    let r = settings_pages_profile_rig(folder, identity)
+    shot(r)
+    t.equal(ui.get(r.state).settings.name, "Ann")
+    t.equal(ui.get(r.state).settings.colour, "#0090ff")
+    settings_pages_enter(r, "profile-name", "e")
+    press(r, "profile-colour-e5484d")
+    t.equal(ui.get(r.state).settings.colour, "#e5484d")
+    press(r, "settings-save-profile")
+    t.equal(settings_pages_status(r), "Saved your profile.")
+    let stored = settings_pages_stored_identity(t, folder)
+    t.equal(stored.colour, "#e5484d")
+    t.equal(stored.device_id, "device-one")
+    t.equal(stored.name, ui.get(r.state).settings.name)
+    t.equal((ui.get(r.state).face ?? identity).colour, "#e5484d")
+}
+
+fn test_a_profile_without_a_name_or_with_a_bad_colour_is_refused_and_not_written(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    let identity = settings_pages_identity(t, folder)
+    let r = settings_pages_profile_rig(folder, identity)
+    ui.update(r.state, fn(s: Shell) -> Shell { settings_with_form(s, settings_field_set(s.settings, "colour", "red")) })
+    press(r, "settings-save-profile")
+    t.equal(settings_pages_status(r), "The colour must look like #0090ff.")
+    ui.update(r.state, fn(s: Shell) -> Shell { settings_with_form(s, settings_field_set(settings_field_set(s.settings, "colour", "#0090ff"), "name", "   ")) })
+    press(r, "settings-save-profile")
+    t.equal(settings_pages_status(r), "Enter a name for others to see.")
+    let stored = settings_pages_stored_identity(t, folder)
+    t.equal(stored.name, "Ann")
+    t.equal(stored.colour, "#0090ff")
+}
+
+fn test_use_windows_name_fills_the_name_field_and_a_picture_can_be_removed(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    let identity = settings_pages_identity(t, folder)
+    let r = settings_pages_profile_rig(folder, identity)
+    press(r, "profile-windows-name")
+    t.is_true(ui.get(r.state).settings.name.len > 0)
+    t.is_false(settings_pages_shown(r, "profile-remove-picture"))
+    let pictured = app.identity_with_picture(identity, [137, 80, 78, 71])
+    ui.update(r.state, fn(s: Shell) -> Shell { with_face(s, some(pictured)) })
+    t.is_true(settings_pages_shown(r, "profile-remove-picture"))
+    press(r, "profile-remove-picture")
+    t.equal(settings_pages_status(r), "Removed your picture.")
+    t.equal((ui.get(r.state).face ?? identity).picture.len, 0)
+    t.is_false(settings_pages_shown(r, "profile-remove-picture"))
+}
+
+fn test_a_stored_picture_is_shown_in_the_profile_page_until_it_is_removed(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    let square = image.create(8, 8, image.Format.Rgba8)
+    image.fill_rect(square, 0, 0, 8, 8, image.Rgba { r: 20, g: 120, b: 220, a: 255 })
+    let identity = app.Identity { device_id: "device-one", name: "Ann", colour: "#0090ff", picture: image.encode_png(square) }
+    app.save_identity(identity, folder) catch { e => t.fatal("{e}") }
+    var s = initial()
+    s.panel_open = false
+    let r = settings_rig(s)
+    ui.update(r.state, fn(current: Shell) -> Shell { art_refreshed(settings_form_opened(with_face(with_host(current, Host { directory: folder, context: some(r.cx) }), some(identity)), settings_profile_page)) })
+    t.is_some(islands.picture(ui.get(r.state).art, identity.picture, settings_profile_picture_edge))
+    let sc = shot(r)
+    t.is_true(sc.polychrome_sprites.len >= 1)
+    press(r, "profile-remove-picture")
+    t.equal((ui.get(r.state).face ?? identity).picture.len, 0)
+    t.is_false(file.is_file(file.child_path(folder, "picture.png")))
+    let after = shot(r)
+    t.equal(after.polychrome_sprites.len, sc.polychrome_sprites.len)
+    t.equal(retiled_sprites(sc, after), 1)
+}
+
+fn retiled_sprites(before: scene.Scene, after: scene.Scene) -> i64 {
+    var changed = 0
+    for i, sprite in before.polychrome_sprites {
+        let tile = after.polychrome_sprites[i].tile
+        if tile.x != sprite.tile.x || tile.y != sprite.tile.y || tile.width != sprite.tile.width || tile.height != sprite.tile.height {
+            changed += 1
+        }
+    }
+    changed
+}
+
+fn test_clicking_the_profile_on_the_rail_opens_settings_at_the_profile_page(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    let identity = settings_pages_identity(t, folder)
+    var s = with_host(initial(), Host { directory: folder })
+    s.panel_open = false
+    let r = rig(with_face(s, some(identity)))
+    shot(r)
+    let bounds = ui.bounds_of(r.cx, "rail-profile") ?? t.unexpected("no profile button", geometry.Rect {})
+    click(r, bounds.x + bounds.width / 2.0, bounds.y + bounds.height / 2.0)
+    t.is_true(settings_shown(r))
+    t.equal(ui.get(r.state).settings.page, "profile")
+    t.equal(ui.get(r.state).settings.name, "Ann")
+}
+
+fn test_the_connections_page_lists_every_saved_connection_with_edit_and_remove(t: *testing.T) {
+    let r = settings_pages_rig("", "connections")
+    for id in ["1", "2", "3"] {
+        t.is_true(settings_pages_shown(r, "settings-edit-{id}"))
+        t.is_true(settings_pages_shown(r, "settings-remove-{id}"))
+    }
+}
+
+fn test_add_connection_and_edit_on_the_connections_page_open_the_server_dialog(t: *testing.T) {
+    let r = settings_pages_rig("", "connections")
+    shot(r)
+    t.is_false(profile_form_open(r))
+    press(r, "settings-add-connection")
+    t.is_true(profile_form_open(r))
+    ui.close_overlay(main_context(r), profile_form_dialog_id)
+    press(r, "settings-edit-2")
+    t.is_true(profile_form_open(r))
+}
+
+fn test_the_postgres_tools_folder_must_hold_psql_and_is_saved_to_the_tools_file(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    let bin = file.child_path(folder, "pgbin")
+    file.mkdir_all(bin) catch { e => t.fatal("{e}") }
+    let r = settings_pages_rig(folder, "connections")
+    settings_pages_enter(r, "settings-binaries", bin)
+    press(r, "settings-save-binaries")
+    t.equal(settings_pages_status(r), "{bin} holds no psql.exe")
+    t.is_false(file.is_file(app.tools_path(folder)))
+    settings_pages_write(t, file.child_path(bin, "psql.exe"), "")
+    press(r, "settings-save-binaries")
+    t.equal(settings_pages_status(r), "Saved the PostgreSQL tools folder.")
+    let saved = settings_pages_stored_tools(t, folder)
+    t.equal(saved.binaries, bin)
+}
+
+fn test_a_connection_is_switched_on_for_agents_by_its_id_and_off_again(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    let r = settings_pages_rig(folder, "agents")
+    press(r, "agents-on-2")
+    t.equal(settings_pages_status(r), "Agents can now read this connection.")
+    press(r, "agents-on-3")
+    let on = settings_pages_stored_agents(t, folder)
+    t.equal_slice(on.connections, ["2", "3"])
+    t.equal(on.row_limit, 200)
+    t.equal(on.masked.len, 20)
+    press(r, "agents-off-2")
+    t.equal(settings_pages_status(r), "Agents can no longer see this connection.")
+    let off = settings_pages_stored_agents(t, folder)
+    t.equal_slice(off.connections, ["3"])
+}
+
+fn test_the_agent_limits_are_validated_and_saved_with_the_masked_terms(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    let r = settings_pages_rig(folder, "agents")
+    ui.update(r.state, fn(s: Shell) -> Shell { settings_with_form(s, settings_field_set(s.settings, "row_limit", "0")) })
+    press(r, "settings-save-agents")
+    t.equal(settings_pages_status(r), "The row limit must be a whole number from 1 to 10000.")
+    t.is_false(file.is_file(app.agents_path(folder)))
+    ui.update(r.state, fn(s: Shell) -> Shell { settings_with_form(s, settings_field_set(settings_field_set(s.settings, "row_limit", "50"), "masked", "email, , iban")) })
+    press(r, "settings-save-agents")
+    t.equal(settings_pages_status(r), "Saved the limits.")
+    let saved = settings_pages_stored_agents(t, folder)
+    t.equal(saved.row_limit, 50)
+    t.equal_slice(saved.masked, ["email", "iban"])
+}
+
+fn test_an_unreadable_agents_file_is_left_unchanged_and_the_page_says_so(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    settings_pages_write(t, app.agents_path(folder), "not json")
+    let r = settings_pages_rig(folder, "agents")
+    press(r, "agents-on-1")
+    t.is_true(text.ends_with(settings_pages_status(r), ", so it is left unchanged."))
+    t.is_true(text.contains(settings_pages_status(r), "agents.json"))
+    t.equal(settings_pages_text(t, app.agents_path(folder)), "not json")
+}
+
+fn test_the_assistant_provider_model_and_address_are_saved_to_the_ai_file(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    let r = settings_pages_rig(folder, "ai")
+    t.is_false(settings_pages_shown(r, "settings-ai-model"))
+    press(r, "ai-provider-ollama")
+    t.is_true(settings_pages_shown(r, "settings-ai-model"))
+    t.is_true(settings_pages_shown(r, "settings-ai-url"))
+    t.is_false(settings_pages_shown(r, "settings-ai-key"))
+    t.is_true(settings_pages_shown(r, "settings-test-ai"))
+    settings_pages_enter(r, "settings-ai-model", "llama3")
+    press(r, "settings-save-ai")
+    t.equal(settings_pages_status(r), "Saved: Ollama · llama3.")
+    let saved = settings_pages_stored_ai(t, folder)
+    t.equal(app.ai_provider_code(saved.provider), "ollama")
+    t.equal(saved.model, "llama3")
+    t.equal(settings_pages_text(t, app.ai_path(folder)), "{{\n  \"provider\": \"ollama\",\n  \"model\": \"llama3\",\n  \"url\": \"\"\n}}")
+}
+
+fn test_the_assistant_form_shows_the_fields_each_provider_needs(t: *testing.T) {
+    let r = settings_pages_rig("", "ai")
+    press(r, "ai-provider-anthropic")
+    t.is_true(settings_pages_shown(r, "settings-ai-key"))
+    t.is_true(settings_pages_shown(r, "settings-ai-url"))
+    press(r, "ai-provider-claude-code")
+    t.is_true(settings_pages_shown(r, "settings-ai-model"))
+    t.is_false(settings_pages_shown(r, "settings-ai-url"))
+    t.is_false(settings_pages_shown(r, "settings-ai-key"))
+    press(r, "ai-provider-off")
+    t.is_false(settings_pages_shown(r, "settings-ai-model"))
+    t.is_false(settings_pages_shown(r, "settings-test-ai"))
+}
+
+fn test_the_assistant_choice_is_loaded_back_when_the_page_is_opened_again(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    app.save_ai(app.AiSettings { provider: app.AiProvider.OpenAi, model: "gpt", url: "http://localhost:1234/v1" }, folder) catch { e => t.fatal("{e}") }
+    let s = settings_form_opened(initial(), "ai")
+    let reopened = settings_form_opened(with_host(s, Host { directory: folder }), "ai")
+    t.equal(app.ai_provider_code(reopened.settings.ai_provider), "open-ai")
+    t.equal(reopened.settings.ai_model, "gpt")
+    t.equal(reopened.settings.ai_url, "http://localhost:1234/v1")
+}
+
+fn test_an_unreadable_ai_file_is_reported_when_settings_opens(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    settings_pages_write(t, app.ai_path(folder), "not json")
+    let opened = settings_form_opened(with_host(initial(), Host { directory: folder }), "appearance")
+    t.is_true(text.contains(opened.settings_failure ?? "", "ai.json"))
+}
+
+fn test_macros_are_typed_into_nine_rows_and_saved_to_the_macros_file(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    let r = settings_pages_rig(folder, "macros")
+    t.equal(ui.get(r.state).settings.macros.len, 9)
+    for slot in 1..10 {
+        t.is_true(settings_pages_shown(r, "settings-macro-name-{slot}"))
+        t.is_true(settings_pages_shown(r, "settings-macro-sql-{slot}"))
+    }
+    settings_pages_enter(r, "settings-macro-name-2", "Count")
+    settings_pages_enter(r, "settings-macro-sql-2", "SELECT count(*) FROM $SELECTION$")
+    t.equal(ui.get(r.state).settings.macros[1].sql, "SELECT count(*) FROM $SELECTION$")
+    press(r, "settings-save-macros")
+    t.equal(settings_pages_status(r), "Saved the macros.")
+    let saved = settings_pages_stored_macros(t, folder)
+    t.equal(saved.len, 9)
+    t.equal(saved[1].name, "Count")
+    t.equal(saved[1].sql, "SELECT count(*) FROM $SELECTION$")
+    t.equal(saved[0].name, "")
+}
+
+fn test_unreadable_macros_are_left_unchanged(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    settings_pages_write(t, file.child_path(folder, "macros.json"), "not json")
+    let r = settings_pages_rig(folder, "macros")
+    press(r, "settings-save-macros")
+    t.is_true(text.ends_with(settings_pages_status(r), ", so it is left unchanged."))
+    t.equal(settings_pages_text(t, file.child_path(folder, "macros.json")), "not json")
+}
+
+fn test_the_explorer_page_adds_and_removes_the_entries_and_says_whether_it_is_offered(t: *testing.T) {
+    win32.remove_user_tree(settings_pages_registry_base) catch { e => t.fatal(win32.describe_registry(e)) }
+    defer win32.remove_user_tree(settings_pages_registry_base) or {}
+    let folder = file.temp_dir("datum-settings-explorer-") catch { e => t.unexpected(e, "") }
+    var form = SettingsForm { page: "explorer" }
+    form.explorer_place = app.ExplorerPlace { classes: settings_pages_registry_base, icons: file.child_path(folder, "icons") }
+    let r = settings_rig(settings_with_form(settings_shell(""), settings_explorer_loaded(form)))
+    t.equal(ui.get(r.state).settings.explorer, "Not offered.")
+    t.is_true(settings_pages_shown(r, "settings-explorer-add"))
+    t.is_false(settings_pages_shown(r, "settings-explorer-remove"))
+    press(r, "settings-explorer-add")
+    t.equal(settings_pages_status(r), "Added Datum to File Explorer.")
+    t.is_true(app.explorer_registered(settings_pages_registry_base) != none)
+    t.is_true(settings_pages_shown(r, "settings-explorer-remove"))
+    t.is_true(text.starts_with(ui.get(r.state).settings.explorer, "Offered as "))
+    press(r, "settings-explorer-remove")
+    t.equal(settings_pages_status(r), "Removed Datum from File Explorer.")
+    t.is_true(app.explorer_registered(settings_pages_registry_base) == none)
+    t.is_false(settings_pages_shown(r, "settings-explorer-remove"))
+}
+
+fn test_the_shortcuts_page_lists_the_groups_of_keys_that_are_bound(t: *testing.T) {
+    let groups = settings_shortcut_groups()
+    var titles: str[] = []
+    for group in groups {
+        titles.push(group.title)
+    }
+    t.equal_slice(titles, ["Anywhere", "Running", "Editing", "Find bar", "Servers and Files", "Search panel", "Results grid", "Tabs"])
+    t.equal(groups[0].entries[0].action, "New query")
+    t.equal(groups[0].entries[0].keys, "Ctrl+N")
+    let r = settings_pages_rig("", "shortcuts")
+    let sc = shot(r)
+    t.is_true(sc.quads.len > 50)
+}
+
+fn test_every_page_draws_without_a_data_folder(t: *testing.T) {
+    for page in settings_pages() {
+        let r = settings_pages_rig("", page.id)
+        let sc = shot(r)
+        t.is_true(sc.quads.len > 10)
+        t.equal(ui.get(r.state).settings.page, page.id)
+    }
+}
+
+fn test_every_settings_page_renders_to_a_png_file(t: *testing.T) {
+    let folder = os.env("DATUM_SHOTS") ?? ""
+    if folder.len == 0 {
+        t.skip("needs DATUM_SHOTS, the folder the screenshots are written to")
+        return
+    }
+    file.mkdir_all(folder) or {}
+    using g = gpu.open() catch {
+        e => {
+            t.fatal("no GPU: {e}")
+            return
+        }
+    }
+    for page in settings_pages() {
+        var s = with_face(settings_state(), some(sample_face()))
+        s = settings_form_opened(s, page.id)
+        capture(g, settings_still("settings-{page.id}", s), folder) catch {
+            e => t.error("settings-{page.id}: {e}")
+        }
+    }
+}

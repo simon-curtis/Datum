@@ -1,0 +1,96 @@
+import app
+import rope
+import std/atomic
+import std/text
+import std/time
+import std/time/duration
+import std/ui
+
+const reveal_attempts: i64 = 80
+const reveal_pause_ms: i64 = 25
+
+/// Where a file opens: a 1-based line and the character columns of the match on it.
+pub struct Reveal {
+    pub line: i64
+    pub first: i64
+    pub last: i64
+}
+
+fn reveal_attempted(state: ui.Signal[Shell], path: str, wanted: Reveal, done: atomic.Int) {
+    if atomic.load_int(done) != 0 {
+        return
+    }
+    let shell = ui.get(state)
+    let cx = shell.host.context ?? return
+    let tab = tabs_active(shell.tabs) ?? return
+    let opened = tab.document.path ?? return
+    if !text.equal_fold(opened, path) {
+        return
+    }
+    if ui.bounds_of(cx, editor_key(tab.id)) == none {
+        return
+    }
+    atomic.store_int(done, 1)
+    ui.set_focus(cx, editor_key(tab.id))
+    editor_span_reached(cx, state, wanted.line, wanted.first, wanted.last)
+}
+
+fn reveal_polled(post: ui.Handle, state: ui.Signal[Shell], path: str, wanted: Reveal, done: atomic.Int) {
+    for _ in 0..reveal_attempts {
+        if atomic.load_int(done) != 0 {
+            return
+        }
+        ui.post(post, fn() { reveal_attempted(state, path, wanted, done) })
+        time.sleep_for(duration.milliseconds(reveal_pause_ms))
+    }
+}
+
+fn reveal_requested(state: ui.Signal[Shell], path: str, reveal: Reveal?) {
+    let wanted = reveal ?? return
+    let post = ui.get(state).host.post ?? return
+    let done = atomic.int(0)
+    reveal_attempted(state, path, wanted, done)
+    if atomic.load_int(done) != 0 {
+        return
+    }
+    spawn reveal_polled(post, state, path, wanted, done)
+}
+
+fn read_into_tab(post: ui.Handle, state: ui.Signal[Shell], path: str, reveal: Reveal?) {
+    let opened = app.open_document(path) catch {
+        error => {
+            let message = failure_message(error)
+            ui.post(post, fn() {
+                ui.update(state, fn(shell: Shell) -> Shell { with_status(shell, some(message)) })
+            })
+            return
+        }
+    }
+    let body = rope.to_string(opened.text)
+    ui.post(post, fn() {
+        ui.update(state, fn(shell: Shell) -> Shell { with_status(with_tabs(shell, tabs_opened(shell.tabs, opened.document, body, environment_target(shell))), none) })
+        reveal_requested(state, path, reveal)
+    })
+}
+
+/// Opens `path` in a tab, selecting the tab when the file is already open, and selects the match at `reveal` once the editor is drawn.
+pub fn open_in_tab_at(state: ui.Signal[Shell], path: str, reveal: Reveal?) {
+    let current = ui.get(state)
+    match tabs_position_of(current.tabs, path) {
+        some(index) => {
+            let choose = tab_selected(state, index)
+            choose()
+            ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, tabs_file_recorded(shell.tabs, path)) })
+            reveal_requested(state, path, reveal)
+            return
+        }
+        none => {}
+    }
+    let post = current.host.post ?? return
+    ui.update(state, fn(shell: Shell) -> Shell { with_status(shell, some("Opening {path}")) })
+    spawn read_into_tab(post, state, path, reveal)
+}
+
+pub fn open_in_tab(state: ui.Signal[Shell], path: str) {
+    open_in_tab_at(state, path, none)
+}

@@ -1,0 +1,317 @@
+import islands = std/ui/islands
+import mssql
+import std/ui
+
+const msagent_schedule_name_width: f32 = 240.0
+const msagent_schedule_count_width: f32 = 80.0
+const msagent_schedule_date_width: f32 = 140.0
+const msagent_schedule_time_width: f32 = 120.0
+
+fn msagent_weekday_names() -> str[] {
+    ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+}
+
+fn msagent_relative_names() -> str[] {
+    ["First", "Second", "Third", "Fourth", "Last"]
+}
+
+fn msagent_relative_values() -> i64[] {
+    [1, 2, 4, 8, 16]
+}
+
+fn msagent_day_kinds() -> str[] {
+    ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Day", "Weekday", "Weekend day"]
+}
+
+fn msagent_day_kind_of(day: i64) -> str {
+    let kinds = msagent_day_kinds()
+    if day < 1 || day > kinds.len {
+        return ""
+    }
+    kinds[day - 1]
+}
+
+fn msagent_schedule_field(pane: MsAgentPane, index: i64, field: str) -> fn(str) {
+    fn(value: str) {
+        msagent_schedule_edited(pane, index, fn(schedule: mssql.AgentSchedule) -> mssql.AgentSchedule {
+            var next = schedule
+            match field {
+                "name" => { next.name = value }
+                "interval" => { next.interval = value }
+                "recurrence" => { next.recurrence = value }
+                "subday_interval" => { next.subday_interval = value }
+                "start_date" => { next.start_date = value }
+                "end_date" => { next.end_date = value }
+                "start_time" => { next.start_time = value }
+                _ => { next.end_time = value }
+            }
+            next
+        })
+    }
+}
+
+fn msagent_schedule_freq(pane: MsAgentPane, index: i64, freq: i64) -> fn() {
+    fn() {
+        msagent_schedule_edited(pane, index, fn(schedule: mssql.AgentSchedule) -> mssql.AgentSchedule {
+            var next = schedule
+            next.freq = freq
+            next
+        })
+    }
+}
+
+fn msagent_schedule_subday(pane: MsAgentPane, index: i64, subday: i64) -> fn() {
+    fn() {
+        msagent_schedule_edited(pane, index, fn(schedule: mssql.AgentSchedule) -> mssql.AgentSchedule {
+            var next = schedule
+            next.subday = subday
+            next
+        })
+    }
+}
+
+fn msagent_schedule_relative(pane: MsAgentPane, index: i64, relative: i64) -> fn() {
+    fn() {
+        msagent_schedule_edited(pane, index, fn(schedule: mssql.AgentSchedule) -> mssql.AgentSchedule {
+            var next = schedule
+            next.relative = relative
+            next
+        })
+    }
+}
+
+fn msagent_schedule_day_kind(pane: MsAgentPane, index: i64) -> fn(str) {
+    fn(name: str) {
+        msagent_schedule_edited(pane, index, fn(schedule: mssql.AgentSchedule) -> mssql.AgentSchedule {
+            var next = schedule
+            for at, kind in msagent_day_kinds() {
+                if kind == name {
+                    next.relative_day = at + 1
+                }
+            }
+            next
+        })
+    }
+}
+
+fn msagent_schedule_flipped(pane: MsAgentPane, index: i64) -> fn() {
+    fn() {
+        msagent_schedule_edited(pane, index, fn(schedule: mssql.AgentSchedule) -> mssql.AgentSchedule {
+            var next = schedule
+            next.enabled = !schedule.enabled
+            next
+        })
+    }
+}
+
+fn msagent_weekday_toggled(pane: MsAgentPane, index: i64, day: i64) -> fn() {
+    fn() {
+        msagent_schedule_edited(pane, index, fn(schedule: mssql.AgentSchedule) -> mssql.AgentSchedule { msagent_weekday_flipped(schedule, day) })
+    }
+}
+
+fn msagent_inline(look: islands.Theme, label: str) -> ui.Element {
+    ui.text(label).text_size(islands.small_size).text_color(look.muted).shrink(0.0)
+}
+
+fn msagent_count_input(look: islands.Theme, pane: MsAgentPane, index: i64, name: str, value: str, field: str) -> ui.Element {
+    islands.form_input(look, "msagent-schedule-{index}-{name}", value, "1", msagent_schedule_field(pane, index, field)).width(msagent_schedule_count_width).shrink(0.0)
+}
+
+fn msagent_schedule_name_row(look: islands.Theme, pane: MsAgentPane, index: i64, schedule: mssql.AgentSchedule) -> ui.Element {
+    let id = "msagent-schedule-{index}"
+    let name = islands.form_input(look, "{id}-name", schedule.name, "Schedule name", msagent_schedule_field(pane, index, "name")).width(msagent_schedule_name_width).shrink(0.0)
+    let enabled = islands.checkbox(look, "{id}-enabled", "Enabled", schedule.enabled, msagent_schedule_flipped(pane, index))
+    var parts: ui.Element[] = [name, enabled]
+    if schedule.shared > 0 {
+        parts.push(ui.text("Shared with {schedule.shared} other jobs: a change here changes them too").text_size(islands.small_size).text_color(look.warn).nowrap().ellipsis())
+    }
+    parts.push(ui.div().grow(1.0))
+    parts.push(islands.icon_button(look, "{id}-remove", "x", fn() { msagent_schedule_removed(pane, index) }))
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(2.0)).children(parts)
+}
+
+fn msagent_schedule_kinds(look: islands.Theme, pane: MsAgentPane, index: i64, schedule: mssql.AgentSchedule) -> ui.Element {
+    let id = "msagent-schedule-{index}"
+    islands.segmented(look, [
+        islands.segment(look, "{id}-once", "One time", schedule.freq == mssql.agent_once, msagent_schedule_freq(pane, index, mssql.agent_once)),
+        islands.segment(look, "{id}-daily", "Daily", schedule.freq == mssql.agent_daily, msagent_schedule_freq(pane, index, mssql.agent_daily)),
+        islands.segment(look, "{id}-weekly", "Weekly", schedule.freq == mssql.agent_weekly, msagent_schedule_freq(pane, index, mssql.agent_weekly)),
+        islands.segment(look, "{id}-monthly", "Monthly", schedule.freq == mssql.agent_monthly, msagent_schedule_freq(pane, index, mssql.agent_monthly)),
+        islands.segment(look, "{id}-relative", "Monthly, relative", schedule.freq == mssql.agent_relative, msagent_schedule_freq(pane, index, mssql.agent_relative)),
+    ])
+}
+
+fn msagent_weekdays(look: islands.Theme, pane: MsAgentPane, index: i64, schedule: mssql.AgentSchedule) -> ui.Element {
+    var days: ui.Element[] = []
+    for day, label in msagent_weekday_names() {
+        let on = day < schedule.weekdays.len && schedule.weekdays[day]
+        days.push(islands.checkbox(look, "msagent-schedule-{index}-day-{day}", label, on, msagent_weekday_toggled(pane, index, day)))
+    }
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(3.0)).children(days)
+}
+
+fn msagent_relative_row(look: islands.Theme, pane: MsAgentPane, index: i64, schedule: mssql.AgentSchedule) -> ui.Element {
+    let id = "msagent-schedule-{index}"
+    var which: ui.Element[] = []
+    for at, label in msagent_relative_names() {
+        let value = msagent_relative_values()[at]
+        which.push(islands.segment(look, "{id}-relative-{at}", label, schedule.relative == value, msagent_schedule_relative(pane, index, value)))
+    }
+    let kind = msagent_day_kind_of(schedule.relative_day)
+    let kinds = msagent_choice(look, "{id}-day-kind", msagent_day_kinds(), kind, msagent_schedule_day_kind(pane, index))
+    let months = ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(2.0)).child(msagent_inline(look, "of every")).child(msagent_count_input(look, pane, index, "months", schedule.recurrence, "recurrence")).child(msagent_inline(look, "month(s)"))
+    ui.column(ui.div()).shrink(0.0).gap(islands.step(2.0)).child(ui.row(ui.div()).shrink(0.0).child(islands.segmented(look, which))).child(kinds).child(months)
+}
+
+fn msagent_every(look: islands.Theme, label: str, input: ui.Element, unit: str) -> ui.Element {
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(2.0)).child(msagent_inline(look, label)).child(input).child(msagent_inline(look, unit))
+}
+
+fn msagent_weekly_row(look: islands.Theme, pane: MsAgentPane, index: i64, schedule: mssql.AgentSchedule) -> ui.Element {
+    let weeks = msagent_every(look, "Every", msagent_count_input(look, pane, index, "recurrence", schedule.recurrence, "recurrence"), "week(s) on")
+    ui.column(ui.div()).shrink(0.0).gap(islands.step(2.0)).child(weeks).child(msagent_weekdays(look, pane, index, schedule))
+}
+
+fn msagent_monthly_row(look: islands.Theme, pane: MsAgentPane, index: i64, schedule: mssql.AgentSchedule) -> ui.Element {
+    let day = msagent_every(look, "On day", msagent_count_input(look, pane, index, "interval", schedule.interval, "interval"), "of every")
+    let months = msagent_every(look, "", msagent_count_input(look, pane, index, "recurrence", schedule.recurrence, "recurrence"), "month(s)")
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(2.0)).child(day).child(months)
+}
+
+fn msagent_repeat_row(look: islands.Theme, pane: MsAgentPane, index: i64, schedule: mssql.AgentSchedule) -> ui.Element {
+    if schedule.freq == mssql.agent_once {
+        let at = msagent_time_input(look, pane, index, "start-time", schedule.start_time, "start_time")
+        return ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(2.0)).child(msagent_inline(look, "At")).child(at)
+    }
+    match schedule.freq {
+        mssql.agent_daily => msagent_every(look, "Every", msagent_count_input(look, pane, index, "interval", schedule.interval, "interval"), "day(s)")
+        mssql.agent_weekly => msagent_weekly_row(look, pane, index, schedule)
+        mssql.agent_monthly => msagent_monthly_row(look, pane, index, schedule)
+        mssql.agent_relative => msagent_relative_row(look, pane, index, schedule)
+        _ => ui.div()
+    }
+}
+
+fn msagent_time_input(look: islands.Theme, pane: MsAgentPane, index: i64, name: str, value: str, field: str) -> ui.Element {
+    islands.form_input(look, "msagent-schedule-{index}-{name}", value, "hh:mm:ss", msagent_schedule_field(pane, index, field)).width(msagent_schedule_time_width).shrink(0.0)
+}
+
+fn msagent_day_row(look: islands.Theme, pane: MsAgentPane, index: i64, schedule: mssql.AgentSchedule) -> ui.Element {
+    let id = "msagent-schedule-{index}"
+    let units = islands.segmented(look, [
+        islands.segment(look, "{id}-subday-once", "Once a day", schedule.subday == mssql.agent_subday_once, msagent_schedule_subday(pane, index, mssql.agent_subday_once)),
+        islands.segment(look, "{id}-subday-hours", "Every hours", schedule.subday == mssql.agent_subday_hours, msagent_schedule_subday(pane, index, mssql.agent_subday_hours)),
+        islands.segment(look, "{id}-subday-minutes", "Every minutes", schedule.subday == mssql.agent_subday_minutes, msagent_schedule_subday(pane, index, mssql.agent_subday_minutes)),
+        islands.segment(look, "{id}-subday-seconds", "Every seconds", schedule.subday == mssql.agent_subday_seconds, msagent_schedule_subday(pane, index, mssql.agent_subday_seconds)),
+    ])
+    var parts: ui.Element[] = [units]
+    if schedule.subday == mssql.agent_subday_once {
+        parts.push(msagent_inline(look, "at"))
+        parts.push(msagent_time_input(look, pane, index, "start-time", schedule.start_time, "start_time"))
+    } else {
+        parts.push(msagent_count_input(look, pane, index, "subday-interval", schedule.subday_interval, "subday_interval"))
+        parts.push(msagent_inline(look, "between"))
+        parts.push(msagent_time_input(look, pane, index, "start-time", schedule.start_time, "start_time"))
+        parts.push(msagent_inline(look, "and"))
+        parts.push(msagent_time_input(look, pane, index, "end-time", schedule.end_time, "end_time"))
+    }
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(2.0)).children(parts)
+}
+
+fn msagent_range_row(look: islands.Theme, pane: MsAgentPane, index: i64, schedule: mssql.AgentSchedule) -> ui.Element {
+    let id = "msagent-schedule-{index}"
+    let start = islands.form_input(look, "{id}-start-date", schedule.start_date, "yyyy-mm-dd", msagent_schedule_field(pane, index, "start_date")).width(msagent_schedule_date_width).shrink(0.0)
+    let end = islands.form_input(look, "{id}-end-date", schedule.end_date, "yyyy-mm-dd, or empty for no end", msagent_schedule_field(pane, index, "end_date")).width(msagent_schedule_date_width).shrink(0.0)
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(2.0)).child(msagent_inline(look, "From")).child(start).child(msagent_inline(look, "until")).child(end)
+}
+
+fn msagent_fixed_card(look: islands.Theme, pane: MsAgentPane, index: i64, schedule: mssql.AgentSchedule) -> ui.Element {
+    let id = "msagent-schedule-{index}"
+    let note = ui.text("{schedule.name}: SQL Server Agent starts this schedule itself").text_color(look.muted).nowrap().ellipsis()
+    let head = ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(2.0)).child(ui.row(ui.div()).grow(1.0).min_width(0.0).overflow_hidden().child(note)).child(islands.icon_button(look, "{id}-remove", "x", fn() { msagent_schedule_removed(pane, index) }))
+    ui.column(ui.div()).shrink(0.0).padding(islands.step(3.0)).rounded(islands.radius).border(1.0, look.border).child(head)
+}
+
+fn msagent_schedule_card(look: islands.Theme, pane: MsAgentPane, index: i64, schedule: mssql.AgentSchedule) -> ui.Element {
+    if mssql.agent_schedule_fixed(schedule) {
+        return msagent_fixed_card(look, pane, index, schedule)
+    }
+    var rows: ui.Element[] = [msagent_schedule_name_row(look, pane, index, schedule), ui.row(ui.div()).shrink(0.0).child(msagent_schedule_kinds(look, pane, index, schedule)), msagent_repeat_row(look, pane, index, schedule)]
+    if schedule.freq != mssql.agent_once {
+        rows.push(msagent_day_row(look, pane, index, schedule))
+    }
+    rows.push(msagent_range_row(look, pane, index, schedule))
+    ui.column(ui.div()).shrink(0.0).gap(islands.step(3.0)).padding(islands.step(3.0)).rounded(islands.radius).border(1.0, look.border).children(rows)
+}
+
+fn msagent_free_label(free: mssql.AgentSchedule[], schedule: mssql.AgentSchedule) -> str {
+    var twins = 0
+    for other in free {
+        if other.name == schedule.name {
+            twins += 1
+        }
+    }
+    if twins < 2 {
+        return schedule.name
+    }
+    let id = schedule.id ?? 0
+    "{schedule.name} (id {id})"
+}
+
+/// The text each schedule of `free` is listed under: its name, and its id as well when another listed schedule has the same name.
+pub fn msagent_free_labels(free: mssql.AgentSchedule[]) -> str[] {
+    var labels: str[] = []
+    for schedule in free {
+        labels.push(msagent_free_label(free, schedule))
+    }
+    labels
+}
+
+/// The schedule of `free` listed under `label`, by the label and so by its id when names repeat.
+pub fn msagent_free_picked(free: mssql.AgentSchedule[], label: str) -> mssql.AgentSchedule? {
+    for schedule in free {
+        if msagent_free_label(free, schedule) == label {
+            return some(schedule)
+        }
+    }
+    none
+}
+
+fn msagent_free_attached(pane: MsAgentPane, free: mssql.AgentSchedule[]) -> fn(str) {
+    fn(label: str) {
+        let schedule = msagent_free_picked(free, label) ?? return
+        msagent_schedule_attached(pane, schedule)
+    }
+}
+
+fn msagent_attachable(look: islands.Theme, pane: MsAgentPane, draft: mssql.AgentDraft) -> ui.Element {
+    if draft.id == none {
+        return ui.div()
+    }
+    let free = ui.get(pane.free)
+    match free {
+        some(held) => {
+            if held.len == 0 {
+                return ui.column(ui.div()).shrink(0.0).child(islands.empty(look, "Every schedule on the server is already attached to this job"))
+            }
+            let list = msagent_choice(look, "msagent-attach-list", msagent_free_labels(held), "", msagent_free_attached(pane, held))
+            return ui.column(ui.div()).shrink(0.0).gap(islands.step(2.0)).child(islands.field_label(look, "Attach a schedule the server already has")).child(list)
+        }
+        none => {}
+    }
+    let read = fn() { msagent_free_read(pane) }
+    ui.row(ui.div()).shrink(0.0).child(islands.button(look, "msagent-schedule-attach", "Attach an existing schedule", msagent_add_kind(draft), read))
+}
+
+/// The schedules page of the editor: a card for each schedule of the job, and the buttons that add one or attach one the server has.
+pub fn msagent_schedules(look: islands.Theme, pane: MsAgentPane, draft: mssql.AgentDraft) -> ui.Element {
+    var cards: ui.Element[] = []
+    for index, schedule in draft.schedules {
+        cards.push(msagent_schedule_card(look, pane, index, schedule))
+    }
+    let add = fn() { msagent_schedule_added(pane) }
+    cards.push(ui.row(ui.div()).shrink(0.0).child(islands.button(look, "msagent-schedule-add", "Add a schedule", msagent_add_kind(draft), add)))
+    cards.push(msagent_attachable(look, pane, draft))
+    ui.column(ui.div()).shrink(0.0).gap(islands.step(3.0)).children(cards)
+}

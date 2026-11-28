@@ -1,0 +1,179 @@
+import std/file
+import std/io
+import std/os
+import std/time
+import std/unicode
+import rope
+import win32
+
+const crlf = "\r\n"
+const lf = "\n"
+
+pub struct SystemTime {
+    pub secs_since_epoch: u64
+    pub nanos_since_epoch: u32
+}
+
+pub struct Document {
+    pub path: str?
+    pub title: str
+    pub bom: bool
+    pub line_ending: str
+    pub modified: SystemTime?
+    pub size: i64? = none
+}
+
+pub struct Opened {
+    pub document: Document
+    pub text: rope.Rope
+}
+
+fn system_time(stamp: win32.FileTime) -> SystemTime {
+    SystemTime { secs_since_epoch: stamp.seconds, nanos_since_epoch: stamp.nanos }
+}
+
+fn resolved(path: str) -> str {
+    win32.final_path(path) ?? path
+}
+
+pub fn modified_of(path: str) -> SystemTime? {
+    let stamp = win32.modified_time(resolved(path)) ?? return none
+    system_time(stamp)
+}
+
+pub fn file_size_of(path: str) -> i64? {
+    let info = file.stat(resolved(path)) catch { error => return none }
+    some(info.size)
+}
+
+fn has_byte_order_mark(data: u8[]) -> bool {
+    data.len >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF
+}
+
+fn line_ending_of(content: str) -> str {
+    for at in 0..content.len {
+        if content[at] == '\n' {
+            if at > 0 && content[at - 1] == '\r' {
+                return crlf
+            }
+            return lf
+        }
+    }
+    crlf
+}
+
+pub fn open_document(path: str) -> Opened ! SettingsError {
+    let before = modified_of(path)
+    let data = file.read_file(path) catch {
+        error => fail SettingsError.Message("{path} cannot be read: {describe_io(error)}")
+    }
+    let after = modified_of(path)
+    let modified: SystemTime? = if before == after { after } else { none }
+    let marked = has_byte_order_mark(data)
+    var body = data
+    if marked {
+        body = data[3..]
+    }
+    let content = str(body)
+    if !unicode.utf8_valid(content) {
+        fail SettingsError.Message("{path} is not UTF-8 text; Datum opens UTF-8 files only")
+    }
+    let document = Document { path, title: file_name(path), bom: marked, line_ending: line_ending_of(content), modified, size: some(i64(data.len)) }
+    Opened { document, text: rope.from_str(content) }
+}
+
+pub fn untitled_document(title: str, content: str) -> Opened {
+    let document = Document { path: none, title, bom: false, line_ending: crlf, modified: none }
+    Opened { document, text: rope.from_str(content) }
+}
+
+pub fn place_document(mut document: Document, path: str) {
+    document.title = file_name(path)
+    document.modified = modified_of(path)
+    document.size = file_size_of(path)
+    document.path = path
+}
+
+pub fn resumed_document(path: str, modified: SystemTime?, content: str) -> Opened {
+    let text = rope.from_str(content)
+    let opened = open_document(path) or {
+        var document = untitled_document("", "").document
+        document.place_document(path)
+        return Opened { document, text }
+    }
+    var document = opened.document
+    document.modified = modified
+    document.size = none
+    Opened { document, text }
+}
+
+fn same_time(system_time: SystemTime?, time: SystemTime?) -> bool {
+    let left = system_time ?? return time == none
+    let right = time ?? return false
+    left.secs_since_epoch == right.secs_since_epoch && left.nanos_since_epoch == right.nanos_since_epoch
+}
+
+/// Whether the file at `target` has the modified time, and the size when known, that `document` recorded.
+pub fn unchanged_on_disk(document: Document, target: str) -> bool {
+    if !same_time(modified_of(target), document.modified) {
+        return false
+    }
+    let known = document.size ?? return true
+    file_size_of(target) == some(known)
+}
+
+fn write_rope_file(location: str, content: rope.Rope, bom: bool) ! io.Error {
+    using output = file.create(location)?
+    if bom {
+        file.write_all(output, [0xEF, 0xBB, 0xBF])?
+    }
+    var chunks = rope.chunks(content)
+    for {
+        let piece = rope.next_chunk(mut chunks) ?? break
+        file.write_str(output, piece)?
+    }
+    file.sync(output)?
+}
+
+fn documents_directory() -> str {
+    win32.documents_folder() ?? ""
+}
+
+pub fn document_directory(document: Document) -> str {
+    let path = document.path ?? return documents_directory()
+    let parent = parent_path(path)
+    if parent.len > 0 {
+        return parent
+    }
+    documents_directory()
+}
+
+fn replaced(target: str, temporary: str) ! SettingsError {
+    if !file.exists(target) {
+        file.rename(temporary, target) catch {
+            error => fail SettingsError.Message("{target} cannot be replaced: {describe_io(error)}")
+        }
+        return
+    }
+    win32.replace_file(target, temporary) catch {
+        error => fail SettingsError.Message("{target} cannot be replaced: {win32.describe_replace(error)}")
+    }
+}
+
+pub fn save_document(document: Document, content: rope.Rope) -> Document ! SettingsError {
+    let path = document.path ?? fail SettingsError.Message("{document.title} has no file yet")
+    let target = resolved(path)
+    if !unchanged_on_disk(document, target) {
+        fail SettingsError.Message("{path} changed on disk after it was opened; it was not overwritten")
+    }
+    let temporary = "{target}.{os.pid()}.{time.now_nanos()}.saving"
+    defer file.remove(temporary) or {}
+    write_rope_file(temporary, content, document.bom) catch {
+        error => fail SettingsError.Message("{temporary} cannot be written: {describe_io(error)}")
+    }
+    replaced(target, temporary)?
+    var saved = document
+    saved.modified = modified_of(target)
+    saved.size = file_size_of(target)
+    saved
+}

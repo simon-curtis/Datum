@@ -1,0 +1,318 @@
+import std/slices
+import std/text
+import std/time
+
+const merge_window: i64 = 1_000_000_000
+const never_saved: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+pub struct Selection {
+    pub anchor: i64
+    pub head: i64
+}
+
+pub struct Edit {
+    pub start: i64
+    pub removed: str
+    pub inserted: str
+}
+
+enum Join {
+    Before
+    After
+}
+
+struct Shape {
+    erasing: bool
+    removed: i64[]
+    inserted: i64[]
+}
+
+struct Step {
+    id: u64
+    edits: Edit[]
+    shape: Shape?
+    before: Selection[]
+    after: Selection[]
+    at: i64
+}
+
+pub struct Change {
+    pub edits: Edit[]
+    pub selections: Selection[]
+}
+
+pub struct History {
+    undo_steps: Step[] = []
+    redo_steps: Step[] = []
+    next: u64 = 0
+    saved_at: u64? = none
+    sealed: bool = false
+}
+
+/// Returns a history with nothing to undo or redo and no saved state.
+pub fn new_history() -> History {
+    History {}
+}
+
+fn has_line_break(value: str) -> bool {
+    text.index_byte(value, '\r') >= 0 || text.index_byte(value, '\n') >= 0
+}
+
+pub fn edit_range(edit: Edit) -> Range {
+    Range { start: edit.start, end: edit.start + text.char_count(edit.removed) }
+}
+
+fn inverse(edit: Edit) -> Edit {
+    Edit { start: edit.start, removed: edit.inserted, inserted: edit.removed }
+}
+
+fn is_typing(edit: Edit) -> bool {
+    edit.removed.len == 0 && edit.inserted.len > 0 && !has_line_break(edit.inserted)
+}
+
+fn is_entry(edit: Edit) -> bool {
+    edit.inserted.len > 0 && !has_line_break(edit.inserted)
+}
+
+fn is_erasing(edit: Edit) -> bool {
+    edit.inserted.len == 0 && edit.removed.len > 0 && !has_line_break(edit.removed)
+}
+
+fn continues(edit: Edit, previous: Edit) -> bool {
+    let previous_end = previous.start + text.char_count(previous.inserted)
+    let typed_on = is_typing(edit) && is_entry(previous) && edit.start == previous_end
+    let erased_on = is_erasing(edit) && is_erasing(previous) && (edit_range(edit).end == previous.start || edit.start == previous.start)
+    typed_on || erased_on
+}
+
+fn shape_of(edits: Edit[]) -> Shape? {
+    var erasing = true
+    var entries = true
+    for edit in edits {
+        if !is_erasing(edit) {
+            erasing = false
+        }
+        if !is_entry(edit) {
+            entries = false
+        }
+    }
+    if !erasing && !entries {
+        return none
+    }
+    var removed: i64[] = []
+    var inserted: i64[] = []
+    for edit in edits {
+        removed.push(text.char_count(edit.removed))
+        inserted.push(text.char_count(edit.inserted))
+    }
+    for at in 1..edits.len {
+        if edits[at].start + removed[at] > edits[at - 1].start {
+            return none
+        }
+    }
+    Shape { erasing, removed, inserted }
+}
+
+fn same_selections(left: Selection[], right: Selection[]) -> bool {
+    if left.len != right.len {
+        return false
+    }
+    for at in 0..left.len {
+        if left[at].anchor != right[at].anchor || left[at].head != right[at].head {
+            return false
+        }
+    }
+    true
+}
+
+fn absorbs(step: Step, edit: Edit, before: Selection[]) -> bool {
+    if time.monotonic() - step.at >= merge_window || !same_selections(step.after, before) || step.edits.len == 0 {
+        return false
+    }
+    continues(edit, step.edits[step.edits.len - 1])
+}
+
+fn continue_with(mut step: Step, edits: Edit[]) -> bool {
+    let shape = step.shape ?? return false
+    if step.edits.len != edits.len {
+        return false
+    }
+    var all_typing = true
+    var all_erasing = true
+    for edit in edits {
+        if !is_typing(edit) {
+            all_typing = false
+        }
+        if !is_erasing(edit) {
+            all_erasing = false
+        }
+    }
+    let typing = !shape.erasing && all_typing
+    let erasing = shape.erasing && all_erasing
+    if !typing && !erasing {
+        return false
+    }
+    var added: i64[] = []
+    for edit in edits {
+        added.push(text.char_count(if typing { edit.inserted } else { edit.removed }))
+    }
+    var shift = 0
+    var shown: i64[] = []
+    for _ in edits {
+        shown.push(0)
+    }
+    var index = edits.len - 1
+    for index >= 0 {
+        shown[index] = step.edits[index].start + shift
+        shift += shape.inserted[index] - shape.removed[index]
+        index -= 1
+    }
+    var joins: Join[] = []
+    for index, fresh in edits {
+        let old = step.edits[index]
+        let at = shown[index]
+        if typing && fresh.start == at + shape.inserted[index] {
+            joins.push(Join.After)
+        } else if erasing && fresh.start + added[index] == at && added[index] <= old.start {
+            joins.push(Join.Before)
+        } else if erasing && fresh.start == at {
+            joins.push(Join.After)
+        } else {
+            return false
+        }
+    }
+    var spans: Range[] = []
+    for at, join in joins {
+        let start = step.edits[at].start
+        spans.push(match join {
+            Before => Range { start: start - added[at], end: start + shape.removed[at] }
+            After => if erasing { Range { start, end: start + shape.removed[at] + added[at] } } else { Range { start, end: start + shape.removed[at] } }
+        })
+    }
+    for at in 1..spans.len {
+        if spans[at].end > spans[at - 1].start {
+            return false
+        }
+    }
+    for at, fresh in edits {
+        let old = step.edits[at]
+        match joins[at] {
+            After => {
+                step.edits[at] = Edit { start: old.start, removed: "{old.removed}{fresh.removed}", inserted: "{old.inserted}{fresh.inserted}" }
+            }
+            Before => {
+                step.edits[at] = Edit { start: old.start - added[at], removed: "{fresh.removed}{old.removed}", inserted: old.inserted }
+            }
+        }
+        if typing {
+            shape.inserted[at] += added[at]
+        } else {
+            shape.removed[at] += added[at]
+        }
+    }
+    step.shape = shape
+    true
+}
+
+fn top(history: History) -> u64? {
+    if history.undo_steps.len == 0 {
+        return none
+    }
+    history.undo_steps[history.undo_steps.len - 1].id
+}
+
+pub fn record(mut history: History, edit: Edit, before: Selection, after: Selection) {
+    let started = [before]
+    let ended = [after]
+    history.redo_steps = []
+    let sealed = history.sealed
+    history.sealed = false
+    if history.undo_steps.len > 0 {
+        let last = history.undo_steps.len - 1
+        var step = history.undo_steps[last]
+        if !sealed && absorbs(step, edit, started) {
+            step.edits.push(edit)
+            step.shape = none
+            step.after = ended
+            step.at = time.monotonic()
+            history.undo_steps[last] = step
+            return
+        }
+    }
+    history.next += 1
+    history.undo_steps.push(Step { id: history.next, edits: [edit], shape: none, before: started, after: ended, at: time.monotonic() })
+}
+
+pub fn record_replacement(mut history: History, edits: Edit[], before: Selection[], after: Selection[]) {
+    history.redo_steps = []
+    history.sealed = false
+    history.next += 1
+    history.undo_steps.push(Step { id: history.next, edits, shape: none, before, after, at: time.monotonic() })
+}
+
+pub fn record_step(mut history: History, edits: Edit[], before: Selection[], after: Selection[]) {
+    history.redo_steps = []
+    let sealed = history.sealed
+    history.sealed = false
+    if history.undo_steps.len > 0 {
+        let last = history.undo_steps.len - 1
+        var step = history.undo_steps[last]
+        if !sealed && same_selections(step.after, before) && time.monotonic() - step.at < merge_window && step.continue_with(edits) {
+            step.after = after
+            step.at = time.monotonic()
+            history.undo_steps[last] = step
+            return
+        }
+    }
+    history.next += 1
+    history.undo_steps.push(Step { id: history.next, edits, shape: shape_of(edits), before, after, at: time.monotonic() })
+}
+
+pub fn undo(mut history: History) -> Change? {
+    let step = history.undo_steps.pop() ?? return none
+    var inverses: Edit[] = []
+    var index = step.edits.len - 1
+    for index >= 0 {
+        inverses.push(inverse(step.edits[index]))
+        index -= 1
+    }
+    history.redo_steps.push(step)
+    history.sealed = true
+    Change { edits: inverses, selections: step.before }
+}
+
+pub fn redo(mut history: History) -> Change? {
+    let step = history.redo_steps.pop() ?? return none
+    let change = Change { edits: slices.clone(step.edits), selections: step.after }
+    history.undo_steps.push(step)
+    history.sealed = true
+    change
+}
+
+pub fn history_step(history: History) -> u64 {
+    top(history) ?? 0
+}
+
+pub fn forget(mut history: History) {
+    let dirty = !is_saved(history)
+    history.undo_steps = []
+    history.redo_steps = []
+    history.saved_at = never_saved when dirty
+}
+
+pub fn checkpoint(mut history: History) -> u64? {
+    history.sealed = true
+    top(history)
+}
+
+pub fn mark_saved(mut history: History, point: u64?) {
+    history.saved_at = point
+}
+
+pub fn mark_unsaved(mut history: History) {
+    history.saved_at = some(never_saved)
+}
+
+pub fn is_saved(history: History) -> bool {
+    top(history) == history.saved_at
+}

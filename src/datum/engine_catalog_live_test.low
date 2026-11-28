@@ -1,0 +1,109 @@
+import core
+import pg
+import profiles
+import std/testing
+
+fn catalog_live_link(t: *testing.T) -> *EngineLink {
+    let connection = engine_live_value(t, engine_live_mssql, "a connection string such as Server=host\\instance or Server=host;User=name;Password=secret")
+    let engine = engine_live_engine(profiles.Endpoint.SqlServer(engine_live_mssql_target(connection)))
+    engine_live_link(engine)
+}
+
+fn test_live_sql_server_lookups_answer_databases_objects_and_columns_on_the_tree_lane(t: *testing.T) {
+    let link = catalog_live_link(t)
+    t.is_true(engine_live_ready(link))
+    let databases = engine_lookup(link, EngineLookup.Children(core.Path.Server)).value ?? []
+    var names: str[] = []
+    for node in databases {
+        names.push(core.path_name(node.path))
+    }
+    t.contains_item(names, "master")
+    let objects = engine_lookup(link, EngineLookup.NamesIn("master")).value ?? []
+    t.is_true(objects.len > 0)
+    let own = engine_lookup(link, EngineLookup.Names).value ?? []
+    t.is_true(own.len > 0)
+    let columns = engine_lookup(link, EngineLookup.Columns(core.Path.Object("master", core.Folder.Views, "sys", "all_objects")))
+    t.is_none(columns.failure)
+    engine_link_release(link.owner, "server:live")
+    t.equal(engine_lookup(link, EngineLookup.Names).failure, some(engine_closed_reason))
+}
+
+fn test_live_sql_server_describe_answers_a_reason_for_rows_that_are_not_a_table(t: *testing.T) {
+    let link = catalog_live_link(t)
+    t.is_true(engine_live_ready(link))
+    let answer = engine_describe(link, "", "SELECT 1 AS one")
+    t.is_none(answer.failure)
+    let described = answer.value ?? EngineDescribed { editable: none, reason: none }
+    t.is_none(described.editable)
+    t.equal(described.reason, some("the rows do not come from a table"))
+    engine_link_release(link.owner, "server:live")
+}
+
+fn catalog_live_postgres_link(t: *testing.T) -> *EngineLink {
+    let conninfo = engine_live_value(t, engine_live_postgres, "a connection string such as postgres://user:secret@host/postgres")
+    let engine = engine_live_engine(profiles.Endpoint.Postgres(pg.target_new(conninfo), "live"))
+    engine_live_link(engine)
+}
+
+fn catalog_live_names(nodes: core.Node[]) -> str[] {
+    var names: str[] = []
+    for node in nodes {
+        names.push(core.path_name(node.path))
+    }
+    names
+}
+
+fn test_live_postgres_lookups_answer_databases_objects_and_columns_on_the_tree_lane(t: *testing.T) {
+    let link = catalog_live_postgres_link(t)
+    t.is_true(engine_live_ready(link))
+    let databases = engine_lookup(link, EngineLookup.Children(core.Path.Server))
+    t.is_none(databases.failure)
+    t.is_true((databases.value ?? []).len > 0)
+    let own = engine_lookup(link, EngineLookup.Names)
+    t.is_none(own.failure)
+    let columns = engine_lookup(link, EngineLookup.Columns(core.Path.Object("", core.Folder.Tables, "pg_catalog", "pg_class")))
+    t.is_none(columns.failure)
+    engine_link_release(link.owner, "server:live")
+    t.equal(engine_lookup(link, EngineLookup.Names).failure, some(engine_closed_reason))
+}
+
+fn test_live_postgres_lists_the_servers_own_schemas_only_after_system_objects_show(t: *testing.T) {
+    let link = catalog_live_postgres_link(t)
+    t.is_true(engine_live_ready(link))
+    let schemas = core.path_group(core.Path.Database(""), core.Kind.Schema)
+    let plain = catalog_live_names(engine_lookup(link, EngineLookup.Children(schemas)).value ?? [])
+    t.contains_item(plain, "public")
+    t.is_false(catalog_live_has(plain, "pg_catalog"))
+    engine_show_system(link, true)
+    let shown = catalog_live_names(engine_lookup(link, EngineLookup.Children(schemas)).value ?? [])
+    t.contains_item(shown, "pg_catalog")
+    engine_show_system(link, false)
+    let hidden = catalog_live_names(engine_lookup(link, EngineLookup.Children(schemas)).value ?? [])
+    t.is_false(catalog_live_has(hidden, "pg_catalog"))
+    engine_link_release(link.owner, "server:live")
+}
+
+fn catalog_live_has(names: str[], wanted: str) -> bool {
+    for name in names {
+        if name == wanted {
+            return true
+        }
+    }
+    false
+}
+
+fn test_live_postgres_search_runs_on_the_tools_lane_and_follows_system_objects(t: *testing.T) {
+    let link = catalog_live_postgres_link(t)
+    t.is_true(engine_live_ready(link))
+    t.equal((engine_search(link, "", "pg_class", some(core.Kind.Table)).value ?? []).len, 0)
+    engine_show_system(link, true)
+    let shown = engine_search(link, "", "pg_class", some(core.Kind.Table))
+    t.is_none(shown.failure)
+    t.is_true((shown.value ?? []).len > 0)
+    let lanes = link.lanes ?? {
+        t.fatal("the link has no lanes")
+        return
+    }
+    t.equal(core.lanes_idle(lanes, core.Lane.Tools), 1)
+    engine_link_release(link.owner, "server:live")
+}

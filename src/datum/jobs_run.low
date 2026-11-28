@@ -1,0 +1,245 @@
+import backup
+import std/file
+import std/filepath
+import std/io
+import std/os
+import std/text
+import std/time
+
+const jobs_ignored_marker: str = "errors ignored on restore: "
+const jobs_read_chunk: i64 = 16384
+const jobs_cancelled_reason: str = "it was cancelled"
+const jobs_exited_prefix: str = "it exited"
+
+/// One program of a job: its arguments, and the text of the `--use-list` file it reads, which the runner writes to a temporary file and removes afterwards.
+pub struct JobStep {
+    pub program: str
+    pub arguments: str[]
+    pub list: str?
+}
+
+/// What a process job runs: its steps in order, the password every step reads from its environment and the file or folder a backup writes.
+pub struct JobWork {
+    pub steps: JobStep[]
+    pub password: str?
+    pub output: str?
+}
+
+/// The program's file name and its arguments, as the Jobs list shows and Copy copies them.
+pub fn jobs_step_shown(step: JobStep) -> str {
+    var arguments: str[] = []
+    for argument in step.arguments {
+        arguments.push(backup.shown(argument))
+    }
+    "{filepath.base(step.program)} {text.join(arguments, " ")}"
+}
+
+/// Every step's command on a line of its own.
+pub fn jobs_work_shown(work: JobWork) -> str {
+    var lines: str[] = []
+    for step in work.steps {
+        lines.push(jobs_step_shown(step))
+    }
+    text.join(lines, "\n")
+}
+
+fn jobs_ignored_in(line: str) -> i64? {
+    let at = text.index(line, jobs_ignored_marker)
+    if at < 0 {
+        return none
+    }
+    let count = text.parse_uint(text.trim(line[at + jobs_ignored_marker.len..]), 10) or return none
+    some(count)
+}
+
+fn jobs_pipe_rest(reader: *io.Reader, feed: *JobFeed) {
+    var rest: u8[] = []
+    for {
+        let chunk = io.buffer(jobs_read_chunk)
+        let count = io.read_some(reader, chunk) catch { error => 0 }
+        if count == 0 {
+            break
+        }
+        for index in 0..count {
+            rest.push(chunk[index])
+        }
+    }
+    if rest.len > 0 {
+        feed.jobs_feed_line(str(rest))
+    }
+}
+
+fn jobs_pipe_chunk(reader: *io.Reader, feed: *JobFeed) -> bool {
+    let chunk = io.buffer(jobs_read_chunk)
+    let count = io.read_some(reader, chunk) catch { error => 0 }
+    if count == 0 {
+        return false
+    }
+    var piece: u8[] = []
+    for index in 0..count {
+        piece.push(chunk[index])
+    }
+    feed.jobs_feed_line(str(piece))
+    true
+}
+
+fn jobs_pipe(stream: io.Stream, feed: *JobFeed, answer: chan[i64]) {
+    let reader = io.reader(stream)
+    var ignored = -1
+    for {
+        let line = io.read_line(reader) catch {
+            Eof => {
+                reader.jobs_pipe_rest(feed)
+                break
+            }
+            TooLarge => {
+                if reader.jobs_pipe_chunk(feed) {
+                    continue
+                }
+                break
+            }
+            error => break
+        }
+        let count = jobs_ignored_in(line)
+        if count != none {
+            ignored = count ?? ignored
+        }
+        feed.jobs_feed_line(line)
+    }
+    answer <- ignored
+}
+
+fn jobs_list_path() -> str {
+    file.child_path(os.temp_dir_path(), "datum-restore-{os.pid()}-{time.now_nanos()}.list")
+}
+
+struct JobListFile {
+    path: str?
+    arguments: str[]
+    failure: str?
+}
+
+fn jobs_list_written(step: JobStep) -> JobListFile {
+    let contents = step.list ?? return JobListFile { path: none, arguments: step.arguments, failure: none }
+    let path = jobs_list_path()
+    file.write_text(path, contents) catch {
+        error => return JobListFile { path: none, arguments: step.arguments, failure: some("the list of entries could not be written to {path}: {error}") }
+    }
+    var arguments: str[] = []
+    for argument in step.arguments {
+        arguments.push(argument)
+    }
+    arguments.push("--use-list={path}")
+    JobListFile { path: some(path), arguments, failure: none }
+}
+
+fn jobs_step_outcome(feed: *JobFeed, exit: JobExit, ignored: i64) -> str? {
+    if exit.ok {
+        return none
+    }
+    if jobs_feed_cancelled(feed) {
+        return some(jobs_cancelled_reason)
+    }
+    if ignored >= 0 {
+        return some("{ignored} errors were ignored; the log lists them")
+    }
+    some("{jobs_exited_prefix} with {exit.text}")
+}
+
+fn jobs_step_run(step: JobStep, password: str?, tools: JobTools, feed: *JobFeed) -> str? {
+    if jobs_feed_cancelled(feed) {
+        return some(jobs_cancelled_reason)
+    }
+    let listed = jobs_list_written(step)
+    match listed.failure {
+        some(reason) => return some(reason)
+        none => {}
+    }
+    let started = tools.start(JobProcess { program: step.program, arguments: listed.arguments, password })
+    var outcome: str? = started.failure
+    match started.child {
+        some(child) => {
+            feed.jobs_feed_stop_with(child.kill)
+            let answers = chan[i64](2)
+            spawn jobs_pipe(child.stdout, feed, answers)
+            spawn jobs_pipe(child.stderr, feed, answers)
+            let exit = child.wait()
+            var ignored = -1
+            for _ in 0..2 {
+                let count = (<-answers) ?? -1
+                if count >= 0 {
+                    ignored = count
+                }
+            }
+            outcome = jobs_step_outcome(feed, exit, ignored)
+        }
+        none => {}
+    }
+    match listed.path {
+        some(path) => file.remove(path) or {}
+        none => {}
+    }
+    outcome
+}
+
+fn jobs_size(path: str) -> i64 {
+    let info = file.stat(path) catch { error => return 0 }
+    if !info.dir {
+        return info.size
+    }
+    var total = 0
+    let names = file.list(path) or return 0
+    for name in names {
+        let entry = file.stat(file.child_path(path, name)) or continue
+        total += entry.size
+    }
+    total
+}
+
+fn jobs_discarded(path: str) -> str {
+    file.remove_all(path) catch {
+        error => return "The partial backup at {path} could not be deleted: {error}"
+    }
+    "The partial backup at {path} was deleted"
+}
+
+/// Runs the steps in order on the calling thread, logging into `feed`, and stops at the first failure. A backup that failed or was cancelled leaves nothing behind unless its file was there before. Returns how it ended; the caller records that in the feed.
+pub fn jobs_run(work: JobWork, tools: JobTools, feed: *JobFeed) -> JobState {
+    var existed = true
+    match work.output {
+        some(path) => {
+            existed = file.exists(path)
+        }
+        none => {}
+    }
+    let several = work.steps.len > 1
+    var failure: str? = none
+    for step in work.steps {
+        if several {
+            feed.jobs_feed_line("» {jobs_step_shown(step)}")
+        }
+        failure = jobs_step_run(step, work.password, tools, feed)
+        if failure != none {
+            break
+        }
+    }
+    match failure {
+        some(reason) => {
+            match work.output {
+                some(path) => {
+                    if !existed {
+                        feed.jobs_feed_line(jobs_discarded(path))
+                    }
+                }
+                none => {}
+            }
+            JobState.Failed(reason)
+        }
+        none => {
+            match work.output {
+                some(path) => JobState.Finished(jobs_bytes(jobs_size(path)))
+                none => JobState.Finished("")
+            }
+        }
+    }
+}

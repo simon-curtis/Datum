@@ -1,0 +1,565 @@
+import core
+import std/text
+
+/// Why the values of a database properties form cannot be turned into statements.
+pub enum PropertiesError {
+    Message(reason: str)
+}
+
+/// A file of a database as the form edits it: size and maximum size in whole megabytes (`UNLIMITED` for no maximum), and growth in megabytes or, when `percent` is set, in percent.
+pub struct PropertiesFile {
+    pub name: str
+    pub kind: str
+    pub filegroup: str
+    pub size: str
+    pub growth: str
+    pub percent: bool = false
+    pub max_size: str
+}
+
+/// A file the form adds: a log file when `log` is set, otherwise a data file in `filegroup`. It is added only while `name` is not blank.
+pub struct PropertiesAdded {
+    pub log: bool = false
+    pub name: str = ""
+    pub path: str = ""
+    pub filegroup: str = "PRIMARY"
+    pub size: str = "8"
+    pub growth: str = "64"
+    pub percent: bool = false
+    pub max_size: str = "UNLIMITED"
+}
+
+/// The options of a database the form can change, as ALTER DATABASE spells them.
+pub struct PropertiesOptions {
+    pub owner: str = ""
+    pub recovery: str = "FULL"
+    pub compatibility: str = ""
+    pub containment: str = "NONE"
+    pub read_only: bool = false
+    pub access: str = "MULTI_USER"
+    pub auto_close: bool = false
+    pub auto_shrink: bool = false
+    pub auto_create_statistics: bool = true
+    pub auto_update_statistics: bool = true
+    pub auto_update_statistics_async: bool = false
+    pub page_verify: str = "CHECKSUM"
+    pub snapshot_isolation: bool = false
+    pub read_committed_snapshot: bool = false
+    pub ansi_null_default: bool = false
+    pub ansi_nulls: bool = false
+    pub ansi_padding: bool = false
+    pub ansi_warnings: bool = false
+    pub arith_abort: bool = false
+    pub concat_null_yields_null: bool = false
+    pub numeric_round_abort: bool = false
+    pub quoted_identifier: bool = false
+    pub target_recovery_time: str = "60"
+    pub query_store: bool = false
+}
+
+/// Everything the form edits: the options, each file, and the file to add.
+pub struct PropertiesValues {
+    pub options: PropertiesOptions = PropertiesOptions {}
+    pub files: PropertiesFile[] = []
+    pub added: PropertiesAdded = PropertiesAdded {}
+}
+
+/// What reading a database found: the read-only facts, the values to edit, and what the server allows.
+pub struct PropertiesFacts {
+    pub name: str
+    pub collation: str = ""
+    pub created: str = ""
+    pub state: str = ""
+    pub size: str = ""
+    pub free: str = ""
+    pub values: PropertiesValues = PropertiesValues {}
+    pub levels: i64[] = []
+    pub contained: bool = false
+    pub query_store: bool = false
+    pub data_folder: str = ""
+    pub log_folder: str = ""
+}
+
+const properties_unlimited: str = "UNLIMITED"
+const properties_pages_per_megabyte: i64 = 128
+const properties_largest: i64 = 2147483647
+const properties_log_unlimited_pages: i64 = 268435456
+
+/// What the form may offer for one database: each is false where SQL Server refuses the change for that system database.
+pub struct PropertiesAllowed {
+    pub owner: bool = true
+    pub recovery: bool = true
+    pub containment: bool = true
+    pub access: bool = true
+    pub read_only: bool = true
+    pub auto_close: bool = true
+    pub auto_shrink: bool = true
+    pub read_committed_snapshot: bool = true
+    pub query_store: bool = true
+    pub add_file: bool = true
+}
+
+/// What may be changed on the database `name`. A user database takes everything. master refuses a new owner, read-only, any access mode, AUTO_CLOSE, AUTO_SHRINK, READ_COMMITTED_SNAPSHOT, Query Store and added files; model refuses a new owner and added files; msdb refuses READ_COMMITTED_SNAPSHOT; tempdb refuses a new owner, read-only, any access mode, AUTO_CLOSE, AUTO_SHRINK, READ_COMMITTED_SNAPSHOT, a recovery model, containment and Query Store.
+pub fn properties_allowed(name: str) -> PropertiesAllowed {
+    if text.equal_fold(name, "master") {
+        return PropertiesAllowed { owner: false, access: false, read_only: false, auto_close: false, auto_shrink: false, read_committed_snapshot: false, query_store: false, add_file: false }
+    }
+    if text.equal_fold(name, "model") {
+        return PropertiesAllowed { owner: false, add_file: false }
+    }
+    if text.equal_fold(name, "msdb") {
+        return PropertiesAllowed { read_committed_snapshot: false }
+    }
+    if text.equal_fold(name, "tempdb") {
+        return PropertiesAllowed { owner: false, recovery: false, containment: false, access: false, read_only: false, auto_close: false, auto_shrink: false, read_committed_snapshot: false, query_store: false }
+    }
+    PropertiesAllowed {}
+}
+
+/// The recovery models a database takes.
+pub fn properties_recoveries() -> str[] {
+    ["FULL", "BULK_LOGGED", "SIMPLE"]
+}
+
+/// The user access modes a database takes.
+pub fn properties_accesses() -> str[] {
+    ["MULTI_USER", "SINGLE_USER", "RESTRICTED_USER"]
+}
+
+/// The page verification settings a database takes.
+pub fn properties_verifications() -> str[] {
+    ["CHECKSUM", "TORN_PAGE_DETECTION", "NONE"]
+}
+
+/// The containment settings a database takes.
+pub fn properties_containments() -> str[] {
+    ["NONE", "PARTIAL"]
+}
+
+/// The compatibility levels from 100 up to `highest`, which a database at `current` is also offered whatever it is.
+pub fn properties_levels(highest: i64, current: i64) -> i64[] {
+    var levels: i64[] = []
+    var held = false
+    var level: i64 = 100
+    for level <= highest {
+        levels.push(level)
+        if level == current {
+            held = true
+        }
+        level += 10
+    }
+    if !held && current > 0 {
+        levels.push(current)
+    }
+    levels
+}
+
+fn properties_known(value: str, known: str[]) -> bool {
+    for each in known {
+        if each == value {
+            return true
+        }
+    }
+    false
+}
+
+fn properties_choice(value: str, known: str[], what: str) -> str ! PropertiesError {
+    if !properties_known(value, known) {
+        fail PropertiesError.Message("{what} {value} is not one of {text.join(known, ", ")}")
+    }
+    value
+}
+
+fn properties_on(on: bool) -> str {
+    if on { "ON" } else { "OFF" }
+}
+
+fn properties_set(mut out: str[], target: str, option: str, termination: str) {
+    out.push("ALTER DATABASE {target} SET {option}{termination};")
+}
+
+fn properties_flag(mut out: str[], target: str, word: str, before: bool, now: bool) {
+    if before != now {
+        out.properties_set(target, "{word} {properties_on(now)}", "")
+    }
+}
+
+fn properties_whole(source: str, least: i64, most: i64, what: str) -> i64 ! PropertiesError {
+    let typed = text.trim(source)
+    let number = text.parse_int(typed) catch {
+        error => fail PropertiesError.Message("{what} is a whole number from {least} to {most}")
+    }
+    if number < least || number > most {
+        fail PropertiesError.Message("{what} is a whole number from {least} to {most}")
+    }
+    number
+}
+
+fn properties_maximum(source: str, what: str) -> str ! PropertiesError {
+    let typed = text.trim(source)
+    if text.upper(typed) == properties_unlimited {
+        return properties_unlimited
+    }
+    let number = properties_whole(typed, 1, properties_largest, what)?
+    "{number}MB"
+}
+
+fn properties_growth(source: str, percent: bool, what: str) -> str ! PropertiesError {
+    if percent {
+        let number = properties_whole(source, 0, 100, what)?
+        return if number == 0 { "0" } else { "{number}%" }
+    }
+    let number = properties_whole(source, 0, properties_largest, what)?
+    if number == 0 {
+        return "0"
+    }
+    "{number}MB"
+}
+
+fn properties_size(source: str, what: str) -> i64 ! PropertiesError {
+    properties_whole(source, 1, properties_largest, what)?
+}
+
+fn properties_modify(target: str, name: str, setting: str) -> str {
+    "ALTER DATABASE {target} MODIFY FILE (NAME = {literal(name)}, {setting});"
+}
+
+fn properties_limit(source: str) -> i64 {
+    let typed = text.trim(source)
+    if text.upper(typed) == properties_unlimited {
+        return properties_largest + 1
+    }
+    text.parse_int(typed) catch {
+        error => return 0
+    }
+}
+
+fn properties_file_changes(mut out: str[], target: str, before: PropertiesFile, now: PropertiesFile) ! PropertiesError {
+    let label = "File {before.name}"
+    let current = properties_whole(before.size, 0, properties_largest, "{label} size")?
+    var size = current
+    var sizing: str[] = []
+    var growing: str[] = []
+    var capping: str[] = []
+    var raised = false
+    if text.trim(now.size) != text.trim(before.size) {
+        size = properties_size(now.size, "{label} size")?
+        if size < current {
+            fail PropertiesError.Message("{label} cannot be made smaller than {current} MB, as shrinking is not done here")
+        }
+        if size > current {
+            sizing.push(properties_modify(target, before.name, "SIZE = {size}MB"))
+        }
+    }
+    if now.growth != before.growth || now.percent != before.percent {
+        let growth = properties_growth(now.growth, now.percent, "{label} growth")?
+        growing.push(properties_modify(target, before.name, "FILEGROWTH = {growth}"))
+    }
+    if text.upper(text.trim(now.max_size)) != text.upper(text.trim(before.max_size)) {
+        let maximum = properties_maximum(now.max_size, "{label} maximum size")?
+        if maximum != properties_unlimited {
+            let limit = properties_whole(now.max_size, 1, properties_largest, "{label} maximum size")?
+            if limit < size {
+                fail PropertiesError.Message("{label} maximum size cannot be below its size of {size} MB")
+            }
+        }
+        raised = properties_limit(now.max_size) > properties_limit(before.max_size)
+        capping.push(properties_modify(target, before.name, "MAXSIZE = {maximum}"))
+    }
+    if raised {
+        out.properties_append(capping)
+    }
+    out.properties_append(sizing)
+    out.properties_append(growing)
+    if !raised {
+        out.properties_append(capping)
+    }
+}
+
+fn properties_append(mut out: str[], statements: str[]) {
+    for each in statements {
+        out.push(each)
+    }
+}
+
+fn properties_addition(target: str, added: PropertiesAdded) -> str? ! PropertiesError {
+    let name = text.trim(added.name)
+    if name == "" {
+        return none
+    }
+    let path = text.trim(added.path)
+    if path == "" {
+        fail PropertiesError.Message("Name the file {name} will be stored in")
+    }
+    let size = properties_size(added.size, "The new file's size")?
+    let growth = properties_growth(added.growth, added.percent, "The new file's growth")?
+    let maximum = properties_maximum(added.max_size, "The new file's maximum size")?
+    let spec = "(NAME = {literal(name)}, FILENAME = {literal(path)}, SIZE = {size}MB, FILEGROWTH = {growth}, MAXSIZE = {maximum})"
+    if added.log {
+        return some("ALTER DATABASE {target} ADD LOG FILE {spec};")
+    }
+    let group = text.trim(added.filegroup)
+    if group == "" {
+        fail PropertiesError.Message("Name the filegroup {name} belongs to")
+    }
+    some("ALTER DATABASE {target} ADD FILE {spec} TO FILEGROUP {identifier(group)};")
+}
+
+fn properties_access_exclusive(access: str) -> bool {
+    access == "SINGLE_USER" || access == "RESTRICTED_USER"
+}
+
+/// Whether saving `now` over `before` makes a change SQL Server only makes with no other session in the database: a new access mode other than MULTI_USER, read-only or writable, READ_COMMITTED_SNAPSHOT or containment.
+pub fn properties_exclusive(before: PropertiesOptions, now: PropertiesOptions) -> bool {
+    if now.access != before.access && properties_access_exclusive(now.access) {
+        return true
+    }
+    now.read_only != before.read_only || now.read_committed_snapshot != before.read_committed_snapshot || now.containment != before.containment
+}
+
+/// Whether saving `now` over `before` changes ALLOW_SNAPSHOT_ISOLATION. SQL Server takes no termination clause for it and does not return until every open transaction in the database has ended.
+pub fn properties_waits(before: PropertiesOptions, now: PropertiesOptions) -> bool {
+    now.snapshot_isolation != before.snapshot_isolation
+}
+
+fn properties_termination(rollback: bool) -> str {
+    if rollback { " WITH ROLLBACK IMMEDIATE" } else { " WITH NO_WAIT" }
+}
+
+fn properties_option_changes(mut out: str[], target: str, before: PropertiesOptions, now: PropertiesOptions, levels: i64[], termination: str) ! PropertiesError {
+    if now.recovery != before.recovery {
+        let model = properties_choice(now.recovery, properties_recoveries(), "The recovery model")?
+        out.properties_set(target, "RECOVERY {model}", "")
+    }
+    if now.compatibility != before.compatibility {
+        let level = properties_whole(now.compatibility, 0, properties_largest, "The compatibility level")?
+        if !properties_known("{level}", properties_numbers(levels)) {
+            fail PropertiesError.Message("Compatibility level {level} is not one this server supports")
+        }
+        out.properties_set(target, "COMPATIBILITY_LEVEL = {level}", "")
+    }
+    if now.containment != before.containment {
+        let containment = properties_choice(now.containment, properties_containments(), "The containment")?
+        out.properties_set(target, "CONTAINMENT = {containment}", termination)
+    }
+    out.properties_flag(target, "AUTO_CLOSE", before.auto_close, now.auto_close)
+    out.properties_flag(target, "AUTO_SHRINK", before.auto_shrink, now.auto_shrink)
+    out.properties_flag(target, "AUTO_CREATE_STATISTICS", before.auto_create_statistics, now.auto_create_statistics)
+    out.properties_flag(target, "AUTO_UPDATE_STATISTICS", before.auto_update_statistics, now.auto_update_statistics)
+    out.properties_flag(target, "AUTO_UPDATE_STATISTICS_ASYNC", before.auto_update_statistics_async, now.auto_update_statistics_async)
+    if now.page_verify != before.page_verify {
+        let verify = properties_choice(now.page_verify, properties_verifications(), "Page verify")?
+        out.properties_set(target, "PAGE_VERIFY {verify}", "")
+    }
+    out.properties_flag(target, "ALLOW_SNAPSHOT_ISOLATION", before.snapshot_isolation, now.snapshot_isolation)
+    if now.read_committed_snapshot != before.read_committed_snapshot {
+        out.properties_set(target, "READ_COMMITTED_SNAPSHOT {properties_on(now.read_committed_snapshot)}", termination)
+    }
+    out.properties_flag(target, "ANSI_NULL_DEFAULT", before.ansi_null_default, now.ansi_null_default)
+    out.properties_flag(target, "ANSI_NULLS", before.ansi_nulls, now.ansi_nulls)
+    out.properties_flag(target, "ANSI_PADDING", before.ansi_padding, now.ansi_padding)
+    out.properties_flag(target, "ANSI_WARNINGS", before.ansi_warnings, now.ansi_warnings)
+    out.properties_flag(target, "ARITHABORT", before.arith_abort, now.arith_abort)
+    out.properties_flag(target, "CONCAT_NULL_YIELDS_NULL", before.concat_null_yields_null, now.concat_null_yields_null)
+    out.properties_flag(target, "NUMERIC_ROUNDABORT", before.numeric_round_abort, now.numeric_round_abort)
+    out.properties_flag(target, "QUOTED_IDENTIFIER", before.quoted_identifier, now.quoted_identifier)
+    if now.target_recovery_time != before.target_recovery_time {
+        let seconds = properties_whole(now.target_recovery_time, 0, properties_largest, "The target recovery time")?
+        out.properties_set(target, "TARGET_RECOVERY_TIME = {seconds} SECONDS", "")
+    }
+    if now.query_store != before.query_store {
+        out.properties_set(target, "QUERY_STORE = {properties_on(now.query_store)}", "")
+    }
+}
+
+fn properties_numbers(levels: i64[]) -> str[] {
+    var numbers: str[] = []
+    for level in levels {
+        numbers.push("{level}")
+    }
+    numbers
+}
+
+fn properties_file_pairs(mut out: str[], target: str, before: PropertiesFile[], now: PropertiesFile[]) ! PropertiesError {
+    for at, was in before {
+        if at < now.len {
+            out.properties_file_changes(target, was, now[at])?
+        }
+    }
+}
+
+/// The statements that change the database `name` from `before` to `now`, in the order they run, one option to a statement because SQL Server refuses most of them in a transaction: writable first, then the owner, each option, the files, the access mode and read-only last. A change that needs the database to itself ends WITH ROLLBACK IMMEDIATE when `rollback` is set and WITH NO_WAIT otherwise, so it fails at once rather than wait for other sessions. ALLOW_SNAPSHOT_ISOLATION takes no termination clause and waits for every open transaction to end. A file's maximum size is set before its size when it is raised and after when it is lowered. Fails with the reason a value cannot be used, such as a file made smaller.
+pub fn properties_statements(name: str, before: PropertiesValues, now: PropertiesValues, levels: i64[], rollback: bool) -> str[] ! PropertiesError {
+    let target = identifier(name)
+    let termination = properties_termination(rollback)
+    var out: str[] = []
+    if before.options.read_only && !now.options.read_only {
+        out.properties_set(target, "READ_WRITE", termination)
+    }
+    let owner = text.trim(now.options.owner)
+    if owner != "" && owner != before.options.owner {
+        out.push("ALTER AUTHORIZATION ON DATABASE::{target} TO {identifier(owner)};")
+    }
+    out.properties_option_changes(target, before.options, now.options, levels, termination)?
+    out.properties_file_pairs(target, before.files, now.files)?
+    let addition = properties_addition(target, now.added)?
+    match addition {
+        some(statement) => out.push(statement)
+        none => {}
+    }
+    if now.options.access != before.options.access {
+        let access = properties_choice(now.options.access, properties_accesses(), "The access mode")?
+        let ending = if properties_access_exclusive(access) { termination } else { "" }
+        out.properties_set(target, access, ending)
+    }
+    if !before.options.read_only && now.options.read_only {
+        out.properties_set(target, "READ_ONLY", termination)
+    }
+    out
+}
+
+/// The statement that takes the database `name` offline: WITH ROLLBACK IMMEDIATE disconnects the other sessions and rolls their transactions back when `rollback` is set, and WITH NO_WAIT fails at once while any other session holds the database otherwise.
+pub fn properties_offline(name: str, rollback: bool) -> str {
+    "ALTER DATABASE {identifier(name)} SET OFFLINE{properties_termination(rollback)};"
+}
+
+/// The statement that brings the database `name` online.
+pub fn properties_online(name: str) -> str {
+    "ALTER DATABASE {identifier(name)} SET ONLINE;"
+}
+
+/// The statement that detaches the database `name` and keeps its files.
+pub fn properties_detach(name: str) -> str {
+    "EXEC master.dbo.sp_detach_db @dbname = {literal(name)};"
+}
+
+const properties_inner_files: str = "SELECT f.name, f.type_desc, ISNULL(g.name, N''), CAST(f.size AS bigint), CAST(ISNULL(FILEPROPERTY(f.name, 'SpaceUsed'), 0) AS bigint), CAST(f.growth AS bigint), CAST(f.is_percent_growth AS int), CAST(f.max_size AS bigint) FROM sys.database_files f LEFT JOIN sys.filegroups g ON g.data_space_id = f.data_space_id ORDER BY f.type, f.file_id"
+
+/// The query that reads a database's row of sys.databases, with the server's edition, version, highest compatibility level, contained-database setting and default folders.
+pub fn properties_query(name: str) -> str {
+    "SELECT d.name, ISNULL(SUSER_SNAME(d.owner_sid), N''), ISNULL(d.collation_name, N''), CONVERT(nvarchar(19), d.create_date, 120), d.state_desc, d.recovery_model_desc, CAST(d.compatibility_level AS int), d.containment_desc, CAST(d.is_read_only AS int), d.user_access_desc, CAST(d.is_auto_close_on AS int), CAST(d.is_auto_shrink_on AS int), CAST(d.is_auto_create_stats_on AS int), CAST(d.is_auto_update_stats_on AS int), CAST(d.is_auto_update_stats_async_on AS int), d.page_verify_option_desc, CASE WHEN d.snapshot_isolation_state IN (1, 2) THEN 1 ELSE 0 END, CAST(d.is_read_committed_snapshot_on AS int), CAST(d.is_ansi_null_default_on AS int), CAST(d.is_ansi_nulls_on AS int), CAST(d.is_ansi_padding_on AS int), CAST(d.is_ansi_warnings_on AS int), CAST(d.is_arithabort_on AS int), CAST(d.is_concat_null_yields_null_on AS int), CAST(d.is_numeric_roundabort_on AS int), CAST(d.is_quoted_identifier_on AS int), CAST(d.target_recovery_time_in_seconds AS int), CAST(d.is_query_store_on AS int), CAST(SERVERPROPERTY('EngineEdition') AS int), ISNULL(CAST(SERVERPROPERTY('ProductMajorVersion') AS int), 0), ISNULL((SELECT CAST(c.value_in_use AS int) FROM sys.configurations c WHERE c.name = N'contained database authentication'), 0), (SELECT CAST(MAX(x.compatibility_level) AS int) FROM sys.databases x), ISNULL(CAST(SERVERPROPERTY('InstanceDefaultDataPath') AS nvarchar(512)), N''), ISNULL(CAST(SERVERPROPERTY('InstanceDefaultLogPath') AS nvarchar(512)), N'') FROM sys.databases d WHERE d.name = {literal(name)}"
+}
+
+/// The query that reads each file of a database: name, type, filegroup, size and space used in pages, growth in pages or percent, whether it grows by percent, and maximum size in pages. It runs inside the database, so that FILEPROPERTY answers for it.
+pub fn properties_files_query(name: str) -> str {
+    "EXEC {identifier(name)}.sys.sp_executesql {literal(properties_inner_files)}"
+}
+
+fn properties_text(row: core.Cell[], at: i64) -> str {
+    if at >= row.len {
+        return ""
+    }
+    row[at].value ?? ""
+}
+
+fn properties_number(row: core.Cell[], at: i64) -> i64 {
+    let shown = properties_text(row, at)
+    text.parse_int(shown) catch {
+        error => return 0
+    }
+}
+
+fn properties_flag_at(row: core.Cell[], at: i64) -> bool {
+    properties_number(row, at) != 0
+}
+
+fn properties_megabytes(pages: i64) -> i64 {
+    (pages + properties_pages_per_megabyte - 1) / properties_pages_per_megabyte
+}
+
+fn properties_file_read(row: core.Cell[]) -> PropertiesFile {
+    let percent = properties_flag_at(row, 6)
+    let growth = properties_number(row, 5)
+    let max_pages = properties_number(row, 7)
+    let growth_shown = if percent { "{growth}" } else { "{properties_megabytes(growth)}" }
+    let kind = properties_text(row, 1)
+    let unlimited = max_pages < 0 || (kind == "LOG" && max_pages == properties_log_unlimited_pages)
+    let max_shown = if unlimited { properties_unlimited } else { "{properties_megabytes(max_pages)}" }
+    PropertiesFile { name: properties_text(row, 0), kind, filegroup: properties_text(row, 2), size: "{properties_megabytes(properties_number(row, 3))}", growth: growth_shown, percent, max_size: max_shown }
+}
+
+fn properties_files_read(table: core.Table) -> PropertiesFile[] {
+    var files: PropertiesFile[] = []
+    for row in table.rows {
+        files.push(properties_file_read(row))
+    }
+    files
+}
+
+fn properties_total(table: core.Table) -> i64 {
+    var pages: i64 = 0
+    for row in table.rows {
+        pages += properties_number(row, 3)
+    }
+    properties_megabytes(pages)
+}
+
+fn properties_free(table: core.Table) -> i64 {
+    var pages: i64 = 0
+    for row in table.rows {
+        if properties_text(row, 1) == "ROWS" {
+            pages += properties_number(row, 3) - properties_number(row, 4)
+        }
+    }
+    properties_megabytes(pages)
+}
+
+fn properties_options_read(row: core.Cell[]) -> PropertiesOptions {
+    PropertiesOptions {
+        owner: properties_text(row, 1)
+        recovery: properties_text(row, 5)
+        compatibility: "{properties_number(row, 6)}"
+        containment: properties_text(row, 7)
+        read_only: properties_flag_at(row, 8)
+        access: properties_text(row, 9)
+        auto_close: properties_flag_at(row, 10)
+        auto_shrink: properties_flag_at(row, 11)
+        auto_create_statistics: properties_flag_at(row, 12)
+        auto_update_statistics: properties_flag_at(row, 13)
+        auto_update_statistics_async: properties_flag_at(row, 14)
+        page_verify: properties_text(row, 15)
+        snapshot_isolation: properties_flag_at(row, 16)
+        read_committed_snapshot: properties_flag_at(row, 17)
+        ansi_null_default: properties_flag_at(row, 18)
+        ansi_nulls: properties_flag_at(row, 19)
+        ansi_padding: properties_flag_at(row, 20)
+        ansi_warnings: properties_flag_at(row, 21)
+        arith_abort: properties_flag_at(row, 22)
+        concat_null_yields_null: properties_flag_at(row, 23)
+        numeric_round_abort: properties_flag_at(row, 24)
+        quoted_identifier: properties_flag_at(row, 25)
+        target_recovery_time: "{properties_number(row, 26)}"
+        query_store: properties_flag_at(row, 27)
+    }
+}
+
+/// What the two reads found, or none when the database has no row. Query Store is offered from SQL Server 2016 (major version 13), contained databases only while the server's contained database authentication is on or the database is already contained, and Azure reports major version 12 but takes the highest level any database holds.
+pub fn properties_read(name: str, general: core.Table, files: core.Table) -> PropertiesFacts? {
+    if general.rows.len == 0 {
+        return none
+    }
+    let row = general.rows[0]
+    let options = properties_options_read(row)
+    let current = properties_number(row, 6)
+    let highest = properties_higher(properties_number(row, 29) * 10, properties_number(row, 31))
+    let contained = properties_flag_at(row, 30) || options.containment != "NONE"
+    let values = PropertiesValues { options, files: properties_files_read(files) }
+    some(PropertiesFacts {
+        name
+        collation: properties_text(row, 2)
+        created: properties_text(row, 3)
+        state: properties_text(row, 4)
+        size: "{properties_total(files)} MB"
+        free: "{properties_free(files)} MB"
+        values
+        levels: properties_levels(highest, current)
+        contained
+        query_store: properties_number(row, 29) >= 13 || properties_number(row, 28) == 5 || properties_number(row, 28) == 8
+        data_folder: properties_text(row, 32)
+        log_folder: properties_text(row, 33)
+    })
+}
+
+fn properties_higher(first: i64, second: i64) -> i64 {
+    if first > second { first } else { second }
+}

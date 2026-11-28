@@ -1,0 +1,353 @@
+import std/slices
+import crdt
+
+pub enum Target {
+    Everyone
+    Except(link: i64)
+    Only(link: i64)
+}
+
+pub struct Outgoing {
+    pub to: Target
+    pub message: Message
+}
+
+pub struct Received {
+    pub changes: crdt.TextChange[][]
+    pub outgoing: Outgoing[]
+}
+
+pub struct Edit {
+    pub start: i64
+    pub end: i64
+    pub text: str
+    pub step: i64
+}
+
+pub struct Selection {
+    pub anchor: i64
+    pub head: i64
+}
+
+pub struct Seen {
+    pub replica: i64
+    pub profile: Profile
+    pub selection: Selection?
+}
+
+pub struct UndoOutcome {
+    pub changes: crdt.TextChange[]
+    pub outgoing: Outgoing[]
+}
+
+pub enum SessionError {
+    Failed(reason: str)
+}
+
+pub struct Session {
+    document: *crdt.Document
+    title: str
+    base: str
+    log: crdt.Operation[]
+    me: Person
+    people: Person[]
+    links: [i64: i64]
+    next: i64
+    hosting: bool
+    last_step: i64?
+}
+
+fn failed(reason: str) -> SessionError {
+    SessionError.Failed(reason)
+}
+
+fn everyone(message: Message) -> Outgoing {
+    Outgoing { to: Target.Everyone, message }
+}
+
+fn same_profile(left: Profile, profile: Profile) -> bool {
+    left.name == profile.name && left.colour == profile.colour && left.seed == profile.seed && slices.equal(left.picture, profile.picture)
+}
+
+fn person_index(people: Person[], replica: i64) -> i64? {
+    for index, person in people {
+        if person.replica == replica {
+            return index
+        }
+    }
+    none
+}
+
+fn put_person(session: *Session, person: Person) {
+    for index, known in session.people {
+        if known.replica == person.replica {
+            session.people[index] = person
+            return
+        }
+        if known.replica > person.replica {
+            slices.insert(mut session.people, index, person)
+            return
+        }
+    }
+    session.people.push(person)
+}
+
+fn drop_person(session: *Session, replica: i64) {
+    let index = person_index(session.people, replica) ?? return
+    slices.remove(mut session.people, index)
+}
+
+pub fn host_session(title: str, text: str, profile: Profile) -> *Session {
+    let me = Person { replica: 1, profile, selection: none }
+    new(Session { document: crdt.new_document(1, text), title, base: text, log: [], me, people: [], links: [:], next: 2, hosting: true, last_step: none })
+}
+
+pub fn join_message(profile: Profile) -> Message {
+    Message.Join(share_protocol, profile)
+}
+
+pub fn join_session(welcome: Message, profile: Profile) -> *Session ! SessionError {
+    match welcome {
+        Welcome(replica, title, base, operations, people) => {
+            let document = crdt.new_document(replica, base)
+            for operation in operations {
+                crdt.apply(document, operation) catch {
+                    Invalid(reason) => fail failed("The shared script could not be rebuilt: {reason}")
+                }
+            }
+            let me = Person { replica, profile, selection: none }
+            let session = new(Session { document, title, base, log: [], me, people: [], links: [:], next: 0, hosting: false, last_step: none })
+            for person in people {
+                if person.replica != replica {
+                    session.put_person(person)
+                }
+            }
+            session
+        }
+        Refused(reason) => fail failed(reason)
+        _ => fail failed("The host answered out of turn")
+    }
+}
+
+pub fn is_hosting(session: *Session) -> bool {
+    session.hosting
+}
+
+pub fn session_title(session: *Session) -> str {
+    session.title
+}
+
+pub fn session_text(session: *Session) -> str {
+    crdt.text(session.document)
+}
+
+fn resolve_selection(session: *Session, selection: AnchorPair?) -> Selection? {
+    let pair = selection ?? return none
+    let anchor = crdt.resolve(session.document, pair.anchor) ?? return none
+    let head = crdt.resolve(session.document, pair.head) ?? return none
+    Selection { anchor, head }
+}
+
+pub fn session_people(session: *Session) -> Seen[] {
+    var seen: Seen[] = []
+    for person in session.people {
+        seen.push(Seen { replica: person.replica, profile: person.profile, selection: resolve_selection(session, person.selection) })
+    }
+    seen
+}
+
+fn deliver(session: *Session, outgoing: Outgoing[]) -> Outgoing[] {
+    if !session.hosting {
+        return outgoing
+    }
+    var joined: i64[] = []
+    for link in session.links {
+        joined.push(link)
+    }
+    slices.sort(mut joined)
+    var delivered: Outgoing[] = []
+    for sent in outgoing {
+        match sent.to {
+            Only(link) => delivered.push(Outgoing { to: Target.Only(link), message: sent.message })
+            Everyone => {
+                for link in joined {
+                    delivered.push(Outgoing { to: Target.Only(link), message: sent.message })
+                }
+            }
+            Except(skipped) => {
+                for link in joined {
+                    if link != skipped {
+                        delivered.push(Outgoing { to: Target.Only(link), message: sent.message })
+                    }
+                }
+            }
+        }
+    }
+    delivered
+}
+
+fn record(session: *Session, operations: crdt.Operation[]) -> Outgoing[] {
+    if session.hosting {
+        for operation in operations {
+            session.log.push(operation)
+        }
+    }
+    var outgoing: Outgoing[] = []
+    if operations.len > 0 {
+        outgoing.push(everyone(Message.Operations(operations)))
+    }
+    deliver(session, outgoing)
+}
+
+pub fn session_edit(session: *Session, edits: Edit[]) -> Outgoing[] {
+    var operations: crdt.Operation[] = []
+    for edit in edits {
+        let group = session.last_step == edit.step
+        for operation in crdt.edit(session.document, edit.start, edit.end, edit.text, group) {
+            operations.push(operation)
+        }
+        session.last_step = edit.step
+    }
+    session.record(operations)
+}
+
+pub fn session_undo(session: *Session, redo: bool) -> UndoOutcome? {
+    session.last_step = none
+    let step = (if redo { crdt.redo(session.document) } else { crdt.undo(session.document) }) ?? return none
+    let outgoing = session.record([step.operation])
+    UndoOutcome { changes: step.changes, outgoing }
+}
+
+pub fn session_select(session: *Session, anchor: i64, head: i64) -> Outgoing[] {
+    let selection = AnchorPair { anchor: crdt.create_anchor(session.document, anchor, crdt.Bias.Left), head: crdt.create_anchor(session.document, head, crdt.Bias.Left) }
+    if session.me.selection == selection {
+        return []
+    }
+    session.me.selection = selection
+    deliver(session, [everyone(Message.Presence(session.me.replica, selection))])
+}
+
+pub fn session_set_profile(session: *Session, profile: Profile) -> Outgoing[] {
+    if same_profile(session.me.profile, profile) {
+        return []
+    }
+    session.me.profile = profile
+    deliver(session, [everyone(Message.Profile(session.me.replica, profile))])
+}
+
+fn speaks_for(session: *Session, link: i64, replica: i64) -> bool {
+    !session.hosting || session.links[link] == replica
+}
+
+fn out_of_turn() -> SessionError {
+    failed("A message arrived out of turn")
+}
+
+fn join_guest(session: *Session, link: i64, profile: Profile, received: *Received) {
+    let replica = session.next
+    session.next += 1
+    let person = Person { replica, profile, selection: none }
+    var people: Person[] = [session.me]
+    for known in session.people {
+        people.push(known)
+    }
+    session.links[link] = replica
+    session.put_person(person)
+    let welcome = Message.Welcome(replica, session.title, session.base, slices.clone(session.log), people)
+    received.outgoing.push(Outgoing { to: Target.Only(link), message: welcome })
+    received.outgoing.push(Outgoing { to: Target.Except(link), message: Message.Arrived(person) })
+}
+
+fn merge_operations(session: *Session, link: i64, operations: crdt.Operation[], received: *Received) ! SessionError {
+    if session.hosting {
+        for operation in operations {
+            if session.links[link] != crdt.id(operation).replica {
+                fail failed("A participant sent edits under another's name")
+            }
+        }
+    }
+    for operation in operations {
+        let changes = crdt.apply(session.document, operation) catch {
+            Invalid(reason) => fail failed("An edit could not be merged: {reason}")
+        }
+        received.changes.push(changes)
+    }
+    if session.hosting {
+        for operation in operations {
+            session.log.push(operation)
+        }
+        received.outgoing.push(Outgoing { to: Target.Except(link), message: Message.Operations(operations) })
+    }
+}
+
+pub fn session_receive(session: *Session, link: i64, message: Message) -> Received ! SessionError {
+    let received = new(Received { changes: [], outgoing: [] })
+    match message {
+        Join(protocol, profile) => {
+            if !session.hosting {
+                fail out_of_turn()
+            }
+            if protocol != share_protocol {
+                received.outgoing.push(Outgoing { to: Target.Only(link), message: Message.Refused("The host runs share protocol {share_protocol} and this Datum runs {protocol}; update both to the same build") })
+                return *received
+            }
+            session.join_guest(link, profile, received)
+        }
+        Arrived(person) => {
+            if session.hosting {
+                fail out_of_turn()
+            }
+            if person.replica != session.me.replica {
+                session.put_person(person)
+            }
+        }
+        Operations(operations) => session.merge_operations(link, operations, received)?
+        Presence(replica, selection) => {
+            if !speaks_for(session, link, replica) {
+                fail failed("A participant sent a cursor under another's name")
+            }
+            let index = person_index(session.people, replica)
+            match index {
+                some(at) => {
+                    session.people[at].selection = selection
+                }
+                none => {}
+            }
+            if session.hosting {
+                received.outgoing.push(Outgoing { to: Target.Except(link), message: Message.Presence(replica, selection) })
+            }
+        }
+        Profile(replica, profile) => {
+            if !speaks_for(session, link, replica) {
+                fail failed("A participant changed another's profile")
+            }
+            let index = person_index(session.people, replica)
+            match index {
+                some(at) => {
+                    session.people[at].profile = profile
+                }
+                none => {}
+            }
+            if session.hosting {
+                received.outgoing.push(Outgoing { to: Target.Except(link), message: Message.Profile(replica, profile) })
+            }
+        }
+        Left(replica) => {
+            if session.hosting {
+                fail out_of_turn()
+            }
+            session.drop_person(replica)
+        }
+        Refused(reason) => fail failed(reason)
+        Welcome(_, _, _, _, _) => fail out_of_turn()
+    }
+    received.outgoing = deliver(session, received.outgoing)
+    *received
+}
+
+pub fn session_disconnected(session: *Session, link: i64) -> Outgoing[] {
+    let replica = session.links[link] ?? return []
+    session.links.delete(link)
+    session.drop_person(replica)
+    deliver(session, [everyone(Message.Left(replica))])
+}

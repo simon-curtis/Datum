@@ -1,0 +1,76 @@
+import core
+import mssql
+import pg
+
+fn engine_catalog_inspected(catalog: EngineCatalog, path: core.Path, aspect: core.Aspect) -> core.Answer[core.Inspection] {
+    match catalog {
+        SqlServer(held) => {
+            let found = mssql.catalog_inspect(held, path, aspect) catch {
+                error => return core.unanswered_by[core.Inspection](mssql.describe_session_error(error))
+            }
+            core.answered(found)
+        }
+        Postgres(held) => {
+            let found = pg.catalog_inspect(held, path, aspect) catch {
+                error => return core.unanswered_by[core.Inspection](pg.describe_session_error(error))
+            }
+            core.answered(found)
+        }
+    }
+}
+
+fn engine_catalog_scripted(catalog: EngineCatalog, path: core.Path, script: core.Script) -> core.Answer[str] {
+    match catalog {
+        SqlServer(held) => {
+            let written = mssql.catalog_script(held, path, script) catch {
+                error => return core.unanswered_by[str](mssql.describe_session_error(error))
+            }
+            core.answered(written)
+        }
+        Postgres(held) => {
+            let written = pg.catalog_script(held, path, script) catch {
+                error => return core.unanswered_by[str](pg.describe_session_error(error))
+            }
+            core.answered(written)
+        }
+    }
+}
+
+fn engine_catalog_identified(catalog: EngineCatalog, path: core.Path) -> core.Answer[core.Identity] {
+    match catalog {
+        SqlServer(_) => core.unanswered_by[core.Identity](engine_sql_server_unavailable_reason)
+        Postgres(held) => {
+            let identity = pg.catalog_identity(held, path) catch {
+                error => return core.unanswered_by[core.Identity](pg.describe_session_error(error))
+            }
+            core.answered(identity)
+        }
+    }
+}
+
+/// What the details pane shows for a path under one aspect, read on the tree lane so a slow tool window never holds it up.
+pub fn engine_inspect(link: *EngineLink, path: core.Path, aspect: core.Aspect) -> core.Answer[core.Inspection] {
+    let ready = engine_ready(link) catch {
+        error => return core.unanswered_by[core.Inspection](describe_engine_error(error))
+    }
+    let work = fn(catalog: EngineCatalog) -> core.Answer[core.Inspection] { engine_catalog_inspected(catalog, path, aspect) }
+    core.lanes_request(ready.lanes, core.Lane.Tree, core.lane_limit(core.Lane.Tree), work)
+}
+
+/// The script for the object at a path, read on the tools lane.
+pub fn engine_script(link: *EngineLink, path: core.Path, script: core.Script) -> core.Answer[str] {
+    let ready = engine_ready(link) catch {
+        error => return core.unanswered_by[str](describe_engine_error(error))
+    }
+    let work = fn(catalog: EngineCatalog) -> core.Answer[str] { engine_catalog_scripted(catalog, path, script) }
+    core.lanes_request(ready.lanes, core.Lane.Tools, core.lane_limit(core.Lane.Tools), work)
+}
+
+/// What can be changed about the object at a path, read on the tree lane. Only PostgreSQL answers.
+pub fn engine_identity(link: *EngineLink, path: core.Path) -> core.Answer[core.Identity] {
+    let ready = engine_ready(link) catch {
+        error => return core.unanswered_by[core.Identity](describe_engine_error(error))
+    }
+    let work = fn(catalog: EngineCatalog) -> core.Answer[core.Identity] { engine_catalog_identified(catalog, path) }
+    core.lanes_request(ready.lanes, core.Lane.Tree, core.lane_limit(core.Lane.Tree), work)
+}

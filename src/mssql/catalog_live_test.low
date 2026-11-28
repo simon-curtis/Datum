@@ -1,0 +1,98 @@
+import core
+import std/testing
+
+fn live_catalog(t: *testing.T) -> *Catalog {
+    catalog_new(live_target(t))
+}
+
+fn children_or_fail(t: *testing.T, catalog: *Catalog, path: core.Path) -> core.Node[] {
+    catalog_children(catalog, path) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return []
+        }
+    }
+}
+
+fn database_names(nodes: core.Node[]) -> str[] {
+    var names: str[] = []
+    for node in nodes {
+        names.push(core.path_name(node.path))
+    }
+    names
+}
+
+fn test_the_server_lists_its_databases_and_a_database_lists_its_fixed_groups(t: *testing.T) {
+    let catalog = live_catalog(t)
+    defer catalog_close(catalog)
+    let databases = children_or_fail(t, catalog, core.Path.Server)
+    t.contains_item(database_names(databases), "master")
+    let master = children_or_fail(t, catalog, core.Path.Database("master"))
+    t.equal(master.len, (core.path_fixed(core.Path.Database("master")) ?? []).len)
+}
+
+fn test_every_folder_part_and_section_statement_is_accepted_by_the_server(t: *testing.T) {
+    let catalog = live_catalog(t)
+    defer catalog_close(catalog)
+    for folder in core.all_folders() {
+        children_or_fail(t, catalog, core.Path.Folder("master", folder))
+    }
+    let object = core.Path.Object("master", core.Folder.Procedures, "sys", "sp_helpdb")
+    let parts = [core.Part.Columns, core.Part.Keys, core.Part.Constraints, core.Part.Triggers, core.Part.Indexes, core.Part.Statistics, core.Part.Parameters]
+    for part in parts {
+        children_or_fail(t, catalog, core.Path.Part(new(object), part))
+    }
+    let server = [core.Section.Logins, core.Section.ServerRoles, core.Section.Credentials, core.Section.Jobs, core.Section.Alerts, core.Section.Operators]
+    for section in server {
+        children_or_fail(t, catalog, core.Path.Section(none, section))
+    }
+    let database = [core.Section.Users, core.Section.Roles, core.Section.Schemas, core.Section.Sequences, core.Section.Types, core.Section.Synonyms, core.Section.DatabaseTriggers]
+    for section in database {
+        children_or_fail(t, catalog, core.Path.Section(some("master"), section))
+    }
+}
+
+fn test_names_of_the_connected_database_match_the_names_read_by_its_own_name(t: *testing.T) {
+    let catalog = live_catalog(t)
+    defer catalog_close(catalog)
+    let connected = catalog_names(catalog) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    if connected.len == 0 {
+        t.fatal("the connected database lists no objects")
+        return
+    }
+    let name = core.path_database(connected[0].path) ?? ""
+    let named = catalog_names_in(catalog, name) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    t.equal(named.len, connected.len)
+    t.is_true(core.nodes_equal(named[0], connected[0]))
+}
+
+fn test_describe_says_why_rows_are_read_only_for_a_query_without_a_table_and_for_a_query_the_server_refuses(t: *testing.T) {
+    let catalog = live_catalog(t)
+    defer catalog_close(catalog)
+    var constant = ""
+    catalog_describe(catalog, "", "SELECT 1 AS one") catch {
+        ReadOnly(why) => {
+            constant = why
+            core.Editable { table: "", columns: [], keys: [] }
+        }
+    }
+    t.equal(constant, "the rows do not come from a table")
+    var refused = ""
+    catalog_describe(catalog, "master", "SELECT * FROM dbo.no_such_table_for_describe") catch {
+        ReadOnly(why) => {
+            refused = why
+            core.Editable { table: "", columns: [], keys: [] }
+        }
+    }
+    t.is_true(refused.len > 0)
+}

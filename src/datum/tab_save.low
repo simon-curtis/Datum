@@ -1,0 +1,154 @@
+import app
+import editor
+import rope
+import std/ui
+
+const saving_notice: str = "Saving"
+const saved_notice: str = "Saved"
+
+struct Written {
+    saved: app.Document? = none
+    failure: str? = none
+}
+
+fn save_written(document: app.Document, content: rope.Rope) -> Written {
+    let saved = app.save_document(document, content) catch {
+        error => return Written { failure: some(failure_message(error)) }
+    }
+    Written { saved: some(saved) }
+}
+
+fn save_applied(tab: Tab, checkpoint: u64?, written: Written) -> Tab {
+    var next = tab
+    next.saving = false
+    next.resave = false
+    match written.saved {
+        some(document) => {
+            next.document.modified = document.modified
+            next.document.size = document.size
+            next.disk.missing = false
+            editor.mark_saved(mut *next.history, checkpoint)
+            next = tab_marked(next)
+            next.notice = some(saved_notice)
+        }
+        none => {
+            next.notice = written.failure
+        }
+    }
+    next
+}
+
+fn save_settled(state: ui.Signal[Shell], id: i64, checkpoint: u64?, written: Written) {
+    let before = tabs_find(ui.get(state).tabs, id) ?? return
+    tab_swapped(state, id, fn(tab: Tab) -> Tab { save_applied(tab, checkpoint, written) })
+    let after = tabs_find(ui.get(state).tabs, id) ?? return
+    if before.resave && after.dirty && written.failure == none {
+        save_started(state, after)
+    }
+}
+
+fn save_job(post: ui.Handle, state: ui.Signal[Shell], id: i64, document: app.Document, content: rope.Rope, checkpoint: u64?) {
+    let written = save_written(document, content)
+    ui.post(post, fn() { save_settled(state, id, checkpoint, written) })
+}
+
+fn save_started(state: ui.Signal[Shell], tab: Tab) {
+    let checkpoint = editor.checkpoint(mut *tab.history)
+    tab_swapped(state, tab.id, fn(current: Tab) -> Tab {
+        var next = current
+        next.saving = true
+        next.notice = some(saving_notice)
+        next
+    })
+    let shell = ui.get(state)
+    match shell.host.post {
+        some(post) => {
+            spawn save_job(post, state, tab.id, tab.document, tab.text, checkpoint)
+        }
+        none => {
+            let written = save_written(tab.document, tab.text)
+            save_settled(state, tab.id, checkpoint, written)
+        }
+    }
+}
+
+fn save_noticed(state: ui.Signal[Shell], id: i64, message: str) {
+    tab_swapped(state, id, fn(tab: Tab) -> Tab {
+        var next = tab
+        next.notice = some(message)
+        next
+    })
+}
+
+fn save_redirected(state: ui.Signal[Shell], index: i64, path: str) {
+    let shell = ui.get(state)
+    let existing = shell.tabs.items[index]
+    let selected = tab_selected(state, index)
+    selected()
+    save_noticed(state, existing.id, "{path} is already open in this tab, so the query was not saved there")
+}
+
+fn save_placed(state: ui.Signal[Shell], id: i64, path: str) {
+    let shell = ui.get(state)
+    match tabs_position_of(shell.tabs, path) {
+        some(index) => {
+            save_redirected(state, index, path)
+            return
+        }
+        none => {}
+    }
+    tab_swapped(state, id, fn(tab: Tab) -> Tab {
+        var next = tab
+        app.place_document(mut next.document, path)
+        next
+    })
+    let placed = tabs_find(ui.get(state).tabs, id) ?? return
+    save_started(state, placed)
+}
+
+fn save_failed(state: ui.Signal[Shell], id: i64) -> fn(str) {
+    fn(message: str) { save_noticed(state, id, message) }
+}
+
+fn save_asked(state: ui.Signal[Shell], tab: Tab) {
+    let directory = app.document_directory(tab.document)
+    let request = NewPathRequest { directory, name: tab.document.title }
+    let failed = save_failed(state, tab.id)
+    prompts_ask_new_path(state, request, fn(chosen: str) { save_placed(state, tab.id, chosen) }, failed)
+}
+
+fn save_requested_again(tab: Tab) -> Tab {
+    var next = tab
+    next.resave = true
+    next
+}
+
+pub fn tab_saved(state: ui.Signal[Shell]) {
+    let shell = ui.get(state)
+    let tab = tabs_active(shell.tabs) ?? return
+    if tab.saving {
+        tab_swapped(state, tab.id, save_requested_again)
+        return
+    }
+    if tab.document.path == none {
+        save_asked(state, tab)
+        return
+    }
+    save_started(state, tab)
+}
+
+/// Saves the tab showing to a file of the person's choosing, whether or not it has one already.
+pub fn tab_saved_as(state: ui.Signal[Shell]) {
+    let tab = tabs_active(ui.get(state).tabs) ?? return
+    save_asked(state, tab)
+}
+
+/// Saves every tab with unsaved changes that already has a file. A tab with no file waits for its own Save, as each would ask for a place.
+pub fn tabs_all_saved(state: ui.Signal[Shell]) {
+    for tab in ui.get(state).tabs.items {
+        if !tab.dirty || tab.saving || tab.document.path == none {
+            continue
+        }
+        save_started(state, tab)
+    }
+}

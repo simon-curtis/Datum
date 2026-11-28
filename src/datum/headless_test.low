@@ -1,0 +1,525 @@
+import app
+import core
+import profiles
+import std/file
+import std/io
+import std/os
+import std/os/signal
+import std/testing
+import std/time
+import std/time/duration
+import win32
+
+const headless_sql_server: str = "Server=db01;User=u;Password=p"
+const headless_postgres_url: str = "postgres://u@db01/d"
+const headless_live_mssql: str = "DATUM_TEST_MSSQL"
+const headless_live_postgres: str = "DATUM_TEST_POSTGRES"
+const headless_live_windows: str = "DATUM_TEST_MSSQL_WINDOWS"
+const headless_test_service: str = "datum-headless-test"
+const headless_live_profile: str = "headless-live"
+
+struct HeadlessCapture {
+    out: str
+    err: str
+    signals: chan[signal.Signal]
+    watched: i64
+    stopped: i64
+}
+
+fn headless_capture() -> *HeadlessCapture {
+    new(HeadlessCapture { out: "", err: "", signals: chan[signal.Signal](1), watched: 0, stopped: 0 })
+}
+
+fn headless_host_of(capture: *HeadlessCapture, arguments: str[], connection: str?, serve: fn(profiles.Endpoint, *EngineLink)) -> HeadlessHost {
+    let out = fn(block: str) {
+        capture.out = "{capture.out}{block}"
+    }
+    let err = fn(block: str) {
+        capture.err = "{capture.err}{block}"
+    }
+    let watch = fn() -> HeadlessWatch {
+        capture.watched += 1
+        HeadlessWatch { signals: capture.signals, stop: fn() { capture.stopped += 1 } }
+    }
+    HeadlessHost { arguments, connection, directory: "", service: headless_test_service, stdin: headless_stream_of(""), out, err, watch, serve }
+}
+
+struct HeadlessSource {
+    data: u8[]
+    at: i64
+}
+
+fn headless_stream_of(script: str) -> io.Stream {
+    headless_stream_of_bytes(bytes(script))
+}
+
+fn headless_stream_of_bytes(data: u8[]) -> io.Stream {
+    let source = new(HeadlessSource { data, at: 0 })
+    let read = fn(into: u8[]) -> i64 ! io.Error {
+        var count = source.data.len - source.at
+        if count > into.len {
+            count = into.len
+        }
+        io.copy(into, source.data[source.at..source.at + count])
+        source.at += count
+        count
+    }
+    let write = fn(data: u8[]) -> i64 ! io.Error {
+        0
+    }
+    io.Stream { read, write, close: fn() {} }
+}
+
+fn headless_with_stdin(host: HeadlessHost, script: str) -> HeadlessHost {
+    var next = host
+    next.stdin = headless_stream_of(script)
+    next
+}
+
+fn headless_with_directory(host: HeadlessHost, directory: str) -> HeadlessHost {
+    var next = host
+    next.directory = directory
+    next
+}
+
+fn headless_playing(play: fn(EngineJob) -> i64) -> fn(profiles.Endpoint, *EngineLink) {
+    fn(endpoint: profiles.Endpoint, link: *EngineLink) {
+        engine_link_opened(link)
+        for job in engine_link_jobs(link) {
+            let open = play(job)
+            engine_job_ended(job, open)
+        }
+    }
+}
+
+fn headless_rows_serve(open: i64) -> fn(profiles.Endpoint, *EngineLink) {
+    headless_playing(fn(job: EngineJob) -> i64 {
+        core.record(job.output, core.Entry.Batch(1, 1)) or {}
+        let results = core.begin(job.output, ["id", "note"])
+        var rows = [cells_of(["1", "a\tb"]), [core.Cell { value: none }, core.Cell { value: some("line\nbreak") }]]
+        core.store_rows(job.output, results, mut rows) or {}
+        core.finish(results)
+        core.record(job.output, core.Entry.Rows(2)) or {}
+        core.record(job.output, core.Entry.Affected(1)) or {}
+        core.record(job.output, core.Entry.Finished(core.Outcome.Completed)) or {}
+        open
+    })
+}
+
+fn headless_failing_serve(code: str) -> fn(profiles.Endpoint, *EngineLink) {
+    headless_playing(fn(job: EngineJob) -> i64 {
+        core.record(job.output, core.Entry.Batch(1, 1)) or {}
+        core.record(job.output, core.Entry.Message(some(3), none, code, 16, "boom\nmore")) or {}
+        core.record(job.output, core.Entry.Finished(core.Outcome.Completed)) or {}
+        0
+    })
+}
+
+fn headless_recording_serve(seen: chan[EngineWork]) -> fn(profiles.Endpoint, *EngineLink) {
+    headless_playing(fn(job: EngineJob) -> i64 {
+        seen <- job.work
+        core.record(job.output, core.Entry.Finished(core.Outcome.Completed)) or {}
+        0
+    })
+}
+
+fn headless_waiting_serve() -> fn(profiles.Endpoint, *EngineLink) {
+    headless_playing(fn(job: EngineJob) -> i64 {
+        core.record(job.output, core.Entry.Batch(1, 1)) or {}
+        for !core.cancel_requested(job.cancel) {
+            time.sleep_for(duration.milliseconds(2))
+        }
+        core.record(job.output, core.Entry.Finished(core.Outcome.Cancelled(1))) or {}
+        0
+    })
+}
+
+fn headless_interrupt_after(capture: *HeadlessCapture, milliseconds: i64) {
+    time.sleep_for(duration.milliseconds(milliseconds))
+    capture.signals <- signal.Signal.Interrupt
+}
+
+fn headless_data_directory(t: *testing.T) -> str {
+    file.temp_dir("datum-headless-") catch {
+        e => t.unexpected(e, "")
+    }
+}
+
+fn headless_script_file(t: *testing.T, directory: str, content: str) -> str {
+    let path = file.child_path(directory, "script.sql")
+    file.write_text(path, content) catch {
+        e => t.fatal("the script was not written: {app.describe_io(e)}")
+    }
+    path
+}
+
+fn test_headless_a_run_without_a_script_or_with_a_stray_argument_prints_the_usage(t: *testing.T) {
+    let nothing: str[] = []
+    let attempts: str[][] = [nothing, ["a.sql", "b.sql"], ["a.sql", "--profile"], ["a.sql", "--user", "x"], ["a.sql", "--profile", "x", "y"]]
+    for arguments in attempts {
+        let capture = headless_capture()
+        let host = headless_host_of(capture, arguments, some(headless_sql_server), headless_rows_serve(0))
+        t.equal(headless_run(host), 2)
+        t.equal(capture.out, "")
+        t.equal(capture.err, "{headless_usage}\n")
+    }
+}
+
+fn test_headless_a_run_without_a_connection_prints_the_usage(t: *testing.T) {
+    let capture = headless_capture()
+    let host = headless_host_of(capture, ["a.sql"], none, headless_rows_serve(0))
+    t.equal(headless_run(host), 2)
+    t.equal(capture.err, "{headless_usage}\n")
+}
+
+fn test_headless_a_connection_that_does_not_parse_is_refused_before_the_script_is_read(t: *testing.T) {
+    let capture = headless_capture()
+    let host = headless_host_of(capture, ["missing.sql"], some("Server=db01"), headless_rows_serve(0))
+    t.equal(headless_run(host), 2)
+    t.equal(capture.out, "")
+    t.equal(capture.err, "DATUM_CONNECTION is not a usable connection string: the connection needs Server and User\n")
+}
+
+fn test_headless_a_script_that_cannot_be_read_is_refused(t: *testing.T) {
+    let capture = headless_capture()
+    let directory = headless_data_directory(t)
+    defer file.remove_all(directory) or {}
+    let missing = file.child_path(directory, "missing.sql")
+    let host = headless_host_of(capture, [missing], some(headless_sql_server), headless_rows_serve(0))
+    t.equal(headless_run(host), 2)
+    t.equal(capture.err, "{missing} could not be read: not found\n")
+}
+
+fn test_headless_a_profile_that_is_not_saved_is_refused(t: *testing.T) {
+    let capture = headless_capture()
+    let directory = headless_data_directory(t)
+    defer file.remove_all(directory) or {}
+    let host = headless_with_directory(headless_host_of(capture, ["a.sql", "--profile", "Nope"], none, headless_rows_serve(0)), directory)
+    t.equal(headless_run(host), 2)
+    t.equal(capture.err, "No connection profile is named Nope.\n")
+}
+
+fn test_headless_a_saved_sql_server_profile_without_a_password_is_refused(t: *testing.T) {
+    let capture = headless_capture()
+    let directory = headless_data_directory(t)
+    defer file.remove_all(directory) or {}
+    let profile = engine_profile_of("headless-test-unsaved", profiles.Kind.SqlServer)
+    file.write_text(file.child_path(directory, "connections.json"), profiles.profiles_text([profile])) catch {
+        e => t.fatal("the profiles were not written: {app.describe_io(e)}")
+    }
+    let host = headless_with_directory(headless_host_of(capture, ["-", "--profile", profile.name], none, headless_rows_serve(0)), directory)
+    t.equal(headless_run(headless_with_stdin(host, "SELECT 1")), 2)
+    t.equal(capture.err, "{profile.name} has no saved password; edit the connection to add it.\n")
+}
+
+fn test_headless_a_saved_postgres_profile_runs_the_script_from_a_file(t: *testing.T) {
+    let capture = headless_capture()
+    let directory = headless_data_directory(t)
+    defer file.remove_all(directory) or {}
+    let profile = engine_profile_of("headless-test-saved", profiles.Kind.Postgres)
+    file.write_text(file.child_path(directory, "connections.json"), profiles.profiles_text([profile])) catch {
+        e => t.fatal("the profiles were not written: {app.describe_io(e)}")
+    }
+    let script = headless_script_file(t, directory, "SELECT 1")
+    let seen = chan[EngineWork](1)
+    let host = headless_with_directory(headless_host_of(capture, [script, "--profile", profile.name], none, headless_recording_serve(seen)), directory)
+    t.equal(headless_run(host), 0)
+    match <-seen {
+        some(work) => {
+            match work {
+                Script(body, line) => {
+                    t.equal(body, "SELECT 1")
+                    t.equal(line, 1)
+                }
+                Batches(_) => t.fatal("a PostgreSQL profile runs the script as one piece")
+                Ending(_) => t.fatal("the engine was sent a transaction end")
+            }
+        }
+        none => t.fatal("the engine received no work")
+    }
+}
+
+fn test_headless_a_blank_connection_is_a_connection_that_does_not_parse(t: *testing.T) {
+    let capture = headless_capture()
+    let host = headless_host_of(capture, ["-"], some("  "), headless_rows_serve(0))
+    t.equal(headless_run(host), 2)
+    t.equal(capture.err, "DATUM_CONNECTION is not a usable connection string: the connection needs Server and User\n")
+}
+
+fn test_headless_a_tunnel_without_its_secret_is_refused_before_the_run(t: *testing.T) {
+    let capture = headless_capture()
+    let directory = headless_data_directory(t)
+    defer file.remove_all(directory) or {}
+    let tunnel = profiles.Ssh { host: "127.0.0.1", port: some(1), user: "u", method: profiles.SshMethod.Password }
+    let profile = profiles.profile_with_options(engine_profile_of("headless-test-tunnel", profiles.Kind.Postgres), profiles.Options { ssh: some(tunnel) })
+    file.write_text(file.child_path(directory, "connections.json"), profiles.profiles_text([profile])) catch {
+        e => t.fatal("the profiles were not written: {app.describe_io(e)}")
+    }
+    let host = headless_with_directory(headless_host_of(capture, ["-", "--profile", profile.name], none, headless_rows_serve(0)), directory)
+    t.equal(headless_run(headless_with_stdin(host, "SELECT 1")), 2)
+    t.equal(capture.out, "")
+    t.equal(capture.err, "{profile.name} has no saved SSH password; edit the connection to add it.\n")
+}
+
+fn test_headless_a_script_from_stdin_prints_messages_rows_and_the_completion(t: *testing.T) {
+    let capture = headless_capture()
+    let host = headless_host_of(capture, ["-"], some(headless_sql_server), headless_rows_serve(0))
+    t.equal(headless_run(headless_with_stdin(host, "SELECT 1")), 0)
+    t.equal(capture.out, "Batch 1 at line 1\nid\tnote\n1\ta b\nNULL\tline break\n(2 rows)\n(1 row affected)\nCompleted\n")
+    t.equal(capture.err, "")
+}
+
+fn test_headless_a_sql_server_script_is_split_into_batches_and_a_postgres_script_is_not(t: *testing.T) {
+    let sql_server = chan[EngineWork](1)
+    let first = headless_host_of(headless_capture(), ["-"], some(headless_sql_server), headless_recording_serve(sql_server))
+    t.equal(headless_run(headless_with_stdin(first, "SELECT 1\nGO\nSELECT 2")), 0)
+    match <-sql_server {
+        some(work) => t.equal(engine_work_batches(work), 2)
+        none => t.fatal("the engine received no work")
+    }
+    let postgres = chan[EngineWork](1)
+    let second = headless_host_of(headless_capture(), ["-"], some(headless_postgres_url), headless_recording_serve(postgres))
+    t.equal(headless_run(headless_with_stdin(second, "SELECT 1;\nSELECT 2")), 0)
+    match <-postgres {
+        some(work) => {
+            match work {
+                Script(body, line) => {
+                    t.equal(body, "SELECT 1;\nSELECT 2")
+                    t.equal(line, 1)
+                }
+                Batches(_) => t.fatal("a PostgreSQL script is sent whole")
+                Ending(_) => t.fatal("the engine was sent a transaction end")
+            }
+        }
+        none => t.fatal("the engine received no work")
+    }
+}
+
+fn test_headless_an_error_message_exits_with_one_and_is_worded_for_its_engine(t: *testing.T) {
+    let sql_server = headless_capture()
+    let first = headless_host_of(sql_server, ["-"], some(headless_sql_server), headless_failing_serve("50000"))
+    t.equal(headless_run(headless_with_stdin(first, "RAISERROR")), 1)
+    t.equal(sql_server.out, "Batch 1 at line 1\nMsg 50000, Level 16, Line 3: boom more\nCompleted\n")
+    let postgres = headless_capture()
+    let second = headless_host_of(postgres, ["-"], some(headless_postgres_url), headless_failing_serve("42P01"))
+    t.equal(headless_run(headless_with_stdin(second, "SELECT * FROM missing")), 1)
+    t.equal(postgres.out, "Batch 1 at line 1\nERROR 42P01, Line 3: boom more\nCompleted\n")
+}
+
+fn test_headless_a_connection_the_server_refuses_prints_why_and_exits_with_one(t: *testing.T) {
+    let capture = headless_capture()
+    let host = headless_host_of(capture, ["-"], some(headless_sql_server), engine_refusing_serve())
+    t.equal(headless_run(headless_with_stdin(host, "SELECT 1")), 1)
+    t.equal(capture.out, "Stopped: the server refused the connection\n")
+    t.equal(capture.err, "")
+}
+
+fn test_headless_ctrl_c_cancels_the_run_and_exits_with_one(t: *testing.T) {
+    let capture = headless_capture()
+    let host = headless_with_stdin(headless_host_of(capture, ["-"], some(headless_sql_server), headless_waiting_serve()), "WAITFOR DELAY '00:00:30'")
+    spawn headless_interrupt_after(capture, 100)
+    t.equal(headless_run(host), 1)
+    t.equal(capture.out, "Batch 1 at line 1\nCancelled at the batch starting on line 1\n")
+}
+
+fn test_headless_open_transactions_are_reported_on_the_error_stream_without_changing_the_exit_code(t: *testing.T) {
+    let capture = headless_capture()
+    let host = headless_host_of(capture, ["-"], some(headless_sql_server), headless_rows_serve(2))
+    t.equal(headless_run(headless_with_stdin(host, "BEGIN TRANSACTION")), 0)
+    t.equal(capture.err, "The session closed with 2 open transactions; the server rolls them back.\n")
+}
+
+
+fn headless_invalid_utf8() -> u8[] {
+    [83, 69, 76, 255, 254, 67, 84]
+}
+
+fn test_headless_a_script_file_that_is_not_utf8_is_refused_before_the_run_starts(t: *testing.T) {
+    let capture = headless_capture()
+    let directory = headless_data_directory(t)
+    defer file.remove_all(directory) or {}
+    let path = file.child_path(directory, "script.sql")
+    file.write_file(path, headless_invalid_utf8()) catch {
+        e => t.fatal("the script was not written: {app.describe_io(e)}")
+    }
+    let host = headless_host_of(capture, [path], some(headless_sql_server), headless_rows_serve(0))
+    t.equal(headless_run(host), 2)
+    t.equal(capture.out, "")
+    t.equal(capture.err, "{path} could not be read: stream did not contain valid UTF-8\n")
+    t.equal(capture.watched, 0)
+}
+
+fn test_headless_a_script_on_stdin_that_is_not_utf8_is_refused_before_the_run_starts(t: *testing.T) {
+    let capture = headless_capture()
+    var host = headless_host_of(capture, ["-"], some(headless_sql_server), headless_rows_serve(0))
+    host.stdin = headless_stream_of_bytes(headless_invalid_utf8())
+    t.equal(headless_run(host), 2)
+    t.equal(capture.out, "")
+    t.equal(capture.err, "the script could not be read from stdin: stream did not contain valid UTF-8\n")
+    t.equal(capture.watched, 0)
+}
+
+fn test_headless_ctrl_c_is_watched_only_once_the_script_is_read_and_released_when_the_run_ends(t: *testing.T) {
+    let refused = headless_capture()
+    let missing = headless_host_of(refused, ["missing.sql"], some(headless_sql_server), headless_rows_serve(0))
+    t.equal(headless_run(missing), 2)
+    t.equal(refused.watched, 0)
+    t.equal(refused.stopped, 0)
+    let ran = headless_capture()
+    let host = headless_host_of(ran, ["-"], some(headless_sql_server), headless_rows_serve(0))
+    t.equal(headless_run(headless_with_stdin(host, "SELECT 1")), 0)
+    t.equal(ran.watched, 1)
+    t.equal(ran.stopped, 1)
+}
+
+fn test_headless_a_closed_interrupt_stream_does_not_cancel_the_run(t: *testing.T) {
+    let capture = headless_capture()
+    close(capture.signals)
+    let host = headless_host_of(capture, ["-"], some(headless_sql_server), headless_rows_serve(0))
+    t.equal(headless_run(headless_with_stdin(host, "SELECT 1")), 0)
+    t.contains(capture.out, "Completed\n")
+}
+
+fn headless_connection_of(chosen: str) -> str {
+    os.env(chosen) ?? ""
+}
+
+fn headless_live_connection(t: *testing.T, name: str) -> str {
+    let value = headless_connection_of(name)
+    if value == "" {
+        t.skip("needs {name}")
+    }
+    if !headless_accepted(value) {
+        t.skip("{name} is not a connection string DATUM_CONNECTION accepts")
+    }
+    value
+}
+
+fn headless_accepted(value: str) -> bool {
+    let _ = profiles.connection_parse(value) catch {
+        e => return false
+    }
+    true
+}
+
+struct HeadlessLive {
+    code: i64
+    out: str
+    err: str
+    elapsed: i64
+}
+
+fn headless_live_run(host: HeadlessHost, capture: *HeadlessCapture, script: str, interrupt_after: i64) -> HeadlessLive {
+    if interrupt_after > 0 {
+        spawn headless_interrupt_after(capture, interrupt_after)
+    }
+    let started = time.monotonic()
+    let code = headless_run(headless_with_stdin(host, script))
+    HeadlessLive { code, out: capture.out, err: capture.err, elapsed: time.monotonic() - started }
+}
+
+fn headless_live_environment_run(connection: str, script: str, interrupt_after: i64) -> HeadlessLive {
+    let capture = headless_capture()
+    let host = headless_host_of(capture, ["-"], some(connection), engine_serve_endpoint)
+    headless_live_run(host, capture, script, interrupt_after)
+}
+
+fn headless_live_saved_run(t: *testing.T, server: str, script: str, interrupt_after: i64) -> HeadlessLive {
+    let directory = headless_data_directory(t)
+    defer file.remove_all(directory) or {}
+    let unique = "{headless_live_profile}-{time.monotonic()}"
+    let profile = profiles.Profile { id: unique, name: unique, kind: profiles.Kind.SqlServer, server, port: none, database: "", user: "" }
+    file.write_text(file.child_path(directory, "connections.json"), profiles.profiles_text([profile])) catch {
+        e => t.fatal("the profiles were not written: {app.describe_io(e)}")
+    }
+    win32.write_credential(headless_test_service, profile.id, "unused") catch {
+        e => t.fatal("the credential was not stored: {win32.describe_credential(e)}")
+    }
+    defer win32.delete_credential(headless_test_service, profile.id) or {}
+    let capture = headless_capture()
+    let host = headless_with_directory(headless_host_of(capture, ["-", "--profile", profile.name], none, engine_serve_endpoint), directory)
+    headless_live_run(host, capture, script, interrupt_after)
+}
+
+fn headless_live_sql_server(t: *testing.T, script: str, interrupt_after: i64) -> HeadlessLive[] {
+    var runs: HeadlessLive[] = []
+    let connection = headless_connection_of(headless_live_mssql)
+    if connection != "" && headless_accepted(connection) {
+        runs.push(headless_live_environment_run(connection, script, interrupt_after))
+    }
+    let server = headless_connection_of(headless_live_windows)
+    if server != "" {
+        runs.push(headless_live_saved_run(t, server, script, interrupt_after))
+    }
+    if runs.len == 0 {
+        t.skip("needs {headless_live_mssql} or {headless_live_windows}")
+    }
+    runs
+}
+
+fn test_headless_a_live_sql_server_run_prints_its_rows_and_exits_with_zero(t: *testing.T) {
+    for run in headless_live_sql_server(t, "SELECT 1 AS n", 0) {
+        t.equal(run.code, 0)
+        t.contains(run.out, "n\n1\n(1 row)\nCompleted\n")
+        t.equal(run.err, "")
+    }
+}
+
+fn test_headless_a_live_sql_server_error_exits_with_one(t: *testing.T) {
+    for run in headless_live_sql_server(t, "SELECT * FROM datum_missing_table_w2_03", 0) {
+        t.equal(run.code, 1)
+        t.contains(run.out, "Msg 208, Level 16")
+    }
+}
+
+fn test_headless_a_live_sql_server_failed_select_keeps_the_result_sets_after_it_in_place(t: *testing.T) {
+    for run in headless_live_sql_server(t, "SELECT 1 AS first_set\nGO\nSELECT * FROM datum_missing_table_w2_03\nGO\nSELECT 2 AS second_set", 0) {
+        t.equal(run.code, 1)
+        t.contains(run.out, "first_set\n1\n(1 row)")
+        t.contains(run.out, "second_set\n2\n(1 row)")
+    }
+}
+
+fn test_headless_a_live_sql_server_run_is_cancelled_by_ctrl_c(t: *testing.T) {
+    for run in headless_live_sql_server(t, "WAITFOR DELAY '00:00:30'", 500) {
+        t.equal(run.code, 1)
+        t.is_true(run.elapsed < 15000000000)
+        t.contains(run.out, "Cancelled at the batch starting on line 1")
+    }
+}
+
+fn test_headless_a_live_sql_server_run_that_leaves_a_transaction_open_reports_it(t: *testing.T) {
+    for run in headless_live_sql_server(t, "BEGIN TRANSACTION", 0) {
+        t.equal(run.code, 0)
+        t.equal(run.err, "The session closed with 1 open transactions; the server rolls them back.\n")
+    }
+}
+
+fn test_headless_a_live_postgres_run_prints_its_rows_and_exits_with_zero(t: *testing.T) {
+    let connection = headless_live_connection(t, headless_live_postgres)
+    let run = headless_live_environment_run(connection, "SELECT 1 AS n", 0)
+    t.equal(run.code, 0)
+    t.contains(run.out, "n\n1\n(1 row)\nCompleted\n")
+}
+
+fn test_headless_a_live_postgres_error_exits_with_one(t: *testing.T) {
+    let connection = headless_live_connection(t, headless_live_postgres)
+    let run = headless_live_environment_run(connection, "SELECT * FROM datum_missing_table_w2_03", 0)
+    t.equal(run.code, 1)
+    t.contains(run.out, "ERROR 42P01")
+}
+
+fn test_headless_a_live_postgres_run_is_cancelled_by_ctrl_c(t: *testing.T) {
+    let connection = headless_live_connection(t, headless_live_postgres)
+    let run = headless_live_environment_run(connection, "SELECT pg_sleep(30)", 500)
+    t.equal(run.code, 1)
+    t.is_true(run.elapsed < 15000000000)
+    t.contains(run.out, "Cancelled at the batch starting on line 1")
+}
+
+fn test_headless_a_live_postgres_run_that_leaves_a_transaction_open_reports_it(t: *testing.T) {
+    let connection = headless_live_connection(t, headless_live_postgres)
+    let run = headless_live_environment_run(connection, "BEGIN", 0)
+    t.equal(run.code, 0)
+    t.equal(run.err, "The session closed with 1 open transactions; the server rolls them back.\n")
+}

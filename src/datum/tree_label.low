@@ -1,0 +1,90 @@
+import core
+import islands = std/ui/islands
+import pg
+import std/text
+import std/ui
+
+pub const tree_label_dialog_id: str = "tree-label-dialog"
+pub const tree_label_text_id: str = "tree-label-text"
+const tree_label_empty: str = "-- Type the label"
+const tree_label_note: str = "Labels need a label provider such as sepgsql loaded on the server."
+
+/// What the form that sets or removes a security label holds in its fields. `target` is the object as SECURITY LABEL ON names it, such as `TABLE "public"."orders"`.
+pub struct TreeLabelValues {
+    pub target: str
+    pub label: str = ""
+    pub provider: str = ""
+    pub removing: bool = false
+}
+
+/// The object a SECURITY LABEL names, from the word and target the catalog gives for it: a column is labelled as `COLUMN`.
+pub fn tree_label_target(identity: core.Identity) -> str {
+    let word = if identity.word == "TABLE COLUMN" { "COLUMN" } else { identity.word }
+    "{word} {identity.target}"
+}
+
+/// The statement that sets the label, or removes it with NULL, naming the provider when one is typed. None while a label to set is blank.
+pub fn tree_label_statements(values: TreeLabelValues) -> str[] {
+    let label = text.trim(values.label)
+    if label == "" && !values.removing {
+        return []
+    }
+    let provider = text.trim(values.provider)
+    let named = if provider == "" { "" } else { " FOR {tree_quoted(provider)}" }
+    let written = if values.removing { "NULL" } else { pg.literal(label) }
+    ["SECURITY LABEL{named} ON {values.target} IS {written};"]
+}
+
+/// The title of the form that labels `target`.
+pub fn tree_label_title(target: str) -> str {
+    "Security label on {target}"
+}
+
+struct TreeLabelFields {
+    target: str
+    label: ui.Signal[str]
+    provider: ui.Signal[str]
+    removing: ui.Signal[bool]
+}
+
+fn tree_label_values(fields: TreeLabelFields) -> TreeLabelValues {
+    TreeLabelValues { target: fields.target, label: ui.get(fields.label), provider: ui.get(fields.provider), removing: ui.get(fields.removing) }
+}
+
+fn tree_label_saved(state: ui.Signal[Shell], server: str, path: core.Path, fields: TreeLabelFields) -> fn() {
+    fn() {
+        let statements = tree_label_statements(tree_label_values(fields))
+        if statements.len == 0 {
+            return
+        }
+        tree_admin_saved(state, tree_label_dialog_id, server, path, statements, TreeAfter.Added)
+    }
+}
+
+fn tree_label_card(cx: ui.Context, look: islands.Theme, tree_label_fields: TreeLabelFields, save: fn()) -> ui.Element {
+    let statements = tree_label_statements(tree_label_values(tree_label_fields))
+    let fields = [
+        tree_admin_pair(look, "tree-label-mode", "Set", "Remove", tree_label_fields.removing),
+        tree_admin_input(look, tree_label_text_id, "Label", "Label", tree_label_fields.label),
+        tree_admin_input(look, "tree-label-provider", "Provider (optional when only one is loaded)", "Provider", tree_label_fields.provider),
+        islands.form_note(look, tree_label_note),
+    ]
+    tree_admin_card(cx, look, tree_label_dialog_id, tree_label_title(tree_label_fields.target), statements, tree_label_empty, fields, save)
+}
+
+/// Opens the form that sets or removes the security label of the object at `path`, which `target` names for SECURITY LABEL, and reloads the object when saved.
+pub fn tree_label_shown(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path, target: str) {
+    let cx = ui.get(state).host.context ?? return
+    let fields = TreeLabelFields { target, label: ui.signal(cx, ""), provider: ui.signal(cx, ""), removing: ui.signal(cx, false) }
+    let save = tree_label_saved(state, subject.server, path, fields)
+    tree_admin_shown(state, tree_label_dialog_id, tree_label_text_id, fn(host: ui.Context, look: islands.Theme) -> ui.Element { tree_label_card(host, look, fields, save) })
+}
+
+fn tree_label_identified(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path, identity: core.Identity) {
+    tree_label_shown(state, subject, path, tree_label_target(identity))
+}
+
+/// Reads what the object at `path` is called to the server, then opens the form that labels it.
+pub fn tree_label_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    tree_admin_identified(state, subject, path, tree_label_identified)
+}

@@ -1,0 +1,221 @@
+import core
+import std/sync
+import std/text
+
+pub const jobs_kept_lines: i64 = 5000
+const jobs_trim_at: i64 = 6000
+fn jobs_units() -> str[] {
+    ["bytes", "KB", "MB", "GB", "TB"]
+}
+
+/// The tree node a job reloads once it has finished without failing.
+pub struct JobRefresh {
+    pub server: str
+    pub path: core.Path
+}
+
+/// Where a job stands: running, finished with a detail such as the size of its file, or failed with the reason.
+pub enum JobState {
+    Running
+    Finished(detail: str)
+    Failed(reason: str)
+}
+
+/// What a job's worker writes and the Jobs list reads: its log, its progress, how it ended, and the call that stops it. Every read and write takes the lock.
+pub struct JobFeed {
+    lock: sync.Mutex
+    lines: str[]
+    progress: i64?
+    state: JobState
+    spent: i64
+    cancelled: bool
+    stop: fn()
+    ended: chan[bool]
+}
+
+/// One row of the Jobs list.
+pub struct Job {
+    pub id: i64
+    pub title: str
+    pub shown: str
+    pub started: i64
+    pub feed: *JobFeed
+    pub refresh: JobRefresh?
+    pub settled: bool
+}
+
+/// The Jobs list: newest first, which row's log shows, whether the popover is open, and the processes it starts through `tools`.
+pub struct JobsState {
+    pub entries: Job[] = []
+    pub selected: i64 = -1
+    pub open: bool = false
+    pub next: i64 = 1
+    pub beat: i64 = 0
+    pub tools: JobTools = jobs_native_tools()
+}
+
+pub fn jobs_with(shell: Shell, jobs: JobsState) -> Shell {
+    var next = shell
+    next.jobs = jobs
+    next
+}
+
+/// Whether the state is still running.
+pub fn jobs_is_running(state: JobState) -> bool {
+    match state {
+        Running => true
+        _ => false
+    }
+}
+
+/// A feed with an empty log, running, that a worker has not yet stopped.
+pub fn jobs_feed_new() -> *JobFeed {
+    new(JobFeed { lock: sync.mutex(), lines: [], progress: none, state: JobState.Running, spent: 0, cancelled: false, stop: fn() {}, ended: chan[bool](1) })
+}
+
+/// Adds a line to the log, keeping the newest `jobs_kept_lines` of them.
+pub fn jobs_feed_line(feed: *JobFeed, line: str) {
+    sync.lock(feed.lock)
+    defer sync.unlock(feed.lock)
+    feed.lines.push(line)
+    if feed.lines.len > jobs_trim_at {
+        var kept: str[] = []
+        for index in feed.lines.len - jobs_kept_lines..feed.lines.len {
+            kept.push(feed.lines[index])
+        }
+        feed.lines = kept
+    }
+}
+
+pub fn jobs_feed_progress(feed: *JobFeed, percent: i64) {
+    sync.lock(feed.lock)
+    feed.progress = percent
+    sync.unlock(feed.lock)
+}
+
+/// Records how the job ended and wakes whatever waits on it. Later calls change nothing.
+pub fn jobs_feed_finish(feed: *JobFeed, state: JobState, spent: i64) {
+    sync.lock(feed.lock)
+    let first = jobs_is_running(feed.state)
+    if first {
+        feed.state = state
+        feed.spent = spent
+        feed.stop = fn() {}
+    }
+    sync.unlock(feed.lock)
+    if first {
+        select {
+            feed.ended <- true => {}
+            else => {}
+        }
+    }
+}
+
+/// Names the call that stops what the job is running: it kills the child process, or cancels the session. It is called at once when the job was already cancelled.
+pub fn jobs_feed_stop_with(feed: *JobFeed, stop: fn()) {
+    sync.lock(feed.lock)
+    feed.stop = stop
+    let cancelled = feed.cancelled
+    sync.unlock(feed.lock)
+    if cancelled {
+        stop()
+    }
+}
+
+pub fn jobs_feed_cancelled(feed: *JobFeed) -> bool {
+    sync.lock(feed.lock)
+    defer sync.unlock(feed.lock)
+    feed.cancelled
+}
+
+/// Asks the job to stop: it will not start another step, and the running one is stopped.
+pub fn jobs_feed_cancel(feed: *JobFeed) {
+    sync.lock(feed.lock)
+    feed.cancelled = true
+    let stop = feed.stop
+    let running = jobs_is_running(feed.state)
+    sync.unlock(feed.lock)
+    if running {
+        stop()
+    }
+}
+
+pub fn jobs_feed_state(feed: *JobFeed) -> JobState {
+    sync.lock(feed.lock)
+    defer sync.unlock(feed.lock)
+    feed.state
+}
+
+pub fn jobs_feed_progress_of(feed: *JobFeed) -> i64? {
+    sync.lock(feed.lock)
+    defer sync.unlock(feed.lock)
+    feed.progress
+}
+
+pub fn jobs_feed_spent(feed: *JobFeed) -> i64 {
+    sync.lock(feed.lock)
+    defer sync.unlock(feed.lock)
+    feed.spent
+}
+
+/// The log's newest `jobs_kept_lines` lines.
+pub fn jobs_feed_lines(feed: *JobFeed) -> str[] {
+    sync.lock(feed.lock)
+    defer sync.unlock(feed.lock)
+    if feed.lines.len <= jobs_kept_lines {
+        return feed.lines
+    }
+    var kept: str[] = []
+    for index in feed.lines.len - jobs_kept_lines..feed.lines.len {
+        kept.push(feed.lines[index])
+    }
+    kept
+}
+
+pub fn jobs_feed_ended(feed: *JobFeed) -> chan[bool] {
+    feed.ended
+}
+
+/// A size in the largest whole unit, with one decimal past bytes.
+pub fn jobs_bytes(count: i64) -> str {
+    var unit = 0
+    var divisor = 1
+    for count >= divisor * 1024 && unit < jobs_units().len - 1 {
+        divisor *= 1024
+        unit += 1
+    }
+    if unit == 0 {
+        return "{count} bytes"
+    }
+    let tenths = (count * 10 + divisor / 2) / divisor
+    "{tenths / 10}.{tenths % 10} {jobs_units()[unit]}"
+}
+
+/// The job whose id is `id`.
+pub fn jobs_find(jobs: JobsState, id: i64) -> Job? {
+    for job in jobs.entries {
+        if job.id == id {
+            return some(job)
+        }
+    }
+    none
+}
+
+/// Whether any job is still running.
+pub fn jobs_running(jobs: JobsState) -> bool {
+    for job in jobs.entries {
+        if jobs_is_running(jobs_feed_state(job.feed)) {
+            return true
+        }
+    }
+    false
+}
+
+/// The text Copy puts on the clipboard: the command, then the log.
+pub fn jobs_copy_text(job: Job) -> str {
+    var lines: str[] = [job.shown]
+    for line in jobs_feed_lines(job.feed) {
+        lines.push(line)
+    }
+    text.join(lines, "\n")
+}

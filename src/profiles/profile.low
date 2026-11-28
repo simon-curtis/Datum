@@ -1,0 +1,208 @@
+import pg
+import std/rand
+import std/slices
+import std/text
+import std/time
+
+const application_name = "Datum"
+
+pub enum Tls {
+    Disable
+    Prefer
+    Require
+    VerifyFull
+}
+
+pub enum SshMethod {
+    Agent
+    Password
+    Key
+}
+
+pub struct Ssh {
+    pub host: str = ""
+    pub port: i64? = none
+    pub user: str = ""
+    pub method: SshMethod = SshMethod.Agent
+    pub key: str = ""
+}
+
+pub struct Options {
+    pub ssh: Ssh? = none
+    pub service: str = ""
+    pub role: str = ""
+    pub root_certificate: str = ""
+    pub revocation_list: str = ""
+    pub client_certificate: str = ""
+    pub client_key: str = ""
+    pub passfile: str = ""
+    pub timeout: i64? = none
+    pub setup: str = ""
+    pub databases: str[] = []
+    pub colour: str = ""
+    pub read_only: bool = false
+}
+
+pub struct Secrets {
+    pub password: str? = none
+    pub ssh: str? = none
+}
+
+pub struct Profile {
+    pub id: str
+    pub name: str
+    pub kind: Kind
+    pub server: str
+    pub port: i64?
+    pub database: str
+    pub user: str
+    pub tls: Tls = Tls.Prefer
+    pub group: str = ""
+    pub options: Options = Options {}
+}
+
+pub fn tls_mode(tls: Tls) -> str {
+    match tls {
+        Disable => "disable"
+        Prefer => "prefer"
+        Require => "require"
+        VerifyFull => "verify-full"
+    }
+}
+
+pub fn tls_named(name: str) -> Tls? {
+    match name {
+        "disable" => Tls.Disable
+        "prefer" => Tls.Prefer
+        "require" => Tls.Require
+        "verify-full" => Tls.VerifyFull
+        _ => none
+    }
+}
+
+pub fn ssh_method_name(method: SshMethod) -> str {
+    match method {
+        Agent => "agent"
+        Password => "password"
+        Key => "key"
+    }
+}
+
+pub fn ssh_method_named(name: str) -> SshMethod? {
+    match name {
+        "agent" => SshMethod.Agent
+        "password" => SshMethod.Password
+        "key" => SshMethod.Key
+        _ => none
+    }
+}
+
+fn fresh_id() -> str {
+    var generator = rand.rng()
+    let suffix = i64(rand.next32(mut generator) & 0xffff)
+    "{time.now_nanos():x}{suffix:x4}"
+}
+
+pub fn profile_new(name: str, kind: Kind, server: str, port: i64?, database: str, user: str, tls: Tls) -> Profile {
+    Profile { id: fresh_id(), name, kind, server, port, database, user, tls }
+}
+
+pub fn profile_in_group(profile: Profile, group: str) -> Profile {
+    var grouped = profile
+    grouped.group = group
+    grouped
+}
+
+pub fn profile_with_options(profile: Profile, options: Options) -> Profile {
+    var configured = profile
+    configured.options = options
+    configured
+}
+
+pub fn profile_label(profile: Profile) -> str {
+    if profile.server.len == 0 && profile.options.service.len > 0 {
+        return "{profile.user}@service {profile.options.service}"
+    }
+    "{profile.user}@{profile.server}"
+}
+
+pub fn profile_address(profile: Profile) -> str {
+    match profile.port {
+        some(port) => "{profile.server},{port}"
+        none => profile.server
+    }
+}
+
+fn role_option(role: str) -> str {
+    let escaped = role |> text.replace("\\", "\\\\") |> text.replace(" ", "\\ ")
+    "-c role={escaped}"
+}
+
+fn startup_options(profile: Profile) -> str {
+    var words: str[] = []
+    if profile.options.role.len > 0 {
+        words.push(role_option(profile.options.role))
+    }
+    if profile.options.read_only {
+        words.push(pg.read_only_option)
+    }
+    text.join(words, " ")
+}
+
+fn port_text(port: i64?) -> str {
+    match port {
+        some(number) => "{number}"
+        none => ""
+    }
+}
+
+pub fn profile_conninfo(profile: Profile, password: str?) -> pg.Conninfo {
+    let options = profile.options
+    var conninfo = pg.Conninfo { settings: [] }
+    let present = [
+        pg.Setting { key: "service", value: options.service }
+        pg.Setting { key: "host", value: profile.server }
+        pg.Setting { key: "port", value: port_text(profile.port) }
+        pg.Setting { key: "dbname", value: profile.database }
+        pg.Setting { key: "user", value: profile.user }
+        pg.Setting { key: "password", value: password ?? "" }
+        pg.Setting { key: "sslmode", value: tls_mode(profile.tls) }
+        pg.Setting { key: "sslrootcert", value: options.root_certificate }
+        pg.Setting { key: "sslcrl", value: options.revocation_list }
+        pg.Setting { key: "sslcert", value: options.client_certificate }
+        pg.Setting { key: "sslkey", value: options.client_key }
+        pg.Setting { key: "passfile", value: options.passfile }
+        pg.Setting { key: "connect_timeout", value: port_text(options.timeout) }
+        pg.Setting { key: "options", value: startup_options(profile) }
+        pg.Setting { key: "application_name", value: application_name }
+    ]
+    for setting in present {
+        if setting.value.len > 0 {
+            pg.conninfo_set(mut conninfo, setting.key, setting.value)
+        }
+    }
+    conninfo
+}
+
+pub fn profile_ssh_method(profile: Profile) -> SshMethod? {
+    let ssh = profile.options.ssh ?? return none
+    ssh.method
+}
+
+pub fn profile_same_place(profile: Profile, other: Profile) -> bool {
+    profile.kind == other.kind && text.equal_fold(profile.server, other.server) && profile.port == other.port && text.equal_fold(profile.database, other.database) && profile.user == other.user
+}
+
+fn ssh_equal(left: Ssh?, right: Ssh?) -> bool {
+    let first = left ?? return right == none
+    let second = right ?? return false
+    first.host == second.host && first.port == second.port && first.user == second.user && first.method == second.method && first.key == second.key
+}
+
+fn options_equal(left: Options, right: Options) -> bool {
+    ssh_equal(left.ssh, right.ssh) && left.service == right.service && left.role == right.role && left.root_certificate == right.root_certificate && left.revocation_list == right.revocation_list && left.client_certificate == right.client_certificate && left.client_key == right.client_key && left.passfile == right.passfile && left.timeout == right.timeout && left.setup == right.setup && slices.equal(left.databases, right.databases) && left.colour == right.colour && left.read_only == right.read_only
+}
+
+pub fn profile_equal(left: Profile, right: Profile) -> bool {
+    left.id == right.id && left.name == right.name && left.kind == right.kind && left.server == right.server && left.port == right.port && left.database == right.database && left.user == right.user && left.tls == right.tls && left.group == right.group && options_equal(left.options, right.options)
+}

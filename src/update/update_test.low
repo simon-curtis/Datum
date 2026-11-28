@@ -1,0 +1,225 @@
+import release
+import std/file
+import std/testing
+
+fn test_enabled_needs_a_version_a_manifest_downloads_a_key_and_the_program(t: *testing.T) {
+    let configured = Config { version: "0.1.0", manifest: "http://updates.example/latest.json", downloads: "http://updates.example", key: "key", folder: "updates", current: "datum.exe" }
+    t.is_true(enabled(configured))
+    var missing = configured
+    missing.version = ""
+    t.is_false(enabled(missing))
+    missing = configured
+    missing.manifest = ""
+    t.is_false(enabled(missing))
+    missing = configured
+    missing.downloads = ""
+    t.is_false(enabled(missing))
+    missing = configured
+    missing.key = ""
+    t.is_false(enabled(missing))
+    missing = configured
+    missing.current = ""
+    t.is_false(enabled(missing))
+}
+
+fn test_check_offers_nothing_without_a_manifest_or_a_key(t: *testing.T) {
+    let space = workspace(t, "old build")
+    defer file.remove_all(space.folder) or {}
+    let folder = file.child_path(space.folder, "updates")
+    t.is_none(checked(t, Config { version: "0.1.0", downloads: "http://127.0.0.1:1", key: "key", folder, current: space.current }))
+    t.is_none(checked(t, Config { version: "0.1.0", manifest: "http://127.0.0.1:1/latest.json", downloads: "http://127.0.0.1:1", folder, current: space.current }))
+    t.is_false(file.exists(folder))
+}
+
+fn test_check_downloads_a_newer_signed_release_and_records_it_as_ready(t: *testing.T) {
+    let space = workspace(t, "old build")
+    defer file.remove_all(space.folder) or {}
+    let offered = offer(t, "0.2.0", "new build")
+    let server = serve(t, release.to_json(offered.manifest), offered.executable)
+    defer server.stop()
+    let config = configure(server, offered, space, "0.1.0")
+    t.equal(checked(t, config), some("0.2.0"))
+    t.equal(server.hits.downloads, 1)
+    t.equal(text_of(t, staged_path(config, "0.2.0")), "new build")
+    t.equal(text_of(t, recorded_path(config)), release.to_json(offered.manifest))
+    t.is_false(file.exists(file.child_path(config.folder, "datum-0.2.0.part")))
+}
+
+fn test_check_trims_trailing_slashes_from_the_downloads(t: *testing.T) {
+    let space = workspace(t, "old build")
+    defer file.remove_all(space.folder) or {}
+    let offered = offer(t, "0.2.0", "new build")
+    let server = serve(t, release.to_json(offered.manifest), offered.executable)
+    defer server.stop()
+    var config = configure(server, offered, space, "0.1.0")
+    config.downloads = "{server.feed}///"
+    t.equal(checked(t, config), some("0.2.0"))
+}
+
+fn test_check_reuses_a_download_that_is_ready_and_intact(t: *testing.T) {
+    let space = workspace(t, "old build")
+    defer file.remove_all(space.folder) or {}
+    let offered = offer(t, "0.2.0", "new build")
+    let server = serve(t, release.to_json(offered.manifest), offered.executable)
+    defer server.stop()
+    let config = configure(server, offered, space, "0.1.0")
+    t.equal(checked(t, config), some("0.2.0"))
+    t.equal(checked(t, config), some("0.2.0"))
+    t.equal(server.hits.manifests, 2)
+    t.equal(server.hits.downloads, 1)
+    file.write_text(staged_path(config, "0.2.0"), "damaged") catch { e => t.error("the staged file was not damaged: {e}") }
+    t.equal(checked(t, config), some("0.2.0"))
+    t.equal(server.hits.downloads, 2)
+    t.equal(text_of(t, staged_path(config, "0.2.0")), "new build")
+}
+
+fn test_check_offers_nothing_when_the_running_version_is_current(t: *testing.T) {
+    let space = workspace(t, "old build")
+    defer file.remove_all(space.folder) or {}
+    let offered = offer(t, "0.2.0", "new build")
+    let server = serve(t, release.to_json(offered.manifest), offered.executable)
+    defer server.stop()
+    t.is_none(checked(t, configure(server, offered, space, "0.2.0")))
+    t.is_none(checked(t, configure(server, offered, space, "0.3.0")))
+    t.equal(server.hits.downloads, 0)
+}
+
+fn test_check_refuses_a_manifest_signed_with_another_key(t: *testing.T) {
+    let space = workspace(t, "old build")
+    defer file.remove_all(space.folder) or {}
+    let offered = offer(t, "0.2.0", "new build")
+    let server = serve(t, release.to_json(offered.manifest), offered.executable)
+    defer server.stop()
+    var config = configure(server, offered, space, "0.1.0")
+    config.key = release.generate().public
+    t.equal(check_failure(config), "The update's signature does not match Datum's release key")
+    config.key = "not a key"
+    t.equal(check_failure(config), "The release key is not 32 bytes of base64")
+    t.equal(server.hits.downloads, 0)
+}
+
+fn test_check_discards_a_download_that_does_not_match_its_manifest(t: *testing.T) {
+    let space = workspace(t, "old build")
+    defer file.remove_all(space.folder) or {}
+    let offered = offer(t, "0.2.0", "new build")
+    let server = serve(t, release.to_json(offered.manifest), "tampered build")
+    defer server.stop()
+    let config = configure(server, offered, space, "0.1.0")
+    t.equal(check_failure(config), "The download of Datum 0.2.0 does not match its signed manifest")
+    t.is_false(file.exists(file.child_path(config.folder, "datum-0.2.0.part")))
+    t.is_false(file.exists(staged_path(config, "0.2.0")))
+    t.is_false(file.exists(recorded_path(config)))
+}
+
+fn test_check_reports_a_feed_that_cannot_be_reached_or_does_not_answer(t: *testing.T) {
+    let space = workspace(t, "old build")
+    defer file.remove_all(space.folder) or {}
+    let offered = offer(t, "0.2.0", "new build")
+    let server = serve(t, release.to_json(offered.manifest), offered.executable)
+    var config = configure(server, offered, space, "0.1.0")
+    config.manifest = "{server.feed}/missing.json"
+    t.equal(check_failure(config), "{server.feed}/missing.json could not be fetched: the server answered 404")
+    server.stop()
+    t.contains(check_failure(config), "could not be fetched")
+}
+
+fn test_check_refuses_a_feed_that_does_not_serve_a_manifest(t: *testing.T) {
+    let space = workspace(t, "old build")
+    defer file.remove_all(space.folder) or {}
+    let offered = offer(t, "0.2.0", "new build")
+    let server = serve(t, "this is not json", offered.executable)
+    defer server.stop()
+    let config = configure(server, offered, space, "0.1.0")
+    t.contains(check_failure(config), "{server.feed}/latest.json is not an update manifest: ")
+}
+
+fn test_install_does_nothing_when_no_download_is_ready(t: *testing.T) {
+    let space = workspace(t, "old build")
+    defer file.remove_all(space.folder) or {}
+    let config = Config { version: "0.1.0", manifest: "http://127.0.0.1:1/latest.json", downloads: "http://127.0.0.1:1", key: "key", folder: file.child_path(space.folder, "updates"), current: space.current }
+    t.is_none(installed(t, config))
+    t.equal(text_of(t, space.current), "old build")
+}
+
+fn test_install_swaps_in_the_staged_release_keeping_the_old_program_until_tidy(t: *testing.T) {
+    let space = workspace(t, "old build")
+    defer file.remove_all(space.folder) or {}
+    let offered = offer(t, "0.2.0", "new build")
+    let server = serve(t, release.to_json(offered.manifest), offered.executable)
+    defer server.stop()
+    let config = configure(server, offered, space, "0.1.0")
+    t.equal(checked(t, config), some("0.2.0"))
+    t.equal(installed(t, config), some("0.2.0"))
+    let previous = file.child_path(space.folder, "datum.old")
+    t.equal(text_of(t, space.current), "new build")
+    t.equal(text_of(t, previous), "old build")
+    t.is_false(file.exists(staged_path(config, "0.2.0")))
+    t.is_false(file.exists(recorded_path(config)))
+    tidy(config)
+    t.is_false(file.exists(previous))
+    t.equal(text_of(t, space.current), "new build")
+}
+
+fn test_install_discards_a_staged_release_that_was_damaged(t: *testing.T) {
+    let space = workspace(t, "old build")
+    defer file.remove_all(space.folder) or {}
+    let offered = offer(t, "0.2.0", "new build")
+    let server = serve(t, release.to_json(offered.manifest), offered.executable)
+    defer server.stop()
+    let config = configure(server, offered, space, "0.1.0")
+    t.equal(checked(t, config), some("0.2.0"))
+    file.write_text(staged_path(config, "0.2.0"), "damaged") catch { e => t.error("the staged file was not damaged: {e}") }
+    t.equal(install_failure(config), "The downloaded Datum 0.2.0 was damaged, so it was discarded")
+    t.equal(text_of(t, space.current), "old build")
+    t.is_false(file.exists(staged_path(config, "0.2.0")))
+    t.is_false(file.exists(recorded_path(config)))
+}
+
+fn test_install_discards_a_ready_release_that_is_no_longer_newer(t: *testing.T) {
+    let space = workspace(t, "old build")
+    defer file.remove_all(space.folder) or {}
+    let offered = offer(t, "0.2.0", "new build")
+    let server = serve(t, release.to_json(offered.manifest), offered.executable)
+    defer server.stop()
+    let config = configure(server, offered, space, "0.1.0")
+    t.equal(checked(t, config), some("0.2.0"))
+    var running = config
+    running.version = "0.2.0"
+    t.is_none(installed(t, running))
+    t.equal(text_of(t, space.current), "old build")
+    t.is_false(file.exists(staged_path(config, "0.2.0")))
+    t.is_false(file.exists(recorded_path(config)))
+}
+
+fn test_install_discards_a_ready_release_the_key_does_not_verify(t: *testing.T) {
+    let space = workspace(t, "old build")
+    defer file.remove_all(space.folder) or {}
+    let offered = offer(t, "0.2.0", "new build")
+    let server = serve(t, release.to_json(offered.manifest), offered.executable)
+    defer server.stop()
+    let config = configure(server, offered, space, "0.1.0")
+    t.equal(checked(t, config), some("0.2.0"))
+    var other = config
+    other.key = release.generate().public
+    t.is_none(installed(t, other))
+    t.equal(text_of(t, space.current), "old build")
+    t.is_false(file.exists(staged_path(config, "0.2.0")))
+    t.is_false(file.exists(recorded_path(config)))
+}
+
+fn test_relaunch_reports_a_program_that_cannot_be_started(t: *testing.T) {
+    let space = workspace(t, "old build")
+    defer file.remove_all(space.folder) or {}
+    let missing = file.child_path(space.folder, "missing.exe")
+    let config = Config { version: "0.1.0", folder: space.folder, current: missing }
+    t.equal(relaunch_failure(config), "{missing} could not be started: NotFound")
+}
+
+fn test_a_replacement_extension_goes_on_the_last_segment_only(t: *testing.T) {
+    t.equal(with_extension("C:\\apps\\datum.exe", "old"), "C:\\apps\\datum.old")
+    t.equal(with_extension("/opt/datum.exe", "old"), "/opt/datum.old")
+    t.equal(with_extension("/opt/datum", "old"), "/opt/datum.old")
+    t.equal(with_extension("C:\\apps.d\\datum", "old"), "C:\\apps.d\\datum.old")
+    t.equal(with_extension(".hidden", "old"), ".hidden.old")
+    t.equal(with_extension("datum-0.2.0.exe", "part"), "datum-0.2.0.part")
+}

@@ -1,0 +1,293 @@
+import core
+import editor
+import islands = std/ui/islands
+import sql
+import std/text
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+const text_padding: f32 = 8.0
+const fallback_width: f32 = 640.0
+const fallback_height: f32 = 420.0
+const pane_name: str = "editor"
+
+pub fn row_height(size: f32) -> f32 {
+    floor(size * 20.0 / 13.0 + 0.5)
+}
+
+pub fn editor_key(id: i64) -> str {
+    "editor-text-{id}"
+}
+
+pub fn token_colour(look: islands.Theme, token: sql.Token?) -> geometry.Color {
+    match token {
+        some(found) => {
+            match found {
+                Keyword => look.syntax_keyword
+                String => look.syntax_string
+                Number => look.syntax_number
+                Comment => look.syntax_comment
+                Variable => look.syntax_variable
+                Identifier => look.syntax_plain
+                Punctuation => look.syntax_plain
+            }
+        }
+        none => look.syntax_plain
+    }
+}
+
+pub fn line_runs(look: islands.Theme, line: str, start: sql.State, dialect: sql.Dialect) -> ui.TextRun[] {
+    var runs: ui.TextRun[] = []
+    for span in sql.spans(line, start, dialect).spans {
+        runs.push(ui.TextRun { start: span.start, end: span.end, color: some(token_colour(look, some(span.token))) })
+    }
+    runs
+}
+
+pub fn start_state(tab: Tab, line: i64) -> sql.State {
+    if line >= 0 && line < tab.lines.len {
+        return tab.lines[line].start
+    }
+    sql.State.Code
+}
+
+fn live_tab(state: ui.Signal[Shell], id: i64) -> Tab? {
+    tabs_find(ui.get(state).tabs, id)
+}
+
+fn live_lines(state: ui.Signal[Shell], id: i64) -> i64 {
+    match live_tab(state, id) {
+        some(tab) => tab_line_count(tab)
+        none => 1
+    }
+}
+
+fn live_text(state: ui.Signal[Shell], id: i64, line: i64) -> str {
+    match live_tab(state, id) {
+        some(tab) => tab_line_text(tab, line)
+        none => ""
+    }
+}
+
+fn live_runs(state: ui.Signal[Shell], look: islands.Theme, id: i64, line: i64) -> ui.TextRun[] {
+    let tab = live_tab(state, id) ?? {
+        return []
+    }
+    line_runs(look, tab_line_text(tab, line), start_state(tab, line), tab_dialect(tab))
+}
+
+fn live_marks(state: ui.Signal[Shell], look: islands.Theme, id: i64, line: i64) -> ui.TextMark[] {
+    let shell = ui.get(state)
+    if shell.find.tab != id {
+        return []
+    }
+    let tab = tabs_find(shell.tabs, id) ?? return []
+    find_marks(shell.find, look, tab, line)
+}
+
+fn caret_line(shell: Shell, id: i64) -> i64 {
+    let cx = shell.host.context ?? {
+        return 0
+    }
+    ui.text_area_selection(cx, editor_key(id)).caret.line
+}
+
+fn live_fill(state: ui.Signal[Shell], look: islands.Theme, id: i64, line: i64) -> geometry.Color? {
+    let shell = ui.get(state)
+    let tab = tabs_find(shell.tabs, id) ?? return none
+    let on_caret = shell.host.context != none && caret_line(shell, id) == line
+    islands.line_fill(look, on_caret, problems_on(tab, line), flash_on(shell, tab, line))
+}
+
+fn flash_on(shell: Shell, tab: Tab, line: i64) -> f32 {
+    let flash = tab.flash ?? return 0.0
+    let cx = shell.host.context ?? return 0.0
+    if line < flash.first || line > flash.last {
+        return 0.0
+    }
+    islands.flash_strength(ui.now(cx) - flash.started, ui.prefers_reduced_motion(cx))
+}
+
+/// Flashes the lines the Messages entry `entry` points at from line `line` counted from one, keeping frames coming until the flash has faded.
+pub fn editor_flashed(state: ui.Signal[Shell], entry: core.Entry, line: i64) {
+    let cx = ui.get(state).host.context ?? return
+    let started = ui.now(cx)
+    ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, tabs_flashed(shell.tabs, entry, line, started)) })
+    ui.animate(cx, fn(now: i64) -> bool { now - started < islands.flash_hold_ms + islands.flash_fade_ms })
+}
+
+/// Returns what the status bar says of the line the caret is on, when a problem lies there.
+pub fn editor_caret_problem(shell: Shell, tab: Tab) -> str? {
+    if shell.host.context == none {
+        return none
+    }
+    problems_status(tab, caret_line(shell, tab.id))
+}
+
+fn selection_before(shell: Shell, tab: Tab, edit: ui.TextEdit) -> editor.Selection {
+    var area = ui.TextSelection { anchor: edit.start, caret: edit.end }
+    match shell.host.context {
+        some(cx) => {
+            area = ui.text_area_selection(cx, editor_key(tab.id))
+        }
+        none => {}
+    }
+    tab_offsets_of(tab, area)
+}
+
+fn editor_edited(state: ui.Signal[Shell], id: i64) -> fn(ui.TextEdit) {
+    fn(edit: ui.TextEdit) {
+        let was_live = completion_showing(state, id)
+        ui.update(state, fn(shell: Shell) -> Shell {
+            let tab = tabs_find(shell.tabs, id) ?? return shell
+            with_tabs(shell, tabs_text_edited(shell.tabs, id, edit, selection_before(shell, tab, edit)))
+        })
+        completion_typed(state, id, edit, was_live)
+    }
+}
+
+fn selections_before(shell: Shell, tab: Tab) -> editor.Selection[] {
+    var before: editor.Selection[] = []
+    let cx = shell.host.context ?? return before
+    for area in ui.text_area_selections(cx, editor_key(tab.id)) {
+        before.push(tab_offsets_of(tab, area))
+    }
+    before
+}
+
+fn editor_edited_all(state: ui.Signal[Shell], id: i64) -> fn(ui.TextEdit[]) {
+    fn(batch: ui.TextEdit[]) {
+        if batch.len == 0 {
+            return
+        }
+        let was_live = completion_showing(state, id)
+        ui.update(state, fn(shell: Shell) -> Shell {
+            let tab = tabs_find(shell.tabs, id) ?? return shell
+            with_tabs(shell, tabs_text_edited_all(shell.tabs, id, batch, selections_before(shell, tab)))
+        })
+        let first = batch[batch.len - 1]
+        completion_typed(state, id, first, was_live)
+    }
+}
+
+pub fn editor_source(state: ui.Signal[Shell], look: islands.Theme, id: i64) -> ui.LineSource {
+    let count = fn() -> i64 { live_lines(state, id) }
+    let line = fn(at: i64) -> str { live_text(state, id, at) }
+    var source = ui.line_source(count, line, editor_edited(state, id))
+    source.edit_all = some(editor_edited_all(state, id))
+    source.line_runs = fn(at: i64) -> ui.TextRun[] { live_runs(state, look, id, at) }
+    source.line_fill = fn(at: i64) -> geometry.Color? { annotate_fill(state, look, id, at) ?? live_fill(state, look, id, at) }
+    source.blank_before = some(annotate_blank_before(state, id))
+    source.line_marks = fn(at: i64) -> ui.TextMark[] { live_marks(state, look, id, at) }
+    source
+}
+
+pub fn editor_caret_text(shell: Shell, tab: Tab) -> str {
+    let cx = shell.host.context ?? {
+        return caret_text
+    }
+    let caret = ui.text_area_selection(cx, editor_key(tab.id)).caret
+    let content = tab_line_text(tab, caret.line)
+    let cut = if caret.column > content.len { content.len } else { caret.column }
+    "Ln {caret.line + 1}, Col {text.char_count(content[..cut]) + 1}"
+}
+
+pub fn editor_scrolled_to(state: ui.Signal[Shell], line: i64) {
+    let shell = ui.get(state)
+    let cx = shell.host.context ?? {
+        return
+    }
+    let tab = tabs_active(shell.tabs) ?? {
+        return
+    }
+    ui.scroll_text_area_to_line(cx, editor_key(tab.id), line - 1)
+}
+
+fn pane_room(shell: Shell, gutter: f32, beside: f32) -> geometry.Size {
+    let cx = shell.host.context ?? {
+        return geometry.size(fallback_width, fallback_height)
+    }
+    let bounds = ui.bounds_of(cx, pane_name) ?? {
+        return geometry.size(fallback_width, fallback_height)
+    }
+    let across = bounds.width - gutter - beside
+    geometry.size(if across < 1.0 { 1.0 } else { across }, if bounds.height < 1.0 { 1.0 } else { bounds.height })
+}
+
+fn top_line(shell: Shell, tab: Tab) -> i64 {
+    let cx = shell.host.context ?? {
+        return 0
+    }
+    let top = ui.text_area_top_line(cx, editor_key(tab.id))
+    let last = tab_line_count(tab) - 1
+    if top > last { last } else { top }
+}
+
+fn top_shift(shell: Shell, tab: Tab) -> f32 {
+    let cx = shell.host.context ?? return 0.0
+    ui.text_area_top_shift(cx, editor_key(tab.id))
+}
+
+fn editor_settled(shell: Shell, tab: Tab) {
+    let post = shell.host.post ?? {
+        return
+    }
+    if tab.settle.settling {
+        tab.settle.settling = false
+        return
+    }
+    tab.settle.settling = true
+    ui.post(post, fn() {})
+}
+
+fn editor_pressed(state: ui.Signal[Shell]) -> fn(ui.MouseDownEvent) {
+    fn(event: ui.MouseDownEvent) {
+        completion_closed(state)
+        let post = ui.get(state).host.post ?? return
+        ui.post(post, fn() { let _ = annotate_peek_dismissed(state) })
+    }
+}
+
+/// Returns the handler of a turn of the wheel over an element beside the editor of tab `id`: it scrolls the editor.
+pub fn editor_wheeled(state: ui.Signal[Shell], id: i64) -> fn(ui.ScrollEvent) {
+    fn(event: ui.ScrollEvent) {
+        let cx = ui.get(state).host.context ?? return
+        ui.scroll_text_area_by(cx, editor_key(id), event.dx, event.dy)
+    }
+}
+
+fn editor_gutter(state: ui.Signal[Shell], look: islands.Theme, tab: Tab, marks: islands.Gutter, first: i64, last: i64, blamed: f32) -> ui.Element {
+    let gutter = ui.row(ui.div()).shrink(0.0).on_scroll_wheel(editor_wheeled(state, tab.id))
+    let numbers = islands.gutter_column(look, marks, first, last)
+    if blamed <= 0.0 {
+        return gutter.child(numbers)
+    }
+    gutter.child(annotate_blame_column(look, tab, marks, first, last, blamed, annotate_commit_opened(state, tab))).child(numbers)
+}
+
+pub fn editor_view(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, tab: Tab) -> ui.Element {
+    let size = f32(shell.code_size)
+    let row = row_height(size)
+    let total = tab_line_count(tab)
+    let ruler = islands.ruler()
+    let width = islands.gutter_width(ruler, total, size)
+    let blamed = if annotate_blame_shown(shell, tab) { annotate_blame_width(tab, size) } else { 0.0 }
+    let room = pane_room(shell, width + blamed, scratch_taken(tab))
+    editor_revealed(shell, tab)
+    let first = top_line(shell, tab)
+    let last = islands.gutter_end(first, room.height, row, total)
+    let changed = annotate_changes(tab, first, last)
+    let shift = top_shift(shell, tab)
+    let marks = islands.Gutter { width, row, left: islands.gutter_padding, gap: islands.gutter_padding, current: caret_line(shell, tab.id), marks: problems_marks(tab, first, last), changes: changed.changes, on_change: annotate_peeked(state, tab.id, tab.revision, changed.hunks), blank_before: some(fn(line: i64) -> i64 { annotate_blank_rows(shell, tab, line) }), shift }
+    let gutter = editor_gutter(state, look, tab, marks, first, last, blamed)
+    let plain = ui.text_area(editor_source(state, look, tab.id)).id(editor_key(tab.id)).size(room.width, room.height).shrink(0.0).padding_xy(text_padding, 0.0).line_height(row).tab_size(shell.tab_size).scrollbar(islands.scrollbars(look)).on_mouse_down(platform.Button.Left, editor_pressed(state)).on_mouse_down(platform.Button.Right, editor_menu_opened(state, tab.id)).on_any_mouse_down(cursor_trail_clicked(state))
+    let area = if shell.appearance.show_whitespace { plain.blank_marks(look.whitespace, look.whitespace) } else { plain }
+    editor_settled(shell, tab)
+    problems_watched(state, shell, tab)
+    annotate_watched(state, shell, tab)
+    cursor_trail_started(shell, tab)
+    let pane = ui.row(ui.div()).grow(1.0).min_width(0.0).child(gutter).child(area).child(editor_menu_view(state, shell, look, tab)).children(completion_view(state, shell, look, tab)).children(annotate_brows_view(state, shell, look, tab, first, last, row, width + blamed, room, shift)).children(annotate_peek_view(state, shell, look, tab, first, row, width + blamed, room, shift))
+    let text = keys_editor(state, cursor_trail_watched(state, pane))
+    ui.row(ui.div()).id(pane_name).height(0.0).grow(1.0).overflow_hidden().text_size(size).font_family(settings_code_family(shell)).text_color(look.syntax_plain).child(text).children(scratch_view(state, shell, look, tab))
+}

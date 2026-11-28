@@ -1,0 +1,81 @@
+import core
+import islands = std/ui/islands
+import std/filepath
+import std/text
+import std/ui
+
+fn grid_export_name(tab: Tab, set: i64, format: ExportFormat) -> str {
+    let title = tab.document.title
+    let dot = text.last_index(title, ".")
+    let stem = if dot >= 0 { title[0..dot] } else { title }
+    let suffix = if set > 0 { " {set + 1}" } else { "" }
+    "{stem}{suffix}.{export_extension(format)}"
+}
+
+fn grid_export_directory(tab: Tab) -> str {
+    match tab.document.path {
+        some(path) => filepath.dir(path)
+        none => ""
+    }
+}
+
+fn grid_export_block(source: islands.SheetSource, selected: islands.SheetBlock?) -> islands.SheetBlock {
+    let block = selected ?? return islands.sheet_whole(source.total, source.columns.len)
+    let first = if block.first_row < source.total { block.first_row } else { source.total }
+    let end = if block.end_row < source.total { block.end_row } else { source.total }
+    islands.SheetBlock { first_row: first, end_row: end, first_column: block.first_column, end_column: block.end_column }
+}
+
+fn grid_export_done(notice: fn(str), path: str) -> fn(ExportOutcome) {
+    fn(outcome: ExportOutcome) {
+        match outcome.failure {
+            some(reason) => notice(reason)
+            none => notice("Exported {islands.sheet_plural(outcome.rows, "row")} to {path}")
+        }
+    }
+}
+
+fn grid_export_chosen(cx: ui.Context, notice: fn(str), source: islands.SheetSource, block: islands.SheetBlock, format: ExportFormat) -> fn(str) {
+    fn(path: str) {
+        notice("Exporting {islands.sheet_plural(islands.sheet_block_rows(block), "row")}")
+        ui.background_spawn(cx, fn() -> ExportOutcome { export_save(source, block, format, path) }, grid_export_done(notice, path))
+    }
+}
+
+/// Exports the rows of the shown result set to a file the user names: the selected block, or every row when `selected` is `none`.
+pub fn grid_export(state: ui.Signal[Shell], chrome: GridChrome, results: *core.Results, format: ExportFormat, selected: islands.SheetBlock?) {
+    let source = grid_source(results)
+    let notice = grid_noticed(state)
+    let block = grid_export_block(source, selected)
+    if islands.sheet_block_rows(block) <= 0 || islands.sheet_block_columns(block) <= 0 {
+        return notice("Nothing to export")
+    }
+    let tab = tabs_active(ui.get(state).tabs) ?? return
+    let run = tab.run ?? return
+    let set = shown_set(run, core.results_of(tab.output).len)
+    let request = NewPathRequest { directory: grid_export_directory(tab), name: grid_export_name(tab, set, format) }
+    prompts_ask_new_path(state, request, grid_export_chosen(chrome.cx, notice, source, block, format), notice)
+}
+
+fn grid_export_runner(state: ui.Signal[Shell], chrome: GridChrome, results: *core.Results, format: ExportFormat) -> fn(islands.SheetBlock?) {
+    fn(selected: islands.SheetBlock?) { grid_export(state, chrome, results, format, selected) }
+}
+
+/// The exports the grid's menu offers, in the order of the toolbar.
+pub fn grid_exports(state: ui.Signal[Shell], chrome: GridChrome, results: *core.Results) -> islands.SheetExport[] {
+    var exports: islands.SheetExport[] = []
+    for format in export_formats() {
+        exports.push(islands.SheetExport {
+            label: export_label(format)
+            selection_label: export_selection_label(format)
+            glyph: export_glyph(format)
+            run: grid_export_runner(state, chrome, results, format)
+        })
+    }
+    exports
+}
+
+/// What a click on a toolbar button does: export every row in `format`.
+pub fn grid_export_everything(state: ui.Signal[Shell], chrome: GridChrome, results: *core.Results) -> fn(ExportFormat) {
+    fn(format: ExportFormat) { grid_export(state, chrome, results, format, none) }
+}

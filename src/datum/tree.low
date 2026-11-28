@@ -1,0 +1,850 @@
+import core
+import profiles
+import std/maps
+import std/text
+
+pub const tree_loading_note: str = "Loading…"
+pub const tree_none_note: str = "None"
+pub const tree_databases_label: str = "Databases"
+pub const tree_system_label: str = "System Databases"
+
+/// What a node's children are while they are read.
+pub enum TreeLoad {
+    Loading(ticket: i64)
+    Loaded(nodes: core.Node[])
+    Failed(reason: str)
+}
+
+pub struct TreeEntry {
+    pub path: core.Path
+    pub load: TreeLoad
+}
+
+/// Where an expanded row belongs: the connection it hangs under and, for a node of the catalog, its path.
+pub struct TreeOpen {
+    pub server: str
+    pub path: core.Path? = none
+}
+
+/// A read of the children of `path` that waits for the pump. `link` is the connection the answer must still belong to when it arrives.
+pub struct TreeRequest {
+    pub server: str
+    pub path: core.Path
+    pub link: *EngineLink
+    pub connects: bool
+    pub ticket: i64
+}
+
+/// The row a selection or a menu stands on, and what refreshing it reloads.
+pub struct TreeSubject {
+    pub key: str
+    pub server: str
+    pub kind: RowKind
+    pub path: core.Path? = none
+    pub refresh: core.Path? = none
+}
+
+/// The object a search asked the tree to show: its row is selected and scrolled to once the rows above it are read.
+pub struct TreeReveal {
+    pub server: str
+    pub path: core.Path
+    pub reloaded: bool = false
+}
+
+pub struct TreeStatus {
+    pub text: str
+    pub failed: bool
+}
+
+pub struct TreeSource {
+    pub kind: profiles.Kind
+    pub databases: str[]
+    pub colour: str
+}
+
+pub struct ServerTree {
+    pub cache: [str: TreeEntry] = [:]
+    pub expanded: [str: TreeOpen] = [:]
+    pub queued: TreeRequest[] = []
+    pub tickets: i64 = 0
+    pub verified: [str: bool] = [:]
+    pub system: bool = false
+    pub status: TreeStatus? = none
+    pub selected: TreeSubject? = none
+    pub menu: TreeSubject? = none
+    pub revealing: TreeReveal? = none
+    pub confirming: TreeConfirmation? = none
+    pub forms: i64 = 0
+}
+
+fn tree_segment(tag: str, value: str) -> str {
+    "{tag}{value.len}:{value}"
+}
+
+/// A text that names a path and no other, so paths that are not equal never share a map key.
+pub fn tree_path_key(path: core.Path) -> str {
+    match path {
+        Server => "s"
+        Database(name) => tree_segment("d", name)
+        Folder(database, folder) => {
+            let place = tree_segment("f", database)
+            "{place}{core.folder_code(folder)}"
+        }
+        Object(database, folder, schema, name) => {
+            let place = tree_segment("o", database)
+            let owner = tree_segment("", schema)
+            let leaf = tree_segment("", name)
+            "{place}{core.folder_code(folder)}{owner}{leaf}"
+        }
+        Column(database, folder, schema, object, name) => {
+            let place = tree_segment("c", database)
+            let owner = tree_segment("", schema)
+            let table = tree_segment("", object)
+            let leaf = tree_segment("", name)
+            "{place}{core.folder_code(folder)}{owner}{table}{leaf}"
+        }
+        Part(object, part) => {
+            let label = tree_segment("p", core.part_label(part))
+            "{label}{tree_path_key(*object)}"
+        }
+        Section(database, section) => {
+            let label = tree_segment("e", core.section_label(section))
+            match database {
+                some(name) => {
+                    let place = tree_segment("d", name)
+                    "{label}{place}"
+                }
+                none => "{label}-"
+            }
+        }
+        Item(parent, name) => {
+            let leaf = tree_segment("i", name)
+            "{leaf}{tree_path_key(*parent)}"
+        }
+        Group(parent, kind) => {
+            let label = tree_segment("g", core.kind_code(kind))
+            "{label}{tree_path_key(*parent)}"
+        }
+        Entry(parent, kind, oid, name, _) => {
+            let label = tree_segment("n", core.kind_code(kind))
+            let number = tree_segment("", "{oid}")
+            let leaf = tree_segment("", name)
+            "{label}{number}{leaf}{tree_path_key(*parent)}"
+        }
+    }
+}
+
+pub fn tree_scope(server: str) -> str {
+    "t{server.len}:{server}/"
+}
+
+pub fn tree_key_server(server: str) -> str {
+    "{tree_scope(server)}!server"
+}
+
+pub fn tree_key_databases(server: str) -> str {
+    "{tree_scope(server)}!databases"
+}
+
+pub fn tree_key_system(server: str) -> str {
+    "{tree_scope(server)}!system"
+}
+
+pub fn tree_key_path(server: str, path: core.Path) -> str {
+    "{tree_scope(server)}p{tree_path_key(path)}"
+}
+
+pub fn tree_key_schema(server: str, folder: core.Path, schema: str) -> str {
+    let named = tree_segment("", schema)
+    "{tree_scope(server)}s{named}{tree_path_key(folder)}"
+}
+
+pub fn tree_key_more(server: str, parent: core.Path) -> str {
+    "{tree_scope(server)}m{tree_path_key(parent)}"
+}
+
+fn tree_cache_key(server: str, path: core.Path) -> str {
+    "{tree_scope(server)}c{tree_path_key(path)}"
+}
+
+pub fn tree_is_open(tree: ServerTree, key: str) -> bool {
+    maps.has(tree.expanded, key)
+}
+
+pub fn tree_opened(tree: ServerTree, key: str, open: TreeOpen) -> ServerTree {
+    var next = tree
+    let expanded = maps.clone(tree.expanded)
+    expanded[key] = open
+    next.expanded = expanded
+    next
+}
+
+pub fn tree_closed(tree: ServerTree, key: str) -> ServerTree {
+    var next = tree
+    var expanded = maps.clone(tree.expanded)
+    expanded.delete(key)
+    next.expanded = expanded
+    next
+}
+
+pub fn tree_held(tree: ServerTree, server: str) -> bool {
+    let scope = tree_scope(server)
+    for key, _ in tree.cache {
+        if text.starts_with(key, scope) {
+            return true
+        }
+    }
+    for key, _ in tree.expanded {
+        if text.starts_with(key, scope) {
+            return true
+        }
+    }
+    false
+}
+
+/// Drops everything the tree knows about one connection: what it read, what is open under it and what waits to be read.
+pub fn tree_forgotten(tree: ServerTree, server: str) -> ServerTree {
+    let scope = tree_scope(server)
+    var next = tree
+    let cache: [str: TreeEntry] = [:]
+    for key, entry in tree.cache {
+        if !text.starts_with(key, scope) {
+            cache[key] = entry
+        }
+    }
+    let expanded: [str: TreeOpen] = [:]
+    for key, open in tree.expanded {
+        if !text.starts_with(key, scope) {
+            expanded[key] = open
+        }
+    }
+    var queued: TreeRequest[] = []
+    for request in tree.queued {
+        if request.server != server {
+            queued.push(request)
+        }
+    }
+    next.cache = cache
+    next.expanded = expanded
+    next.queued = queued
+    next.verified = tree_unverified(tree, server)
+    match tree.selected {
+        some(held) => {
+            if held.server == server {
+                next.selected = none
+            }
+        }
+        none => {}
+    }
+    next
+}
+
+pub fn tree_cleared(tree: ServerTree, server: str) -> ServerTree {
+    let scope = tree_scope(server)
+    let cache: [str: TreeEntry] = [:]
+    for key, entry in tree.cache {
+        if !text.starts_with(key, scope) {
+            cache[key] = entry
+        }
+    }
+    var next = tree
+    next.cache = cache
+    next.verified = tree_unverified(tree, server)
+    next
+}
+
+fn tree_unverified(tree: ServerTree, server: str) -> [str: bool] {
+    let verified: [str: bool] = [:]
+    for held, _ in tree.verified {
+        if held != server {
+            verified[held] = true
+        }
+    }
+    verified
+}
+
+fn tree_entry(tree: ServerTree, server: str, path: core.Path) -> TreeEntry? {
+    tree.cache[tree_cache_key(server, path)]
+}
+
+pub fn tree_load_of(tree: ServerTree, server: str, path: core.Path) -> TreeLoad? {
+    let entry = tree_entry(tree, server, path) ?? return none
+    some(entry.load)
+}
+
+fn tree_cached(tree: ServerTree, server: str, path: core.Path, load: TreeLoad) -> ServerTree {
+    var next = tree
+    let cache = maps.clone(tree.cache)
+    cache[tree_cache_key(server, path)] = TreeEntry { path, load }
+    next.cache = cache
+    next
+}
+
+/// Marks `path` as loading and queues the read, for the pump to start.
+pub fn tree_requested(tree: ServerTree, server: str, path: core.Path, link: *EngineLink?, connects: bool) -> ServerTree {
+    let held = link ?? return tree
+    let ticket = tree.tickets + 1
+    var next = tree_cached(tree, server, path, TreeLoad.Loading(ticket))
+    var queued: TreeRequest[] = []
+    for waiting in tree.queued {
+        queued.push(waiting)
+    }
+    queued.push(TreeRequest { server, path, link: held, connects, ticket })
+    next.queued = queued
+    next.tickets = ticket
+    next
+}
+
+/// Reads `path` unless it is loading or loaded already.
+pub fn tree_ensured(tree: ServerTree, server: str, path: core.Path, link: *EngineLink?) -> ServerTree {
+    match tree_load_of(tree, server, path) {
+        some(load) => {
+            match load {
+                Failed(_) => tree_requested(tree, server, path, link, false)
+                _ => tree
+            }
+        }
+        none => tree_requested(tree, server, path, link, false)
+    }
+}
+
+/// Forgets what was read at or below `target` and reads it again, with every path open at or below it.
+pub fn tree_reloaded(tree: ServerTree, server: str, target: core.Path, link: *EngineLink?) -> ServerTree {
+    let scope = tree_scope(server)
+    let cache: [str: TreeEntry] = [:]
+    for key, entry in tree.cache {
+        if !text.starts_with(key, scope) || !core.path_is_within(entry.path, target) {
+            cache[key] = entry
+        }
+    }
+    var next = tree
+    next.cache = cache
+    next = tree_requested(next, server, target, link, false)
+    for _, open in tree.expanded {
+        if open.server != server {
+            continue
+        }
+        let path = open.path ?? continue
+        if core.path_is_within(path, target) && !core.paths_equal(path, target) {
+            next = tree_requested(next, server, path, link, false)
+        }
+    }
+    next
+}
+
+/// Stores the answer to `request` when the read it answers is still the one its path waits for, and none when a newer read has taken its place.
+pub fn tree_settled(tree: ServerTree, request: TreeRequest, load: TreeLoad) -> ServerTree? {
+    let held = tree_load_of(tree, request.server, request.path) ?? return none
+    match held {
+        Loading(ticket) => {
+            if ticket != request.ticket {
+                return none
+            }
+        }
+        _ => return none
+    }
+    var next = tree_cached(tree, request.server, request.path, load)
+    match load {
+        Loaded(_) => {
+            if core.paths_equal(request.path, core.Path.Server) {
+                let verified = maps.clone(tree.verified)
+                verified[request.server] = true
+                next.verified = verified
+            }
+        }
+        _ => {}
+    }
+    some(next)
+}
+
+pub fn tree_drained(tree: ServerTree) -> ServerTree {
+    var next = tree
+    next.queued = []
+    next
+}
+
+pub fn tree_reported(tree: ServerTree, text: str, failed: bool) -> ServerTree {
+    var next = tree
+    next.status = TreeStatus { text, failed }
+    next
+}
+
+pub fn tree_dismissed(tree: ServerTree) -> ServerTree {
+    var next = tree
+    next.status = none
+    next
+}
+
+pub fn tree_system_flipped(tree: ServerTree) -> ServerTree {
+    var next = tree
+    next.system = !tree.system
+    next
+}
+
+pub fn tree_with_selected(tree: ServerTree, subject: TreeSubject?) -> ServerTree {
+    var next = tree
+    next.selected = subject
+    next
+}
+
+pub fn tree_with_menu(tree: ServerTree, subject: TreeSubject?) -> ServerTree {
+    var next = tree
+    next.menu = subject
+    next
+}
+
+pub fn tree_system_database(kind: profiles.Kind, name: str) -> bool {
+    if kind != profiles.Kind.SqlServer {
+        return false
+    }
+    name == "master" || name == "model" || name == "msdb" || name == "tempdb"
+}
+
+fn tree_shows(source: TreeSource, database: str) -> bool {
+    if source.databases.len == 0 {
+        return true
+    }
+    for shown in source.databases {
+        if text.equal_fold(shown, database) {
+            return true
+        }
+    }
+    false
+}
+
+fn tree_folder_glyph(label: str) -> str? {
+    match label {
+        "Databases" => "database"
+        "Schemas" => "layers"
+        "Tables" => "table"
+        "Views" => "eye"
+        "Materialized Views" => "boxes"
+        "Functions" => "square-function"
+        "Scalar-valued Functions" => "square-function"
+        "Table-valued Functions" => "square-function"
+        "Trigger Functions" => "zap"
+        "Triggers" => "zap"
+        "Procedures" => "workflow"
+        "Stored Procedures" => "workflow"
+        "Sequences" => "list-ordered"
+        "Types" => "type"
+        "Columns" => "columns-2"
+        "Indexes" => "hash"
+        "Constraints" => "key-round"
+        "Keys" => "key-round"
+        "Extensions" => "puzzle"
+        "Login/Group Roles" => "users"
+        "Logins" => "users"
+        "Users" => "users"
+        "Roles" => "users"
+        "Server Roles" => "users"
+        "Operators" => "users"
+        "Security" => "shield"
+        "SQL Server Agent" => "bot"
+        "Jobs" => "calendar-clock"
+        "Alerts" => "triangle-exclamation-point"
+        "Credentials" => "lock"
+        "Statistics" => "chart-column"
+        "Parameters" => "braces"
+        "Tablespaces" => "hard-drive"
+        _ => none
+    }
+}
+
+fn tree_kind_glyph(kind: core.Kind) -> str {
+    match kind {
+        Role => "users"
+        Tablespace => "hard-drive"
+        Cast => "arrow-right-left"
+        EventTrigger => "zap"
+        Trigger => "zap"
+        Extension => "puzzle"
+        ForeignDataWrapper => "cable"
+        ForeignServer => "globe"
+        UserMapping => "user-check"
+        Language => "languages"
+        Publication => "send"
+        Subscription => "rss"
+        Schema => "layers"
+        Aggregate => "sigma"
+        Collation => "case-sensitive"
+        Domain => "shapes"
+        FtsConfiguration => "book-open"
+        FtsDictionary => "book-open"
+        FtsParser => "book-open"
+        FtsTemplate => "book-open"
+        ForeignTable => "table-2"
+        Function => "square-function"
+        TriggerFunction => "square-function"
+        MaterializedView => "table-properties"
+        Operator => "equal"
+        Procedure => "workflow"
+        Sequence => "list-ordered"
+        Table => "table"
+        PartitionedTable => "table"
+        Partition => "table"
+        Type => "type"
+        View => "eye"
+        Column => "columns-2"
+        Constraint => "key-round"
+        Index => "hash"
+        Policy => "shield"
+        Rule => "scroll-text"
+    }
+}
+
+fn tree_item_glyph(parent: core.Path) -> str {
+    match parent {
+        Part(_, part) => {
+            match part {
+                Keys => "key-round"
+                Constraints => "shield-check"
+                Triggers => "zap"
+                Indexes => "hash"
+                Statistics => "chart-column"
+                Parameters => "braces"
+                _ => "user-round"
+            }
+        }
+        Section(_, section) => {
+            match section {
+                DatabaseTriggers => "zap"
+                ServerRoles => "users"
+                Roles => "users"
+                Credentials => "lock"
+                Jobs => "calendar-clock"
+                Alerts => "triangle-exclamation-point"
+                Schemas => "layers"
+                Sequences => "list-ordered"
+                Types => "type"
+                Synonyms => "link"
+                _ => "user-round"
+            }
+        }
+        _ => "user-round"
+    }
+}
+
+fn tree_is_grouping(path: core.Path) -> bool {
+    match path {
+        Folder(_, _) => true
+        Group(_, _) => true
+        Section(_, _) => true
+        _ => false
+    }
+}
+
+/// Folders, groups, parts and sections the catalog has no icon for, which the tree folds away and draws quietly.
+pub fn tree_rare(path: core.Path) -> bool {
+    tree_is_grouping(path) && tree_folder_glyph(core.path_name(path)) == none
+}
+
+pub fn tree_glyph(path: core.Path, expanded: bool) -> str {
+    match path {
+        Server => "database"
+        Database(_) => "database"
+        Folder(_, _) => tree_grouping_glyph(path, expanded)
+        Group(_, _) => tree_grouping_glyph(path, expanded)
+        Part(_, _) => tree_grouping_glyph(path, expanded)
+        Section(_, _) => tree_grouping_glyph(path, expanded)
+        Item(parent, _) => tree_item_glyph(*parent)
+        Entry(_, kind, _, _, _) => tree_kind_glyph(kind)
+        Object(_, folder, _, _) => {
+            match folder {
+                Tables => "table"
+                Views => "eye"
+                Functions => "square-function"
+                Procedures => "workflow"
+            }
+        }
+        Column(_, _, _, _, _) => "columns-2"
+    }
+}
+
+fn tree_grouping_glyph(path: core.Path, expanded: bool) -> str {
+    let named = tree_folder_glyph(core.path_name(path))
+    match named {
+        some(glyph) => glyph
+        none => if expanded { "folder-open" } else { "folder" }
+    }
+}
+
+fn tree_precedence(path: core.Path) -> i64 {
+    if !tree_is_grouping(path) {
+        return 0
+    }
+    let name = core.path_name(path)
+    let leading = tree_leading()
+    for at, label in leading {
+        if label == name {
+            return at
+        }
+    }
+    if tree_rare(path) {
+        return leading.len + 1
+    }
+    leading.len
+}
+
+fn tree_leading() -> str[] {
+    ["Schemas", "Tables", "Views", "Materialized Views", "Functions", "Procedures", "Trigger Functions", "Sequences", "Types", "Domains", "Extensions", "Login/Group Roles", "Tablespaces"]
+}
+
+fn tree_ranked(nodes: core.Node[]) -> core.Node[] {
+    var ranks: i64[] = []
+    var highest = 0
+    for node in nodes {
+        let rank = tree_precedence(node.path)
+        ranks.push(rank)
+        if rank > highest {
+            highest = rank
+        }
+    }
+    if highest == 0 {
+        return nodes
+    }
+    var ordered: core.Node[] = []
+    for wanted in 0..highest + 1 {
+        for at, node in nodes {
+            if ranks[at] == wanted {
+                ordered.push(node)
+            }
+        }
+    }
+    ordered
+}
+
+pub fn tree_inspectable(kind: profiles.Kind, path: core.Path) -> bool {
+    match path {
+        Database(_) => true
+        Object(_, _, _, _) => kind == profiles.Kind.SqlServer
+        Entry(_, _, _, _, _) => kind == profiles.Kind.Postgres
+        _ => false
+    }
+}
+
+pub fn tree_node_detail(node: core.Node) -> str {
+    match node.path {
+        Entry(_, kind, _, _, _) => {
+            if kind == core.Kind.Schema {
+                return ""
+            }
+        }
+        _ => {}
+    }
+    node.detail ?? ""
+}
+
+fn tree_node_row(server: str, node: core.Node, depth: i64, expanded: bool) -> ServerRow {
+    let path = node.path
+    ServerRow {
+        kind: RowKind.Node
+        depth
+        key: tree_key_path(server, path)
+        label: core.path_name(path)
+        detail: tree_node_detail(node)
+        expanded
+        id: server
+        path: some(path)
+        glyph: tree_glyph(path, expanded)
+        quiet: tree_rare(path)
+        leaf: core.path_is_leaf(path)
+    }
+}
+
+fn tree_folder_row(server: str, key: str, label: str, depth: i64, expanded: bool) -> ServerRow {
+    let named = tree_folder_glyph(label)
+    let glyph = named ?? if expanded { "folder-open" } else { "folder" }
+    ServerRow { kind: RowKind.Folder, depth, key, label, detail: "", expanded, id: server, glyph, quiet: named == none }
+}
+
+fn tree_object_schema(node: core.Node) -> str {
+    match node.path {
+        Object(_, _, schema, _) => schema
+        _ => ""
+    }
+}
+
+fn tree_schema_rows(tree: ServerTree, server: str, source: TreeSource, folder: core.Path, depth: i64, mut rows: ServerRow[]) {
+    let load = tree_load_of(tree, server, folder)
+    var found: core.Node[] = []
+    match load {
+        some(held) => {
+            match held {
+                Loaded(nodes) => {
+                    found = nodes
+                }
+                _ => {
+                    tree_loaded_rows(tree, server, source, folder, depth, mut rows, tree_everything)
+                    return
+                }
+            }
+        }
+        none => {
+            tree_loaded_rows(tree, server, source, folder, depth, mut rows, tree_everything)
+            return
+        }
+    }
+    if found.len == 0 {
+        rows.push(engine_note(depth, tree_none_note, false))
+        return
+    }
+    var start = 0
+    for start < found.len {
+        let schema = tree_object_schema(found[start])
+        var end = start + 1
+        for end < found.len && tree_object_schema(found[end]) == schema {
+            end += 1
+        }
+        let key = tree_key_schema(server, folder, schema)
+        let expanded = tree_is_open(tree, key)
+        rows.push(ServerRow { kind: RowKind.Schema, depth, key, label: schema, detail: "", expanded, id: server, glyph: "layers", path: some(folder) })
+        if expanded {
+            for at in start..end {
+                tree_node_rows(tree, server, source, found[at], depth + 1, mut rows)
+            }
+        }
+        start = end
+    }
+}
+
+fn tree_everything(node: core.Node) -> bool {
+    true
+}
+
+fn tree_node_rows(tree: ServerTree, server: str, source: TreeSource, node: core.Node, depth: i64, mut rows: ServerRow[]) {
+    let key = tree_key_path(server, node.path)
+    let expanded = tree_is_open(tree, key)
+    rows.push(tree_node_row(server, node, depth, expanded))
+    if !expanded {
+        return
+    }
+    match node.path {
+        Folder(_, _) => tree_schema_rows(tree, server, source, node.path, depth + 1, mut rows)
+        _ => tree_loaded_rows(tree, server, source, node.path, depth + 1, mut rows, tree_everything)
+    }
+}
+
+fn tree_loaded_rows(tree: ServerTree, server: str, source: TreeSource, parent: core.Path, depth: i64, mut rows: ServerRow[], include: fn(core.Node) -> bool) {
+    let load = tree_load_of(tree, server, parent) ?? {
+        rows.push(engine_note(depth, tree_loading_note, false))
+        return
+    }
+    match load {
+        Loading(_) => rows.push(engine_note(depth, tree_loading_note, false))
+        Failed(reason) => rows.push(engine_note(depth, reason, true))
+        Loaded(nodes) => {
+            var wanted: core.Node[] = []
+            for node in nodes {
+                if include(node) {
+                    wanted.push(node)
+                }
+            }
+            let shown = tree_ranked(wanted)
+            if shown.len == 0 {
+                rows.push(engine_note(depth, tree_none_note, false))
+            }
+            var rarely: core.Node[] = []
+            for node in shown {
+                if tree_rare(node.path) {
+                    rarely.push(node)
+                    continue
+                }
+                tree_node_rows(tree, server, source, node, depth, mut rows)
+            }
+            if rarely.len > 0 {
+                tree_folded_rows(tree, server, source, parent, rarely, depth, mut rows)
+            }
+        }
+    }
+}
+
+fn tree_folded_rows(tree: ServerTree, server: str, source: TreeSource, parent: core.Path, rarely: core.Node[], depth: i64, mut rows: ServerRow[]) {
+    let key = tree_key_more(server, parent)
+    let expanded = tree_is_open(tree, key)
+    var names: str[] = []
+    for node in rarely {
+        names.push(core.path_name(node.path))
+    }
+    let label = "{names.len} more object types"
+    rows.push(ServerRow { kind: RowKind.More, depth, key, label, detail: "", expanded, id: server, glyph: "ellipsis", quiet: true, names, path: some(parent) })
+    if expanded {
+        for node in rarely {
+            tree_node_rows(tree, server, source, node, depth + 1, mut rows)
+        }
+    }
+}
+
+fn tree_is_system_node(source: TreeSource, node: core.Node) -> bool {
+    tree_system_database(source.kind, core.path_name(node.path))
+}
+
+fn tree_user_databases(tree: ServerTree, server: str, source: TreeSource, depth: i64, mut rows: ServerRow[]) {
+    let include = fn(node: core.Node) -> bool { !tree_is_system_node(source, node) && tree_shows(source, core.path_name(node.path)) }
+    tree_loaded_rows(tree, server, source, core.Path.Server, depth, mut rows, include)
+}
+
+fn tree_server_folders(tree: ServerTree, server: str, source: TreeSource, depth: i64, mut rows: ServerRow[]) {
+    let databases = tree_key_databases(server)
+    let databases_open = tree_is_open(tree, databases)
+    rows.push(tree_folder_row(server, databases, tree_databases_label, depth, databases_open))
+    if databases_open {
+        let sql_server = source.kind == profiles.Kind.SqlServer
+        if sql_server {
+            let system = tree_key_system(server)
+            let system_open = tree_is_open(tree, system)
+            rows.push(tree_folder_row(server, system, tree_system_label, depth + 1, system_open))
+            if system_open {
+                let only = fn(node: core.Node) -> bool { tree_is_system_node(source, node) }
+                tree_loaded_rows(tree, server, source, core.Path.Server, depth + 2, mut rows, only)
+            }
+        }
+        tree_user_databases(tree, server, source, depth + 1, mut rows)
+    }
+    if source.kind == profiles.Kind.Postgres {
+        for kind in core.server_kinds() {
+            let group = core.new_node(core.path_group(core.Path.Server, kind), none)
+            tree_node_rows(tree, server, source, group, depth, mut rows)
+        }
+    }
+    if source.kind == profiles.Kind.SqlServer {
+        for section in core.server_sections() {
+            let node = core.new_node(core.Path.Section(none, section), none)
+            tree_node_rows(tree, server, source, node, depth, mut rows)
+        }
+    }
+}
+
+/// The rows under a connection that is open: its database list, then the sections the server itself holds. Nothing here knows an engine's kinds beyond the sections and groups the core catalog names, so a new engine adds paths, not row code.
+pub fn tree_rows_under(tree: ServerTree, server: str, source: TreeSource, depth: i64) -> ServerRow[] {
+    var rows: ServerRow[] = []
+    if tree_verified(tree, server) {
+        tree_server_folders(tree, server, source, depth, mut rows)
+        return rows
+    }
+    let loaded = tree_load_of(tree, server, core.Path.Server) ?? {
+        rows.push(engine_note(depth, engine_connecting_note, false))
+        return rows
+    }
+    match loaded {
+        Failed(reason) => rows.push(engine_note(depth, reason, true))
+        _ => rows.push(engine_note(depth, engine_connecting_note, false))
+    }
+    rows
+}
+
+pub fn tree_verified(tree: ServerTree, server: str) -> bool {
+    maps.has(tree.verified, server)
+}
+
+pub fn tree_failed(tree: ServerTree, server: str) -> bool {
+    match tree_load_of(tree, server, core.Path.Server) {
+        some(load) => {
+            match load {
+                Failed(_) => true
+                _ => false
+            }
+        }
+        none => false
+    }
+}

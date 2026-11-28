@@ -1,0 +1,304 @@
+import app
+import std/file
+import std/json
+import std/os
+import std/slices
+import std/text
+import win32
+
+const ads_root = "ROOT"
+const ads_folder = "azuredatastudio"
+const ads_user_folder = "User"
+const ads_settings_file = "settings.json"
+const ads_target_prefix = "Microsoft.SqlTools|itemtype:Profile|id:providerName:"
+const ads_group_separator = " / "
+const ads_max_group_depth = 16
+const ads_sql_login = "SqlLogin"
+const ads_sql_server = "MSSQL"
+const ads_postgres = "PGSQL"
+
+/// The saved passwords Azure Data Studio keeps in Windows Credential Manager: the target names to match and a reader of one target.
+pub struct AdsCredentials {
+    pub targets: str[]
+    pub read: fn(str) -> str?
+}
+
+struct AdsPair {
+    key: str
+    value: str
+}
+
+struct AdsSearch {
+    provider: str
+    required: AdsPair[]
+}
+
+struct AdsPlace {
+    kind: Kind
+    server: str
+    port: i64?
+    database: str
+    tls: Tls
+    searches: AdsSearch[]
+}
+
+struct AdsCandidate {
+    profile: Profile
+    password: str?
+    saved: bool
+    searches: AdsSearch[]
+}
+
+struct AdsGroup {
+    id: str
+    name: str
+    parent: str
+}
+
+/// Where Azure Data Studio keeps its user settings, when Windows reports an application data folder.
+pub fn ads_settings_path() -> str? {
+    let base = os.config_dir() ?? return none
+    let user = file.child_path(file.child_path(base, ads_folder), ads_user_folder)
+    file.child_path(user, ads_settings_file)
+}
+
+/// Reads the saved passwords of Azure Data Studio from Windows Credential Manager.
+pub fn ads_credentials_native() -> AdsCredentials ! app.SettingsError {
+    let targets = win32.credential_targets(ads_target_prefix) catch {
+        error => fail app.SettingsError.Message("The credential store is unavailable: {win32.describe_credential(error)}")
+    }
+    AdsCredentials { targets, read: fn(target: str) -> str? { win32.read_credential_target(target) or none } }
+}
+
+fn ads_text(options: json.Value, key: str) -> str {
+    text.trim(json.text_of(options, key))
+}
+
+fn ads_list(settings: json.Value, key: str) -> json.Value[] {
+    let found = json.get(settings, key) ?? return []
+    match found {
+        Array(items) => items
+        _ => []
+    }
+}
+
+fn ads_number_port(number: i64) -> i64? {
+    if number < 1 || number > 65535 {
+        return none
+    }
+    number
+}
+
+fn ads_port(options: json.Value) -> i64? {
+    let value = json.get(options, "port") ?? return none
+    match value {
+        Int(number) => ads_number_port(number)
+        Str(digits) => import_port(digits)
+        _ => none
+    }
+}
+
+fn ads_tls(mode: str) -> Tls {
+    match mode {
+        "disable" => Tls.Disable
+        "require" => Tls.Require
+        "verify-ca" => Tls.VerifyFull
+        "verify-full" => Tls.VerifyFull
+        _ => Tls.Prefer
+    }
+}
+
+fn ads_groups_of(settings: json.Value) -> AdsGroup[] {
+    var found: AdsGroup[] = []
+    for entry in ads_list(settings, "datasource.connectionGroups") {
+        let id = json.field_text(entry, "id") ?? continue
+        found.push(AdsGroup { id, name: ads_text(entry, "name"), parent: ads_text(entry, "parentId") })
+    }
+    found
+}
+
+fn ads_group_named(groups: AdsGroup[], id: str) -> AdsGroup? {
+    var found: AdsGroup? = none
+    for group in groups {
+        if group.id == id {
+            found = group
+        }
+    }
+    found
+}
+
+fn ads_group_path(groups: AdsGroup[], id: str) -> str {
+    var names: str[] = []
+    var current = id
+    var walking = true
+    for walking && names.len < ads_max_group_depth {
+        match ads_group_named(groups, current) {
+            some(node) => {
+                if node.name == ads_root {
+                    walking = false
+                } else {
+                    names.push(node.name)
+                    current = node.parent
+                }
+            }
+            none => {
+                walking = false
+            }
+        }
+    }
+    slices.reverse(mut names)
+    text.join(names, ads_group_separator)
+}
+
+fn ads_search(provider: str, required: AdsPair[]) -> AdsSearch {
+    AdsSearch { provider, required }
+}
+
+fn ads_sql_server_place(options: json.Value, user: str) -> AdsPlace {
+    let address = ads_text(options, "server")
+    var server = address
+    var port: i64? = none
+    let cut = text.last_cut(address, ",")
+    if cut.found {
+        let parsed = import_port(cut.after)
+        if parsed != none {
+            server = text.trim(cut.before)
+            port = parsed
+        }
+    }
+    let named = ads_text(options, "database")
+    let database = if named.len > 0 { named } else { "master" }
+    let searches = [
+        ads_search(ads_sql_server, [AdsPair { key: "database", value: named }, AdsPair { key: "server", value: address }, AdsPair { key: "user", value: user }])
+        ads_search(ads_sql_server, [AdsPair { key: "server", value: address }, AdsPair { key: "user", value: user }])
+    ]
+    AdsPlace { kind: Kind.SqlServer, server, port, database, tls: Tls.Prefer, searches }
+}
+
+fn ads_postgres_place(options: json.Value, user: str) -> AdsPlace {
+    let host = ads_text(options, "host")
+    let named = ads_text(options, "dbname")
+    let database = if named.len > 0 { named } else { "postgres" }
+    let searches = [
+        ads_search(ads_postgres, [AdsPair { key: "dbname", value: named }, AdsPair { key: "host", value: host }, AdsPair { key: "user", value: user }])
+        ads_search(ads_postgres, [AdsPair { key: "host", value: host }, AdsPair { key: "user", value: user }])
+    ]
+    AdsPlace { kind: Kind.Postgres, server: host, port: ads_port(options), database, tls: ads_tls(ads_text(options, "sslmode")), searches }
+}
+
+fn ads_place(provider: str, options: json.Value, user: str) -> AdsPlace? {
+    match provider {
+        "MSSQL" => ads_sql_server_place(options, user)
+        "PGSQL" => ads_postgres_place(options, user)
+        _ => none
+    }
+}
+
+fn ads_saved(connection: json.Value) -> bool {
+    let value = json.get(connection, "savePassword") ?? return false
+    match value {
+        Bool(flag) => flag
+        _ => false
+    }
+}
+
+fn ads_candidate(connection: json.Value, groups: AdsGroup[]) -> AdsCandidate? {
+    let options = json.get(connection, "options") ?? return none
+    if ads_text(options, "authenticationType") != ads_sql_login {
+        return none
+    }
+    let user = ads_text(options, "user")
+    let place = ads_place(json.text_of(connection, "providerName"), options, user) ?? return none
+    if place.server.len == 0 || user.len == 0 {
+        return none
+    }
+    let named = ads_text(options, "connectionName")
+    let name = if named.len > 0 { named } else { "{user}@{place.server}" }
+    let group_id = json.field_text(connection, "groupId") ?? ""
+    let group = ads_group_path(groups, group_id)
+    let typed = ads_text(options, "password")
+    var password: str? = none
+    if typed.len > 0 {
+        password = typed
+    }
+    let read_only = text.equal_fold(ads_text(options, "applicationIntent"), "ReadOnly")
+    let created = profile_new(name, place.kind, place.server, place.port, place.database, user, place.tls)
+    let profile = profile_with_options(profile_in_group(created, group), Options { read_only })
+    AdsCandidate { profile, password, saved: ads_saved(connection), searches: place.searches }
+}
+
+fn ads_matches(target: str, search: AdsSearch) -> bool {
+    let lead = "{ads_target_prefix}{search.provider}|"
+    let rest = text.strip_prefix(target, lead) ?? return false
+    var wanted = 0
+    for part in text.split(rest, '|') {
+        if wanted < search.required.len {
+            let pair = search.required[wanted]
+            if part == "{pair.key}:{pair.value}" {
+                wanted += 1
+            }
+        }
+    }
+    wanted == search.required.len
+}
+
+fn ads_password(candidate: AdsCandidate, credentials: AdsCredentials) -> str? {
+    if candidate.password != none {
+        return candidate.password
+    }
+    if !candidate.saved {
+        return none
+    }
+    for search in candidate.searches {
+        for target in credentials.targets {
+            if !ads_matches(target, search) {
+                continue
+            }
+            let found = credentials.read(target)
+            if found != none {
+                return found
+            }
+        }
+    }
+    none
+}
+
+fn ads_group_before(left: str, right: str) -> bool {
+    left < right
+}
+
+fn ads_groups_listed(groups: AdsGroup[]) -> str[] {
+    var paths: str[] = []
+    for group in groups {
+        let path = ads_group_path(groups, group.id)
+        if path.len > 0 {
+            paths.push(path)
+        }
+    }
+    slices.sort_by(mut paths, ads_group_before)
+    paths
+}
+
+/// Maps the connections and groups in Azure Data Studio's settings, JSON with comments and trailing commas, onto profiles. Only SQL login connections to SQL Server and PostgreSQL come across; the rest count as unsupported.
+pub fn ads_import_text(source: str, path: str, credentials: AdsCredentials) -> Import ! app.SettingsError {
+    let settings = json.parse(bytes(app.without_comments(source))) catch {
+        error => fail app.SettingsError.Message("{path} is not valid settings: {app.describe_serde(error)}")
+    }
+    let groups = ads_groups_of(settings)
+    let entries = ads_list(settings, "datasource.connections")
+    var connections: Imported[] = []
+    for entry in entries {
+        let candidate = ads_candidate(entry, groups) ?? continue
+        connections.push(Imported { profile: candidate.profile, password: ads_password(candidate, credentials) })
+    }
+    Import { connections, groups: ads_groups_listed(groups), unsupported: entries.len - connections.len }
+}
+
+/// Reads Azure Data Studio's settings file and the passwords it saved.
+pub fn ads_import_file(path: str, credentials: AdsCredentials) -> Import ! app.SettingsError {
+    let source = file.read_text(path) catch {
+        NotFound => fail app.SettingsError.Message("Azure Data Studio's settings were not found at {path}.")
+        error => fail app.SettingsError.Message("{path} cannot be read: {app.describe_io(error)}")
+    }
+    ads_import_text(source, path, credentials)?
+}

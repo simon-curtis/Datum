@@ -1,0 +1,346 @@
+import git
+import islands = std/ui/islands
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+const scm_message_hint: str = "Message (Ctrl+Enter to commit)"
+const scm_message_height: f32 = 40.0
+pub const scm_list_id: str = "git-rows"
+const scm_row_group: str = "git-row"
+
+fn scm_status_colour(look: islands.Theme, status: git.Status) -> geometry.Color {
+    match status {
+        Modified => look.warn
+        TypeChanged => look.warn
+        Added => look.ok
+        Untracked => look.ok
+        Deleted => look.danger
+        Conflicted => look.danger
+        Renamed => look.accent
+        Copied => look.accent
+    }
+}
+
+fn scm_chevron(expanded: bool) -> ui.Element {
+    islands.small_icon(if expanded { "chevron-down" } else { "chevron-right" })
+}
+
+fn scm_revealed(look: islands.Theme) -> fn(ui.Visual) -> ui.Visual {
+    fn(visual: ui.Visual) -> ui.Visual { visual.with_background(look.hover).with_text_color(look.muted) }
+}
+
+fn scm_action_button(look: islands.Theme, name: str, glyph: str, tip: str, clicked: fn()) -> ui.Element {
+    let button = ui.row(ui.div()).id(name).size(22.0, 22.0).shrink(0.0).items_center().justify_center().rounded(islands.radius).cursor(platform.Cursor.Pointer).text_color(look.muted).hover(scm_revealed(look)).on_click(islands.click(clicked)).child(islands.icon(glyph, islands.tool_icon_size))
+    islands.tooltip(look, button, tip)
+}
+
+fn scm_hidden_until_hovered(buttons: ui.Element) -> ui.Element {
+    buttons.opacity(0.0).group_hover(scm_row_group, fn(visual: ui.Visual) -> ui.Visual { visual.with_opacity(1.0) })
+}
+
+fn scm_actions(state: ui.Signal[Shell], look: islands.Theme, position: i64, scope: ScmScope, openable: bool, shown: bool) -> ui.Element {
+    var buttons: ui.Element[] = []
+    match scope.change {
+        some(at) => {
+            if openable {
+                let opened = fn() { scm_choose_change(state, scope.repository, at, true) }
+                buttons.push(scm_action_button(look, "git-row-{position}-open", "external-link", "Open file", opened))
+            }
+        }
+        none => {}
+    }
+    for act in scm_acts(scope.area) {
+        let clicked = fn() { scm_act(state, act, scope) }
+        buttons.push(scm_action_button(look, "git-row-{position}-{scm_act_name(act)}", scm_act_glyph(act), scm_act_label(act, scope.change == none), clicked))
+    }
+    let row = ui.row(ui.div()).shrink(0.0).children(buttons)
+    if shown {
+        return row
+    }
+    scm_hidden_until_hovered(row)
+}
+
+fn scm_base(look: islands.Theme, name: str, selected: bool, depth: i64, clicked: fn(ui.ClickEvent)) -> ui.Element {
+    islands.row_with_clicks(look, name, selected, clicked).group(scm_row_group).height(scm_row_height).gap(islands.step(1.0)).padding_xy(0.0, 0.0).child(spacer(scm_indent_of(depth) - islands.step(1.0)))
+}
+
+fn scm_flexible(label: str) -> ui.Element {
+    ui.div().grow(1.0).overflow_hidden().child(ui.text(label))
+}
+
+fn scm_note_row(look: islands.Theme, message: str, failed: bool, depth: i64) -> ui.Element {
+    let colour = if failed { look.danger } else { look.faint }
+    let lead = scm_indent_of(depth) + scm_indent + scm_note_extra
+    let reserve = ui.div().width(0.0).height(scm_row_height).shrink(0.0)
+    ui.row(ui.div()).items_center().shrink(0.0).text_size(islands.small_size).text_color(colour).child(reserve).child(spacer(lead)).child(ui.text(message).grow(1.0)).child(spacer(islands.step(2.0)))
+}
+
+fn scm_heading_row(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, position: i64, row: ScmRow, index: i64) -> ui.Element {
+    let scm = shell.source_control
+    let key = scm_key(scm_root_of(scm, index), none, "")
+    let clicked = islands.click(fn() { scm_update(state, fn(scm: ScmState) -> ScmState { scm_toggled(scm_targeted(scm, index), key) }) })
+    let folder_colour = if scm_target(scm) == some(index) { look.accent } else { look.muted }
+    var parts: ui.Element[] = [scm_chevron(row.expanded), islands.small_icon_in("folder-git-2", folder_colour), ui.text(scm_repository_name(scm, index)).shrink(0.0).font_weight(islands.semibold)]
+    match scm_snapshot(scm, index) {
+        some(snapshot) => parts.push(ui.text(git.branch_label(snapshot.branch)).grow(1.0).overflow_hidden().text_size(islands.small_size).text_color(look.faint))
+        none => {}
+    }
+    scm_base(look, "git-row-{position}", false, row.depth, clicked).children(parts).child(spacer(islands.step(1.0)))
+}
+
+fn scm_toggle_row(state: ui.Signal[Shell], key: str) -> fn(ui.ClickEvent) {
+    islands.click(fn() { scm_update(state, fn(scm: ScmState) -> ScmState { scm_toggled(scm, key) }) })
+}
+
+fn scm_pressed(state: ui.Signal[Shell], scope: ScmScope) -> fn(ui.MouseDownEvent) {
+    fn(event: ui.MouseDownEvent) {
+        let chosen = ui.get(state).source_control.menu ?? return
+        scm_update(state, fn(scm: ScmState) -> ScmState {
+            var next = scm
+            next.subject = scope
+            next.log.menu = none
+            next
+        })
+        panel_menu_opened(chosen, event.position)
+    }
+}
+
+fn scm_with_menu(row: ui.Element, state: ui.Signal[Shell], scope: ScmScope) -> ui.Element {
+    row.on_mouse_down(platform.Button.Right, scm_pressed(state, scope))
+}
+
+fn scm_group_row(state: ui.Signal[Shell], look: islands.Theme, position: i64, row: ScmRow, index: i64, area: git.Area, count: i64, root: str) -> ui.Element {
+    let scope = ScmScope { repository: index, area }
+    let title = ui.text(git.area_title(area)).grow(1.0).overflow_hidden().text_size(islands.small_size).text_color(look.text)
+    let base = scm_base(look, "git-row-{position}", false, row.depth, scm_toggle_row(state, scm_key(root, some(area), ""))).child(scm_chevron(row.expanded)).child(title).child(scm_actions(state, look, position, scope, false, false)).child(islands.kbd(look, "{count}")).child(spacer(0.0))
+    scm_with_menu(base, state, scope)
+}
+
+fn scm_directory_row(state: ui.Signal[Shell], look: islands.Theme, position: i64, row: ScmRow, index: i64, area: git.Area, folder: str, label: str, root: str) -> ui.Element {
+    let scope = ScmScope { repository: index, area, folder: some(folder) }
+    let glyph = if row.expanded { "folder-open" } else { "folder" }
+    let base = scm_base(look, "git-row-{position}", false, row.depth, scm_toggle_row(state, scm_key(root, some(area), folder))).child(scm_chevron(row.expanded)).child(islands.small_icon(glyph)).child(scm_flexible(label)).child(scm_actions(state, look, position, scope, false, false)).child(spacer(0.0))
+    scm_with_menu(base, state, scope)
+}
+
+fn scm_choose(state: ui.Signal[Shell], index: i64, change: i64) -> fn(ui.ClickEvent) {
+    fn(event: ui.ClickEvent) { scm_choose_change(state, index, change, event.click_count > 1) }
+}
+
+fn scm_letter_box(look: islands.Theme, status: git.Status) -> ui.Element {
+    ui.row(ui.div()).width(14.0).shrink(0.0).justify_center().text_size(islands.small_size).text_color(scm_status_colour(look, status)).child(ui.text(git.status_letter(status)))
+}
+
+fn scm_changed_row(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, position: i64, row: ScmRow, index: i64, at: i64) -> ui.Element {
+    let scm = shell.source_control
+    let found = scm_change_at(scm, index, at) ?? return ui.div().height(scm_row_height).shrink(0.0)
+    let selected = scm_is_selected(scm, index, found)
+    let scope = ScmScope { repository: index, area: found.area, change: some(at) }
+    let glyph = if scm_is_sql(found.path) { "file-code" } else { "file" }
+    let detail = scm_detail(found, scm.tree) ?? ""
+    let marker = ui.div().size(islands.small_icon_size, islands.small_icon_size).shrink(0.0)
+    let openable = found.status != git.Status.Deleted
+    let base = scm_base(look, "git-row-{position}", selected, row.depth, scm_choose(state, index, at)).child(marker).child(islands.small_icon(glyph)).child(ui.text(scm_file_name(found.path)).shrink(0.0)).child(scm_flexible(detail).text_size(islands.small_size).text_color(look.faint)).child(scm_actions(state, look, position, scope, openable, selected)).child(scm_letter_box(look, found.status)).child(spacer(0.0))
+    scm_with_menu(base, state, scope)
+}
+
+fn scm_row(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, position: i64, row: ScmRow) -> ui.Element {
+    let scm = shell.source_control
+    match row.line {
+        Heading(index) => scm_heading_row(state, shell, look, position, row, index)
+        Group(index, area, count) => scm_group_row(state, look, position, row, index, area, count, scm_root_of(scm, index))
+        Directory(index, area, folder, label) => scm_directory_row(state, look, position, row, index, area, folder, label, scm_root_of(scm, index))
+        Changed(index, at) => scm_changed_row(state, shell, look, position, row, index, at)
+        Note(message, failed) => scm_note_row(look, message, failed, row.depth)
+    }
+}
+
+fn scm_branch_chip(look: islands.Theme, label: str) -> ui.Element {
+    ui.row(ui.div()).items_center().gap(islands.step(1.0)).overflow_hidden().text_size(islands.small_size).text_color(look.faint).child(islands.small_icon("git-branch")).child(ui.text(label))
+}
+
+fn scm_transfer_button(state: ui.Signal[Shell], scm: ScmState, look: islands.Theme, transfer: ScmTransfer) -> ui.Element {
+    let glyph = if scm.transferring == some(transfer) { "loader-circle" } else { scm_transfer_glyph(transfer) }
+    let button = islands.icon_button(look, scm_transfer_name(transfer), glyph, fn() { scm_transfer(state, transfer) })
+    islands.tooltip(look, button, scm_transfer_label(transfer))
+}
+
+fn scm_header(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    var heading: ui.Element[] = [islands.panel_title(look, panel_title(Panel.SourceControl))]
+    match scm_branch(shell.source_control) {
+        some(label) => heading.push(scm_branch_chip(look, label))
+        none => {}
+    }
+    let leading = ui.row(ui.div()).items_center().gap(islands.step(2.0)).overflow_hidden().children(heading)
+    let view_glyph = if shell.source_control.tree { "list" } else { "list-tree" }
+    let flip = fn() { scm_update(state, scm_flipped) }
+    let rediscover = fn() { scm_discover(state) }
+    let collapse = fn() { scm_update(state, scm_collapsed_all) }
+    let view_tip = if shell.source_control.tree { "View as list" } else { "View as tree" }
+    let view = islands.icon_button(look, "git-view", view_glyph, flip)
+    let refresh = islands.icon_button(look, "git-refresh", "refresh-cw", rediscover)
+    let fold = islands.icon_button(look, "git-collapse", "chevrons-down-up", collapse)
+    let trailing = [scm_transfer_button(state, shell.source_control, look, ScmTransfer.Pull), scm_transfer_button(state, shell.source_control, look, ScmTransfer.Push), islands.tooltip(look, view, view_tip), islands.tooltip(look, refresh, "Refresh"), islands.tooltip(look, fold, "Collapse all")]
+    islands.panel_header(look, leading, trailing)
+}
+
+fn scm_problem_block(look: islands.Theme, problem: str) -> ui.Element {
+    let message = ui.div().padding(islands.step(2.0)).text_size(islands.small_size).text_color(look.danger).child(ui.text(problem))
+    ui.column(ui.div()).shrink(0.0).child(message).child(islands.line(look))
+}
+
+fn scm_rows_between(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, rows: ScmRow[]) -> fn(i64, i64) -> ui.Element[] {
+    fn(first: i64, end: i64) -> ui.Element[] {
+        var views: ui.Element[] = []
+        for position in first..end {
+            views.push(scm_row(state, shell, look, position, rows[position]))
+        }
+        views
+    }
+}
+
+fn scm_list(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let rows = scm_rows(shell.source_control)
+    ui.uniform_list(scm_list_id, rows.len, scm_rows_between(state, shell, look, rows)).grow(1.0).padding(islands.step(1.0)).scrollbar(islands.scrollbars(look))
+}
+
+fn scm_copy_item(chosen: PanelMenu, label: str, content: str) -> islands.MenuItem {
+    islands.plain(label, "copy", fn() { panel_copy(chosen, content) })
+}
+
+pub fn scm_menu_items(state: ui.Signal[Shell], scm: ScmState) -> islands.MenuItem[] {
+    let chosen = scm.menu ?? return []
+    match scm.log.menu {
+        some(wanted) => return commits_menu_items(state, scm, wanted)
+        none => {}
+    }
+    let scope = scm.subject ?? return []
+    let tracked = scm_tracked_at(scm, scope.repository) ?? return []
+    var items: islands.MenuItem[] = []
+    var place: str? = none
+    var relative: str? = none
+    match scope.change {
+        some(at) => {
+            let found = scm_change_at(scm, scope.repository, at) ?? return []
+            items.push(islands.plain("Open changes", "file-diff", fn() { scm_choose_change(state, scope.repository, at, false) }))
+            if found.status != git.Status.Deleted {
+                items.push(islands.plain("Open file", "external-link", fn() { scm_choose_change(state, scope.repository, at, true) }))
+            }
+            place = git.file_path(tracked.repository, found.path)
+            relative = found.path
+        }
+        none => {
+            match scope.folder {
+                some(folder) => {
+                    place = git.file_path(tracked.repository, folder)
+                }
+                none => {}
+            }
+        }
+    }
+    for act in scm_acts(scope.area) {
+        items.push(islands.plain(scm_act_label(act, scope.change == none), scm_act_glyph(act), fn() { scm_act(state, act, scope) }))
+    }
+    match place {
+        some(location) => {
+            items.push(islands.plain("Reveal in File Explorer", "folder-open", fn() { panel_reveal(location) }))
+            items.push(scm_copy_item(chosen, "Copy path", location))
+        }
+        none => {}
+    }
+    match relative {
+        some(path) => items.push(scm_copy_item(chosen, "Copy relative path", path))
+        none => {}
+    }
+    items
+}
+
+pub fn scm_composer_height() -> f32 {
+    islands.step(2.0) * 3.0 + scm_message_height + islands.control_height + 1.0
+}
+
+fn scm_message_source(state: ui.Signal[Shell]) -> ui.LineSource {
+    let count = fn() -> i64 { ui.get(state).source_control.message.len }
+    let line = fn(at: i64) -> str { scm_message_line(ui.get(state).source_control, at) }
+    let edit = fn(text_edit: ui.TextEdit) { scm_message_applied(state, text_edit) }
+    ui.line_source(count, line, edit)
+}
+
+fn scm_message_line(scm: ScmState, line: i64) -> str {
+    if line < 0 || line >= scm.message.len {
+        return ""
+    }
+    scm.message[line]
+}
+
+pub fn scm_message_key(scm: ScmState) -> str {
+    "git-message-text-{scm.message_epoch}"
+}
+
+fn scm_message_box(state: ui.Signal[Shell], scm: ScmState, look: islands.Theme) -> ui.Element {
+    let row = row_height(islands.body_size)
+    let height = scm_message_height + f32(scm_message_shown(scm) - 1) * row
+    let width = ui.get(state).widths.panel - 2.0 - islands.step(2.0) * 4.0
+    let committed = fn() { scm_commit(state) }
+    let area = ui.text_area(scm_message_source(state)).id(scm_message_key(scm)).key_context(commit_context).on_action(commit_action, committed).size(width, row * f32(scm_message_shown(scm))).shrink(0.0).text_size(islands.body_size).line_height(row).text_color(look.text)
+    var layers: ui.Element[] = []
+    if scm_message_empty(scm) {
+        layers.push(ui.text(scm_message_hint).absolute().top((height - row) / 2.0).left(islands.step(2.0)).line_height(row).text_color(look.faint).text_size(islands.body_size).nowrap())
+    }
+    layers.push(area)
+    ui.row(ui.div()).id("git-message").relative().height(height).shrink(0.0).items_center().padding_xy(islands.step(2.0), 0.0).rounded(islands.radius).background(look.control).children(layers)
+}
+
+fn scm_composer(state: ui.Signal[Shell], scm: ScmState, look: islands.Theme) -> ui.Element {
+    let kind = if scm_commit_ready(scm) { islands.ButtonKind.Primary } else { islands.ButtonKind.Unavailable }
+    let glyph_colour = if scm_commit_ready(scm) { look.on_accent } else { look.faint }
+    let commit = islands.button(look, "git-commit", scm_commit_label(scm), kind, fn() { scm_commit(state) }).child(islands.small_icon_in("check", glyph_colour))
+    let fields = ui.column(ui.div()).shrink(0.0).gap(islands.step(2.0)).padding(islands.step(2.0)).child(scm_message_box(state, scm, look)).child(commit)
+    ui.column(ui.div()).shrink(0.0).child(fields).child(islands.line(look))
+}
+
+fn scm_changes_header(state: ui.Signal[Shell], scm: ScmState, look: islands.Theme) -> ui.Element {
+    var trailing: ui.Element[] = [ui.div().grow(1.0)]
+    let count = scm_change_count(scm)
+    if count > 0 {
+        trailing.push(islands.kbd(look, "{count}"))
+    }
+    islands.section_header(look, "git-changes-toggle", "CHANGES", scm.changes_open, fn() { scm_update(state, scm_changes_toggled) }, trailing)
+}
+
+fn scm_body(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let scm = shell.source_control
+    if scm.tracked.len == 0 {
+        let message = if scm.discovering { scm_looking_text } else { git_empty_text }
+        let note = ui.div().padding(islands.step(3.0)).text_size(islands.small_size).text_color(look.faint).child(ui.text(message))
+        return column_body().child(note)
+    }
+    var parts: ui.Element[] = [scm_changes_header(state, scm, look)]
+    if scm.changes_open {
+        parts.push(scm_composer(state, scm, look))
+        match scm.problem {
+            some(problem) => parts.push(scm_problem_block(look, problem))
+            none => {}
+        }
+        parts.push(scm_list(state, shell, look))
+    }
+    for part in commits_section(state, shell, look) {
+        parts.push(part)
+    }
+    column_body().children(parts)
+}
+
+fn scm_problem_line(look: islands.Theme, problem: str) -> ui.Element {
+    ui.div().shrink(0.0).padding_xy(islands.step(3.0), islands.step(1.0)).text_size(islands.small_size).text_color(look.danger).child(ui.text(problem))
+}
+
+pub fn scm_panel(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    scm_pump(state, shell)
+    var problems: ui.Element[] = []
+    for problem in shell.source_control.problems {
+        problems.push(scm_problem_line(look, problem))
+    }
+    let menu = panel_menu_view(look, shell.source_control.menu, scm_menu_items(state, shell.source_control))
+    ui.column(ui.div()).grow(1.0).overflow_hidden().child(scm_header(state, shell, look)).child(scm_body(state, shell, look)).children(problems).child(menu)
+}

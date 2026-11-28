@@ -1,0 +1,284 @@
+import core
+import forms
+import islands = std/ui/islands
+import pg
+import std/ui
+
+pub const tree_confirm_dialog_id: str = "tree-statement-dialog"
+const tree_no_script_note: str = "There is no script for this item"
+
+/// How a statement run from the tree changes what the tree shows afterwards: an object added under the path reloads the path, a changed object reloads the group that holds it, and a removed one does that and moves a selection off it.
+pub enum TreeAfter {
+    Added
+    Changed
+    Removed
+}
+
+/// A statement to run on the connection under `server` for the object at `path`.
+pub struct TreeStatement {
+    pub server: str
+    pub path: core.Path
+    pub sql: str
+    pub after: TreeAfter
+    pub shown: str? = none
+    pub parts: str[] = []
+}
+
+/// A statement waiting for the person to confirm it, and the verb its button carries.
+pub struct TreeConfirmation {
+    pub statement: TreeStatement
+    pub verb: str
+}
+
+/// A script to ask the catalog for, or the object's own definition when `script` is none, and what to do with it: open it in a new query tab, or open it and run it.
+pub struct TreeScript {
+    pub server: str
+    pub path: core.Path
+    pub script: core.Script?
+    pub run: bool
+}
+
+fn tree_failure_reported(shell: Shell, reason: str) -> Shell {
+    tree_with(shell, tree_reported(shell.servers.tree, reason, true))
+}
+
+fn tree_connection_lost(state: ui.Signal[Shell]) {
+    ui.update(state, fn(shell: Shell) -> Shell { tree_failure_reported(shell, engine_closed_reason) })
+}
+
+/// Opens a new query tab on `base`'s connection and `database`, holding `body`.
+pub fn tree_query_added(shell: Shell, base: Target, database: str?, body: str) -> Shell {
+    let chosen = database ?? base.database
+    let target = Target { id: base.id, label: base.label, kind: base.kind, database: chosen }
+    with_tabs(shell, tabs_untitled(shell.tabs, body, some(target)))
+}
+
+/// Opens a new query tab on the connection under `id` and, when asked, runs it. Nothing opens, and nothing runs, when the connection is gone.
+pub fn tree_query_opened_with(state: ui.Signal[Shell], id: str, database: str?, body: str, run: bool) {
+    let base = tree_target(ui.get(state), id) ?? return
+    ui.update(state, fn(shell: Shell) -> Shell { tree_query_added(shell, base, database, body) })
+    if run {
+        run_active(state)
+    }
+}
+
+fn tree_inspected_text(answer: core.Answer[core.Inspection]) -> core.Answer[str] {
+    match answer.failure {
+        some(reason) => return core.unanswered_by[str](reason)
+        none => {}
+    }
+    let found = answer.value ?? return core.unanswered_by[str](tree_no_script_note)
+    match found {
+        Text(body) => core.answered(body)
+        Table(_) => core.unanswered_by[str](tree_no_script_note)
+    }
+}
+
+fn tree_script_answer(link: *EngineLink, request: TreeScript) -> core.Answer[str] {
+    match request.script {
+        some(script) => engine_script(link, request.path, script)
+        none => {
+            let inspected = engine_inspect(link, request.path, core.Aspect.Sql)
+            tree_inspected_text(inspected)
+        }
+    }
+}
+
+fn tree_script_job(post: ui.Handle, state: ui.Signal[Shell], link: *EngineLink, request: TreeScript) {
+    let answer = tree_script_answer(link, request)
+    ui.post(post, fn() { tree_script_settled(state, request, answer) })
+}
+
+fn tree_script_settled(state: ui.Signal[Shell], request: TreeScript, answer: core.Answer[str]) {
+    match answer.failure {
+        some(reason) => {
+            ui.update(state, fn(shell: Shell) -> Shell { tree_failure_reported(shell, reason) })
+            return
+        }
+        none => {}
+    }
+    let body = answer.value ?? return
+    tree_query_opened_with(state, request.server, core.path_database(request.path), body, request.run)
+}
+
+/// Asks the catalog for a script of an object and opens it in a new query tab, running it when `request.run` is set. A failure is reported in the Servers status strip.
+pub fn tree_script_requested(state: ui.Signal[Shell], request: TreeScript) {
+    let shell = ui.get(state)
+    let link = tree_link(shell, request.server) ?? return tree_connection_lost(state)
+    let post = shell.host.post ?? return
+    spawn tree_script_job(post, state, link, request)
+}
+
+/// Opens the PostgreSQL template for a new object of `kind` under the group at `path`.
+pub fn tree_template_opened(state: ui.Signal[Shell], server: str, path: core.Path, kind: core.Kind) {
+    let body = pg.template(kind, path)
+    tree_query_opened_with(state, server, core.path_database(path), body, false)
+}
+
+fn tree_statement_database(path: core.Path) -> str {
+    match path {
+        Database(_) => ""
+        _ => core.path_database(path) ?? ""
+    }
+}
+
+fn tree_statement_status(statement: TreeStatement, answer: core.Answer[EngineScalar]) -> TreeStatus {
+    match answer.failure {
+        some(reason) => TreeStatus { text: reason, failed: true }
+        none => {
+            let scalar = answer.value ?? EngineScalar { value: none }
+            TreeStatus { text: tree_outcome_text(statement.path, statement.shown ?? statement.sql, scalar.value), failed: false }
+        }
+    }
+}
+
+fn tree_statement_refreshes(statement: TreeStatement) -> core.Path {
+    if statement.after == TreeAfter.Added {
+        return statement.path
+    }
+    core.path_parent(statement.path) ?? core.Path.Server
+}
+
+fn tree_statement_selected(shell: Shell, statement: TreeStatement) -> bool {
+    let subject = shell.servers.tree.selected ?? return false
+    let path = subject.path ?? return false
+    subject.server == statement.server && core.paths_equal(path, statement.path)
+}
+
+fn tree_server_picked(shell: Shell, server: str) -> Shell {
+    let key = connection_key(server)
+    let subject = TreeSubject { key, server, kind: RowKind.Connection, refresh: some(core.Path.Server) }
+    var next = key_selected(shell, key)
+    var list = next.servers
+    list.tree = tree_with_selected(list.tree, some(subject))
+    next = with_servers(next, list)
+    details_subject_set(next, none)
+}
+
+/// Applies what a statement did to the tree: the status line, a reload of what it changed and, for a dropped object that was selected, the selection moving to its connection.
+pub fn tree_statement_settled(shell: Shell, statement: TreeStatement, answer: core.Answer[EngineScalar]) -> Shell {
+    let status = tree_statement_status(statement, answer)
+    var next = shell
+    if statement.after == TreeAfter.Removed && !status.failed && tree_statement_selected(shell, statement) {
+        next = tree_server_picked(shell, statement.server)
+    }
+    var tree = next.servers.tree
+    let refreshed = tree_statement_refreshes(statement)
+    if !core.path_is_leaf(refreshed) {
+        tree = tree_reloaded(tree, statement.server, refreshed, tree_link(next, statement.server))
+    }
+    tree = tree_reported(tree, status.text, status.failed)
+    tree_with(next, tree)
+}
+
+/// Runs `batches` in order on the connection and stops at the first that fails. Several texts that end in a failure answer with how many statements were applied before it, since each earlier text had already committed.
+pub fn tree_batches_executed(batches: forms.Batch[], execute: fn(str) -> core.Answer[EngineScalar]) -> core.Answer[EngineScalar] {
+    var total = 0
+    for batch in batches {
+        total += batch.count
+    }
+    var applied = 0
+    var answer = core.unanswered_by[EngineScalar]("There is nothing to run")
+    for batch in batches {
+        answer = execute(batch.sql)
+        match answer.failure {
+            some(reason) => {
+                if batches.len > 1 {
+                    return core.unanswered_by[EngineScalar]("{applied} of {total} applied: {reason}")
+                }
+                return answer
+            }
+            none => {
+                applied += batch.count
+            }
+        }
+    }
+    answer
+}
+
+fn tree_statement_job(post: ui.Handle, state: ui.Signal[Shell], link: *EngineLink, statement: TreeStatement) {
+    let database = tree_statement_database(statement.path)
+    let parts = if statement.parts.len > 0 { statement.parts } else { [statement.sql] }
+    let batches = forms.batches(parts)
+    let execute = fn(sql: str) -> core.Answer[EngineScalar] { engine_execute(link, database, sql) }
+    let answer = tree_batches_executed(batches, execute)
+    ui.post(post, fn() {
+        ui.update(state, fn(shell: Shell) -> Shell { tree_statement_settled(shell, statement, answer) })
+        tree_pump(state)
+        details_refresh(state)
+    })
+}
+
+/// Runs a statement on its connection, then reloads what it changed and reports its outcome in the Servers status strip. The statements of `parts` that PostgreSQL allows in one transaction go as one text, so a failure applies none of them; the ones it refuses in a transaction go one at a time, and a failure partway says how many were applied.
+pub fn tree_statement_run(state: ui.Signal[Shell], statement: TreeStatement) {
+    let shell = ui.get(state)
+    let link = tree_link(shell, statement.server) ?? return tree_connection_lost(state)
+    let post = shell.host.post ?? return
+    spawn tree_statement_job(post, state, link, statement)
+}
+
+/// The title of the card that asks before a statement runs.
+pub fn tree_confirm_title(verb: str, path: core.Path) -> str {
+    "{verb} {core.path_name(path)}?"
+}
+
+fn tree_confirmation_set(state: ui.Signal[Shell], asked: TreeConfirmation?) {
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var tree = shell.servers.tree
+        tree.confirming = asked
+        tree_with(shell, tree)
+    })
+}
+
+fn tree_confirmation_confirmed(state: ui.Signal[Shell], statement: TreeStatement) -> fn() {
+    fn() {
+        tree_confirmation_set(state, none)
+        tree_statement_run(state, statement)
+    }
+}
+
+fn tree_confirmation_dismissed(state: ui.Signal[Shell]) -> fn() {
+    fn() { tree_confirmation_set(state, none) }
+}
+
+fn tree_statement_asked(state: ui.Signal[Shell], statement: TreeStatement, verb: str) {
+    let shell = ui.get(state)
+    let cx = shell.host.context ?? return
+    let title = tree_confirm_title(verb, statement.path)
+    tree_confirmation_set(state, some(TreeConfirmation { statement, verb }))
+    islands.open_confirm_dialog(cx, islands.theme(shell.scheme), tree_confirm_dialog_id, title, statement.sql, verb, tree_confirmation_confirmed(state, statement), tree_confirmation_dismissed(state))
+}
+
+/// Runs a statement straight away, or after the person confirms it when it carries a verb.
+pub fn tree_statement_offered(state: ui.Signal[Shell], statement: TreeStatement, verb: str?) {
+    match verb {
+        some(word) => tree_statement_asked(state, statement, word)
+        none => tree_statement_run(state, statement)
+    }
+}
+
+fn tree_drop_job(post: ui.Handle, state: ui.Signal[Shell], link: *EngineLink, server: str, path: core.Path, cascade: bool) {
+    let answer = engine_script(link, path, core.Script.Drop(cascade))
+    ui.post(post, fn() { tree_drop_scripted(state, server, path, answer) })
+}
+
+fn tree_drop_scripted(state: ui.Signal[Shell], server: str, path: core.Path, answer: core.Answer[str]) {
+    match answer.failure {
+        some(reason) => {
+            ui.update(state, fn(shell: Shell) -> Shell { tree_failure_reported(shell, reason) })
+            return
+        }
+        none => {}
+    }
+    let sql = answer.value ?? return
+    let statement = TreeStatement { server, path, sql, after: TreeAfter.Removed }
+    tree_statement_offered(state, statement, some("Drop"))
+}
+
+/// Asks the catalog for the statement that drops the object, then asks before running it.
+pub fn tree_drop_requested(state: ui.Signal[Shell], server: str, path: core.Path, cascade: bool) {
+    let shell = ui.get(state)
+    let link = tree_link(shell, server) ?? return tree_connection_lost(state)
+    let post = shell.host.post ?? return
+    spawn tree_drop_job(post, state, link, server, path, cascade)
+}

@@ -1,0 +1,252 @@
+import core
+import std/text
+
+const index_not_scripted = "Choose an index to script"
+const index_only_create_or_drop = "Indexes script as CREATE or DROP"
+const index_object_match = "@Database = sql:variable(\"@Database\") and @Schema = sql:variable(\"@Schema\") and @Table = sql:variable(\"@Table\") and @Index = sql:variable(\"@Index\")"
+const word_characters = "[^A-Za-z0-9_@#$]"
+
+struct Indexed {
+    database: str
+    schema: str
+    table: str
+    index: str?
+}
+
+fn indexed_table(holder: core.Path, index: str?) -> Indexed? {
+    match holder {
+        Part(object, part) => {
+            if part != core.Part.Indexes {
+                return none
+            }
+            match *object {
+                Object(database, _, schema, name) => Indexed { database, schema, table: name, index }
+                _ => none
+            }
+        }
+        _ => none
+    }
+}
+
+fn indexed_of(path: core.Path) -> Indexed? {
+    match path {
+        Item(parent, name) => indexed_table(*parent, some(name))
+        _ => indexed_table(path, none)
+    }
+}
+
+fn indexed_qualified(indexed: Indexed) -> str {
+    "{identifier(indexed.schema)}.{identifier(indexed.table)}"
+}
+
+fn indexed_template(indexed: Indexed) -> str {
+    "CREATE NONCLUSTERED INDEX <index name, sysname, IX_{indexed.table}> ON {indexed_qualified(indexed)} (<key columns, sysname,>)\nINCLUDE (<included columns, sysname,>);"
+}
+
+fn index_statement(indexed: Indexed, index: str, row: core.Cell[], script: core.Script) -> str ! SessionError {
+    let qualified = indexed_qualified(indexed)
+    let name = identifier(index)
+    var constraint = ""
+    if flag(row, 7) {
+        constraint = "PRIMARY KEY"
+    } else if flag(row, 8) {
+        constraint = "UNIQUE"
+    }
+    var placed = ""
+    if cell(row, 10) != "" {
+        placed = " ON {cell(row, 10)}"
+    }
+    match script {
+        Drop(_) => {
+            if constraint != "" {
+                return "ALTER TABLE {qualified} DROP CONSTRAINT {name};"
+            }
+            return "DROP INDEX {name} ON {qualified};"
+        }
+        _ => {}
+    }
+    if constraint != "" {
+        return "ALTER TABLE {qualified} ADD CONSTRAINT {name} {constraint} {cell(row, 3)} ({cell(row, 4)}){placed};"
+    }
+    let kind = cell(row, 9)
+    if kind == "1" || kind == "2" {
+        let created = index_of(row)
+        return "CREATE {created.head} INDEX {name} ON {qualified} {created.columns}{placed};"
+    }
+    fail SessionError.Failed("{index} is a {text.lower(cell(row, 3))} index; Datum scripts clustered and nonclustered rowstore indexes")
+}
+
+fn index_access(plan: str) -> str {
+    let lines = [
+        "CROSS APPLY (",
+        "     SELECT [plan] = TRY_CAST({plan} AS XML)",
+        ") x",
+        "CROSS APPLY (",
+        "     SELECT",
+        "          [Read] = x.[plan].value('(//RelOp[IndexScan/Object[{index_object_match}]]/@PhysicalOp)[1]', 'NVARCHAR(60)'),",
+        "          [Any] = x.[plan].value('(//RelOp[*/Object[{index_object_match}]]/@PhysicalOp)[1]', 'NVARCHAR(60)')",
+        ") o",
+        "CROSS APPLY (",
+        "     SELECT",
+        "          [Access] = CASE WHEN o.[Read] IS NOT NULL THEN N'Read' WHEN x.[plan] IS NOT NULL THEN N'Write' END,",
+        "          [Operator] = ISNULL(o.[Read], o.[Any])",
+        ") a"
+    ]
+    text.join(lines, "\n")
+}
+
+fn index_usage_word(index: str) -> str {
+    let escaped = text.replace(text.replace(text.replace(index, "[", "[[]"), "%", "[%]"), "_", "[_]")
+    literal("%{word_characters}{escaped}{word_characters}%")
+}
+
+fn index_usage(indexed: Indexed, index: str) -> str {
+    let scope = identifier(indexed.database)
+    let object = literal(indexed_qualified(indexed))
+    let name = literal(index)
+    let word = index_usage_word(index)
+    let names = "DECLARE @Database NVARCHAR(258) = QUOTENAME(DB_NAME());\nDECLARE @Schema NVARCHAR(258) = QUOTENAME({literal(indexed.schema)});\nDECLARE @Table NVARCHAR(258) = QUOTENAME({literal(indexed.table)});\nDECLARE @Index NVARCHAR(258) = QUOTENAME({name});"
+    let cached = index_access("tp.[query_plan]")
+    let stored = text.replace(index_access("p.[query_plan]"), "\n", "\n     ")
+    let matched = "(x.[plan] IS NULL OR x.[plan].exist('//Object[{index_object_match}]') = 1)"
+    let lines = [
+        "USE {scope}",
+        "SET QUOTED_IDENTIFIER ON",
+        "SET NOCOUNT ON",
+        "GO",
+        "DECLARE @Object INT = OBJECT_ID({object});",
+        "DECLARE @IndexId INT = INDEXPROPERTY(@Object, {name}, 'IndexID');",
+        "SELECT",
+        "     [Seeks] = ISNULL(u.[user_seeks], 0),",
+        "     [Scans] = ISNULL(u.[user_scans], 0),",
+        "     [Lookups] = ISNULL(u.[user_lookups], 0),",
+        "     [Updates] = ISNULL(u.[user_updates], 0),",
+        "     [Last seek] = u.[last_user_seek],",
+        "     [Last scan] = u.[last_user_scan],",
+        "     [Last lookup] = u.[last_user_lookup],",
+        "     [Last update] = u.[last_user_update],",
+        "     [Counting since] = (SELECT x.[sqlserver_start_time] FROM [sys].[dm_os_sys_info] x)",
+        "FROM [sys].[indexes] i",
+        "LEFT JOIN [sys].[dm_db_index_usage_stats] u",
+        "     ON u.[database_id] = DB_ID() AND u.[object_id] = i.[object_id] AND u.[index_id] = i.[index_id]",
+        "WHERE i.[object_id] = @Object AND i.[index_id] = @IndexId;",
+        "SELECT",
+        "     [Range scans] = SUM(o.[range_scan_count]),",
+        "     [Singleton lookups] = SUM(o.[singleton_lookup_count]),",
+        "     [Leaf inserts] = SUM(o.[leaf_insert_count]),",
+        "     [Leaf updates] = SUM(o.[leaf_update_count]),",
+        "     [Leaf deletes] = SUM(o.[leaf_delete_count]),",
+        "     [Row lock waits] = SUM(o.[row_lock_wait_count]),",
+        "     [Row lock wait ms] = SUM(o.[row_lock_wait_in_ms]),",
+        "     [Page latch waits] = SUM(o.[page_latch_wait_count]),",
+        "     [Page IO latch wait ms] = SUM(o.[page_io_latch_wait_in_ms])",
+        "FROM [sys].[dm_db_index_operational_stats](DB_ID(), @Object, @IndexId, NULL) o",
+        "WHERE o.[object_id] = @Object AND o.[index_id] = @IndexId;",
+        "SELECT",
+        "     [Rows] = SUM(ps.[row_count]),",
+        "     [Size MB] = CAST(SUM(ps.[used_page_count]) * 8 / 1024.0 AS DECIMAL(18, 1)),",
+        "     [Partitions] = COUNT(*),",
+        "     [Statistics updated] = MAX(sp.[last_updated]),",
+        "     [Rows sampled] = MAX(sp.[rows_sampled]),",
+        "     [Modifications since] = MAX(sp.[modification_counter])",
+        "FROM [sys].[dm_db_partition_stats] ps",
+        "OUTER APPLY [sys].[dm_db_stats_properties](ps.[object_id], ps.[index_id]) sp",
+        "WHERE ps.[object_id] = @Object AND ps.[index_id] = @IndexId;",
+        names,
+        "WITH XMLNAMESPACES (DEFAULT 'http://schemas.microsoft.com/sqlserver/2004/07/showplan')",
+        "SELECT TOP (200)",
+        "     [Object] = OBJECT_SCHEMA_NAME(t.[objectid], t.[dbid]) + N'.' + OBJECT_NAME(t.[objectid], t.[dbid]),",
+        "     [Access] = a.[Access],",
+        "     [Operator] = a.[Operator],",
+        "     [Executions] = s.[execution_count],",
+        "     [Last run] = s.[last_execution_time],",
+        "     [Logical reads] = s.[total_logical_reads],",
+        "     [Average ms] = s.[total_elapsed_time] / s.[execution_count] / 1000,",
+        "     [Statement] = SUBSTRING(t.[text], s.[statement_start_offset] / 2 + 1, (CASE s.[statement_end_offset] WHEN -1 THEN DATALENGTH(t.[text]) ELSE s.[statement_end_offset] END - s.[statement_start_offset]) / 2 + 1)",
+        "FROM [sys].[dm_exec_query_stats] s",
+        "CROSS APPLY [sys].[dm_exec_sql_text](s.[sql_handle]) t",
+        "CROSS APPLY [sys].[dm_exec_text_query_plan](s.[plan_handle], s.[statement_start_offset], s.[statement_end_offset]) tp",
+        cached,
+        "WHERE CHARINDEX(N'Index=\"' + @Index + N'\"',tp.[query_plan]) > 0",
+        "     AND CHARINDEX(@Table, tp.[query_plan]) > 0",
+        "     AND {matched}",
+        "ORDER BY CASE a.[Access] WHEN N'Read' THEN 0 WHEN N'Write' THEN 2 ELSE 1 END, s.[execution_count] DESC;",
+        "SELECT",
+        "     [Object] = OBJECT_SCHEMA_NAME(m.[object_id]) + N'.' + OBJECT_NAME(m.[object_id]),",
+        "     [Type] = o.[type_desc]",
+        "FROM [sys].[sql_modules] m",
+        "INNER JOIN [sys].[objects] o",
+        "     ON o.[object_id] = m.[object_id]",
+        "WHERE N' ' + m.[definition] + N' ' LIKE {word}",
+        "ORDER BY [Object];",
+        "GO",
+        names,
+        "WITH XMLNAMESPACES (DEFAULT 'http://schemas.microsoft.com/sqlserver/2004/07/showplan'),",
+        "[Plans] AS (",
+        "     SELECT",
+        "          q.[query_id],",
+        "          q.[object_id],",
+        "          q.[query_text_id],",
+        "          a.[Access],",
+        "          a.[Operator],",
+        "          [Executions] = SUM(rs.[count_executions]),",
+        "          [Last run] = MAX(rs.[last_execution_time]),",
+        "          [Average ms] = CAST(SUM(rs.[avg_duration] * rs.[count_executions]) / NULLIF(SUM(rs.[count_executions]), 0) / 1000 AS DECIMAL(18, 2))",
+        "     FROM [sys].[query_store_plan] p",
+        "     INNER JOIN [sys].[query_store_query] q",
+        "          ON q.[query_id] = p.[query_id]",
+        "     {stored}",
+        "     LEFT JOIN [sys].[query_store_runtime_stats] rs",
+        "          ON rs.[plan_id] = p.[plan_id]",
+        "     WHERE CHARINDEX(N'Index=\"' + @Index + N'\"',p.[query_plan]) > 0",
+        "          AND CHARINDEX(@Table, p.[query_plan]) > 0",
+        "          AND {matched}",
+        "     GROUP BY q.[query_id], q.[object_id], q.[query_text_id], a.[Access], a.[Operator]",
+        ")",
+        "SELECT TOP (200)",
+        "     [Object] = OBJECT_SCHEMA_NAME(pl.[object_id]) + N'.' + OBJECT_NAME(pl.[object_id]),",
+        "     [Access] = pl.[Access],",
+        "     [Operator] = pl.[Operator],",
+        "     [Query Store ID] = pl.[query_id],",
+        "     [Executions] = pl.[Executions],",
+        "     [Last run] = pl.[Last run],",
+        "     [Average ms] = pl.[Average ms],",
+        "     [Statement] = qt.[query_sql_text]",
+        "FROM [Plans] pl",
+        "INNER JOIN [sys].[query_store_query_text] qt",
+        "     ON qt.[query_text_id] = pl.[query_text_id]",
+        "ORDER BY CASE pl.[Access] WHEN N'Read' THEN 0 WHEN N'Write' THEN 2 ELSE 1 END, pl.[Executions] DESC;"
+    ]
+    text.join(lines, "\n")
+}
+
+fn index_row_query(indexed: Indexed, index: str) -> str {
+    let scope = identifier(indexed.database)
+    let id = "OBJECT_ID({literal("{scope}.{indexed_qualified(indexed)}")})"
+    "SELECT i.object_id, i.name, i.is_unique, i.type_desc, {index_columns(scope, false)}, {index_columns(scope, true)}, i.filter_definition, i.is_primary_key, i.is_unique_constraint, i.type, (SELECT QUOTENAME(ps.name) + N'(' + QUOTENAME(c.name) + N')' FROM {scope}.sys.partition_schemes ps JOIN {scope}.sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.partition_ordinal = 1 JOIN {scope}.sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id WHERE ps.data_space_id = i.data_space_id) FROM {scope}.sys.indexes i WHERE i.object_id = {id} AND i.name = {literal(index)}"
+}
+
+fn index_unnamed_script(indexed: Indexed, script: core.Script) -> str ! SessionError {
+    match script {
+        Create => indexed_template(indexed)
+        _ => fail SessionError.Failed(index_not_scripted)
+    }
+}
+
+fn catalog_index_script(catalog: *Catalog, indexed: Indexed, script: core.Script) -> str ! SessionError {
+    let index = match indexed.index {
+        some(named) => named
+        none => return index_unnamed_script(indexed, script)?
+    }
+    match script {
+        Usage => return index_usage(indexed, index)
+        Create => {}
+        Drop(_) => {}
+        _ => fail SessionError.Failed(index_only_create_or_drop)
+    }
+    let table = catalog.catalog_table(index_row_query(indexed, index))?
+    if table.rows.len == 0 {
+        fail SessionError.Failed("{index} no longer exists")
+    }
+    index_statement(indexed, index, table.rows[0], script)?
+}

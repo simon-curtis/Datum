@@ -1,0 +1,779 @@
+import core
+import islands = std/ui/islands
+import mssql
+import std/big
+import std/testing
+import std/text
+import std/time
+import std/time/duration
+import std/ui
+
+const mrp_id: str = "mrp1"
+
+struct MrpRig {
+    tr: TreeRig
+    key: str
+    pane: MssqlRestorePane
+    r: Rig
+}
+
+fn mrp_rig_with(id: str, server: str, mode: MssqlRestoreMode, database: str?) -> MrpRig {
+    let tr = tree_sql_rig(id)
+    tree_connected(tr)
+    let title = mssql_restore_window_title(server, mode, database)
+    let pane = mssql_restore_pane_made(tr.r.cx, server, title, mode, database)
+    let key = mssql_restore_key(server, mode, database)
+    if !mssql_restore_window_opened(tr.r.state, key, pane) {
+        panic("the Restore window did not open")
+    }
+    let w = tool_shown(ui.get(tr.r.state), key) ?? panic("the Restore window is not open")
+    let r = Rig { cx: ui.window_context(w), state: tr.r.state, paint: tool_painter(tr.r.state, key, mssql_restore_view(tr.r.state, pane)) }
+    shot(r)
+    MrpRig { tr, key, pane, r }
+}
+
+fn mrp_rig_on(server: str) -> MrpRig {
+    mrp_rig_with(mrp_id, server, MssqlRestoreMode.Database, some("Sales"))
+}
+
+fn mrp_rig_alone(id: str) -> MrpRig {
+    mrp_rig_with(id, id, MssqlRestoreMode.Database, some("Sales"))
+}
+
+fn mrp_rig() -> MrpRig {
+    mrp_rig_on(mrp_id)
+}
+
+fn mrp_window(g: MrpRig) -> ui.Window {
+    tool_shown(ui.get(g.tr.r.state), g.key) ?? panic("the Restore window is not open")
+}
+
+fn mrp_draft(g: MrpRig) -> MssqlRestoreDraft {
+    ui.get(g.pane.draft)
+}
+
+fn mrp_note(g: MrpRig) -> str {
+    let note = ui.get(g.pane.note) ?? return ""
+    note.text
+}
+
+fn mrp_has(g: MrpRig, id: str) -> bool {
+    shot(g.r)
+    ui.bounds_of(g.r.cx, id) != none
+}
+
+fn mrp_click(g: MrpRig, id: str) {
+    shot(g.r)
+    let at = ui.bounds_of(g.r.cx, id) ?? panic("{id} is not on screen")
+    click(g.r, at.x + at.width / 2.0, at.y + at.height / 2.0)
+    shot(g.r)
+}
+
+fn mrp_answered(table: core.Table) -> core.Answer[core.Table] {
+    core.answered(table)
+}
+
+fn mrp_failed(reason: str) -> core.Answer[core.Table] {
+    core.unanswered_by[core.Table](reason)
+}
+
+fn mrp_columns(columns: str[], rows: str[][]) -> core.Table {
+    var table = mfiles_table(rows)
+    table.columns = columns
+    table
+}
+
+fn mrp_server_table() -> core.Table {
+    mrp_columns(["DataPath", "LogPath", "BackupPath", "Major", "Compressed", "ServerName"], [["D:\\data\\", "D:\\log\\", "E:\\backups\\", "16", "1", "SQL1"]])
+}
+
+fn mrp_history_row(kind: str, position: str, first: str, last: str, finish: str, media: str) -> str[] {
+    [kind, position, "nightly", "Sales", "1048576", first, last, last, "100", finish, media, "0", "0"]
+}
+
+fn mrp_history_table() -> core.Table {
+    mrp_columns(["BackupType", "Position", "BackupName", "DatabaseName", "BackupSize", "FirstLSN", "LastLSN", "CheckpointLSN", "DatabaseBackupLSN", "BackupFinishDate", "Media", "IsSnapshot", "IsCopyOnly"], [
+        mrp_history_row("1", "1", "100", "120", "2026-11-01 00:00:00.000", "disk:D:\\b\\1.bak")
+        mrp_history_row("2", "2", "100", "150", "2026-11-01 01:00:00.000", "disk:D:\\b\\2.bak")
+    ])
+}
+
+fn mrp_facts_table(state: str, model: str) -> core.Table {
+    mfiles_table([["Sales", model, state, "MULTI_USER", "", "", ""]])
+}
+
+fn mrp_loaded(g: MrpRig) {
+    let stamp = ui.get(g.pane.history)
+    mssql_restore_history_settled(g.tr.r.state, g.pane, stamp, mrp_answered(mrp_history_table()))
+}
+
+fn mrp_ready(g: MrpRig) {
+    mrp_loaded(g)
+    ui.update(g.pane.draft, fn(d: MssqlRestoreDraft) -> MssqlRestoreDraft { mssql_restore_with_server(d, mssql.read_server(mrp_server_table())) })
+}
+
+fn mrp_chosen(g: MrpRig) -> bool[] {
+    mrp_draft(g).chosen
+}
+
+fn mrp_shown(media: mssql.Medium[]) -> str[] {
+    var shown: str[] = []
+    for medium in media {
+        shown.push(mssql.medium_shown(medium))
+    }
+    shown
+}
+
+fn test_mssql_restore_the_window_opens_under_its_key_with_five_menus_and_its_body_on_screen(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig()
+    t.equal(g.key, "restore:mrp1:database:Sales")
+    t.is_true(mrp_has(g, mssql_restore_body_id))
+    t.equal(ui.get(g.pane.menus).len, 5)
+    t.is_true(mrp_has(g, "mssql-restore-source"))
+    t.is_true(mrp_has(g, "mssql-restore-target"))
+    t.is_true(mrp_has(g, "mssql-restore-run"))
+    t.is_true(mrp_has(g, "mssql-restore-verify"))
+    t.is_true(mrp_has(g, "mssql-restore-script"))
+    t.is_false(mrp_has(g, "mssql-restore-recover"))
+    let first = mrp_window(g)
+    mssql_restore_opened(g.tr.r.state, mrp_id, MssqlRestoreMode.Database, some("Sales"))
+    t.is_true(mrp_window(g) == first)
+    ui.close_window(first)
+}
+
+fn test_mssql_restore_a_restore_is_keyed_and_titled_by_its_kind_and_database(t: *testing.T) {
+    t.equal(mssql_restore_key("S1", MssqlRestoreMode.Files, some("Sa]les")), "restore:S1:files:Sa]les")
+    t.equal(mssql_restore_key("S1", MssqlRestoreMode.Log, some("Sales")), "restore:S1:log:Sales")
+    t.equal(mssql_restore_key("S1", MssqlRestoreMode.Database, none), "restore:S1:database:")
+    t.equal(mssql_restore_window_title("S1", MssqlRestoreMode.Database, some("Sales")), "Restore · Sales")
+    t.equal(mssql_restore_window_title("S1", MssqlRestoreMode.Files, some("Sales")), "Restore files · Sales")
+    t.equal(mssql_restore_window_title("S1", MssqlRestoreMode.Log, some("Sales")), "Restore log · Sales")
+    t.equal(mssql_restore_window_title("S1", MssqlRestoreMode.Database, none), "Restore · S1")
+}
+
+fn test_mssql_restore_the_server_settings_move_the_tail_file_and_a_failure_is_reported(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig()
+    mssql_restore_server_settled(g.pane, ui.get(g.pane.session), mrp_failed("login failed"))
+    t.equal(mrp_note(g), "The server's settings could not be read: login failed")
+    t.equal(mrp_draft(g).server.backup_path, "")
+    mssql_restore_server_settled(g.pane, ui.get(g.pane.session), mrp_answered(mrp_server_table()))
+    t.equal(mrp_draft(g).server.backup_path, "E:\\backups")
+    t.is_true(text.starts_with(mrp_draft(g).tail_file, "E:\\backups\\Sales_LogBackup_"))
+}
+
+fn test_mssql_restore_the_lists_the_server_holds_fill_the_menus(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig()
+    let session = ui.get(g.pane.session)
+    mssql_restore_sources_settled(g.pane, session, mrp_answered(mfiles_table([["Sales"], ["Quay"], [""]])))
+    mssql_restore_databases_settled(g.pane, session, mrp_answered(mfiles_table([["Sales", "ONLINE"], ["Old", "RESTORING"]])))
+    mssql_restore_credentials_settled(g.pane, session, mrp_answered(mfiles_table([["https://a/c", "SHARED ACCESS SIGNATURE"]])))
+    mssql_restore_devices_settled(g.pane, session, mrp_answered(mfiles_table([["Tape1", "DISK", "D:\\t.bak"]])))
+    let draft = mrp_draft(g)
+    t.equal_slice(draft.sources, ["Sales", "Quay"])
+    t.equal(draft.databases.len, 2)
+    t.equal(draft.databases[1].state, "RESTORING")
+    t.equal_slice(draft.credentials, ["https://a/c"])
+    t.equal_slice(draft.devices, ["Tape1"])
+}
+
+fn test_mssql_restore_a_reply_after_the_window_closed_is_dropped(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig()
+    let session = ui.get(g.pane.session)
+    let history = ui.get(g.pane.history)
+    let target = ui.get(g.pane.target)
+    let listing = ui.get(g.pane.listing)
+    ui.close_window(mrp_window(g))
+    t.is_true(engine_eventually(g.tr.r, fn() -> bool { ui.get(g.pane.session) != session }))
+    mssql_restore_server_settled(g.pane, session, mrp_answered(mrp_server_table()))
+    mssql_restore_databases_settled(g.pane, session, mrp_answered(mfiles_table([["late", "ONLINE"]])))
+    mssql_restore_history_settled(g.tr.r.state, g.pane, history, mrp_answered(mrp_history_table()))
+    mssql_restore_marks_settled(g.tr.r.state, g.pane, history, mrp_answered(mfiles_table([["m1", "", "t", "125"]])))
+    mssql_restore_facts_settled(g.pane, target, mrp_answered(mrp_facts_table("ONLINE", "FULL")))
+    mssql_restore_parts_settled(g.pane, target, mrp_answered(mfiles_table([["G", "PRIMARY", "ROWS_FILEGROUP"]])))
+    mssql_restore_listing_settled(g.pane, listing, mrp_answered(mfiles_table([])))
+    let draft = mrp_draft(g)
+    t.equal(draft.server.backup_path, "")
+    t.equal(draft.databases.len, 0)
+    t.equal(draft.sets.len, 0)
+    t.equal(draft.marks.len, 0)
+    t.is_none(draft.facts)
+    t.equal(draft.parts.len, 0)
+}
+
+fn test_mssql_restore_the_history_fills_the_nine_column_grid_and_plans_the_chosen_sets(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_on("ghost")
+    mrp_loaded(g)
+    t.equal(mrp_draft(g).sets.len, 2)
+    t.equal_slice(mrp_chosen(g), [true, true])
+    t.is_true(mrp_has(g, "mssql-restore-sets-header"))
+    t.is_true(mrp_has(g, "mssql-restore-set-row-0"))
+    t.is_true(mrp_has(g, "mssql-restore-set-1"))
+    t.is_false(mrp_has(g, "mssql-restore-empty"))
+    t.equal(mssql_restore_columns().len, 9)
+    t.equal(mssql_restore_headings().len, 9)
+    t.equal(mssql.medium_shown(mrp_draft(g).sets[0].media[0]), "D:\\b\\1.bak")
+}
+
+fn test_mssql_restore_ticking_a_set_in_the_grid_flips_it_and_the_preview_follows(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_on("ghost")
+    mrp_ready(g)
+    t.is_true(text.contains(ui.get(g.pane.draft).tail_file, "Sales_LogBackup_"))
+    mrp_click(g, "mssql-restore-set-1")
+    t.equal_slice(mrp_chosen(g), [true, false])
+    mrp_click(g, "mssql-restore-set-1")
+    t.equal_slice(mrp_chosen(g), [true, true])
+    mrp_click(g, "mssql-restore-set-0")
+    t.equal_slice(mrp_chosen(g), [false, true])
+    t.equal(mssql_restore_built(mrp_draft(g)).problem, none)
+}
+
+fn test_mssql_restore_a_history_that_cannot_be_read_is_reported_and_leaves_no_sets(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_on("ghost")
+    mrp_loaded(g)
+    mssql_restore_history_settled(g.tr.r.state, g.pane, ui.get(g.pane.history), mrp_failed("msdb is offline"))
+    t.equal(mrp_note(g), "The backup history could not be read: msdb is offline")
+    t.equal(mrp_draft(g).sets.len, 0)
+    t.is_false(mrp_draft(g).reading)
+    t.is_true(mrp_has(g, "mssql-restore-empty"))
+}
+
+fn test_mssql_restore_choosing_another_source_follows_the_target_and_drops_the_old_history(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_on("ghost")
+    mssql_restore_sources_settled(g.pane, ui.get(g.pane.session), mrp_answered(mfiles_table([["Sales"], ["Quay"]])))
+    let stale = ui.get(g.pane.history)
+    let target = ui.get(g.pane.target)
+    mrp_click(g, "mssql-restore-source")
+    mrp_click(g, "mssql-restore-source-menu-1")
+    t.equal(mrp_draft(g).source, some("Quay"))
+    t.equal(mrp_draft(g).target, "Quay")
+    t.is_true(ui.get(g.pane.history) != stale)
+    t.is_true(ui.get(g.pane.target) != target)
+    mssql_restore_history_settled(g.tr.r.state, g.pane, stale, mrp_answered(mrp_history_table()))
+    mssql_restore_marks_settled(g.tr.r.state, g.pane, stale, mrp_answered(mfiles_table([["m1", "", "t", "125"]])))
+    t.equal(mrp_draft(g).sets.len, 0)
+    t.equal(mrp_draft(g).marks.len, 0)
+}
+
+fn test_mssql_restore_a_target_the_person_named_stays_when_the_source_changes(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_on("ghost")
+    mssql_restore_target_edited(g.tr.r.state, g.pane, "Copy of Sales")
+    mssql_restore_source_picked(g.tr.r.state, g.pane, "Quay")
+    t.equal(mrp_draft(g).target, "Copy of Sales")
+    t.equal(mrp_draft(g).source, some("Quay"))
+}
+
+fn test_mssql_restore_a_marked_transaction_is_chosen_from_its_menu_and_decides_the_plan(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_on("ghost")
+    mrp_loaded(g)
+    mssql_restore_marks_settled(g.tr.r.state, g.pane, ui.get(g.pane.history), mrp_answered(mfiles_table([["m1", "first", "2026-11-01 00:30:00.000", "125"]])))
+    t.is_false(mrp_has(g, "mssql-restore-mark"))
+    mrp_click(g, "mssql-restore-stop-mark")
+    t.is_true(mrp_has(g, "mssql-restore-mark"))
+    t.equal(mrp_draft(g).plan_problem, some("Choose the marked transaction to stop at"))
+    t.is_true(mrp_has(g, "mssql-restore-plan-problem"))
+    mrp_click(g, "mssql-restore-mark")
+    mrp_click(g, "mssql-restore-mark-menu-0")
+    t.equal(mrp_draft(g).mark, 0)
+    t.is_none(mrp_draft(g).plan_problem)
+    mrp_click(g, "mssql-restore-mark-inclusive")
+    t.is_false(mrp_draft(g).mark_inclusive)
+}
+
+fn test_mssql_restore_a_point_in_time_is_typed_and_a_bad_one_is_named_in_the_plan_problem(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_on("ghost")
+    mrp_loaded(g)
+    mrp_click(g, "mssql-restore-stop-time")
+    t.is_true(mrp_has(g, "mssql-restore-stop-time-entry"))
+    mssql_restore_replanned(g.tr.r.state, g.pane, fn(d: MssqlRestoreDraft) -> MssqlRestoreDraft {
+        var next = d
+        next.stop_time = "tomorrow"
+        next
+    })
+    t.equal(mrp_draft(g).plan_problem, some(mssql_restore_bad_time))
+    t.equal_slice(mrp_chosen(g), [false, false])
+    mssql_restore_replanned(g.tr.r.state, g.pane, fn(d: MssqlRestoreDraft) -> MssqlRestoreDraft {
+        var next = d
+        next.stop_time = "2026-11-01 00:30:00"
+        next
+    })
+    t.is_none(mrp_draft(g).plan_problem)
+}
+
+fn test_mssql_restore_what_the_server_holds_under_the_target_decides_the_tail_and_a_stale_reply_is_dropped(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_on("ghost")
+    let stale = ui.get(g.pane.target)
+    mssql_restore_target_edited(g.tr.r.state, g.pane, "Quay")
+    mssql_restore_facts_settled(g.pane, stale, mrp_answered(mrp_facts_table("ONLINE", "FULL")))
+    t.is_none(mrp_draft(g).facts)
+    let current = ui.get(g.pane.target)
+    mssql_restore_facts_settled(g.pane, current, mrp_answered(mrp_facts_table("ONLINE", "FULL")))
+    t.is_true(mrp_draft(g).tail)
+    t.is_true(mrp_has(g, "mssql-restore-target-name"))
+    mssql_restore_facts_settled(g.pane, current, mrp_answered(mrp_facts_table("RESTORING", "FULL")))
+    t.is_false(mrp_draft(g).tail)
+    t.is_true(mrp_has(g, "mssql-restore-recover"))
+}
+
+fn test_mssql_restore_a_facts_query_that_fails_turns_the_tail_off(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_on("ghost")
+    let current = ui.get(g.pane.target)
+    mssql_restore_facts_settled(g.pane, current, mrp_answered(mrp_facts_table("ONLINE", "FULL")))
+    t.is_true(mrp_draft(g).tail)
+    mssql_restore_facts_settled(g.pane, current, mrp_failed("the server dropped the query"))
+    t.is_false(mrp_draft(g).tail)
+    t.is_none(mrp_draft(g).facts)
+    t.equal(mrp_note(g), "the server dropped the query")
+}
+
+fn test_mssql_restore_naming_another_target_keeps_the_sets_the_person_unticked(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_on("ghost")
+    mrp_loaded(g)
+    mrp_click(g, "mssql-restore-set-1")
+    t.equal_slice(mrp_chosen(g), [true, false])
+    mssql_restore_target_edited(g.tr.r.state, g.pane, "Quay")
+    t.equal_slice(mrp_chosen(g), [true, false])
+}
+
+fn test_mssql_restore_the_marks_of_the_old_source_and_of_the_old_media_are_forgotten(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_on("ghost")
+    mssql_restore_sources_settled(g.pane, ui.get(g.pane.session), mrp_answered(mfiles_table([["Sales"], ["Quay"]])))
+    mrp_loaded(g)
+    let marked = fn() {
+        mssql_restore_marks_settled(g.tr.r.state, g.pane, ui.get(g.pane.history), mrp_answered(mfiles_table([["m1", "first", "2026-11-01 00:30:00.000", "125"]])))
+        ui.update(g.pane.draft, fn(d: MssqlRestoreDraft) -> MssqlRestoreDraft {
+            var next = d
+            next.mark = 0
+            next
+        })
+    }
+    marked()
+    t.equal(mrp_draft(g).marks.len, 1)
+    mssql_restore_source_picked(g.tr.r.state, g.pane, "Quay")
+    t.equal(mrp_draft(g).marks.len, 0)
+    t.equal(mrp_draft(g).mark, -1)
+
+    mrp_click(g, "mssql-restore-origin-media")
+    marked()
+    ui.update(g.pane.draft, fn(d: MssqlRestoreDraft) -> MssqlRestoreDraft {
+        var next = d
+        next.medium = "D:\\b\\1.bak"
+        mssql_restore_medium_added(next)
+    })
+    mrp_click(g, "mssql-restore-read")
+    t.equal(mrp_draft(g).marks.len, 0)
+    t.equal(mrp_draft(g).mark, -1)
+
+    marked()
+    mrp_click(g, "mssql-restore-origin-history")
+    t.equal(mrp_draft(g).marks.len, 0)
+}
+
+fn test_mssql_restore_media_with_no_target_named_fill_it_from_the_first_set_read(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_with(mrp_id, "ghost", MssqlRestoreMode.Database, none)
+    t.equal(mrp_draft(g).target, "")
+    let stamp = ui.get(g.pane.history)
+    let medium = mssql.Medium.Disk("D:\\b\\1.bak")
+    mssql_restore_headers_settled(g.tr.r.state, g.pane, stamp, [medium], [], [], mrp_answered(mrp_history_table()))
+    t.equal(mrp_draft(g).target, "Sales")
+    mssql_restore_target_edited(g.tr.r.state, g.pane, "Copy of Sales")
+    mssql_restore_headers_settled(g.tr.r.state, g.pane, ui.get(g.pane.history), [medium], [], [], mrp_answered(mrp_history_table()))
+    t.equal(mrp_draft(g).target, "Copy of Sales")
+}
+
+fn test_mssql_restore_the_files_a_database_holds_place_the_restored_files_and_a_log_restore_replans(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_with(mrp_id, "ghost", MssqlRestoreMode.Log, some("Sales"))
+    mrp_loaded(g)
+    t.equal(mrp_draft(g).plan_problem, some("Sales is not waiting for a log restore"))
+    let existing = mrp_columns(["LogicalName", "PhysicalName", "Type", "FileGroupName", "Size", "RedoStart"], [["Sales_log", "D:\\log\\Sales_log.ldf", "LOG", "", "8192", "130"]])
+    mssql_restore_existing_settled(g.tr.r.state, g.pane, ui.get(g.pane.target), mrp_answered(existing))
+    t.is_some(mrp_draft(g).redo)
+    t.is_none(mrp_draft(g).plan_problem)
+    t.equal_slice(mrp_chosen(g), [false, true])
+    t.equal(mrp_draft(g).existing.len, 1)
+}
+
+fn test_mssql_restore_the_files_of_the_first_set_become_the_moves_and_a_failed_listing_is_reported(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_on("ghost")
+    mrp_loaded(g)
+    let listing = ui.get(g.pane.listing)
+    let files = mrp_columns(["LogicalName", "PhysicalName", "Type", "FileGroupName", "Size"], [["Sales", "C:\\old\\Sales.mdf", "D", "PRIMARY", "8192"], ["Sales_log", "C:\\old\\Sales_log.ldf", "L", "", "8192"]])
+    mssql_restore_listing_settled(g.pane, listing, mrp_answered(files))
+    t.equal(mrp_draft(g).moves.len, 2)
+    t.equal(mrp_draft(g).moves[0].original, "C:\\old\\Sales.mdf")
+    mrp_click(g, "mssql-restore-page-files")
+    t.is_true(mrp_has(g, "mssql-restore-move-0"))
+    t.is_true(mrp_has(g, "mssql-restore-move-1"))
+    mssql_restore_listing_settled(g.pane, listing, mrp_failed("the backup is damaged"))
+    t.equal(mrp_note(g), "The backup's files could not be read: the backup is damaged")
+    t.equal(ui.get(g.pane.listed), "")
+}
+
+fn test_mssql_restore_with_no_set_chosen_the_files_are_forgotten(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_on("ghost")
+    mrp_loaded(g)
+    ui.update(g.pane.draft, fn(d: MssqlRestoreDraft) -> MssqlRestoreDraft {
+        var next = d
+        next.moves = [MssqlRestoreMove { logical: "Sales", kind: mssql.FileKind.Data, original: "C:\\x.mdf", to: "C:\\x.mdf" }]
+        next
+    })
+    mrp_click(g, "mssql-restore-set-0")
+    t.equal(mrp_draft(g).moves.len, 0)
+    t.equal(ui.get(g.pane.listed), "")
+}
+
+fn test_mssql_restore_media_are_added_labelled_grouped_and_their_sets_read(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_on("ghost")
+    mrp_click(g, "mssql-restore-origin-media")
+    t.is_true(mrp_has(g, "mssql-restore-medium"))
+    t.is_true(mrp_has(g, "mssql-restore-read"))
+    t.is_false(mrp_has(g, "mssql-restore-source"))
+    t.is_true(mrp_has(g, "mssql-restore-browse"))
+    mrp_click(g, "mssql-restore-read")
+    t.equal(mrp_note(g), mssql_restore_no_media)
+
+    ui.update(g.pane.draft, fn(d: MssqlRestoreDraft) -> MssqlRestoreDraft {
+        var next = d
+        next.medium = "D:\\b\\1.bak"
+        mssql_restore_medium_added(next)
+    })
+    mrp_click(g, "mssql-restore-read")
+    t.equal(mrp_note(g), "The media label of D:\\b\\1.bak could not be read: the server is not connected")
+    t.is_false(mrp_draft(g).reading)
+
+    let stamp = ui.get(g.pane.history)
+    let label = mrp_columns(["MediaSetId", "FamilyCount", "FamilySequenceNumber"], [["set-a", "1", "1"]])
+    mssql_restore_label_settled(g.tr.r.state, g.pane, stamp, mssql.Medium.Disk("D:\\b\\1.bak"), [], [], mrp_answered(label))
+    t.equal(mrp_note(g), "The backup sets could not be read: the server is not connected")
+    mssql_restore_headers_settled(g.tr.r.state, g.pane, stamp, [mssql.Medium.Disk("D:\\b\\1.bak")], [], [], mrp_answered(mrp_history_table()))
+    t.equal(mrp_draft(g).sets.len, 2)
+    t.equal_slice(mrp_chosen(g), [true, true])
+    t.equal(mrp_draft(g).sets[0].media.len, 1)
+}
+
+fn test_mssql_restore_a_stripe_that_is_missing_and_a_medium_without_a_label_are_named(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_on("ghost")
+    let stamp = ui.get(g.pane.history)
+    let striped = mrp_columns(["MediaSetId", "FamilyCount", "FamilySequenceNumber"], [["set-a", "2", "1"]])
+    mssql_restore_label_settled(g.tr.r.state, g.pane, stamp, mssql.Medium.Disk("D:\\b\\1.bak"), [], [], mrp_answered(striped))
+    t.equal(mrp_note(g), "D:\\b\\1.bak belong to a media set striped across 2 files; add the rest to restore from it")
+    t.equal(mrp_draft(g).sets.len, 0)
+    mssql_restore_label_settled(g.tr.r.state, g.pane, stamp, mssql.Medium.Url("https://h/c/f.bak"), [], [], mrp_answered(mfiles_table([])))
+    t.equal(mrp_note(g), "https://h/c/f.bak holds no media label")
+    mssql_restore_label_settled(g.tr.r.state, g.pane, stamp, mssql.Medium.Device("Tape ]1"), [], [], mrp_failed("no such device"))
+    t.equal(mrp_note(g), "The media label of Tape ]1 could not be read: no such device")
+}
+
+fn test_mssql_restore_the_media_controls_follow_the_place(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig()
+    mrp_click(g, "mssql-restore-origin-media")
+    t.is_false(mrp_has(g, "mssql-restore-credential"))
+    mrp_click(g, "mssql-restore-place-url")
+    t.is_true(mrp_has(g, "mssql-restore-credential"))
+    t.is_false(mrp_has(g, "mssql-restore-browse"))
+    mrp_click(g, "mssql-restore-place-device")
+    t.is_true(mrp_has(g, "mssql-restore-device"))
+    mssql_restore_credentials_settled(g.pane, ui.get(g.pane.session), mrp_answered(mfiles_table([["https://a/c"]])))
+    mssql_restore_devices_settled(g.pane, ui.get(g.pane.session), mrp_answered(mfiles_table([["Tape1", "DISK", "D:\\t.bak"]])))
+    mrp_click(g, "mssql-restore-device")
+    mrp_click(g, "mssql-restore-device-menu-0")
+    t.equal_slice(mrp_shown(mrp_draft(g).media), ["Tape1"])
+    mrp_click(g, "mssql-restore-place-url")
+    mrp_click(g, "mssql-restore-credential")
+    mrp_click(g, "mssql-restore-credential-menu-1")
+    t.equal(mrp_draft(g).credential, some("https://a/c"))
+    mrp_click(g, "mssql-restore-medium-remove-0")
+    t.equal(mrp_draft(g).media.len, 0)
+}
+
+fn test_mssql_restore_browse_opens_the_server_files_card_and_choosing_a_file_adds_the_medium(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_on("ghost")
+    mrp_click(g, "mssql-restore-origin-media")
+    mrp_click(g, "mssql-restore-browse")
+    t.is_some(ui.bounds_of(g.r.cx, "server-files-card"))
+    mssql_files_settled(g.pane.files, ui.get(g.pane.files.ticket), false, mrp_answered(mfiles_table([["old.bak", "1", "1"]])))
+    shot(g.r)
+    mrp_click(g, islands.path_browser_row_id("server-files", 0))
+    mrp_click(g, "server-files-choose")
+    t.equal_slice(mrp_shown(mrp_draft(g).media), ["old.bak"])
+    t.is_none(ui.bounds_of(g.r.cx, "server-files-card"))
+}
+
+fn test_mssql_restore_each_browse_starts_at_its_own_place_and_fills_its_own_field(t: *testing.T) {
+    var draft = mssql_restore_with_server(mssql_restore_draft(MssqlRestoreMode.Database, some("Sales"), "now", "stamp"), mssql.BackupServer { data_path: "D:\\data\\", log_path: "D:\\log\\", backup_path: "E:\\bak\\", major: 16, compressed: false, name: "SQL1" })
+    t.equal(draft.data_folder, "D:\\data\\")
+    t.equal(draft.log_folder, "D:\\log\\")
+    t.equal(mssql_restore_browse_start(draft, MssqlRestoreBrowse.Medium), "E:\\bak\\")
+    t.equal(mssql_restore_browse_start(draft, MssqlRestoreBrowse.Tail), "E:\\bak\\Sales_LogBackup_stamp.bak")
+    t.equal(mssql_restore_browse_start(draft, MssqlRestoreBrowse.Standby), "E:\\bak\\Sales_undo.bak")
+    t.equal(mssql_restore_browse_start(draft, MssqlRestoreBrowse.DataFolder), "D:\\data\\")
+    t.equal(mssql_restore_browse_start(draft, MssqlRestoreBrowse.LogFolder), "D:\\log\\")
+    draft = mssql_restore_browse_applied(draft, MssqlRestoreBrowse.Medium, "F:\\a.bak")
+    draft = mssql_restore_browse_applied(draft, MssqlRestoreBrowse.Tail, "F:\\tail.trn")
+    draft = mssql_restore_browse_applied(draft, MssqlRestoreBrowse.Standby, "F:\\undo.bak")
+    t.equal_slice(mrp_shown(draft.media), ["F:\\a.bak"])
+    t.equal(draft.tail_file, "F:\\tail.trn")
+    t.equal(draft.standby, "F:\\undo.bak")
+    t.equal(mssql_restore_browse_start(draft, MssqlRestoreBrowse.Medium), "F:\\a.bak")
+    t.equal(mssql_restore_browse_start(draft, MssqlRestoreBrowse.Standby), "F:\\undo.bak")
+    draft.files = [mssql.DataFile { logical: "Sales", physical: "C:\\old\\Sales.mdf", kind: mssql.FileKind.Data, filegroup: "PRIMARY", size: 0 }]
+    draft = mssql_restore_browse_applied(draft, MssqlRestoreBrowse.DataFolder, "G:\\data")
+    t.equal(draft.data_folder, "G:\\data")
+    t.equal(draft.moves[0].to, "G:\\data\\Sales.mdf")
+    t.equal(mssql_restore_browse_start(draft, MssqlRestoreBrowse.DataFolder), "G:\\data")
+}
+
+fn test_mssql_restore_every_page_draws_its_own_controls(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig()
+    t.is_true(mrp_has(g, "mssql-restore-stop-latest"))
+    t.is_false(mrp_has(g, "mssql-restore-relocate"))
+    mrp_click(g, "mssql-restore-page-files")
+    t.is_true(mrp_has(g, "mssql-restore-relocate"))
+    t.is_true(mrp_has(g, "mssql-restore-data-folder-browse"))
+    t.is_false(mrp_has(g, "mssql-restore-part-0"))
+    mrp_click(g, "mssql-restore-relocate")
+    t.is_false(mrp_has(g, "mssql-restore-data-folder"))
+    mrp_click(g, "mssql-restore-page-options")
+    t.is_true(mrp_has(g, "mssql-restore-replace"))
+    t.is_false(mrp_has(g, "mssql-restore-standby"))
+    mrp_click(g, "mssql-restore-recovery-standby")
+    t.is_true(mrp_has(g, "mssql-restore-standby"))
+    t.is_true(mrp_has(g, "mssql-restore-standby-browse"))
+    t.is_false(mrp_has(g, "mssql-restore-tail"))
+}
+
+fn test_mssql_restore_the_tail_log_controls_appear_for_an_online_database_that_keeps_a_log(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_on("ghost")
+    mssql_restore_facts_settled(g.pane, ui.get(g.pane.target), mrp_answered(mrp_facts_table("ONLINE", "FULL")))
+    mrp_click(g, "mssql-restore-page-options")
+    t.is_true(mrp_has(g, "mssql-restore-tail"))
+    t.is_true(mrp_has(g, "mssql-restore-tail-file"))
+    mrp_click(g, "mssql-restore-tail")
+    t.is_false(mrp_draft(g).tail)
+    t.is_false(mrp_has(g, "mssql-restore-tail-file"))
+    mssql_restore_facts_settled(g.pane, ui.get(g.pane.target), mrp_answered(mrp_facts_table("ONLINE", "SIMPLE")))
+    t.is_false(mrp_has(g, "mssql-restore-tail"))
+}
+
+fn test_mssql_restore_a_files_restore_lists_the_files_and_filegroups_of_the_target(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let files = mrp_rig_with(mrp_id, "ghost", MssqlRestoreMode.Files, some("Sales"))
+    mssql_restore_parts_settled(files.pane, ui.get(files.pane.target), mrp_answered(mfiles_table([["G", "PRIMARY", "ROWS_FILEGROUP"], ["F", "Sales_data", "PRIMARY"]])))
+    mrp_click(files, "mssql-restore-page-files")
+    t.is_true(mrp_has(files, "mssql-restore-part-1"))
+    mrp_click(files, "mssql-restore-part-1")
+    t.is_true(mrp_draft(files).parts[1].chosen)
+    t.is_false(mrp_draft(files).parts[0].chosen)
+    ui.close_window(mrp_window(files))
+}
+
+fn test_mssql_restore_a_log_restore_has_no_files_to_place(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_with(mrp_id, "ghost", MssqlRestoreMode.Log, some("Sales"))
+    t.is_true(mrp_has(g, "mssql-restore-target-name"))
+    t.is_false(mrp_has(g, "mssql-restore-target"))
+    mrp_click(g, "mssql-restore-page-files")
+    t.is_false(mrp_has(g, "mssql-restore-relocate"))
+    t.is_false(mrp_has(g, "mssql-restore-part-0"))
+}
+
+fn test_mssql_restore_the_target_is_typed_or_chosen_from_the_databases_the_server_holds(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_on("ghost")
+    mssql_restore_databases_settled(g.pane, ui.get(g.pane.session), mrp_answered(mfiles_table([["Sales", "ONLINE"], ["Quay", "ONLINE"]])))
+    mrp_click(g, "mssql-restore-target")
+    mrp_click(g, "mssql-restore-target-menu-1")
+    t.equal(mrp_draft(g).target, "Quay")
+}
+
+fn test_mssql_restore_running_a_draft_with_a_problem_keeps_the_window_open_and_says_what_is_wrong(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig()
+    mrp_click(g, "mssql-restore-run")
+    t.equal(mrp_note(g), mssql_restore_no_sets)
+    t.is_some(tool_shown(ui.get(g.tr.r.state), g.key))
+    t.equal(ui.get(g.tr.r.state).jobs.entries.len, 0)
+}
+
+fn test_mssql_restore_running_on_a_connection_that_is_gone_keeps_the_window_open_with_the_reason(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_on("ghost")
+    mrp_ready(g)
+    mrp_click(g, "mssql-restore-run")
+    t.equal(mrp_note(g), "the server is not connected")
+    t.is_some(tool_shown(ui.get(g.tr.r.state), g.key))
+    mrp_click(g, "mssql-restore-script")
+    t.equal(mrp_note(g), "the server is not connected")
+    mrp_click(g, "mssql-restore-verify")
+    t.equal(mrp_note(g), "the server is not connected")
+}
+
+fn test_mssql_restore_running_starts_a_job_that_refreshes_the_server_and_closes_the_window(t: *testing.T) {
+    defer tree_sql_forgotten("mrp-run")
+    let g = mrp_rig_alone("mrp-run")
+    mrp_ready(g)
+    ui.update(g.pane.draft, fn(d: MssqlRestoreDraft) -> MssqlRestoreDraft {
+        var next = d
+        next.target = "Sa]les 'x'"
+        next
+    })
+    mrp_click(g, "mssql-restore-run")
+    t.is_none(tool_shown(ui.get(g.tr.r.state), g.key))
+    t.is_true(mrp_job_waited(g))
+    let jobs = ui.get(g.tr.r.state).jobs.entries
+    t.equal(jobs.len, 1)
+    t.equal(jobs[0].title, "Restore of Sa]les 'x'")
+    t.is_true(text.starts_with(jobs[0].shown, "RESTORE DATABASE [Sa]]les 'x'] FROM DISK = N'D:\\b\\1.bak' WITH FILE = 1"))
+    let refresh = jobs[0].refresh ?? panic("the job refreshes nothing")
+    t.equal(refresh.server, "mrp-run")
+    t.is_true(core.paths_equal(refresh.path, core.Path.Server))
+}
+
+fn test_mssql_restore_verify_starts_a_job_for_the_chosen_sets_and_leaves_the_window_open(t: *testing.T) {
+    defer tree_sql_forgotten("mrp-verify")
+    let g = mrp_rig_alone("mrp-verify")
+    mrp_click(g, "mssql-restore-verify")
+    t.equal(mrp_note(g), mssql_restore_no_verify)
+    mrp_ready(g)
+    mrp_click(g, "mssql-restore-verify")
+    t.is_some(tool_shown(ui.get(g.tr.r.state), g.key))
+    t.equal(mrp_note(g), "Verifying 2 backup sets; follow the job in the Jobs list")
+    t.is_true(mrp_job_waited(g))
+    let jobs = ui.get(g.tr.r.state).jobs.entries
+    t.equal(jobs.len, 1)
+    t.equal(jobs[0].title, "Verify Sales")
+    t.is_true(text.starts_with(jobs[0].shown, "RESTORE VERIFYONLY FROM DISK = N'D:\\b\\1.bak' WITH FILE = 1"))
+    t.is_none(jobs[0].refresh)
+    ui.close_window(mrp_window(g))
+}
+
+fn test_mssql_restore_script_opens_the_statements_in_a_new_query_tab_on_master(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig()
+    mrp_ready(g)
+    mrp_click(g, "mssql-restore-script")
+    let body = tree_tab_text(g.tr.r)
+    t.is_true(text.starts_with(body, "RESTORE DATABASE [Sales] FROM DISK = N'D:\\b\\1.bak' WITH FILE = 1"))
+    t.is_true(text.ends_with(body, "\nGO\n"))
+    t.equal(tree_tab_database(g.tr.r), "master")
+    t.is_some(tool_shown(ui.get(g.tr.r.state), g.key))
+}
+
+fn test_mssql_restore_script_of_a_draft_with_a_problem_opens_no_tab(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig()
+    let before = ui.get(g.tr.r.state).tabs.items.len
+    mrp_click(g, "mssql-restore-script")
+    t.equal(mrp_note(g), mssql_restore_no_sets)
+    t.equal(ui.get(g.tr.r.state).tabs.items.len, before)
+}
+
+fn test_mssql_restore_recovering_names_the_database_runs_with_recovery_and_refreshes_the_server(t: *testing.T) {
+    defer tree_sql_forgotten("mrp-recover")
+    let g = mrp_rig_alone("mrp-recover")
+    t.equal(mssql_recover_started(g.tr.r.state, "mrp-recover", "  "), some(mssql_restore_no_recover))
+    t.equal(mssql_recover_started(g.tr.r.state, "ghost", "Sales"), some("the server is not connected"))
+    t.equal(ui.get(g.tr.r.state).jobs.entries.len, 0)
+    t.is_none(mssql_recover_started(g.tr.r.state, "mrp-recover", "Sa]les"))
+    t.is_true(mrp_job_waited(g))
+    let jobs = ui.get(g.tr.r.state).jobs.entries
+    t.equal(jobs.len, 1)
+    t.equal(jobs[0].title, "Recover Sa]les")
+    t.is_true(text.starts_with(jobs[0].shown, "RESTORE DATABASE [Sa]]les] WITH RECOVERY"))
+    let refresh = jobs[0].refresh ?? panic("the job refreshes nothing")
+    t.is_true(core.paths_equal(refresh.path, core.Path.Server))
+}
+
+fn test_mssql_restore_recover_now_recovers_the_target_the_server_holds_restoring_and_closes_the_window(t: *testing.T) {
+    defer tree_sql_forgotten("mrp-recover-now")
+    let g = mrp_rig_alone("mrp-recover-now")
+    mssql_restore_facts_settled(g.pane, ui.get(g.pane.target), mrp_answered(mrp_facts_table("RESTORING", "FULL")))
+    mrp_click(g, "mssql-restore-recover")
+    t.is_none(tool_shown(ui.get(g.tr.r.state), g.key))
+    t.is_true(mrp_job_waited(g))
+    let jobs = ui.get(g.tr.r.state).jobs.entries
+    t.equal(jobs.len, 1)
+    t.equal(jobs[0].title, "Recover Sales")
+}
+
+fn test_mssql_restore_escape_closes_the_window(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig()
+    dashboard_escape(g.r)
+    t.is_none(tool_shown(ui.get(g.tr.r.state), g.key))
+}
+
+fn test_mssql_restore_escape_closes_the_server_files_card_and_keeps_the_window(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_on("ghost")
+    mrp_click(g, "mssql-restore-origin-media")
+    mrp_click(g, "mssql-restore-browse")
+    t.is_some(ui.bounds_of(g.r.cx, "server-files-card"))
+    dashboard_escape(g.r)
+    t.is_none(ui.bounds_of(g.r.cx, "server-files-card"))
+    t.is_some(tool_shown(ui.get(g.tr.r.state), g.key))
+    dashboard_escape(g.r)
+    t.is_none(tool_shown(ui.get(g.tr.r.state), g.key))
+}
+
+fn test_mssql_restore_escape_closes_an_open_menu_and_keeps_the_window(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_on("ghost")
+    mssql_restore_sources_settled(g.pane, ui.get(g.pane.session), mrp_answered(mfiles_table([["Sales"], ["Quay"]])))
+    mrp_click(g, "mssql-restore-source")
+    t.is_true(mrp_has(g, "mssql-restore-source-menu-1"))
+    dashboard_escape(g.r)
+    t.is_false(mrp_has(g, "mssql-restore-source-menu-1"))
+    t.is_some(tool_shown(ui.get(g.tr.r.state), g.key))
+}
+
+fn test_mssql_restore_the_preview_shows_the_problem_and_then_the_statements(t: *testing.T) {
+    defer tree_sql_forgotten(mrp_id)
+    let g = mrp_rig_on("ghost")
+    t.is_true(mrp_has(g, "mssql-restore-preview"))
+    t.equal(mssql_restore_built(mrp_draft(g)).problem, some(mssql_restore_no_sets))
+    mrp_loaded(g)
+    t.is_some(mssql_restore_built(mrp_draft(g)).restore)
+    t.equal(ui.get(g.pane.draft).target, "Sales")
+    t.equal(big.to_str(mrp_draft(g).sets[1].last_lsn, 10), "150")
+}
+
+fn mrp_job_settled(g: MrpRig) -> bool {
+    let entries = ui.get(g.tr.r.state).jobs.entries
+    entries.len > 0 && entries[0].settled
+}
+
+fn mrp_job_waited(g: MrpRig) -> bool {
+    for _ in 0..6000 {
+        shot(g.r)
+        if mrp_job_settled(g) {
+            return true
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    false
+}

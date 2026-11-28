@@ -1,0 +1,225 @@
+import core
+import islands = std/ui/islands
+import std/text
+import std/ui
+
+pub const tree_maintain_dialog_id: str = "tree-maintain-dialog"
+const tree_maintain_note: str = "The statement runs in a query tab on the object's database, where its messages appear."
+
+/// The maintenance a form runs on a database, table, materialized view or index.
+pub enum TreeMaintainOperation {
+    Vacuum
+    Analyze
+    Reindex
+    Cluster
+}
+
+/// How much of the server an object stands for, which decides how REINDEX names it and what a statement is aimed at.
+pub enum TreeMaintainScope {
+    Database
+    Table
+    Index
+}
+
+/// What a maintenance statement is aimed at: the quoted object, what it is, and for an index the table and index CLUSTER names.
+pub struct TreeMaintainTarget {
+    pub target: str
+    pub scope: TreeMaintainScope
+    pub cluster_on: str? = none
+}
+
+fn tree_maintain_words() -> str[] {
+    ["FULL", "FREEZE", "ANALYZE", "DISABLE_PAGE_SKIPPING", "SKIP_LOCKED", "CONCURRENTLY", "VERBOSE"]
+}
+
+fn tree_maintain_labels() -> str[] {
+    ["Full", "Freeze", "Analyze", "Disable page skipping", "Skip locked", "Concurrently", "Verbose"]
+}
+
+/// The options a maintenance form starts with ticked, in the order the form lists them.
+pub fn tree_maintain_defaults() -> bool[] {
+    [false, false, true, false, false, false, true]
+}
+
+fn tree_maintain_applicable(operation: TreeMaintainOperation) -> str[] {
+    match operation {
+        Vacuum => ["FULL", "FREEZE", "ANALYZE", "DISABLE_PAGE_SKIPPING", "SKIP_LOCKED", "VERBOSE"]
+        Analyze => ["SKIP_LOCKED", "VERBOSE"]
+        Reindex => ["CONCURRENTLY", "VERBOSE"]
+        Cluster => ["VERBOSE"]
+    }
+}
+
+fn tree_maintain_ticked(on: bool[], word: str) -> bool {
+    for position, known in tree_maintain_words() {
+        if known == word {
+            return position < on.len && on[position]
+        }
+    }
+    false
+}
+
+fn tree_maintain_options(operation: TreeMaintainOperation, on: bool[]) -> str {
+    var chosen: str[] = []
+    for word in tree_maintain_applicable(operation) {
+        if word != "CONCURRENTLY" && tree_maintain_ticked(on, word) {
+            chosen.push(word)
+        }
+    }
+    if chosen.len == 0 {
+        return ""
+    }
+    " ({text.join(chosen, ", ")})"
+}
+
+fn tree_maintain_reindex_word(scope: TreeMaintainScope) -> str {
+    match scope {
+        Database => "DATABASE"
+        Table => "TABLE"
+        Index => "INDEX"
+    }
+}
+
+/// The statement a maintenance form makes: the options ticked that `operation` takes, and CONCURRENTLY after the word REINDEX names the object by.
+pub fn tree_maintain_statement(aim: TreeMaintainTarget, operation: TreeMaintainOperation, on: bool[]) -> str {
+    let options = tree_maintain_options(operation, on)
+    var named = ""
+    if aim.scope != TreeMaintainScope.Database {
+        named = " {aim.target}"
+    }
+    match operation {
+        Vacuum => "VACUUM{options}{named};"
+        Analyze => "ANALYZE{options}{named};"
+        Reindex => {
+            let concurrently = if tree_maintain_ticked(on, "CONCURRENTLY") { " CONCURRENTLY" } else { "" }
+            "REINDEX{options} {tree_maintain_reindex_word(aim.scope)}{concurrently} {aim.target};"
+        }
+        Cluster => {
+            let on_index = aim.cluster_on ?? ""
+            let clause = if on_index == "" { named } else { " {on_index}" }
+            "CLUSTER{options}{clause};"
+        }
+    }
+}
+
+fn tree_maintain_table_target(path: core.Path) -> TreeMaintainTarget {
+    TreeMaintainTarget { target: tree_qualified(path), scope: TreeMaintainScope.Table }
+}
+
+fn tree_maintain_index_target(path: core.Path) -> TreeMaintainTarget {
+    var cluster_on: str? = none
+    match tree_table_of(path) {
+        some(table) => {
+            cluster_on = some("{tree_qualified(table)} USING {tree_quoted(core.path_name(path))}")
+        }
+        none => {}
+    }
+    TreeMaintainTarget { target: tree_qualified(path), scope: TreeMaintainScope.Index, cluster_on }
+}
+
+/// What the Maintenance item of the object at `path` aims at, or none for an object with no maintenance.
+pub fn tree_maintain_target(path: core.Path) -> TreeMaintainTarget? {
+    match path {
+        Database(name) => some(TreeMaintainTarget { target: tree_quoted(name), scope: TreeMaintainScope.Database })
+        Entry(_, kind, _, _, _) => {
+            match kind {
+                Table => some(tree_maintain_table_target(path))
+                PartitionedTable => some(tree_maintain_table_target(path))
+                MaterializedView => some(tree_maintain_table_target(path))
+                Index => some(tree_maintain_index_target(path))
+                _ => none
+            }
+        }
+        _ => none
+    }
+}
+
+/// Whether the object at `path` has a Maintenance item.
+pub fn tree_maintain_offered(path: core.Path) -> bool {
+    match tree_maintain_target(path) {
+        some(_) => true
+        none => false
+    }
+}
+
+fn tree_maintain_operations(scope: TreeMaintainScope) -> TreeMaintainOperation[] {
+    if scope == TreeMaintainScope.Index {
+        return [TreeMaintainOperation.Reindex, TreeMaintainOperation.Cluster]
+    }
+    [TreeMaintainOperation.Vacuum, TreeMaintainOperation.Analyze, TreeMaintainOperation.Reindex, TreeMaintainOperation.Cluster]
+}
+
+fn tree_maintain_operation_label(operation: TreeMaintainOperation) -> str {
+    match operation {
+        Vacuum => "Vacuum"
+        Analyze => "Analyze"
+        Reindex => "Reindex"
+        Cluster => "Cluster"
+    }
+}
+
+fn tree_maintain_segments(look: islands.Theme, scope: TreeMaintainScope, operation: ui.Signal[TreeMaintainOperation]) -> ui.Element {
+    var segments: ui.Element[] = []
+    for each in tree_maintain_operations(scope) {
+        let label = tree_maintain_operation_label(each)
+        let chosen = fn() { ui.set(operation, each) }
+        segments.push(islands.segment(look, "maintenance-{text.lower(label)}", label, ui.get(operation) == each, chosen))
+    }
+    islands.segmented(look, segments)
+}
+
+fn tree_maintain_options_group(look: islands.Theme, operation: TreeMaintainOperation, on: ui.Signal[bool[]]) -> ui.Element {
+    let applicable = tree_maintain_applicable(operation)
+    var labels: str[] = []
+    var positions: i64[] = []
+    for position, word in tree_maintain_words() {
+        for known in applicable {
+            if known == word {
+                labels.push(tree_maintain_labels()[position])
+                positions.push(position)
+            }
+        }
+    }
+    let flipped = fn(at: i64) { ui.update(on, fn(flags: bool[]) -> bool[] { tree_admin_flipped(flags, positions[at]) }) }
+    islands.check_group(look, "maintenance-option", labels, tree_maintain_shown_flags(positions, ui.get(on)), flipped)
+}
+
+fn tree_maintain_shown_flags(positions: i64[], on: bool[]) -> bool[] {
+    var shown: bool[] = []
+    for position in positions {
+        shown.push(position < on.len && on[position])
+    }
+    shown
+}
+
+/// The title of the form that maintains `target`.
+pub fn tree_maintain_title(target: str) -> str {
+    "Maintain {target}"
+}
+
+fn tree_maintain_saved(state: ui.Signal[Shell], server: str, path: core.Path, aim: TreeMaintainTarget, operation: ui.Signal[TreeMaintainOperation], on: ui.Signal[bool[]]) -> fn() {
+    fn() {
+        let cx = ui.get(state).host.context ?? return
+        let sql = tree_maintain_statement(aim, ui.get(operation), ui.get(on))
+        ui.close_overlay(cx, tree_maintain_dialog_id)
+        tree_query_opened_with(state, server, core.path_database(path), sql, true)
+    }
+}
+
+fn tree_maintain_card(cx: ui.Context, look: islands.Theme, aim: TreeMaintainTarget, operation: ui.Signal[TreeMaintainOperation], on: ui.Signal[bool[]], save: fn()) -> ui.Element {
+    let sql = tree_maintain_statement(aim, ui.get(operation), ui.get(on))
+    let fields = [tree_maintain_segments(look, aim.scope, operation), tree_maintain_options_group(look, ui.get(operation), on), islands.form_note(look, tree_maintain_note)]
+    tree_admin_card(cx, look, tree_maintain_dialog_id, tree_maintain_title(aim.target), [sql], "", fields, save).focusable()
+}
+
+/// Opens the form that picks a maintenance for the database, table, materialized view or index at `path` and its options, and opens the statement it builds in a query tab on the object's database and runs it.
+pub fn tree_maintain_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let aim = tree_maintain_target(path) ?? return
+    let shell = ui.get(state)
+    let cx = shell.host.context ?? return
+    let first = tree_maintain_operations(aim.scope)[0]
+    let operation = ui.signal(cx, first)
+    let on = ui.signal(cx, tree_maintain_defaults())
+    let save = tree_maintain_saved(state, subject.server, path, aim, operation, on)
+    tree_admin_shown(state, tree_maintain_dialog_id, "", fn(host: ui.Context, look: islands.Theme) -> ui.Element { tree_maintain_card(host, look, aim, operation, on, save) })
+}

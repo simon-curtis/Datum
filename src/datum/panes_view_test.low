@@ -1,0 +1,288 @@
+import app
+import islands = std/ui/islands
+import profiles
+import std/file
+import std/testing
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+import std/ui/scene
+
+fn pane_directory(t: *testing.T) -> str {
+    file.temp_dir("datum-pane-view-") catch { e => t.unexpected(e, "") }
+}
+
+fn sized(r: Rig, width: f32, height: f32) -> scene.Scene {
+    ui.frame(r.cx, r.paint, geometry.size(width, height), 1.0)
+    ui.frame(r.cx, r.paint, geometry.size(width, height), 1.0)
+}
+
+fn pointer_to(r: Rig, x: f32, y: f32) {
+    ui.dispatch(r.cx, platform.Event.PointerMoved(x, y))
+}
+
+fn dragged(r: Rig, width: f32, height: f32, from: geometry.Point, to: geometry.Point) {
+    sized(r, width, height)
+    pointer_to(r, from.x, from.y)
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Left, x: from.x, y: from.y }))
+    pointer_to(r, from.x + 5.0, from.y + 5.0)
+    sized(r, width, height)
+    pointer_to(r, to.x, to.y)
+    sized(r, width, height)
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Left, x: to.x, y: to.y }))
+    sized(r, width, height)
+}
+
+fn centre_of(r: Rig, id: str) -> geometry.Point {
+    let bounds = ui.bounds_of(r.cx, id) ?? panic("no element named {id}")
+    geometry.point(bounds.x + bounds.width / 2.0, bounds.y + bounds.height / 2.0)
+}
+
+fn width_of(r: Rig, id: str) -> f32 {
+    let bounds = ui.bounds_of(r.cx, id) ?? panic("no element named {id}")
+    bounds.width
+}
+
+fn pane_hosted(s: Shell, directory: str) -> Shell {
+    with_host(s, Host { directory })
+}
+
+fn saved_panes(t: *testing.T, directory: str) -> app.Appearance {
+    app.load_appearance(directory) catch { e => t.unexpected(failure_message(e), app.Appearance {}) }
+}
+
+fn test_dragging_the_panel_handle_sets_the_width_and_saves_it(t: *testing.T) {
+    let directory = pane_directory(t)
+    defer file.remove_all(directory) or {}
+    let r = rig(pane_hosted(initial(), directory))
+    sized(r, 1800.0, window_h)
+    let handle = centre_of(r, panel_handle_id)
+    same_number(t, handle.x, 41.0 + 300.0 + 2.0)
+    dragged(r, 1800.0, window_h, handle, geometry.point(443.0, handle.y))
+    t.equal(ui.get(r.state).panes.panel, 400.0)
+    t.equal(saved_panes(t, directory).panel_width, 400)
+    t.equal(ui.get(r.state).appearance.panel_width, 400)
+    t.equal(appearance_of(ui.get(r.state)).panel_width, 400)
+    same_number(t, island_cards(sized(r, 1800.0, window_h), islands.default_theme().surface)[0].bounds.width, 400.0)
+}
+
+fn test_the_panel_handle_stops_at_its_limits(t: *testing.T) {
+    let r = rig(initial())
+    sized(r, window_w, window_h)
+    let handle = centre_of(r, panel_handle_id)
+    dragged(r, window_w, window_h, handle, geometry.point(60.0, handle.y))
+    t.equal(ui.get(r.state).panes.panel, 200.0)
+}
+
+fn test_dragging_the_details_handle_sets_the_width_and_saves_it(t: *testing.T) {
+    let directory = pane_directory(t)
+    defer file.remove_all(directory) or {}
+    var s = pane_hosted(initial(), directory)
+    s.panel_open = false
+    s.details_open = true
+    let r = rig(s)
+    sized(r, window_w, window_h)
+    let handle = centre_of(r, details_handle_id)
+    same_number(t, handle.x, window_w - 41.0 - 340.0 - 2.0)
+    dragged(r, window_w, window_h, handle, geometry.point(909.0, handle.y))
+    t.equal(ui.get(r.state).panes.details, 408.0)
+    t.equal(saved_panes(t, directory).details_width, 408)
+}
+
+fn test_a_failed_save_of_the_panes_is_shown_as_the_notice(t: *testing.T) {
+    let directory = pane_directory(t)
+    defer file.remove_all(directory) or {}
+    file.write_text(app.appearance_path(directory), "not json") catch { e => t.fatal(app.describe_io(e)) }
+    let r = rig(pane_hosted(initial(), directory))
+    sized(r, window_w, window_h)
+    let handle = centre_of(r, panel_handle_id)
+    dragged(r, window_w, window_h, handle, geometry.point(443.0, handle.y))
+    let notice = ui.get(r.state).notice ?? ""
+    t.is_true(notice.len > 0)
+}
+
+fn test_dragging_the_results_handle_sets_their_share_and_saves_it(t: *testing.T) {
+    let directory = pane_directory(t)
+    defer file.remove_all(directory) or {}
+    let r = rig(pane_hosted(running_shell("select 1"), directory))
+    sized(r, window_w, window_h)
+    let handle = centre_of(r, output_handle_id)
+    let split = ui.bounds_of(r.cx, output_split_id) ?? panic("no split")
+    let target = split.y + split.height * 0.6
+    dragged(r, window_w, window_h, handle, geometry.point(handle.x, target))
+    same_number(t, panes_share(ui.get(r.state).panes), 0.4)
+    t.equal(saved_panes(t, directory).output_share, 40)
+}
+
+fn test_the_results_never_shrink_below_their_lowest_height(t: *testing.T) {
+    let r = rig(running_shell("select 1"))
+    sized(r, window_w, window_h)
+    let handle = centre_of(r, output_handle_id)
+    let split = ui.bounds_of(r.cx, output_split_id) ?? panic("no split")
+    dragged(r, window_w, window_h, handle, geometry.point(handle.x, split.y + split.height - 2.0))
+    sized(r, window_w, window_h)
+    let output = ui.bounds_of(r.cx, "output") ?? panic("no output")
+    t.is_true(output.height >= lowest_output - 0.01)
+}
+
+fn test_both_panes_fit_beside_the_editor_in_the_default_window(t: *testing.T) {
+    let look = islands.default_theme()
+    var s = initial()
+    s.details_open = true
+    let r = rig(s)
+    let sc = sized(r, window_w, window_h)
+    let cards = island_cards(sc, look.surface)
+    t.equal(cards.len, 3)
+    same_number(t, cards[0].bounds.width, 240.0)
+    same_number(t, cards[2].bounds.width, 260.0)
+    t.is_false(ui.get(r.state).widths.overlay)
+    same_number(t, cards[2].bounds.x - (cards[1].bounds.x + cards[1].bounds.width), 4.0)
+}
+
+fn test_a_narrow_window_floats_the_details_pane_over_the_editor(t: *testing.T) {
+    let look = islands.default_theme()
+    var s = initial()
+    s.details_open = true
+    let r = rig(s)
+    let sc = sized(r, 1000.0, window_h)
+    t.is_true(ui.get(r.state).widths.overlay)
+    let cards = island_cards(sc, look.surface)
+    t.equal(cards.len, 3)
+    same_number(t, cards[1].bounds.x + cards[1].bounds.width, 1000.0 - 41.0)
+    same_number(t, cards[2].bounds.x + cards[2].bounds.width, 1000.0 - 41.0)
+    t.is_true(cards[2].bounds.x < cards[1].bounds.x + cards[1].bounds.width)
+    let wide = sized(r, window_w, window_h)
+    t.is_false(ui.get(r.state).widths.overlay)
+    t.is_true(sc.shadows.len > wide.shadows.len)
+}
+
+fn test_the_toolbar_drops_labels_as_the_window_narrows(t: *testing.T) {
+    let r = rig(editing("select 1"))
+    sized(r, 1500.0, window_h)
+    let labelled = width_of(r, "toolbar-run-statement")
+    t.is_true(labelled > islands.control_height + 1.0)
+    t.is_true(width_of(r, "toolbar-explain") > islands.control_height + 1.0)
+    t.is_true(width_of(r, "toolbar-ai") > islands.control_height + 1.0)
+    t.is_true(width_of(r, "toolbar-share") > islands.control_height + 1.0)
+    t.is_true(width_of(r, "toolbar-transactions") > 40.0 + 1.0)
+    sized(r, 986.0, window_h)
+    same_number(t, width_of(r, "toolbar-transactions"), 40.0)
+    t.is_true(width_of(r, "toolbar-run-statement") > islands.control_height + 1.0)
+    sized(r, 786.0, window_h)
+    same_number(t, width_of(r, "toolbar-run-statement"), islands.control_height)
+    same_number(t, width_of(r, "toolbar-share"), islands.control_height)
+    t.is_true(width_of(r, "toolbar-explain") > islands.control_height + 1.0)
+    sized(r, 686.0, window_h)
+    same_number(t, width_of(r, "toolbar-explain"), islands.control_height)
+    same_number(t, width_of(r, "toolbar-ai"), islands.control_height)
+}
+
+fn test_the_connection_picker_widens_with_the_window(t: *testing.T) {
+    var s = editing("select 1")
+    let target = Target { id: "server:long", label: "A connection name that is far too long to fit in the picker at any width the toolbar offers it", kind: profiles.Kind.Postgres, database: none }
+    let opened = app.untitled_document("q.sql", "select 1")
+    s.tabs = tabs_added(Tabs {}, opened.document, "select 1", some(target))
+    let r = rig(s)
+    sized(r, 1600.0, window_h)
+    let wide = width_of(r, "connection")
+    sized(r, 1300.0, window_h)
+    let narrower = width_of(r, "connection")
+    t.is_true(wide > narrower)
+}
+
+fn released_outside(r: Rig, from: geometry.Point, to: geometry.Point) {
+    sized(r, 1800.0, window_h)
+    pointer_to(r, from.x, from.y)
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Left, x: from.x, y: from.y }))
+    pointer_to(r, from.x + 5.0, from.y + 5.0)
+    sized(r, 1800.0, window_h)
+    pointer_to(r, to.x, to.y)
+    sized(r, 1800.0, window_h)
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Left, x: to.x, y: to.y }))
+    sized(r, 1800.0, window_h)
+}
+
+fn test_a_panel_drag_released_outside_the_window_is_saved_and_survives_a_settings_change(t: *testing.T) {
+    let directory = pane_directory(t)
+    defer file.remove_all(directory) or {}
+    let r = rig(pane_hosted(initial(), directory))
+    sized(r, 1800.0, window_h)
+    let handle = centre_of(r, panel_handle_id)
+    released_outside(r, handle, geometry.point(1900.0, handle.y))
+    t.equal(ui.get(r.state).panes.panel, 640.0)
+    t.equal(saved_panes(t, directory).panel_width, 640)
+    scheme_chosen(r.state, "teal")()
+    t.equal(ui.get(r.state).panes.panel, 640.0)
+    t.equal(saved_panes(t, directory).panel_width, 640)
+    t.equal(saved_panes(t, directory).scheme, "teal")
+}
+
+fn test_a_details_drag_released_outside_the_window_is_saved_and_survives_a_settings_change(t: *testing.T) {
+    let directory = pane_directory(t)
+    defer file.remove_all(directory) or {}
+    var s = pane_hosted(initial(), directory)
+    s.panel_open = false
+    s.details_open = true
+    let r = rig(s)
+    sized(r, 1800.0, window_h)
+    let handle = centre_of(r, details_handle_id)
+    released_outside(r, handle, geometry.point(-40.0, handle.y))
+    t.equal(ui.get(r.state).panes.details, 720.0)
+    t.equal(saved_panes(t, directory).details_width, 720)
+    scheme_chosen(r.state, "teal")()
+    t.equal(ui.get(r.state).panes.details, 720.0)
+    t.equal(saved_panes(t, directory).details_width, 720)
+}
+
+fn test_a_settings_change_keeps_a_pane_size_that_could_not_be_saved(t: *testing.T) {
+    let directory = pane_directory(t)
+    defer file.remove_all(directory) or {}
+    file.write_text(app.appearance_path(directory), "not json") catch { e => t.fatal(app.describe_io(e)) }
+    let r = rig(pane_hosted(initial(), directory))
+    sized(r, 1800.0, window_h)
+    let handle = centre_of(r, panel_handle_id)
+    dragged(r, 1800.0, window_h, handle, geometry.point(443.0, handle.y))
+    t.equal(ui.get(r.state).panes.panel, 400.0)
+    scheme_chosen(r.state, "teal")()
+    t.equal(ui.get(r.state).panes.panel, 400.0)
+}
+
+fn test_a_drag_move_fits_the_panes_in_the_same_update(t: *testing.T) {
+    let r = rig(initial())
+    sized(r, 1800.0, window_h)
+    let handle = centre_of(r, panel_handle_id)
+    pointer_to(r, handle.x, handle.y)
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Left, x: handle.x, y: handle.y }))
+    pointer_to(r, handle.x + 5.0, handle.y)
+    sized(r, 1800.0, window_h)
+    pointer_to(r, 443.0, handle.y)
+    t.equal(ui.get(r.state).panes.panel, 400.0)
+    t.equal(ui.get(r.state).widths.panel, 400.0)
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Left, x: 443.0, y: handle.y }))
+}
+
+fn test_a_failed_save_of_the_results_share_is_shown_in_the_editor(t: *testing.T) {
+    let directory = pane_directory(t)
+    defer file.remove_all(directory) or {}
+    file.write_text(app.appearance_path(directory), "not json") catch { e => t.fatal(app.describe_io(e)) }
+    let r = rig(pane_hosted(running_shell("select 1"), directory))
+    sized(r, window_w, window_h)
+    let handle = centre_of(r, output_handle_id)
+    let split = ui.bounds_of(r.cx, output_split_id) ?? panic("no split")
+    dragged(r, window_w, window_h, handle, geometry.point(handle.x, split.y + split.height * 0.6))
+    let tab = tabs_active(ui.get(r.state).tabs) ?? panic("no tab")
+    let message = tab.notice ?? ""
+    t.is_true(message.len > 0)
+}
+
+fn test_the_export_buttons_lose_their_labels_below_a_work_width_of_740(t: *testing.T) {
+    let s = running_shell("select 1")
+    fill_rows(t, output_of(s), ["id", "name"], 3)
+    let r = rig(s)
+    sized(r, 900.0, window_h)
+    t.is_true(width_of(r, "grid-export-csv") > islands.control_height + 1.0)
+    sized(r, 800.0, window_h)
+    same_number(t, width_of(r, "grid-export-csv"), islands.control_height)
+    sized(r, 860.0, window_h)
+    t.is_true(width_of(r, "grid-export-csv") > islands.control_height + 1.0)
+}

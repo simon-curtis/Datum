@@ -1,0 +1,898 @@
+import core
+import islands = std/ui/islands
+import mssql
+import std/testing
+import std/text
+import std/ui
+
+const ma_guid: str = "626F8426-B6B6-4F21-B780-D08A1456F23C"
+const ma_other_guid: str = "7A1B2C3D-0000-4000-8000-000000000001"
+
+struct MaRead {
+    statements: str[]
+    done: fn(core.Answer[core.Table][])
+}
+
+struct MaRun {
+    sql: str
+    done: fn(core.Answer[EngineScalar])
+}
+
+struct MaRig {
+    r: Rig
+    pane: MsAgentPane
+    reads: ui.Signal[MaRead[]]
+    polls: ui.Signal[MaRead[]]
+    runs: ui.Signal[MaRun[]]
+}
+
+fn ma_line(reads: ui.Signal[MaRead[]], polls: ui.Signal[MaRead[]], runs: ui.Signal[MaRun[]]) -> MsAgentLine {
+    MsAgentLine {
+        read: fn(statements: str[], done: fn(core.Answer[core.Table][])) -> bool {
+            ui.update(reads, fn(held: MaRead[]) -> MaRead[] { mssql.agent_joined(held, [MaRead { statements, done }]) })
+            true
+        }
+        poll: fn(statements: str[], done: fn(core.Answer[core.Table][])) -> bool {
+            ui.update(polls, fn(held: MaRead[]) -> MaRead[] { mssql.agent_joined(held, [MaRead { statements, done }]) })
+            true
+        }
+        execute: fn(sql: str, done: fn(core.Answer[EngineScalar])) -> bool {
+            ui.update(runs, fn(held: MaRun[]) -> MaRun[] { mssql.agent_joined(held, [MaRun { sql, done }]) })
+            true
+        }
+    }
+}
+
+fn ma_rig() -> MaRig {
+    let r = rig(settings_shell(""))
+    shot(r)
+    let none_read: MaRead[] = []
+    let none_run: MaRun[] = []
+    let reads = ui.signal(r.cx, none_read)
+    let polls = ui.signal(r.cx, none_read)
+    let runs = ui.signal(r.cx, none_run)
+    let pane = msagent_pane_made(r.cx, "ma", msagent_window_title("ma"), ma_line(reads, polls, runs))
+    MaRig { r, pane, reads, polls, runs }
+}
+
+fn ma_window() -> MaRig {
+    let g = ma_rig()
+    let key = msagent_window_key("ma")
+    let opened = msagent_window_opened(g.r.state, key, g.pane)
+    if opened == none {
+        panic("the Agent window did not open")
+    }
+    let w = tool_shown(ui.get(g.r.state), key) ?? panic("the Agent window is not open")
+    let painter = tool_painter(g.r.state, key, msagent_view(g.r.state, g.pane))
+    let inside = Rig { cx: ui.window_context(w), state: g.r.state, paint: painter }
+    shot(inside)
+    MaRig { r: inside, pane: g.pane, reads: g.reads, polls: g.polls, runs: g.runs }
+}
+
+fn ma_table(rows: str[][]) -> core.Table {
+    var cells: core.Cell[][] = []
+    for row in rows {
+        var line: core.Cell[] = []
+        for value in row {
+            line.push(core.Cell { value: some(value) })
+        }
+        cells.push(line)
+    }
+    core.Table { columns: [], rows: cells, truncated: false }
+}
+
+fn ma_job(id: str, name: str) -> mssql.AgentJob {
+    mssql.AgentJob { id, name, enabled: true, category: "Maintenance", owner: "sa", description: "", running: false, last_step: 0, last_step_name: "", outcome: "", last_run: "", next_run: "" }
+}
+
+fn ma_job_row(id: str, name: str) -> str[] {
+    [id, name, "1", "Maintenance", "sa", "", "0", "", "1", "", ""]
+}
+
+fn ma_step_row(id: str, name: str, command: str) -> str[] {
+    [id, name, "TSQL", command, "master", "1", "0", "2", "0", "0", "0", "0", "", "", "0", "", "", ""]
+}
+
+fn ma_step_then(id: str, name: str, command: str) -> str[] {
+    [id, name, "TSQL", command, "master", "3", "0", "2", "0", "0", "0", "0", "", "", "0", "", "", ""]
+}
+
+fn ma_list_answers(service: str, jobs: str[][]) -> core.Answer[core.Table][] {
+    [core.answered(ma_table([[service]])), core.answered(ma_table(jobs)), core.answered(ma_table([["login", "sa"]]))]
+}
+
+fn ma_detail_answers(id: str, name: str, steps: str[][]) -> core.Answer[core.Table][] {
+    let job = [id, name, "1", "Maintenance", "sa", "", "0", ""]
+    [core.answered(ma_table([job])), core.answered(ma_table(steps)), core.answered(ma_table([]))]
+}
+
+fn ma_ok() -> core.Answer[EngineScalar] {
+    core.answered(EngineScalar { value: none })
+}
+
+fn ma_reads(g: MaRig) -> MaRead[] {
+    ui.get(g.reads)
+}
+
+fn ma_runs(g: MaRig) -> MaRun[] {
+    ui.get(g.runs)
+}
+
+fn ma_list_reads(g: MaRig) -> MaRead[] {
+    var found: MaRead[] = []
+    for read in ma_reads(g) {
+        if read.statements[0] == mssql.agent_service_sql {
+            found.push(read)
+        }
+    }
+    found
+}
+
+fn ma_detail_reads(g: MaRig) -> MaRead[] {
+    var found: MaRead[] = []
+    for read in ma_reads(g) {
+        if read.statements.len == 3 && read.statements[0] != mssql.agent_service_sql {
+            found.push(read)
+        }
+    }
+    found
+}
+
+fn ma_note(g: MaRig) -> MsAgentNote {
+    ui.get(g.pane.note) ?? panic("the window has no note")
+}
+
+fn ma_draft(g: MaRig) -> mssql.AgentDraft {
+    ui.get(g.pane.draft) ?? panic("the editor is not open")
+}
+
+fn ma_logged_in(g: MaRig) {
+    ui.set(g.pane.lookups, mssql.AgentLookups { categories: [], operators: [], login: "sa" })
+}
+
+fn ma_described(text_value: str) -> fn(mssql.AgentFields) -> mssql.AgentFields {
+    fn(fields: mssql.AgentFields) -> mssql.AgentFields {
+        var next = fields
+        next.description = text_value
+        next
+    }
+}
+
+fn ma_commanded(command: str) -> fn(mssql.AgentStep) -> mssql.AgentStep {
+    fn(step: mssql.AgentStep) -> mssql.AgentStep {
+        var next = step
+        next.command = command
+        next
+    }
+}
+
+fn test_choosing_agent_jobs_opens_one_window_per_connection(t: *testing.T) {
+    let id = "ma1"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    tree_connected(tr)
+    let name = msagent_server_name(ui.get(tr.r.state), id)
+    pg_choose(engine_menu(tr.r, "connection:{id}"), "Agent jobs")
+    let first = tool_shown(ui.get(tr.r.state), msagent_window_key(name)) ?? panic("the Agent window did not open")
+    pg_choose(engine_menu(tr.r, "connection:{id}"), "Agent jobs")
+    let second = tool_shown(ui.get(tr.r.state), msagent_window_key(name)) ?? panic("the Agent window closed")
+    t.is_true(first == second)
+    t.is_some(ui.get(tr.r.state).agents[msagent_window_key(name)])
+}
+
+fn test_a_read_of_the_list_shows_the_jobs_and_a_denied_service_read_is_unknown_not_stopped(t: *testing.T) {
+    let g = ma_rig()
+    msagent_reload(g.pane)
+    t.equal(ma_reads(g).len, 1)
+    let read = ma_reads(g)[0]
+    read.done(ma_list_answers("Running", [ma_job_row(ma_guid, "nightly")]))
+    t.equal(ui.get(g.pane.jobs).len, 1)
+    t.equal(ui.get(g.pane.jobs)[0].name, "nightly")
+    t.is_true(ui.get(g.pane.service) == mssql.AgentService.Running)
+    t.equal(ui.get(g.pane.lookups).login, "sa")
+    t.is_true(ui.get(g.pane.listed))
+    msagent_reload(g.pane)
+    let denied = core.Answer[core.Table] { value: none, failure: some("The SELECT permission was denied on the object 'dm_server_services'") }
+    ma_reads(g)[1].done([denied, core.answered(ma_table([ma_job_row(ma_guid, "nightly")])), core.answered(ma_table([]))])
+    t.is_true(ui.get(g.pane.service) == mssql.AgentService.Unknown)
+    t.equal(ui.get(g.pane.problem), "")
+}
+
+fn test_a_job_list_that_cannot_be_read_says_the_login_lacks_msdb_rights_and_keeps_the_jobs_listed_before(t: *testing.T) {
+    let g = ma_rig()
+    msagent_reload(g.pane)
+    ma_reads(g)[0].done(ma_list_answers("Running", [ma_job_row(ma_guid, "nightly")]))
+    msagent_reload(g.pane)
+    let refused = core.Answer[core.Table] { value: none, failure: some("The SELECT permission was denied on the object 'sysjobs', database 'msdb'") }
+    ma_reads(g)[1].done([core.answered(ma_table([["Running"]])), refused, core.answered(ma_table([]))])
+    t.is_true(text.contains(ui.get(g.pane.problem), mssql.agent_rights_text))
+    t.equal(ui.get(g.pane.jobs).len, 1)
+    t.is_false(ui.get(g.pane.reading))
+}
+
+fn test_a_reload_while_a_read_is_out_waits_for_it_and_reads_once_more(t: *testing.T) {
+    let g = ma_rig()
+    msagent_reload(g.pane)
+    msagent_reload(g.pane)
+    msagent_ticked(g.pane)
+    t.equal(ma_reads(g).len, 1)
+    ma_reads(g)[0].done(ma_list_answers("Running", []))
+    t.equal(ma_reads(g).len, 2)
+    ma_reads(g)[1].done(ma_list_answers("Running", []))
+    t.equal(ma_reads(g).len, 2)
+    t.is_false(ui.get(g.pane.reading))
+}
+
+fn test_the_clock_reads_the_list_on_the_polling_line_and_every_other_read_on_the_tool_line(t: *testing.T) {
+    let g = ma_rig()
+    msagent_ticked(g.pane)
+    t.equal(ui.get(g.polls).len, 1)
+    t.equal(ma_reads(g).len, 0)
+    t.equal(ui.get(g.polls)[0].statements[0], mssql.agent_service_sql)
+    ui.get(g.polls)[0].done(ma_list_answers("Running", [ma_job_row(ma_guid, "nightly")]))
+    t.equal(ui.get(g.pane.jobs).len, 1)
+    msagent_reload(g.pane)
+    t.equal(ma_reads(g).len, 1)
+    t.equal(ui.get(g.polls).len, 1)
+    ma_reads(g)[0].done(ma_list_answers("Running", []))
+    msagent_reload(g.pane)
+    msagent_ticked(g.pane)
+    t.equal(ma_reads(g).len, 2)
+    t.equal(ui.get(g.polls).len, 1)
+}
+
+fn test_a_job_asked_for_before_the_list_arrives_opens_once_the_jobs_are_read_and_a_missing_one_says_so(t: *testing.T) {
+    let g = ma_rig()
+    ui.set(g.pane.want, some(MsAgentWant { name: "nightly", then: MsAgentThen.Edit }))
+    msagent_reload(g.pane)
+    t.is_none(ui.get(g.pane.draft))
+    ma_reads(g)[0].done(ma_list_answers("Running", [ma_job_row(ma_guid, "nightly")]))
+    t.equal(ui.get(g.pane.selected), ma_guid)
+    t.equal(ma_draft(g).id ?? "", ma_guid)
+    t.equal(ma_detail_reads(g).len, 1)
+    t.is_none(ui.get(g.pane.want))
+    ui.set(g.pane.want, some(MsAgentWant { name: "gone", then: MsAgentThen.History }))
+    msagent_reload(g.pane)
+    ma_list_reads(g)[1].done(ma_list_answers("Running", [ma_job_row(ma_guid, "nightly")]))
+    t.equal(ma_note(g).text, "gone no longer exists")
+    t.is_true(ma_note(g).failed)
+}
+
+fn test_a_reply_for_a_job_the_editor_has_left_is_dropped(t: *testing.T) {
+    let g = ma_rig()
+    let first = ma_job(ma_guid, "nightly")
+    let second = ma_job(ma_other_guid, "weekly")
+    msagent_edit(g.pane, first)
+    msagent_edit(g.pane, second)
+    ma_detail_reads(g)[0].done(ma_detail_answers(ma_guid, "nightly", [ma_step_row("1", "Stale", "SELECT 1")]))
+    t.equal(ma_draft(g).id ?? "", ma_other_guid)
+    t.equal(ma_draft(g).steps.len, 0)
+    msagent_area_closed(g.pane)
+    ma_detail_reads(g)[1].done(ma_detail_answers(ma_other_guid, "weekly", [ma_step_row("1", "Late", "SELECT 2")]))
+    t.is_none(ui.get(g.pane.draft))
+}
+
+fn test_a_reply_for_an_earlier_open_of_the_same_job_is_dropped(t: *testing.T) {
+    let g = ma_rig()
+    let job = ma_job(ma_guid, "nightly")
+    msagent_edit(g.pane, job)
+    msagent_edit(g.pane, job)
+    ma_detail_reads(g)[0].done(ma_detail_answers(ma_guid, "nightly", [ma_step_row("1", "Stale", "SELECT 1")]))
+    t.equal(ma_draft(g).steps.len, 0)
+    ma_detail_reads(g)[1].done(ma_detail_answers(ma_guid, "nightly", [ma_step_row("1", "Fresh", "SELECT 2")]))
+    t.equal(ma_draft(g).steps.len, 1)
+    t.equal(ma_draft(g).steps[0].name, "Fresh")
+}
+
+fn ma_free_row(id: str, name: str) -> str[] {
+    [id, name, "1", "4", "1", "1", "0", "0", "0", "20250101", "99991231", "20000", "235959", "0"]
+}
+
+fn test_a_list_of_schedules_to_attach_for_a_job_the_editor_has_left_is_dropped_and_an_attached_one_is_not_added_twice(t: *testing.T) {
+    let g = ma_rig()
+    msagent_edit(g.pane, ma_job(ma_guid, "nightly"))
+    msagent_free_read(g.pane)
+    msagent_edit(g.pane, ma_job(ma_other_guid, "weekly"))
+    let free = core.answered(ma_table([ma_free_row("8", "Nightly")]))
+    ma_reads(g)[1].done([free])
+    t.is_none(ui.get(g.pane.free))
+    ma_detail_reads(g)[1].done(ma_detail_answers(ma_other_guid, "weekly", []))
+    msagent_free_read(g.pane)
+    ma_reads(g)[3].done([free])
+    let offered = ui.get(g.pane.free) ?? panic("nothing is offered")
+    t.equal(offered.len, 1)
+    msagent_schedule_attached(g.pane, offered[0])
+    msagent_schedule_attached(g.pane, offered[0])
+    t.equal(ma_draft(g).schedules.len, 1)
+    t.equal(ma_draft(g).attached.len, 1)
+    t.equal((ui.get(g.pane.free) ?? panic("nothing is offered")).len, 0)
+}
+
+fn test_steps_and_schedules_cannot_be_added_to_a_job_until_it_has_been_read_and_its_fields_typed_meanwhile_are_kept(t: *testing.T) {
+    let g = ma_rig()
+    msagent_edit(g.pane, ma_job(ma_guid, "nightly"))
+    msagent_step_added(g.pane)
+    msagent_schedule_added(g.pane)
+    msagent_fields_edited(g.pane, ma_described("typed while loading"))
+    t.equal(ma_draft(g).steps.len, 0)
+    t.equal(ma_draft(g).schedules.len, 0)
+    ma_detail_reads(g)[0].done(ma_detail_answers(ma_guid, "nightly", [ma_step_row("1", "First", "SELECT 1")]))
+    let draft = ma_draft(g)
+    t.equal(draft.steps.len, 1)
+    t.equal(draft.steps[0].name, "First")
+    t.equal(draft.fields.description, "typed while loading")
+    msagent_step_added(g.pane)
+    msagent_schedule_added(g.pane)
+    t.equal(ma_draft(g).steps.len, 2)
+    t.equal(ma_draft(g).steps[1].name, "Step 2")
+    t.equal(ma_draft(g).schedules.len, 1)
+}
+
+fn test_the_add_buttons_do_nothing_while_the_job_is_being_read(t: *testing.T) {
+    let g = ma_window()
+    let job = ma_job(ma_guid, "nightly")
+    ui.set(g.pane.jobs, [job])
+    msagent_edit(g.pane, job)
+    shot(g.r)
+    click_centre(g.r, "msagent-page-steps")
+    press(g.r, "msagent-step-add")
+    t.equal(ma_draft(g).steps.len, 0)
+    click_centre(g.r, "msagent-page-schedules")
+    press(g.r, "msagent-schedule-add")
+    press(g.r, "msagent-schedule-attach")
+    t.equal(ma_draft(g).schedules.len, 0)
+    t.equal(ui.get(g.pane.free_ticket), 1)
+}
+
+fn test_a_schedule_cannot_be_attached_while_the_job_is_being_read(t: *testing.T) {
+    let g = ma_rig()
+    msagent_edit(g.pane, ma_job(ma_guid, "nightly"))
+    let offered = mssql.agent_schedules_of(ma_table([ma_free_row("8", "Nightly")]))
+    msagent_schedule_attached(g.pane, offered[0])
+    t.equal(ma_draft(g).schedules.len, 0)
+    t.equal(ma_draft(g).attached.len, 0)
+}
+
+fn test_schedules_with_the_same_name_are_listed_apart_and_the_one_picked_is_the_one_attached_by_its_id(t: *testing.T) {
+    let free = mssql.agent_schedules_of(ma_table([ma_free_row("8", "Nightly"), ma_free_row("9", "Nightly"), ma_free_row("10", "Weekly")]))
+    let labels = msagent_free_labels(free)
+    t.equal_slice(labels, ["Nightly (id 8)", "Nightly (id 9)", "Weekly"])
+    let second = msagent_free_picked(free, labels[1]) ?? panic("nothing was picked")
+    t.equal(second.id, some(9))
+    let single = msagent_free_picked(free, "Weekly") ?? panic("nothing was picked")
+    t.equal(single.id, some(10))
+    t.is_none(msagent_free_picked(free, "Nightly"))
+
+    let g = ma_rig()
+    msagent_edit(g.pane, ma_job(ma_guid, "nightly"))
+    ma_detail_reads(g)[0].done(ma_detail_answers(ma_guid, "nightly", [ma_step_row("1", "First", "SELECT 1")]))
+    msagent_schedule_attached(g.pane, second)
+    t.equal(ma_draft(g).schedules[0].id, some(9))
+    msagent_saved(g.pane)
+    t.is_true(text.contains(ma_runs(g)[0].sql, "sp_attach_schedule @job_id = @job_id, @schedule_id = 9;"))
+}
+
+fn test_a_job_is_not_saved_until_it_has_been_read(t: *testing.T) {
+    let g = ma_rig()
+    msagent_edit(g.pane, ma_job(ma_guid, "nightly"))
+    msagent_fields_edited(g.pane, ma_described("early"))
+    msagent_saved(g.pane)
+    t.equal(ma_runs(g).len, 0)
+    t.is_true(ma_note(g).failed)
+}
+
+fn test_a_second_save_after_the_re_read_sends_nothing_and_one_before_it_is_refused(t: *testing.T) {
+    let g = ma_rig()
+    msagent_edit(g.pane, ma_job(ma_guid, "nightly"))
+    ma_detail_reads(g)[0].done(ma_detail_answers(ma_guid, "nightly", [ma_step_row("1", "First", "SELECT 1")]))
+    msagent_step_added(g.pane)
+    msagent_step_edited(g.pane, 1, ma_commanded("SELECT 2"))
+    msagent_saved(g.pane)
+    if ma_runs(g).len == 0 {
+        t.fatal("the save sent nothing: {ma_note(g).text}")
+    }
+    t.equal(ma_runs(g).len, 1)
+    let first = ma_runs(g)[0].sql
+    t.equal(text.count(first, "sp_add_jobstep"), 1)
+    t.equal(text.count(first, "sp_update_jobstep"), 1)
+    t.is_true(text.contains(first, "sp_update_jobstep @job_id = @job_id, @step_id = 1"))
+    ma_runs(g)[0].done(ma_ok())
+    t.equal(ma_note(g).text, msagent_saved_note)
+    t.equal(ma_detail_reads(g).len, 2)
+    msagent_saved(g.pane)
+    t.equal(ma_runs(g).len, 1)
+    t.is_true(ma_note(g).failed)
+    ma_detail_reads(g)[1].done(ma_detail_answers(ma_guid, "nightly", [ma_step_then("1", "First", "SELECT 1"), ma_step_row("2", "Step 2", "SELECT 2")]))
+    msagent_saved(g.pane)
+    t.equal(ma_runs(g).len, 1)
+    t.equal(ma_note(g).text, msagent_nothing_note)
+    t.is_false(ma_note(g).failed)
+    t.equal(ma_draft(g).steps.len, 2)
+}
+
+fn test_a_save_that_settles_after_the_editor_moved_to_another_job_leaves_that_job_alone(t: *testing.T) {
+    let g = ma_rig()
+    msagent_edit(g.pane, ma_job(ma_guid, "nightly"))
+    ma_detail_reads(g)[0].done(ma_detail_answers(ma_guid, "nightly", [ma_step_row("1", "First", "SELECT 1")]))
+    msagent_fields_edited(g.pane, ma_described("changed"))
+    msagent_saved(g.pane)
+    msagent_edit(g.pane, ma_job(ma_other_guid, "weekly"))
+    ma_detail_reads(g)[1].done(ma_detail_answers(ma_other_guid, "weekly", [ma_step_row("1", "Other", "SELECT 3")]))
+    ma_runs(g)[0].done(ma_ok())
+    t.equal(ma_detail_reads(g).len, 2)
+    t.equal(ma_draft(g).id ?? "", ma_other_guid)
+    t.is_some(ma_draft(g).base)
+    t.equal(ma_draft(g).steps[0].name, "Other")
+}
+
+fn test_a_job_created_after_the_editor_moved_to_another_job_leaves_that_job_open(t: *testing.T) {
+    let g = ma_rig()
+    ma_logged_in(g)
+    msagent_new_started(g.pane)
+    msagent_fields_edited(g.pane, fn(fields: mssql.AgentFields) -> mssql.AgentFields {
+        var next = fields
+        next.name = "created"
+        next
+    })
+    msagent_step_edited(g.pane, 0, ma_commanded("SELECT 1"))
+    msagent_saved(g.pane)
+    t.equal(ma_runs(g).len, 1)
+    msagent_edit(g.pane, ma_job(ma_guid, "nightly"))
+    ma_runs(g)[0].done(ma_ok())
+    t.equal(ma_draft(g).id ?? "", ma_guid)
+    let want = ui.get(g.pane.want) ?? panic("the created job is not asked for")
+    t.equal(want.name, "created")
+}
+
+fn test_a_job_created_closes_its_editor_and_asks_for_the_job_by_name(t: *testing.T) {
+    let g = ma_rig()
+    ma_logged_in(g)
+    msagent_new_started(g.pane)
+    msagent_fields_edited(g.pane, fn(fields: mssql.AgentFields) -> mssql.AgentFields {
+        var next = fields
+        next.name = "  created  "
+        next
+    })
+    msagent_step_edited(g.pane, 0, ma_commanded("SELECT 1"))
+    msagent_saved(g.pane)
+    ma_runs(g)[0].done(ma_ok())
+    t.is_none(ui.get(g.pane.draft))
+    t.equal(ma_note(g).text, msagent_created_note)
+    ma_list_reads(g)[0].done(ma_list_answers("Running", [ma_job_row(ma_guid, "created")]))
+    t.equal(ui.get(g.pane.selected), ma_guid)
+}
+
+fn test_a_failed_save_keeps_the_editor_as_it_was_and_says_why(t: *testing.T) {
+    let g = ma_rig()
+    msagent_edit(g.pane, ma_job(ma_guid, "nightly"))
+    ma_detail_reads(g)[0].done(ma_detail_answers(ma_guid, "nightly", [ma_step_row("1", "First", "SELECT 1")]))
+    msagent_fields_edited(g.pane, ma_described("changed"))
+    msagent_saved(g.pane)
+    ma_runs(g)[0].done(core.Answer[EngineScalar] { value: none, failure: some("Msg 50000: refused") })
+    t.is_true(ma_note(g).failed)
+    t.is_true(text.contains(ma_note(g).text, "refused"))
+    t.equal(ma_draft(g).fields.description, "changed")
+    t.equal(ma_detail_reads(g).len, 1)
+    t.is_false(ui.get(g.pane.busy))
+}
+
+fn test_a_statement_is_not_sent_while_another_is_still_running(t: *testing.T) {
+    let g = ma_rig()
+    let job = ma_job(ma_guid, "nightly")
+    msagent_started(g.pane, job)
+    msagent_started(g.pane, job)
+    msagent_stopped(g.pane, job)
+    t.equal(ma_runs(g).len, 1)
+    t.is_true(text.contains(ma_runs(g)[0].sql, "sp_start_job"))
+    ma_runs(g)[0].done(ma_ok())
+    t.equal(ma_note(g).text, msagent_started_note)
+    msagent_stopped(g.pane, job)
+    t.equal(ma_runs(g).len, 2)
+    t.is_true(text.contains(ma_runs(g)[1].sql, "sp_stop_job"))
+}
+
+fn test_a_statement_asked_for_while_another_is_running_says_it_did_not_start(t: *testing.T) {
+    let g = ma_rig()
+    let job = ma_job(ma_guid, "nightly")
+    msagent_started(g.pane, job)
+    msagent_stopped(g.pane, job)
+    t.equal(ma_note(g).text, msagent_busy_note)
+    t.is_true(ma_note(g).failed)
+    t.equal(ma_runs(g).len, 1)
+    ma_runs(g)[0].done(ma_ok())
+    t.equal(ma_note(g).text, msagent_started_note)
+}
+
+fn test_a_delete_confirmed_while_another_statement_runs_says_it_did_not_start(t: *testing.T) {
+    let g = ma_window()
+    let job = ma_job(ma_guid, "nightly")
+    ui.set(g.pane.jobs, [job])
+    press(g.r, "msagent-job-{ma_guid}")
+    msagent_started(g.pane, job)
+    press(g.r, "msagent-delete")
+    shot(g.r)
+    click_centre(g.r, "dialog-confirm")
+    t.equal(ma_runs(g).len, 1)
+    t.equal(ma_note(g).text, msagent_busy_note)
+    t.is_true(ma_note(g).failed)
+}
+
+fn test_a_job_that_is_disabled_is_enabled_by_the_toggle_and_the_other_way_round(t: *testing.T) {
+    let g = ma_rig()
+    var job = ma_job(ma_guid, "nightly")
+    msagent_enabled_flipped(g.pane, job)
+    t.is_true(text.contains(ma_runs(g)[0].sql, "@enabled = 0"))
+    ma_runs(g)[0].done(ma_ok())
+    t.equal(ma_note(g).text, msagent_disabled_note)
+    job.enabled = false
+    msagent_enabled_flipped(g.pane, job)
+    t.is_true(text.contains(ma_runs(g)[1].sql, "@enabled = 1"))
+}
+
+fn test_the_delete_card_names_the_job_by_the_id_it_had_when_it_opened_and_forgets_it_afterwards(t: *testing.T) {
+    let g = ma_window()
+    ui.set(g.pane.jobs, [ma_job(ma_guid, "nightly"), ma_job(ma_other_guid, "weekly")])
+    press(g.r, "msagent-job-{ma_guid}")
+    t.equal(ui.get(g.pane.selected), ma_guid)
+    press(g.r, "msagent-delete")
+    shot(g.r)
+    t.is_true(ui.overlay_open(g.r.cx, msagent_delete_dialog_id))
+    t.equal(ma_runs(g).len, 0)
+    ui.set(g.pane.jobs, [ma_job(ma_other_guid, "weekly"), ma_job(ma_guid, "renamed")])
+    click_centre(g.r, "dialog-confirm")
+    t.equal(ma_runs(g).len, 1)
+    t.is_true(text.contains(ma_runs(g)[0].sql, "sp_delete_job"))
+    t.is_true(text.contains(ma_runs(g)[0].sql, ma_guid))
+    t.is_false(text.contains(ma_runs(g)[0].sql, ma_other_guid))
+    ma_runs(g)[0].done(ma_ok())
+    t.equal(ui.get(g.pane.selected), "")
+    t.equal(ma_note(g).text, msagent_deleted_note)
+}
+
+fn test_a_cancelled_delete_card_sends_nothing(t: *testing.T) {
+    let g = ma_window()
+    ui.set(g.pane.jobs, [ma_job(ma_guid, "nightly")])
+    press(g.r, "msagent-job-{ma_guid}")
+    press(g.r, "msagent-delete")
+    shot(g.r)
+    click_centre(g.r, "dialog-cancel")
+    t.is_false(ui.overlay_open(g.r.cx, msagent_delete_dialog_id))
+    t.equal(ma_runs(g).len, 0)
+    t.equal(ui.get(g.pane.selected), ma_guid)
+}
+
+fn test_deleting_the_job_being_edited_closes_its_editor_and_drops_the_reply_still_on_its_way(t: *testing.T) {
+    let g = ma_rig()
+    let job = ma_job(ma_guid, "nightly")
+    ui.set(g.pane.jobs, [job])
+    msagent_chosen(g.pane, ma_guid)
+    msagent_edit(g.pane, job)
+    let request = msagent_delete_request(job) catch {
+        Invalid(reason) => panic(reason)
+    }
+    t.equal(request.title, "Delete nightly?")
+    msagent_executed(g.pane, request.sql, msagent_deleted_note, MsAgentAfter.Gone(ma_guid))
+    ma_runs(g)[0].done(ma_ok())
+    t.is_none(ui.get(g.pane.draft))
+    ma_detail_reads(g)[0].done(ma_detail_answers(ma_guid, "nightly", [ma_step_row("1", "First", "SELECT 1")]))
+    t.is_none(ui.get(g.pane.draft))
+}
+
+fn test_a_history_reply_for_a_job_that_was_left_is_dropped_and_the_current_one_shows_its_rows(t: *testing.T) {
+    let g = ma_rig()
+    msagent_history_opened(g.pane, ma_job(ma_guid, "nightly"))
+    msagent_history_opened(g.pane, ma_job(ma_other_guid, "weekly"))
+    let outcome = ["1", "0", "", "1", "20250101 020000", "", "done"]
+    let rows = core.answered(ma_table([outcome]))
+    ma_reads(g)[0].done([rows])
+    let waiting = ui.get(g.pane.history) ?? panic("no history")
+    t.equal(waiting.id, ma_other_guid)
+    t.is_false(waiting.read)
+    t.equal(waiting.rows.len, 0)
+    ma_reads(g)[1].done([rows])
+    let shown = ui.get(g.pane.history) ?? panic("no history")
+    t.is_true(shown.read)
+    t.equal(shown.rows.len, 1)
+    msagent_area_closed(g.pane)
+    ma_reads(g)[1].done([rows])
+    t.is_none(ui.get(g.pane.history))
+}
+
+fn test_a_history_reply_for_an_earlier_open_of_the_same_job_is_dropped(t: *testing.T) {
+    let g = ma_rig()
+    let job = ma_job(ma_guid, "nightly")
+    msagent_history_opened(g.pane, job)
+    msagent_history_opened(g.pane, job)
+    let rows = core.answered(ma_table([["1", "0", "", "1", "20250101 020000", "", "done"]]))
+    ma_reads(g)[0].done([rows])
+    t.is_false((ui.get(g.pane.history) ?? panic("no history")).read)
+    ma_reads(g)[1].done([rows])
+    t.is_true((ui.get(g.pane.history) ?? panic("no history")).read)
+}
+
+fn test_opening_a_history_closes_the_editor_and_a_failed_read_leaves_it_empty_with_the_reason(t: *testing.T) {
+    let g = ma_rig()
+    let job = ma_job(ma_guid, "nightly")
+    msagent_edit(g.pane, job)
+    msagent_history_opened(g.pane, job)
+    t.is_none(ui.get(g.pane.draft))
+    let failed = core.Answer[core.Table] { value: none, failure: some("Lock timeout") }
+    ma_reads(g)[1].done([failed])
+    let held = ui.get(g.pane.history) ?? panic("no history")
+    t.is_true(held.read)
+    t.equal(held.rows.len, 0)
+    t.is_true(ma_note(g).failed)
+}
+
+fn test_the_start_at_step_card_opens_for_the_job_asked_and_not_after_another_is_chosen(t: *testing.T) {
+    let g = ma_window()
+    let first = ma_job(ma_guid, "nightly")
+    let second = ma_job(ma_other_guid, "weekly")
+    let look = islands.theme(ui.get(g.r.state).scheme)
+    ui.set(g.pane.jobs, [first, second])
+    msagent_chosen(g.pane, ma_guid)
+    msagent_start_at_asked(g.r.cx, look, g.pane, first)
+    msagent_chosen(g.pane, ma_other_guid)
+    let names = core.answered(ma_table([["1", "First"], ["2", "Second"]]))
+    ma_reads(g)[0].done([names])
+    shot(g.r)
+    t.is_false(ui.overlay_open(g.r.cx, msagent_start_dialog_id))
+    msagent_start_at_asked(g.r.cx, look, g.pane, second)
+    ma_reads(g)[1].done([names])
+    shot(g.r)
+    t.is_true(ui.overlay_open(g.r.cx, msagent_start_dialog_id))
+    click_centre(g.r, "dialog-save")
+    t.equal(ma_runs(g).len, 1)
+    t.is_true(text.contains(ma_runs(g)[0].sql, "@step_name = N'First'"))
+    t.is_true(text.contains(ma_runs(g)[0].sql, ma_other_guid))
+}
+
+fn test_a_job_without_steps_does_not_open_the_start_at_step_card(t: *testing.T) {
+    let g = ma_window()
+    let job = ma_job(ma_guid, "nightly")
+    let look = islands.theme(ui.get(g.r.state).scheme)
+    msagent_start_at_asked(g.r.cx, look, g.pane, job)
+    ma_reads(g)[0].done([core.answered(ma_table([]))])
+    shot(g.r)
+    t.is_false(ui.overlay_open(g.r.cx, msagent_start_dialog_id))
+    t.equal(ma_note(g).text, "nightly has no steps")
+}
+
+fn test_the_job_list_draws_a_row_per_job_and_a_stopped_agent_is_said_beside_them(t: *testing.T) {
+    let g = ma_window()
+    t.is_none(ui.bounds_of(g.r.cx, "msagent-job-{ma_guid}"))
+    ui.set(g.pane.listed, true)
+    ui.set(g.pane.jobs, [ma_job(ma_guid, "nightly")])
+    ui.set(g.pane.service, mssql.AgentService.Stopped("Stopped"))
+    shot(g.r)
+    t.is_some(ui.bounds_of(g.r.cx, "msagent-job-{ma_guid}"))
+    t.is_some(ui.bounds_of(g.r.cx, "msagent-banners"))
+    t.is_none(ui.bounds_of(g.r.cx, "msagent-save"))
+}
+
+fn test_new_job_opens_the_editor_on_the_general_page_with_the_name_focused_and_close_leaves_it(t: *testing.T) {
+    let g = ma_window()
+    press(g.r, "msagent-new")
+    shot(g.r)
+    t.is_some(ui.get(g.pane.draft))
+    t.is_some(ui.bounds_of(g.r.cx, "msagent-save"))
+    t.equal(ui.focused(g.r.cx), msagent_name_entry_id)
+    press(g.r, "msagent-close")
+    shot(g.r)
+    t.is_none(ui.get(g.pane.draft))
+    t.is_none(ui.bounds_of(g.r.cx, "msagent-save"))
+}
+
+fn test_a_schedule_added_to_a_job_is_named_so_that_no_other_of_its_schedules_has_the_name(t: *testing.T) {
+    let g = ma_rig()
+    msagent_new_started(g.pane)
+    msagent_schedule_added(g.pane)
+    msagent_schedule_added(g.pane)
+    msagent_schedule_removed(g.pane, 0)
+    msagent_schedule_added(g.pane)
+    let draft = ma_draft(g)
+    t.equal(draft.schedules.len, 2)
+    t.is_false(draft.schedules[0].name == draft.schedules[1].name)
+}
+
+fn ma_has(g: MaRig, id: str) -> bool {
+    ui.bounds_of(g.r.cx, id) != none
+}
+
+fn ma_missing(g: MaRig, ids: str[]) -> str[] {
+    var found: str[] = []
+    for id in ids {
+        if !ma_has(g, id) {
+            found.push(id)
+        }
+    }
+    found
+}
+
+fn ma_drawn(g: MaRig, ids: str[]) -> str[] {
+    var found: str[] = []
+    for id in ids {
+        if ma_has(g, id) {
+            found.push(id)
+        }
+    }
+    found
+}
+
+fn ma_editing(g: MaRig, steps: str[][]) {
+    let job = ma_job(ma_guid, "nightly")
+    ui.set(g.pane.jobs, [job])
+    msagent_edit(g.pane, job)
+    ma_detail_reads(g)[0].done(ma_detail_answers(ma_guid, "nightly", steps))
+    shot(g.r)
+}
+
+fn ma_scheduled(freq: i64) -> mssql.AgentSchedule {
+    var schedule = mssql.agent_new_schedule("2025-01-01")
+    schedule.freq = freq
+    schedule
+}
+
+fn test_the_steps_page_draws_each_step_and_a_step_moves_up_by_its_button(t: *testing.T) {
+    let g = ma_window()
+    ma_editing(g, [ma_step_then("1", "First", "SELECT 1"), ma_step_row("2", "Second", "SELECT 2")])
+    click_centre(g.r, "msagent-page-steps")
+    t.equal_slice(ma_missing(g, ["msagent-step-0-name-entry", "msagent-step-1-name-entry", "msagent-step-0-command-entry", "msagent-step-add", "msagent-step-1-up", "msagent-step-0-down"]), [])
+    t.equal_slice(ma_drawn(g, ["msagent-step-0-up", "msagent-step-1-down", "msagent-step-2-name-entry"]), [])
+    click_centre(g.r, "msagent-step-1-up")
+    t.equal(ma_draft(g).steps[0].name, "Second")
+    press(g.r, "msagent-step-add")
+    t.equal(ma_draft(g).steps.len, 3)
+    shot(g.r)
+    t.equal_slice(ma_missing(g, ["msagent-step-2-name-entry"]), [])
+}
+
+fn test_the_schedules_page_draws_the_controls_of_each_kind_and_not_those_of_the_others(t: *testing.T) {
+    let g = ma_window()
+    ma_editing(g, [ma_step_row("1", "First", "SELECT 1")])
+    var draft = ma_draft(g)
+    draft.schedules = [ma_scheduled(mssql.agent_daily), ma_scheduled(mssql.agent_weekly), ma_scheduled(mssql.agent_monthly), ma_scheduled(mssql.agent_relative), ma_scheduled(mssql.agent_once)]
+    ui.set(g.pane.draft, some(draft))
+    click_centre(g.r, "msagent-page-schedules")
+    t.equal_slice(ma_missing(g, ["msagent-schedule-0-interval-entry", "msagent-schedule-1-day-0", "msagent-schedule-1-recurrence-entry", "msagent-schedule-2-interval-entry", "msagent-schedule-2-recurrence-entry", "msagent-schedule-3-relative-0", "msagent-schedule-3-months-entry", "msagent-schedule-4-start-time-entry"]), [])
+    t.equal_slice(ma_drawn(g, ["msagent-schedule-0-day-0", "msagent-schedule-0-recurrence-entry", "msagent-schedule-1-interval-entry", "msagent-schedule-2-day-0", "msagent-schedule-3-interval-entry", "msagent-schedule-4-interval-entry", "msagent-schedule-4-day-0"]), [])
+    click_centre(g.r, "msagent-schedule-0-weekly")
+    t.equal(ma_draft(g).schedules[0].freq, mssql.agent_weekly)
+    t.equal_slice(ma_missing(g, ["msagent-schedule-0-day-0"]), [])
+    press(g.r, "msagent-schedule-1-day-2")
+    t.is_true(ma_draft(g).schedules[1].weekdays[2])
+    press(g.r, "msagent-schedule-add")
+    t.equal(ma_draft(g).schedules.len, 6)
+}
+
+fn test_the_notifications_page_asks_for_an_operator_only_once_a_level_is_chosen(t: *testing.T) {
+    let g = ma_window()
+    ma_editing(g, [ma_step_row("1", "First", "SELECT 1")])
+    ui.set(g.pane.lookups, mssql.AgentLookups { categories: [], operators: ["Night"], login: "sa" })
+    click_centre(g.r, "msagent-page-notifications")
+    t.equal_slice(ma_missing(g, ["msagent-notify-failure"]), [])
+    t.equal_slice(ma_drawn(g, ["msagent-operator-0"]), [])
+    click_centre(g.r, "msagent-notify-failure")
+    t.equal_slice(ma_missing(g, ["msagent-operator-0"]), [])
+    click_centre(g.r, "msagent-operator-0")
+    let fields = ma_draft(g).fields
+    t.equal(fields.notify_level, mssql.agent_notify_failure)
+    t.equal(fields.operator_name, "Night")
+}
+
+fn test_the_history_view_draws_the_runs_read_and_an_empty_history_says_so(t: *testing.T) {
+    let g = ma_window()
+    let outcome = mssql.AgentHistoryRow { id: 1, step: 0, step_name: "", status: "1", when: "2025-01-01 02:00:00", duration: "00:00:05", message: "The job succeeded", retries: 0 }
+    let step = mssql.AgentHistoryRow { id: 2, step: 1, step_name: "First", status: "1", when: "2025-01-01 02:00:00", duration: "00:00:05", message: "Executed", retries: 0 }
+    ui.set(g.pane.history, some(MsAgentHistory { id: ma_guid, name: "nightly", rows: [outcome, step], read: true }))
+    shot(g.r)
+    t.equal_slice(ma_missing(g, ["msagent-history-rows", "msagent-history-close"]), [])
+    ui.set(g.pane.history, some(MsAgentHistory { id: ma_guid, name: "nightly", rows: [], read: true }))
+    shot(g.r)
+    t.equal_slice(ma_drawn(g, ["msagent-history-rows"]), [])
+    click_centre(g.r, "msagent-history-close")
+    t.is_none(ui.get(g.pane.history))
+}
+
+fn test_a_weekday_flip_turns_one_day_and_leaves_the_rest(t: *testing.T) {
+    let flipped = msagent_weekday_flipped(mssql.agent_new_schedule("2025-01-01"), 2)
+    var on = 0
+    for day in flipped.weekdays {
+        if day {
+            on += 1
+        }
+    }
+    t.equal(on, 1)
+    t.is_true(flipped.weekdays[2])
+}
+
+fn ma_operator_rig() -> Rig {
+    let r = rig(settings_shell(""))
+    let post = ui.handle(r.cx)
+    ui.update(r.state, fn(s: Shell) -> Shell { with_host(s, Host { post: some(post), context: some(r.cx) }) })
+    shot(r)
+    r
+}
+
+fn ma_operators() -> core.Path {
+    core.Path.Section(none, core.Section.Operators)
+}
+
+fn ma_operator_subject(path: core.Path) -> TreeSubject {
+    TreeSubject { key: "ma:operator", server: "ma", kind: RowKind.Node, path: some(path) }
+}
+
+fn test_an_operator_that_is_gone_when_its_form_is_asked_for_says_so_instead_of_opening_it(t: *testing.T) {
+    let r = ma_operator_rig()
+    let path = core.Path.Item(new(ma_operators()), "Ops")
+    let ticket = tree_form_asked(r.state)
+    msagent_operator_loaded(r.state, ma_operator_subject(path), path, ticket, core.answered(ma_table([])))
+    shot(r)
+    t.is_false(ui.overlay_open(r.cx, msagent_operator_dialog_id))
+    let status = ui.get(r.state).servers.tree.status ?? panic("nothing was said")
+    t.equal(status.text, "Ops no longer exists")
+    t.is_true(status.failed)
+}
+
+fn test_an_operator_form_opens_on_what_the_server_answered_and_a_reply_overtaken_by_another_form_is_dropped(t: *testing.T) {
+    let r = ma_operator_rig()
+    let path = core.Path.Item(new(ma_operators()), "Ops")
+    let subject = ma_operator_subject(path)
+    let row = core.answered(ma_table([["Ops", "1", "ops@example.test"]]))
+    let overtaken = tree_form_asked(r.state)
+    tree_form_asked(r.state)
+    msagent_operator_loaded(r.state, subject, path, overtaken, row)
+    shot(r)
+    t.is_false(ui.overlay_open(r.cx, msagent_operator_dialog_id))
+    let current = tree_form_asked(r.state)
+    msagent_operator_loaded(r.state, subject, path, current, row)
+    shot(r)
+    t.is_true(ui.overlay_open(r.cx, msagent_operator_dialog_id))
+    t.is_some(ui.bounds_of(r.cx, msagent_operator_name_id))
+}
+
+fn test_an_operator_form_failing_to_read_reports_the_msdb_rights_it_lacks(t: *testing.T) {
+    let r = ma_operator_rig()
+    let path = core.Path.Item(new(ma_operators()), "Ops")
+    let ticket = tree_form_asked(r.state)
+    let refused = core.Answer[core.Table] { value: none, failure: some("The SELECT permission was denied on the object 'sysoperators', database 'msdb'") }
+    msagent_operator_loaded(r.state, ma_operator_subject(path), path, ticket, refused)
+    let status = ui.get(r.state).servers.tree.status ?? panic("nothing was said")
+    t.is_true(text.contains(status.text, mssql.agent_rights_text))
+}
+
+fn test_a_new_operator_is_added_and_an_edited_one_is_updated_by_the_name_it_was_opened_with(t: *testing.T) {
+    let operator = mssql.AgentOperator { name: "Ops", enabled: true, address: "ops@example.test" }
+    let added = msagent_operator_statement(none, operator) or ""
+    t.equal(added, mssql.agent_operator_add_sql(operator) or "")
+    t.is_true(text.contains(added, "sp_add_operator"))
+    let renamed = mssql.AgentOperator { name: "Operations", enabled: true, address: "ops@example.test" }
+    let changed = msagent_operator_statement(some("Ops"), renamed) or ""
+    t.is_true(text.contains(changed, "sp_update_operator"))
+    t.is_true(text.contains(changed, "@name = N'Ops'"))
+    t.is_true(text.contains(changed, "@new_name = N'Operations'"))
+}
+
+fn test_an_operator_without_a_name_cannot_be_written(t: *testing.T) {
+    let blank = mssql.AgentOperator { name: "  ", enabled: true, address: "" }
+    var refused = false
+    msagent_operator_statement(none, blank) catch {
+        Invalid(reason) => {
+            refused = true
+            ""
+        }
+    }
+    t.is_true(refused)
+}
+
+fn test_deleting_an_operator_asks_first_with_the_statement_it_will_run_and_reloads_the_folder_above(t: *testing.T) {
+    let r = ma_operator_rig()
+    let path = core.Path.Item(new(ma_operators()), "Ops")
+    msagent_operator_delete_asked(r.state, ma_operator_subject(path), path)
+    shot(r)
+    t.is_true(ui.overlay_open(r.cx, tree_confirm_dialog_id))
+    let waiting = pg_confirmation(r)
+    t.equal(waiting.statement.sql, mssql.agent_operator_delete_sql("Ops"))
+    t.equal(waiting.statement.server, "ma")
+    t.is_true(waiting.statement.after == TreeAfter.Removed)
+}

@@ -1,0 +1,251 @@
+import core
+import islands = std/ui/islands
+import sql
+import std/ui
+import std/ui/geometry
+
+pub const transactions_id: str = "transactions-menu"
+pub const transactions_anchor: str = "toolbar-transactions"
+pub const auto_commit_label: str = "Auto commit"
+pub const manual_commit_label: str = "Manual commit"
+pub const auto_rollback_label: str = "Auto rollback on error"
+pub const committed_notice: str = "Committed"
+pub const rolled_back_notice: str = "Rolled back"
+pub const commit_label: str = "Commit"
+pub const rollback_label: str = "Roll back"
+pub const transaction_open_text: str = "A transaction is still open."
+const transactions_poll_ms: i64 = 1000
+const transactions_count_polls: i64 = 30
+
+/// How a tab's session treats transactions: whether each statement commits by itself, and whether a run that errors rolls back what it left open.
+pub struct Transactions {
+    pub autocommit: bool = true
+    pub autorollback: bool = false
+}
+
+pub fn transactions_label(transactions: Transactions) -> str {
+    if transactions.autocommit {
+        return auto_commit_label
+    }
+    manual_commit_label
+}
+
+pub fn transactions_customised(transactions: Transactions) -> bool {
+    !transactions.autocommit || transactions.autorollback
+}
+
+pub fn transaction_open_message(dialect: sql.Dialect, open: i64) -> str {
+    if dialect == sql.Dialect.Postgres {
+        return transaction_open_text
+    }
+    "A transaction is still open (@@TRANCOUNT {open})."
+}
+
+pub fn tabs_autocommit_toggled(tabs: Tabs, id: i64) -> Tabs {
+    tabs_changed(tabs, id, fn(tab: Tab) -> Tab {
+        var next = tab
+        next.transactions.autocommit = !tab.transactions.autocommit
+        next
+    })
+}
+
+pub fn tabs_autorollback_toggled(tabs: Tabs, id: i64) -> Tabs {
+    tabs_changed(tabs, id, fn(tab: Tab) -> Tab {
+        var next = tab
+        next.transactions.autorollback = !tab.transactions.autorollback
+        next
+    })
+}
+
+pub fn tabs_transactions_counted(tabs: Tabs, id: i64, output: *core.Output, open: i64) -> Tabs {
+    tabs_changed(tabs, id, fn(tab: Tab) -> Tab {
+        if tab.output != output {
+            return tab
+        }
+        var run = tab.run ?? return tab
+        run.open_transactions = open
+        run.counting = false
+        var next = tab
+        next.run = some(run)
+        next
+    })
+}
+
+/// Records how a commit or roll back went on the run it was issued for, and leaves the tab alone when a later run has replaced it.
+pub fn tabs_transaction_settled(tabs: Tabs, id: i64, output: *core.Output, committed: bool, failure: str?) -> Tabs {
+    tabs_changed(tabs, id, fn(tab: Tab) -> Tab {
+        if tab.output != output {
+            return tab
+        }
+        var next = tab
+        match failure {
+            some(reason) => {
+                next.notice = some(reason)
+                return next
+            }
+            none => {}
+        }
+        next.notice = some(if committed { committed_notice } else { rolled_back_notice })
+        match tab.run {
+            some(run) => {
+                var ended = run
+                ended.open_transactions = 0
+                next.run = some(ended)
+            }
+            none => {}
+        }
+        next
+    })
+}
+
+/// Whether the tab's last run left a transaction open.
+pub fn transactions_open(tab: Tab) -> bool {
+    let run = tab.run ?? return false
+    run.open_transactions > 0
+}
+
+/// Whether a finished run left a transaction open after an error in a tab that rolls back on error.
+pub fn transactions_rollback_due(tab: Tab, output: *core.Output, open: i64) -> bool {
+    if !tab.transactions.autorollback || tab.output != output || open <= 0 {
+        return false
+    }
+    let summary = core.with_log(output, core.log_summary)
+    summary.errors > 0
+}
+
+fn transactions_engine_gone(engine: *Engine, id: i64) -> bool {
+    let link = engine_link_find(engine, engine_tab_key(id)) ?? return true
+    engine_link_closed(link)
+}
+
+fn transactions_counted(state: ui.Signal[Shell], id: i64, output: *core.Output, open: i64) {
+    let tab = tabs_find(ui.get(state).tabs, id) ?? return
+    if transactions_rollback_due(tab, output, open) {
+        transactions_end(state, id, output, false)
+    }
+    ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, tabs_transactions_counted(shell.tabs, id, output, open)) })
+}
+
+fn transactions_count(engine: *Engine?, id: i64, done: chan[i64]?) -> i64 {
+    let reply = done ?? return 0
+    let owner = engine ?? return 0
+    for _ in 0..transactions_count_polls {
+        select {
+            count = <-reply => return count ?? 0
+            after(transactions_poll_ms) => {
+                if transactions_engine_gone(owner, id) {
+                    return 0
+                }
+            }
+        }
+    }
+    0
+}
+
+/// Waits for the session to count the transactions a finished run left open, records the count on the tab and rolls back by itself when the tab asks for that. The run counts as running until then. Gives up with a count of 0 when the tab's connection goes, or after a while.
+pub fn transactions_awaited(post: ui.Handle, state: ui.Signal[Shell], engine: *Engine?, id: i64, output: *core.Output, done: chan[i64]?) {
+    let open = transactions_count(engine, id, done)
+    ui.post(post, fn() { transactions_counted(state, id, output, open) })
+}
+
+fn transactions_settling(post: ui.Handle, state: ui.Signal[Shell], engine: *Engine, id: i64, output: *core.Output, commit: bool, done: chan[EngineSettled]) {
+    var failure: str? = none
+    var committed = false
+    var waiting = true
+    for waiting {
+        select {
+            settled = <-done => {
+                match settled {
+                    some(answer) => {
+                        failure = answer.failure
+                        committed = answer.committed
+                    }
+                    none => {
+                        failure = some(engine_ending_closed_reason)
+                    }
+                }
+                waiting = false
+            }
+            after(transactions_poll_ms) => {
+                if transactions_engine_gone(engine, id) {
+                    failure = some(engine_ending_closed_reason)
+                    waiting = false
+                }
+            }
+        }
+    }
+    let result = failure
+    let ended = committed
+    ui.post(post, fn() {
+        ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, tabs_transaction_settled(shell.tabs, id, output, ended, result)) })
+    })
+}
+
+/// Commits or rolls back what the tab's session holds open, queued on the session behind anything already waiting, and says how it went in the tab's notice when the run that left it open is still the tab's run.
+pub fn transactions_end(state: ui.Signal[Shell], id: i64, output: *core.Output, commit: bool) {
+    let shell = ui.get(state)
+    let engine = shell.host.engine ?? return
+    let post = shell.host.post ?? return
+    let done = chan[EngineSettled](1)
+    engine_end_transaction(engine, id, output, commit, done)
+    spawn transactions_settling(post, state, engine, id, output, commit, done)
+}
+
+fn transactions_ended(state: ui.Signal[Shell], id: i64, output: *core.Output, commit: bool) -> fn() {
+    fn() { transactions_end(state, id, output, commit) }
+}
+
+pub fn transactions_banner(state: ui.Signal[Shell], look: islands.Theme, tab: Tab, run: Run) -> ui.Element[] {
+    if run.elapsed == none || run.open_transactions <= 0 {
+        return []
+    }
+    let message = transaction_open_message(tab_dialect(tab), run.open_transactions)
+    let commit = islands.button(look, "commit-transaction", commit_label, islands.ButtonKind.Secondary, transactions_ended(state, tab.id, tab.output, true))
+    let rollback = islands.button(look, "rollback-transaction", rollback_label, islands.ButtonKind.Primary, transactions_ended(state, tab.id, tab.output, false))
+    let bar = ui.row(ui.div()).id("transaction-banner").height(islands.bar_height).shrink(0.0).items_center().gap(islands.step(2.0)).padding_xy(islands.step(3.0), 0.0).background(look.danger_soft).text_size(islands.small_size).child(ui.row(ui.div()).grow(1.0).min_width(0.0).child(ui.text(message))).child(commit).child(rollback)
+    [bar]
+}
+
+fn transactions_check(on: bool) -> str {
+    if on {
+        return "square-check"
+    }
+    "square"
+}
+
+pub fn transactions_items(state: ui.Signal[Shell], tab: Tab) -> islands.MenuItem[] {
+    let id = tab.id
+    let commit = islands.plain(auto_commit_label, transactions_check(tab.transactions.autocommit), fn() {
+        ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, tabs_autocommit_toggled(shell.tabs, id)) })
+    })
+    let rollback = islands.plain(auto_rollback_label, transactions_check(tab.transactions.autorollback), fn() {
+        ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, tabs_autorollback_toggled(shell.tabs, id)) })
+    })
+    [commit, rollback]
+}
+
+pub fn transactions_menu_prepared(cx: ui.Context, state: ui.Signal[Shell]) {
+    let menu = islands.open_menu_below(cx, transactions_id, transactions_anchor)
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var next = shell
+        next.transactions_menu = some(menu)
+        next
+    })
+}
+
+pub fn transactions_pressed(state: ui.Signal[Shell]) -> fn() {
+    fn() {
+        let menu = ui.get(state).transactions_menu ?? return
+        if islands.menu_is_open(menu) {
+            islands.dismiss_menu(menu)
+            return
+        }
+        islands.show_menu(menu, geometry.Point {})
+    }
+}
+
+pub fn transactions_menu_view(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let menu = shell.transactions_menu ?? return ui.div().absolute()
+    let tab = tabs_active(shell.tabs) ?? return ui.div().absolute()
+    islands.menu_element(look, menu, transactions_items(state, tab))
+}

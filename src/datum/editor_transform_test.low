@@ -1,0 +1,472 @@
+import editor
+import std/testing
+import std/ui
+import std/ui/platform
+
+fn transform_chord(r: Rig, key: platform.Key, modifiers: platform.Modifiers) {
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key, modifiers }))
+    shot(r)
+}
+
+fn transform_character(r: Rig, letter: str, modifiers: platform.Modifiers) {
+    transform_chord(r, platform.Key.Character(letter), modifiers)
+}
+
+fn transform_named(r: Rig, key: platform.NamedKey, modifiers: platform.Modifiers) {
+    transform_chord(r, platform.Key.Named(key), modifiers)
+}
+
+fn transform_range(r: Rig, from: ui.TextPosition, to: ui.TextPosition) {
+    ui.set_text_area_selection(r.cx, editor_key(1), from, to)
+    shot(r)
+}
+
+fn transform_at(line: i64, column: i64) -> ui.TextPosition {
+    ui.TextPosition { line, column }
+}
+
+fn transform_selection(r: Rig) -> ui.TextSelection {
+    ui.text_area_selection(r.cx, editor_key(1))
+}
+
+fn transform_same(t: *testing.T, got: ui.TextSelection, anchor: ui.TextPosition, caret: ui.TextPosition) {
+    t.equal(got.anchor.line, anchor.line)
+    t.equal(got.anchor.column, anchor.column)
+    t.equal(got.caret.line, caret.line)
+    t.equal(got.caret.column, caret.column)
+}
+
+fn transform_steps(r: Rig) -> i64 {
+    var steps = 0
+    var history = *ed_tab(r).history
+    for editor.undo(mut history) != none {
+        steps += 1
+    }
+    steps
+}
+
+fn control() -> platform.Modifiers {
+    platform.Modifiers { control: true }
+}
+
+fn control_shift() -> platform.Modifiers {
+    platform.Modifiers { control: true, shift: true }
+}
+
+fn alt() -> platform.Modifiers {
+    platform.Modifiers { alt: true }
+}
+
+fn alt_shift() -> platform.Modifiers {
+    platform.Modifiers { alt: true, shift: true }
+}
+
+fn shift_only() -> platform.Modifiers {
+    platform.Modifiers { shift: true }
+}
+
+fn test_ctrl_slash_comments_the_lines_and_selects_them_whole(t: *testing.T) {
+    let r = ed_open("select 1\r\nfrom t\r\nwhere x")
+    transform_range(r, transform_at(0, 3), transform_at(1, 2))
+    transform_character(r, "/", control())
+    t.equal(ed_body(r), "-- select 1\r\n-- from t\r\nwhere x")
+    transform_same(t, transform_selection(r), transform_at(0, 0), transform_at(1, 9))
+    transform_character(r, "/", control())
+    t.equal(ed_body(r), "select 1\r\nfrom t\r\nwhere x")
+}
+
+fn test_a_comment_is_one_undo_step_that_restores_the_bytes_and_the_selection(t: *testing.T) {
+    let r = ed_open("select 1\r\nfrom t")
+    transform_range(r, transform_at(0, 3), transform_at(1, 2))
+    transform_character(r, "/", control())
+    t.equal(transform_steps(r), 1)
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "select 1\r\nfrom t")
+    transform_same(t, transform_selection(r), transform_at(0, 3), transform_at(1, 2))
+    t.is_false(ed_tab(r).dirty)
+    ed_ctrl(r, "y")
+    t.equal(ed_body(r), "-- select 1\r\n-- from t")
+    t.is_true(ed_tab(r).dirty)
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "select 1\r\nfrom t")
+}
+
+fn test_a_transform_is_one_undo_step_after_typing(t: *testing.T) {
+    let r = ed_open("select 1")
+    ed_press(r, platform.NamedKey.End)
+    ed_type(r, ";")
+    transform_character(r, "/", control())
+    t.equal(ed_body(r), "-- select 1;")
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "select 1;")
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "select 1")
+    t.is_false(ed_tab(r).dirty)
+}
+
+fn test_comments_keep_the_line_index_in_step(t: *testing.T) {
+    let r = ed_open("select 1\r\n/* a\r\nb */\r\nselect 2")
+    transform_range(r, transform_at(0, 0), transform_at(3, 0))
+    transform_character(r, "/", control())
+    ed_same_index(t, ed_tab(r))
+    ed_ctrl(r, "z")
+    ed_same_index(t, ed_tab(r))
+    t.equal(ed_body(r), "select 1\r\n/* a\r\nb */\r\nselect 2")
+}
+
+fn test_blank_lines_are_left_uncommented_and_record_nothing(t: *testing.T) {
+    let r = ed_open("\r\n\r\n")
+    transform_range(r, transform_at(0, 0), transform_at(1, 0))
+    transform_character(r, "/", control())
+    t.equal(ed_body(r), "\r\n\r\n")
+    t.equal(transform_steps(r), 0)
+    t.is_false(ed_tab(r).dirty)
+}
+
+fn test_the_comment_command_is_in_the_palette_with_its_chord(t: *testing.T) {
+    let r = commands_open("select 1\r\nselect 2")
+    let command = commands_command(r, "Edit: Toggle comment")
+    t.equal(command.chord, "Ctrl+/")
+    commands_select(r, transform_at(0, 0), transform_at(0, 4))
+    commands_invoked(r, "Edit: Toggle comment")
+    t.equal(ed_body(r), "-- select 1\r\nselect 2")
+}
+
+fn test_tab_with_a_selection_snaps_every_filled_line_to_its_next_stop_and_follows_it(t: *testing.T) {
+    let r = ed_open("select 1\r\n\r\n  from t")
+    transform_range(r, transform_at(0, 2), transform_at(2, 3))
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(ed_body(r), "     select 1\r\n\r\n     from t")
+    transform_same(t, transform_selection(r), transform_at(0, 7), transform_at(2, 6))
+    t.equal(transform_steps(r), 1)
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "select 1\r\n\r\n  from t")
+    transform_same(t, transform_selection(r), transform_at(0, 2), transform_at(2, 3))
+}
+
+fn test_shift_tab_outdents_the_caret_line_and_a_selection(t: *testing.T) {
+    let r = ed_open("    select 1\r\n  from t\r\n\twhere x")
+    ed_put(r, 0, 6)
+    transform_named(r, platform.NamedKey.Tab, shift_only())
+    t.equal(ed_body(r), "select 1\r\n  from t\r\n\twhere x")
+    transform_same(t, transform_selection(r), transform_at(0, 2), transform_at(0, 2))
+    transform_range(r, transform_at(0, 0), transform_at(2, 3))
+    transform_named(r, platform.NamedKey.Tab, shift_only())
+    t.equal(ed_body(r), "select 1\r\nfrom t\r\nwhere x")
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "select 1\r\n  from t\r\n\twhere x")
+}
+
+fn test_outdent_has_a_chord_and_no_palette_entry(t: *testing.T) {
+    let r = commands_open("select 1")
+    for command in palette_commands(r.state, ui.get(r.state)) {
+        t.is_false(command.title == "Edit: ")
+    }
+    t.equal(ui.bindings_for_action(r.cx, outdent_action).len, 1)
+}
+
+fn transform_tab_size(r: Rig, size: i64) {
+    ui.update(r.state, fn(s: Shell) -> Shell {
+        var next = s
+        next.tab_size = size
+        next
+    })
+    shot(r)
+}
+
+fn test_a_caret_tab_inserts_spaces_up_to_the_next_stop(t: *testing.T) {
+    let r = ed_open("  select")
+    ed_put(r, 0, 2)
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(ed_body(r), "     select")
+    transform_same(t, transform_selection(r), transform_at(0, 5), transform_at(0, 5))
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(ed_body(r), "          select")
+    transform_same(t, transform_selection(r), transform_at(0, 10), transform_at(0, 10))
+}
+
+fn test_a_caret_tab_from_the_middle_of_a_stop_and_from_a_stop(t: *testing.T) {
+    let r = ed_open("       select")
+    ed_put(r, 0, 7)
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(ed_body(r), "          select")
+    let on_stop = ed_open("     select")
+    ed_put(on_stop, 0, 5)
+    ed_press(on_stop, platform.NamedKey.Tab)
+    t.equal(ed_body(on_stop), "          select")
+}
+
+fn test_a_caret_tab_after_a_literal_tab_counts_the_tab_to_its_stop(t: *testing.T) {
+    let r = ed_open("\tselect")
+    ed_put(r, 0, 1)
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(ed_body(r), "\t     select")
+    let inside = ed_open("a\tb")
+    ed_put(inside, 0, 3)
+    ed_press(inside, platform.NamedKey.Tab)
+    t.equal(ed_body(inside), "a\tb    ")
+}
+
+fn test_a_caret_tab_follows_the_tab_size_setting(t: *testing.T) {
+    let r = ed_open("select")
+    transform_tab_size(r, 3)
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(ed_body(r), "   select")
+    transform_tab_size(r, 8)
+    ed_put(r, 0, 3)
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(ed_body(r), "        select")
+}
+
+fn test_a_caret_tab_is_one_undo_step(t: *testing.T) {
+    let r = ed_open("  select")
+    ed_put(r, 0, 2)
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(transform_steps(r), 1)
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "  select")
+}
+
+fn test_shift_tab_moves_the_caret_line_back_to_the_previous_stop(t: *testing.T) {
+    let r = ed_open("       a")
+    ed_put(r, 0, 8)
+    transform_named(r, platform.NamedKey.Tab, shift_only())
+    t.equal(ed_body(r), "     a")
+    transform_same(t, transform_selection(r), transform_at(0, 6), transform_at(0, 6))
+    transform_named(r, platform.NamedKey.Tab, shift_only())
+    t.equal(ed_body(r), "a")
+    transform_named(r, platform.NamedKey.Tab, shift_only())
+    t.equal(ed_body(r), "a")
+    t.equal(transform_steps(r), 2)
+    let shallow = ed_open("  a")
+    transform_named(shallow, platform.NamedKey.Tab, shift_only())
+    t.equal(ed_body(shallow), "a")
+    let tabbed = ed_open("\t\ta")
+    transform_named(tabbed, platform.NamedKey.Tab, shift_only())
+    t.equal(ed_body(tabbed), "     a")
+    let mixed = ed_open("  \ta")
+    transform_named(mixed, platform.NamedKey.Tab, shift_only())
+    t.equal(ed_body(mixed), "a")
+}
+
+fn test_a_selection_snaps_each_line_by_its_own_width_both_ways(t: *testing.T) {
+    let r = ed_open("  a\r\n       b")
+    transform_range(r, transform_at(0, 0), transform_at(1, 8))
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(ed_body(r), "     a\r\n          b")
+    transform_named(r, platform.NamedKey.Tab, shift_only())
+    t.equal(ed_body(r), "a\r\n     b")
+    t.equal(transform_steps(r), 2)
+    let back = ed_open("       a\r\n     b")
+    transform_range(back, transform_at(0, 0), transform_at(1, 6))
+    transform_named(back, platform.NamedKey.Tab, shift_only())
+    t.equal(ed_body(back), "     a\r\nb")
+    ed_ctrl(back, "z")
+    t.equal(ed_body(back), "       a\r\n     b")
+}
+
+fn test_empty_lines_stay_empty_under_tab_and_shift_tab_over_a_selection(t: *testing.T) {
+    let r = ed_open("a\r\n\r\nb")
+    transform_range(r, transform_at(0, 0), transform_at(2, 1))
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(ed_body(r), "     a\r\n\r\n     b")
+    transform_named(r, platform.NamedKey.Tab, shift_only())
+    t.equal(ed_body(r), "a\r\n\r\nb")
+    let blank = ed_open("\r\n")
+    transform_named(blank, platform.NamedKey.Tab, shift_only())
+    t.equal(ed_body(blank), "\r\n")
+    t.equal(transform_steps(blank), 0)
+}
+
+fn test_a_caret_tab_types_spaces_that_merge_with_the_typing_beside_them(t: *testing.T) {
+    let r = ed_open("")
+    ed_type(r, "a")
+    ed_press(r, platform.NamedKey.Tab)
+    ed_type(r, "b")
+    t.equal(ed_body(r), "a    b")
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "")
+}
+
+fn test_enter_copies_the_blanks_the_line_starts_with(t: *testing.T) {
+    let r = ed_open("  \tselect 1")
+    ed_press(r, platform.NamedKey.End)
+    ed_press(r, platform.NamedKey.Enter)
+    t.equal(ed_body(r), "  \tselect 1\r\n  \t")
+    transform_same(t, transform_selection(r), transform_at(1, 3), transform_at(1, 3))
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "  \tselect 1")
+}
+
+fn test_enter_in_the_blanks_copies_only_those_before_the_caret(t: *testing.T) {
+    let r = ed_open("    x")
+    ed_put(r, 0, 2)
+    ed_press(r, platform.NamedKey.Enter)
+    t.equal(ed_body(r), "  \r\n  " + "  x")
+}
+
+fn test_enter_replaces_a_selection(t: *testing.T) {
+    let r = ed_open("  ab cd")
+    transform_range(r, transform_at(0, 4), transform_at(0, 5))
+    ed_press(r, platform.NamedKey.Enter)
+    t.equal(ed_body(r), "  ab\r\n  cd")
+}
+
+fn test_ctrl_shift_u_upper_cases_the_selection_and_selects_it(t: *testing.T) {
+    let r = ed_open("select a from t")
+    transform_range(r, transform_at(0, 0), transform_at(0, 6))
+    transform_character(r, "u", control_shift())
+    t.equal(ed_body(r), "SELECT a from t")
+    transform_same(t, transform_selection(r), transform_at(0, 0), transform_at(0, 6))
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "select a from t")
+}
+
+fn test_a_caret_changes_the_case_of_the_word_around_it(t: *testing.T) {
+    let r = ed_open("select Abc from t")
+    ed_put(r, 0, 9)
+    transform_character(r, "u", control_shift())
+    t.equal(ed_body(r), "select ABC from t")
+    transform_same(t, transform_selection(r), transform_at(0, 7), transform_at(0, 11))
+    transform_character(r, "l", control_shift())
+    t.equal(ed_body(r), "select abc from t")
+}
+
+fn test_a_case_change_that_changes_nothing_records_nothing(t: *testing.T) {
+    let r = ed_open("SELECT")
+    ed_put(r, 0, 2)
+    transform_character(r, "u", control_shift())
+    t.equal(transform_steps(r), 0)
+    t.is_false(ed_tab(r).dirty)
+}
+
+fn test_case_changes_follow_unicode_and_count_bytes_of_the_selection(t: *testing.T) {
+    let r = ed_open("é ß x")
+    transform_range(r, transform_at(0, 0), transform_at(0, 5))
+    transform_character(r, "u", control_shift())
+    t.equal(ed_body(r), "É SS x")
+    transform_same(t, transform_selection(r), transform_at(0, 0), transform_at(0, 5))
+}
+
+fn test_alt_down_moves_the_line_and_the_caret_with_it(t: *testing.T) {
+    let r = ed_open("one\r\ntwo\r\nthree")
+    ed_put(r, 0, 2)
+    transform_named(r, platform.NamedKey.Down, alt())
+    t.equal(ed_body(r), "two\r\none\r\nthree")
+    transform_same(t, transform_selection(r), transform_at(1, 2), transform_at(1, 2))
+    transform_named(r, platform.NamedKey.Up, alt())
+    t.equal(ed_body(r), "one\r\ntwo\r\nthree")
+    transform_same(t, transform_selection(r), transform_at(0, 2), transform_at(0, 2))
+}
+
+fn test_a_move_at_the_edge_of_the_document_changes_nothing(t: *testing.T) {
+    let r = ed_open("one\r\ntwo")
+    transform_named(r, platform.NamedKey.Up, alt())
+    ed_put(r, 1, 0)
+    transform_named(r, platform.NamedKey.Down, alt())
+    t.equal(ed_body(r), "one\r\ntwo")
+    t.equal(transform_steps(r), 0)
+}
+
+fn test_a_moved_block_of_lines_is_one_undo_step(t: *testing.T) {
+    let r = ed_open("a\r\nb\r\nc\r\nd")
+    transform_range(r, transform_at(1, 0), transform_at(2, 1))
+    transform_named(r, platform.NamedKey.Up, alt())
+    t.equal(ed_body(r), "b\r\nc\r\na\r\nd")
+    transform_same(t, transform_selection(r), transform_at(0, 0), transform_at(1, 1))
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "a\r\nb\r\nc\r\nd")
+    transform_same(t, transform_selection(r), transform_at(1, 0), transform_at(2, 1))
+    ed_ctrl(r, "y")
+    t.equal(ed_body(r), "b\r\nc\r\na\r\nd")
+    ed_same_index(t, ed_tab(r))
+}
+
+fn test_shift_alt_down_copies_the_line_below_and_selects_the_copy(t: *testing.T) {
+    let r = ed_open("one\r\ntwo")
+    ed_put(r, 0, 1)
+    transform_named(r, platform.NamedKey.Down, alt_shift())
+    t.equal(ed_body(r), "one\r\none\r\ntwo")
+    transform_same(t, transform_selection(r), transform_at(1, 1), transform_at(1, 1))
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "one\r\ntwo")
+}
+
+fn test_shift_alt_up_copies_the_line_above_and_the_caret_stays_at_its_offset(t: *testing.T) {
+    let r = ed_open("one\r\ntwo")
+    ed_put(r, 1, 1)
+    transform_named(r, platform.NamedKey.Up, alt_shift())
+    t.equal(ed_body(r), "one\r\ntwo\r\ntwo")
+    transform_same(t, transform_selection(r), transform_at(1, 1), transform_at(1, 1))
+}
+
+fn test_the_last_line_copies_down_without_a_trailing_break(t: *testing.T) {
+    let r = ed_open("one\r\ntwo")
+    ed_put(r, 1, 0)
+    transform_named(r, platform.NamedKey.Down, alt_shift())
+    t.equal(ed_body(r), "one\r\ntwo\r\ntwo")
+}
+
+struct ChordRow {
+    title: str
+    chord: str
+}
+
+fn test_every_transform_has_a_palette_entry_with_its_chord(t: *testing.T) {
+    let r = commands_open("select 1")
+    let wanted = [
+        ChordRow { title: "Edit: Undo", chord: "Ctrl+Z" }
+        ChordRow { title: "Edit: Redo", chord: "Ctrl+Shift+Z" }
+        ChordRow { title: "Edit: Cut", chord: "Shift+Delete" }
+        ChordRow { title: "Edit: Select all", chord: "Ctrl+A" }
+        ChordRow { title: "Edit: Toggle comment", chord: "Ctrl+/" }
+        ChordRow { title: "Edit: Upper case", chord: "Ctrl+Shift+U" }
+        ChordRow { title: "Edit: Lower case", chord: "Ctrl+Shift+L" }
+        ChordRow { title: "Edit: Move lines up", chord: "Alt+Up" }
+        ChordRow { title: "Edit: Move lines down", chord: "Alt+Down" }
+        ChordRow { title: "Edit: Copy lines up", chord: "Shift+Alt+Up" }
+        ChordRow { title: "Edit: Copy lines down", chord: "Shift+Alt+Down" }
+    ]
+    for row in wanted {
+        t.equal(commands_command(r, row.title).chord, row.chord)
+    }
+}
+
+fn test_undo_walks_back_through_typing_a_transform_and_more_typing(t: *testing.T) {
+    let r = ed_open("select 1")
+    ed_press(r, platform.NamedKey.End)
+    ed_type(r, "a")
+    ed_type(r, "b")
+    transform_character(r, "u", control_shift())
+    ed_press(r, platform.NamedKey.End)
+    ed_type(r, "c")
+    t.equal(ed_body(r), "select 1ABc")
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "select 1AB")
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "select 1ab")
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "select 1")
+    t.is_false(ed_tab(r).dirty)
+}
+
+fn test_a_new_edit_after_an_undo_drops_the_redo_steps(t: *testing.T) {
+    let r = ed_open("a")
+    transform_character(r, "/", control())
+    ed_ctrl(r, "z")
+    ed_press(r, platform.NamedKey.End)
+    ed_type(r, "!")
+    ed_ctrl(r, "y")
+    t.equal(ed_body(r), "a!")
+}
+
+fn test_a_paste_and_a_cut_are_undone_whole(t: *testing.T) {
+    let r = ed_open("hello")
+    ed_ctrl(r, "a")
+    ed_ctrl(r, "x")
+    ed_ctrl(r, "v")
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "")
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "hello")
+}

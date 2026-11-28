@@ -1,0 +1,198 @@
+import core
+import sql
+import std/text
+import std/ui
+
+pub const details_loading_text: str = "Loading…"
+pub const details_idle_text: str = "Choose an object in the tree to see its details."
+
+/// What the details pane holds for its subject.
+pub enum DetailsLoad {
+    Idle
+    Loading
+    Loaded(found: core.Inspection)
+    Failed(reason: str)
+}
+
+/// The object whose details are shown, the link that reads them, and the connection a script of it opens a query tab on.
+pub struct DetailsSubject {
+    pub link: *EngineLink
+    pub path: core.Path
+    pub target: Target?
+}
+
+pub struct DetailsState {
+    pub subject: DetailsSubject? = none
+    pub load: DetailsLoad = DetailsLoad.Idle
+    pub lines: str[] = []
+    pub starts: sql.State[] = []
+    pub generation: i64 = 0
+}
+
+pub fn details_core_aspect(aspect: Aspect) -> core.Aspect {
+    match aspect {
+        Properties => core.Aspect.Properties
+        Sql => core.Aspect.Sql
+        Statistics => core.Aspect.Statistics
+        Dependencies => core.Aspect.Dependencies
+        Dependents => core.Aspect.Dependents
+    }
+}
+
+pub fn details_dialect(subject: DetailsSubject) -> sql.Dialect {
+    let target = subject.target ?? return sql.Dialect.Postgres
+    target_dialect(some(target))
+}
+
+fn details_lexed(lines: str[], dialect: sql.Dialect) -> sql.State[] {
+    var starts: sql.State[] = []
+    var state = sql.State.Code
+    for line in lines {
+        starts.push(state)
+        state = sql.spans(line, state, dialect).end
+    }
+    starts
+}
+
+fn details_with_load(details: DetailsState, load: DetailsLoad) -> DetailsState {
+    var next = details
+    next.load = load
+    next.lines = []
+    next.starts = []
+    match load {
+        Loaded(found) => {
+            match found {
+                Text(shown) => {
+                    let subject = details.subject
+                    next.lines = text.lines(shown)
+                    match subject {
+                        some(held) => {
+                            next.starts = details_lexed(next.lines, details_dialect(held))
+                        }
+                        none => {}
+                    }
+                }
+                Table(_) => {}
+            }
+        }
+        _ => {}
+    }
+    next
+}
+
+pub fn details_script(details: DetailsState) -> str? {
+    match details.load {
+        Loaded(found) => {
+            match found {
+                Text(shown) => some(shown)
+                Table(_) => none
+            }
+        }
+        _ => none
+    }
+}
+
+fn details_marked(shell: Shell, generation: i64) -> Shell {
+    var next = shell
+    next.details = details_with_load(shell.details, DetailsLoad.Loading)
+    next.details.generation = generation
+    next
+}
+
+pub fn details_settled(shell: Shell, generation: i64, answer: core.Answer[core.Inspection]) -> Shell {
+    if shell.details.generation != generation {
+        return shell
+    }
+    var next = shell
+    match answer.failure {
+        some(reason) => {
+            next.details = details_with_load(shell.details, DetailsLoad.Failed(reason))
+        }
+        none => {
+            let found = answer.value ?? core.Inspection.Text("")
+            next.details = details_with_load(shell.details, DetailsLoad.Loaded(found))
+        }
+    }
+    next
+}
+
+fn details_job(handle: ui.Handle, state: ui.Signal[Shell], generation: i64, link: *EngineLink, path: core.Path, aspect: core.Aspect) {
+    let answer = engine_inspect(link, path, aspect)
+    ui.post(handle, fn() {
+        ui.update(state, fn(shell: Shell) -> Shell { details_settled(shell, generation, answer) })
+    })
+}
+
+/// Reads the details of the subject under the chosen aspect, replacing what the pane shows with a loading note until the answer arrives. Nothing is read while the pane is closed or has no subject.
+pub fn details_refresh(state: ui.Signal[Shell]) {
+    let current = ui.get(state)
+    let subject = current.details.subject ?? return
+    let handle = current.host.post ?? return
+    if !current.details_open {
+        return
+    }
+    let generation = current.details.generation + 1
+    let aspect = details_core_aspect(current.aspect)
+    ui.update(state, fn(shell: Shell) -> Shell { details_marked(shell, generation) })
+    spawn details_job(handle, state, generation, subject.link, subject.path, aspect)
+}
+
+fn details_subject_set(shell: Shell, subject: DetailsSubject?) -> Shell {
+    var next = shell
+    next.details.subject = subject
+    next.details.generation = shell.details.generation + 1
+    var load = DetailsLoad.Idle
+    next.has_subject = false
+    match subject {
+        some(_) => {
+            load = DetailsLoad.Loading
+            next.has_subject = true
+        }
+        none => {}
+    }
+    next.details = details_with_load(next.details, load)
+    next
+}
+
+fn details_same(current: DetailsState, link: *EngineLink, path: core.Path) -> bool {
+    let subject = current.subject ?? return false
+    subject.link == link && core.paths_equal(subject.path, path)
+}
+
+/// Makes the object at `path`, read through `link`, the subject of the details pane. Choosing the subject already shown changes nothing. `target` is the connection a script opens a query tab on.
+pub fn details_show(state: ui.Signal[Shell], link: *EngineLink, path: core.Path, target: Target?) {
+    if details_same(ui.get(state).details, link, path) {
+        return
+    }
+    let subject = DetailsSubject { link, path, target }
+    ui.update(state, fn(shell: Shell) -> Shell { details_subject_set(shell, some(subject)) })
+    details_refresh(state)
+}
+
+/// Leaves the details pane without a subject.
+pub fn details_clear(state: ui.Signal[Shell]) {
+    ui.update(state, fn(shell: Shell) -> Shell { details_subject_set(shell, none) })
+}
+
+/// Opens the pane on an aspect, or closes it when that aspect is already shown, and reads the details when it opens.
+pub fn details_inspect(state: ui.Signal[Shell], aspect: Aspect) {
+    ui.update(state, fn(shell: Shell) -> Shell { inspected(shell, aspect) })
+    details_refresh(state)
+}
+
+/// Opens the script the pane shows in a new query tab on the subject's connection and database.
+pub fn details_open_script(state: ui.Signal[Shell]) {
+    let current = ui.get(state)
+    let subject = current.details.subject ?? return
+    let body = details_script(current.details) ?? return
+    let base = subject.target ?? return
+    let target = Target { id: base.id, label: base.label, kind: base.kind, database: core.path_database(subject.path) }
+    ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, tabs_untitled(shell.tabs, body, some(target))) })
+}
+
+/// Copies the script the pane shows.
+pub fn details_copy_script(shell: Shell) {
+    let body = details_script(shell.details) ?? return
+    let cx = shell.host.context ?? return
+    ui.set_clipboard(cx, body)
+}

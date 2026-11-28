@@ -1,0 +1,315 @@
+import std/file
+import std/slices
+import std/testing
+import std/text
+import rope
+
+fn sample_stamp() -> SystemTime {
+    SystemTime { secs_since_epoch: 1700000000, nanos_since_epoch: 123456700 }
+}
+
+fn no_snapshots() -> Snapshot[] {
+    []
+}
+
+fn no_ids() -> u64[] {
+    []
+}
+
+fn no_names() -> str[] {
+    []
+}
+
+fn snapshot(id: u64, path: str?, dirty: bool, revision: u64, content: str) -> Snapshot {
+    var title = "SQLQuery{id}.sql"
+    match path {
+        some(located) => {
+            title = file_name(located)
+        }
+        none => {}
+    }
+    let tab = Tab { id, title, path, dirty, profile: "p1", connection: "sa@SQL01", database: "Reports", selection: [3, 3] }
+    Snapshot { tab, revision, text: rope.from_str(content) }
+}
+
+fn resumed(folder: str) -> Session {
+    var session = new_session(folder)
+    session_resume(mut session, no_ids())
+    session
+}
+
+fn job_of(t: *testing.T, mut session: Session, snapshots: Snapshot[], active: i64, untitled: i64) -> Job {
+    let job = session_job(mut session, snapshots, active, untitled, no_names()) ?? t.unexpected("a job was expected", failing_job(session))
+    job
+}
+
+fn failing_job(session: Session) -> Job {
+    Job { store: session_store(session), generation: 0, record: Record { tabs: [], active: 0, untitled: 0 }, content: "", texts: [] }
+}
+
+fn written(t: *testing.T, job: Job) {
+    write_job(job) catch { e => t.fatal(failure_text(e)) }
+}
+
+fn loaded_from(t: *testing.T, store: Store) -> Loaded {
+    load_session(store) catch { e => t.unexpected(failure_text(e), Loaded {}) }
+}
+
+fn load_failure(store: Store) -> str {
+    let loaded = load_session(store) catch { e => return failure_text(e) }
+    "loaded {loaded.tabs.len}"
+}
+
+fn texts_of(loaded: Loaded) -> str[] {
+    var texts: str[] = []
+    for restored in loaded.tabs {
+        texts.push(rope.to_string(restored.opened.text))
+    }
+    texts
+}
+
+fn sorted_names(t: *testing.T, folder: str) -> str[] {
+    var names = file.list(folder) catch { e => t.unexpected(describe_io(e), no_names()) }
+    slices.sort(mut names)
+    names
+}
+
+fn escaped(path: str) -> str {
+    text.replace(path, "\\", "\\\\")
+}
+
+fn test_nothing_is_written_before_the_stored_session_is_read_back(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    var session = new_session("{folder}/session")
+    t.is_true(session_job(mut session, no_snapshots(), 0, 0, no_names()) == none)
+    session_resume(mut session, no_ids())
+    t.is_true(session_job(mut session, no_snapshots(), 0, 0, no_names()) != none)
+}
+
+fn test_tabs_reopen_with_their_text_connection_and_order(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let script = "{folder}/report.sql"
+    let edited = "{folder}/edited.sql"
+    write_file(t, script, "SELECT 1")
+    write_file(t, edited, "SELECT 2")
+    var session = resumed("{folder}/session")
+    let snapshots = [snapshot(1, none, true, 4, "SELECT 'draft'"), snapshot(2, script, false, 0, "SELECT 1"), snapshot(5, edited, true, 2, "SELECT 2 -- unsaved")]
+    written(t, job_of(t, mut session, snapshots, 2, 1))
+    let loaded = loaded_from(t, session_store(session))
+    t.equal_slice(texts_of(loaded), ["SELECT 'draft'", "SELECT 1", "SELECT 2 -- unsaved"])
+    t.equal(loaded.active, 2)
+    t.equal(loaded.problems.len, 0)
+    t.equal(loaded.tabs[2].opened.document.path, edited)
+    t.equal(loaded.tabs[0].tab.profile, "p1")
+    t.equal(loaded.tabs[0].tab.database, "Reports")
+    t.equal_slice(loaded.tabs[0].tab.selection, [3, 3])
+}
+
+fn test_only_changed_text_is_rewritten_and_closed_tabs_leave_nothing_behind(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let held = "{folder}/session"
+    var session = resumed(held)
+    written(t, job_of(t, mut session, [snapshot(1, none, false, 0, "one"), snapshot(2, none, false, 0, "two")], 0, 2))
+    t.is_true(session_job(mut session, [snapshot(1, none, false, 0, "one"), snapshot(2, none, false, 0, "two")], 0, 2, no_names()) == none)
+    let job = job_of(t, mut session, [snapshot(2, none, false, 1, "two!")], 0, 2)
+    t.equal_slice(job_text_ids(job), [2])
+    written(t, job)
+    t.equal_slice(sorted_names(t, held), ["2.sql", "session.json"])
+}
+
+fn test_an_older_write_never_replaces_a_newer_one(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    var session = resumed("{folder}/session")
+    let older = job_of(t, mut session, [snapshot(1, none, false, 1, "older")], 0, 1)
+    let newer = job_of(t, mut session, [snapshot(1, none, false, 2, "newer")], 0, 1)
+    written(t, newer)
+    written(t, older)
+    t.equal_slice(texts_of(loaded_from(t, session_store(session))), ["newer"])
+}
+
+fn test_the_files_opened_most_recently_come_back_in_their_order(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    var session = resumed("{folder}/session")
+    let job = session_job(mut session, no_snapshots(), 0, 0, ["{folder}\\b.sql", "{folder}\\a.sql"]) ?? t.unexpected("a job was expected", failing_job(session))
+    written(t, job)
+    t.equal_slice(loaded_from(t, session_store(session)).recent, ["{folder}\\b.sql", "{folder}\\a.sql"])
+}
+
+fn test_a_missing_file_is_reported_and_the_rest_reopen(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    var session = resumed("{folder}/session")
+    written(t, job_of(t, mut session, [snapshot(1, "{folder}/gone.sql", false, 0, ""), snapshot(2, none, false, 0, "kept")], 1, 2))
+    let loaded = loaded_from(t, session_store(session))
+    t.equal(loaded.tabs.len, 1)
+    t.equal(loaded.problems.len, 1)
+}
+
+fn test_no_session_yet_is_empty(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let loaded = loaded_from(t, session_store(new_session("{folder}/session")))
+    t.equal(loaded.tabs.len, 0)
+    t.equal(loaded.problems.len, 0)
+}
+
+fn test_a_dirty_file_resumes_with_its_unsaved_text_and_its_stored_time(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let edited = "{folder}/edited.sql"
+    var original = byte_order_mark()
+    for byte in bytes("SELECT 2\r\nSELECT 3") {
+        original.push(byte)
+    }
+    raw_file(t, edited, original)
+    var session = resumed("{folder}/session")
+    var pending = snapshot(7, edited, true, 1, "SELECT 2 -- héllo\n")
+    pending.tab.modified = sample_stamp()
+    written(t, job_of(t, mut session, [pending], 0, 0))
+    let loaded = loaded_from(t, session_store(session))
+    let document = loaded.tabs[0].opened.document
+    t.equal(rope.to_string(loaded.tabs[0].opened.text), "SELECT 2 -- héllo\n")
+    t.equal(document.path, edited)
+    t.equal(document.modified, sample_stamp())
+    t.equal(document.line_ending, "\r\n")
+    t.is_true(document.bom)
+    t.equal(loaded.tabs[0].tab.modified, sample_stamp())
+}
+
+fn test_a_dirty_file_that_has_gone_keeps_its_text_under_its_path(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let gone = "{folder}/gone.sql"
+    var session = resumed("{folder}/session")
+    written(t, job_of(t, mut session, [snapshot(3, gone, true, 1, "SELECT 4")], 0, 0))
+    let loaded = loaded_from(t, session_store(session))
+    t.equal(loaded.problems.len, 0)
+    t.equal(rope.to_string(loaded.tabs[0].opened.text), "SELECT 4")
+    t.equal(loaded.tabs[0].opened.document.path, gone)
+    t.equal(loaded.tabs[0].opened.document.title, "gone.sql")
+}
+
+fn test_a_held_text_that_is_missing_is_a_problem_naming_the_tab(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    var session = resumed("{folder}/session")
+    written(t, job_of(t, mut session, [snapshot(1, none, false, 0, "draft")], 0, 1))
+    file.remove("{folder}/session/1.sql") catch { e => t.fatal("not removed") }
+    let loaded = loaded_from(t, session_store(session))
+    t.equal(loaded.tabs.len, 0)
+    t.equal(loaded.problems.len, 1)
+    t.is_true(text.starts_with(loaded.problems[0], "SQLQuery1.sql cannot be reopened: "))
+}
+
+fn test_a_session_that_is_not_json_is_an_error_naming_the_file(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let location = "{folder}/session/session.json"
+    write_file(t, location, "not json")
+    t.is_true(text.starts_with(load_failure(session_store(new_session("{folder}/session"))), "{location} is not a valid session: "))
+}
+
+fn test_a_selection_that_is_not_a_start_and_an_end_is_not_a_session(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    write_file(t, "{folder}/session/session.json", "{{\"tabs\":[{{\"id\":1,\"title\":\"a.sql\",\"selection\":[1]}}],\"active\":0,\"untitled\":0}}")
+    t.is_true(text.contains(load_failure(session_store(new_session("{folder}/session"))), "is not a valid session"))
+}
+
+fn test_fields_the_other_app_leaves_out_take_their_defaults(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    write_file(t, "{folder}/session/session.json", "{{\"tabs\":[{{\"id\":1,\"title\":\"SQLQuery1.sql\",\"unknown\":[1,{{}}]}}],\"active\":0,\"untitled\":1,\"extra\":null}}")
+    write_file(t, "{folder}/session/1.sql", "SELECT 1")
+    let loaded = loaded_from(t, session_store(new_session("{folder}/session")))
+    t.equal(loaded.problems.len, 0)
+    t.equal(loaded.tabs.len, 1)
+    t.is_false(loaded.tabs[0].tab.dirty)
+    t.equal_slice(loaded.tabs[0].tab.selection, [0, 0])
+    t.equal(loaded.tabs[0].tab.path, none)
+    t.equal(rope.to_string(loaded.tabs[0].opened.text), "SELECT 1")
+}
+
+fn golden_file(t: *testing.T, name: str) -> str {
+    read_file(t, "testdata/{name}")
+}
+
+fn golden_session(t: *testing.T, root: str) -> str {
+    text.replace(golden_file(t, "session.json"), "@ROOT@", escaped(root))
+}
+
+fn golden_tab(id: u64, title: str, path: str?, dirty: bool, full: bool) -> Tab {
+    var tab = Tab { id, title, path, dirty }
+    if full {
+        tab.profile = "p1"
+        tab.connection = "sa@SQL01"
+        tab.database = "Reports"
+        tab.selection = [3, 3]
+    }
+    tab
+}
+
+fn golden_snapshots(root: str) -> Snapshot[] {
+    var second = golden_tab(2, "report.sql", "{root}\\files\\report.sql", false, true)
+    second.modified = sample_stamp()
+    [
+        Snapshot { tab: golden_tab(1, "SQLQuery1.sql", none, true, true), revision: 4, text: rope.from_str("SELECT 'draft'") },
+        Snapshot { tab: second, revision: 0, text: rope.from_str("SELECT 1") },
+        Snapshot { tab: golden_tab(5, "edited.sql", "{root}\\files\\edited.sql", true, true), revision: 2, text: rope.from_str("SELECT 2 -- unsaved") },
+        Snapshot { tab: golden_tab(9, "SQLQuery9 é\"中\\.sql", none, false, false), revision: 1, text: rope.from_str("héllo\n 中") },
+    ]
+}
+
+fn golden_sources(t: *testing.T, root: str) {
+    write_file(t, "{root}/files/report.sql", "SELECT 1")
+    write_file(t, "{root}/files/edited.sql", "SELECT 2")
+}
+
+fn test_the_session_the_rust_app_writes_loads_with_every_field(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    golden_sources(t, folder)
+    let held = "{folder}/held"
+    write_file(t, "{held}/session.json", golden_session(t, folder))
+    for id in ["1", "5", "9"] {
+        write_file(t, "{held}/{id}.sql", golden_file(t, "session-{id}.sql"))
+    }
+    let loaded = loaded_from(t, session_store(new_session(held)))
+    t.equal(loaded.problems.len, 0)
+    t.equal(loaded.active, 2)
+    t.equal(loaded.tabs.len, 4)
+    let expected = golden_snapshots(folder)
+    for i in 0..loaded.tabs.len {
+        let got = loaded.tabs[i].tab
+        let want = expected[i].tab
+        t.equal(got.id, want.id)
+        t.equal(got.title, want.title)
+        t.equal(got.path, want.path)
+        t.equal(got.modified, want.modified)
+        t.equal(got.dirty, want.dirty)
+        t.equal(got.profile, want.profile)
+        t.equal(got.connection, want.connection)
+        t.equal(got.database, want.database)
+        t.equal_slice(got.selection, want.selection)
+        t.equal(rope.to_string(loaded.tabs[i].opened.text), rope.to_string(expected[i].text))
+    }
+}
+
+fn test_the_session_this_app_writes_is_byte_for_byte_what_the_rust_app_writes(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    golden_sources(t, folder)
+    let held = "{folder}/held"
+    var session = resumed(held)
+    written(t, job_of(t, mut session, golden_snapshots(folder), 2, 3))
+    t.equal(read_file(t, "{held}/session.json"), golden_session(t, folder))
+    for id in ["1", "5", "9"] {
+        t.equal(read_file(t, "{held}/{id}.sql"), golden_file(t, "session-{id}.sql"))
+    }
+    t.equal_slice(sorted_names(t, held), ["1.sql", "5.sql", "9.sql", "session.json"])
+}

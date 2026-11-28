@@ -1,0 +1,149 @@
+import std/file
+import std/json
+import win32
+
+const ai_file: str = "ai.json"
+const ai_service: str = "Datum"
+const ai_key_user: str = "ai"
+
+pub enum AiProvider {
+    Off
+    Anthropic
+    OpenAi
+    Ollama
+    ClaudeCode
+}
+
+pub struct AiSettings {
+    pub provider: AiProvider
+    pub model: str
+    pub url: str
+}
+
+struct StoredAi {
+    provider: str
+    model: str = ""
+    url: str = ""
+}
+
+pub fn ai_providers() -> AiProvider[] {
+    [AiProvider.Off, AiProvider.Anthropic, AiProvider.OpenAi, AiProvider.Ollama, AiProvider.ClaudeCode]
+}
+
+pub fn ai_default() -> AiSettings {
+    AiSettings { provider: AiProvider.Off, model: "", url: "" }
+}
+
+pub fn ai_provider_label(provider: AiProvider) -> str {
+    match provider {
+        Off => "Off"
+        Anthropic => "Anthropic"
+        OpenAi => "OpenAI-compatible"
+        Ollama => "Ollama"
+        ClaudeCode => "Claude Code"
+    }
+}
+
+pub fn ai_provider_code(provider: AiProvider) -> str {
+    match provider {
+        Off => "off"
+        Anthropic => "anthropic"
+        OpenAi => "open-ai"
+        Ollama => "ollama"
+        ClaudeCode => "claude-code"
+    }
+}
+
+pub fn ai_provider_named(code: str) -> AiProvider? {
+    for provider in ai_providers() {
+        if ai_provider_code(provider) == code {
+            return some(provider)
+        }
+    }
+    none
+}
+
+pub fn ai_default_url(provider: AiProvider) -> str {
+    match provider {
+        Anthropic => "https://api.anthropic.com"
+        OpenAi => "https://api.openai.com/v1"
+        Ollama => "http://localhost:11434"
+        Off => ""
+        ClaudeCode => ""
+    }
+}
+
+pub fn ai_default_model(provider: AiProvider) -> str {
+    match provider {
+        Anthropic => "claude-sonnet-5-5"
+        _ => ""
+    }
+}
+
+pub fn ai_needs_key(provider: AiProvider) -> bool {
+    match provider {
+        Anthropic => true
+        OpenAi => true
+        _ => false
+    }
+}
+
+pub fn ai_is_on(settings: AiSettings) -> bool {
+    settings.provider != AiProvider.Off
+}
+
+pub fn ai_describe(settings: AiSettings) -> str {
+    let model = if settings.model.len == 0 { ai_default_model(settings.provider) } else { settings.model }
+    if settings.provider == AiProvider.Off {
+        return "AI is off; choose a provider in Settings, AI"
+    }
+    if model.len == 0 {
+        return ai_provider_label(settings.provider)
+    }
+    "{ai_provider_label(settings.provider)} · {model}"
+}
+
+fn ai_options() -> json.Options {
+    json.Options { indent: 2 }
+}
+
+pub fn ai_path(directory: str) -> str {
+    file.child_path(directory, ai_file)
+}
+
+pub fn load_ai(directory: str) -> AiSettings ! SettingsError {
+    let location = ai_path(directory)
+    let content = read_if_present(location) catch {
+        error => fail SettingsError.Message("{ai_file} could not be read: {describe_io(error)}")
+    }
+    let data = content ?? return ai_default()
+    let stored = json.deserialize_with[StoredAi](bytes(data), ai_options()) catch {
+        error => fail SettingsError.Message("{ai_file} is not valid: {describe_serde(error)}")
+    }
+    let provider = ai_provider_named(stored.provider) ?? fail SettingsError.Message("{ai_file} is not valid: unknown variant `{stored.provider}`")
+    AiSettings { provider, model: stored.model, url: stored.url }
+}
+
+pub fn save_ai(settings: AiSettings, directory: str) ! SettingsError {
+    let stored = StoredAi { provider: ai_provider_code(settings.provider), model: settings.model, url: settings.url }
+    let content = json.serialize_with(stored, ai_options())
+    write_json_file(ai_path(directory), content)?
+}
+
+pub fn ai_key_stored() -> bool {
+    let key = win32.read_credential(ai_service, ai_key_user) or return false
+    key.len >= 0
+}
+
+pub fn ai_store_key(key: str) ! SettingsError {
+    if key.len == 0 {
+        win32.delete_credential(ai_service, ai_key_user) catch {
+            Missing => return
+            error => fail SettingsError.Message("the API key could not be removed: {win32.describe_credential(error)}")
+        }
+        return
+    }
+    win32.write_credential(ai_service, ai_key_user, key) catch {
+        error => fail SettingsError.Message("the API key could not be stored: {win32.describe_credential(error)}")
+    }
+}

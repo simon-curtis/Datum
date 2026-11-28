@@ -1,0 +1,97 @@
+import editor
+import rope
+import sql
+import std/ui
+
+const bracket_window: i64 = 200000
+const bracket_none_notice: str = "No matching bracket"
+
+struct BracketPair {
+    open: i64
+    close: i64
+}
+
+struct BracketOpen {
+    at: i64
+    closing: u8
+}
+
+fn bracket_closing_of(byte: u8) -> u8? {
+    match byte {
+        '(' => some(')')
+        '[' => some(']')
+        '{' => some('}')
+        _ => none
+    }
+}
+
+fn bracket_closing(byte: u8) -> bool {
+    byte == ')' || byte == ']' || byte == '}'
+}
+
+fn brackets_line_paired(tab: Tab, line: i64, dialect: sql.Dialect, mut opened: BracketOpen[], mut pairs: BracketPair[]) {
+    let content = tab_line_text(tab, line)
+    let base = rope.char_to_byte(tab.text, rope.line_to_char(tab.text, line))
+    for span in sql.spans(content, start_state(tab, line), dialect).spans {
+        if span.token != sql.Token.Punctuation {
+            continue
+        }
+        let byte = content[span.start]
+        let at = base + span.start
+        match bracket_closing_of(byte) {
+            some(closing) => opened.push(BracketOpen { at, closing })
+            none => {
+                if bracket_closing(byte) && opened.len > 0 && opened[opened.len - 1].closing == byte {
+                    let top = opened[opened.len - 1]
+                    let _ = opened.pop()
+                    pairs.push(BracketPair { open: top.at, close: at })
+                }
+            }
+        }
+    }
+}
+
+fn brackets_paired(tab: Tab, first: i64, last: i64) -> BracketPair[] {
+    let dialect = tab_dialect(tab)
+    var pairs: BracketPair[] = []
+    var opened: BracketOpen[] = []
+    for line in first..last + 1 {
+        brackets_line_paired(tab, line, dialect, mut opened, mut pairs)
+    }
+    pairs
+}
+
+fn bracket_target(pairs: BracketPair[], at: i64) -> i64? {
+    for pair in pairs {
+        if at == pair.open || at == pair.open + 1 {
+            return some(pair.close + 1)
+        }
+        if at == pair.close || at == pair.close + 1 {
+            return some(pair.open)
+        }
+    }
+    for pair in pairs {
+        if pair.open < at && pair.close >= at {
+            return some(pair.open)
+        }
+    }
+    none
+}
+
+/// Ctrl+Shift+\. From a bracket next to the caret, moves the caret to the other end of its pair: after the closing bracket, or before the opening one. Away from a bracket it moves to the opening bracket that encloses the caret. The lexer decides what holds no brackets: strings, comments that nest, quoted and bracketed names, and on PostgreSQL dollar quotes, and a bracket there is not one. The search covers the lines within 200000 characters either side of the caret, starting each in the lexer state the script holds there.
+pub fn bracket_matched(state: ui.Signal[Shell]) {
+    let site = editor_site(state) ?? return
+    let document = site.tab.text
+    let caret = site_selection(site).head
+    let total = rope.len_chars(document)
+    let low = if caret > bracket_window { caret - bracket_window } else { 0 }
+    let to = if caret + bracket_window < total { caret + bracket_window } else { total }
+    let pairs = brackets_paired(site.tab, rope.char_to_line(document, low), rope.char_to_line(document, to))
+    let here = rope.char_to_byte(document, caret)
+    let target = bracket_target(pairs, here) ?? {
+        noticed(state, bracket_none_notice)
+        return
+    }
+    let landed = rope.byte_to_char(document, target)
+    site_selected(state, site, editor.Selection { anchor: landed, head: landed })
+}

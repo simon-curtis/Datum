@@ -1,0 +1,115 @@
+import std/testing
+
+fn mode_of(t: *testing.T, text: str) -> SslMode {
+    let endpoint = endpoint_parse(target_new(text)) catch {
+        e => {
+            t.fatal("expected {text} to parse: {e}")
+            return SslMode.Disable
+        }
+    }
+    endpoint.ssl_mode
+}
+
+fn failure_of(target: Target) -> str {
+    var reason = ""
+    endpoint_parse(target) catch {
+        e => {
+            reason = describe_endpoint_error(e)
+            return reason
+        }
+    }
+    reason
+}
+
+fn endpoint_read_only(t: *testing.T, target: Target) -> bool {
+    let endpoint = endpoint_parse(target) catch {
+        e => {
+            t.fatal("expected {target.conninfo} to parse: {e}")
+            return false
+        }
+    }
+    endpoint.read_only
+}
+
+fn test_libpq_ssl_modes_map_onto_tokio_postgres(t: *testing.T) {
+    t.equal(mode_of(t, "host=db user=reader"), SslMode.Prefer)
+    t.equal(mode_of(t, "host=db user=reader sslmode=disable"), SslMode.Disable)
+    t.equal(mode_of(t, "host=db user=reader sslmode=require"), SslMode.Require)
+    t.equal(mode_of(t, "host=db user=reader sslmode='verify-full'"), SslMode.Require)
+    t.equal(mode_of(t, "postgres://reader@db/sales?sslmode=verify-ca"), SslMode.Require)
+    t.is_true(failure_of(target_new("host=db sslmode=sometimes")) != "")
+}
+
+fn test_read_only_connections_refuse_setup_that_turns_writing_back_on(t: *testing.T) {
+    let read_only = "host=db options='-c default_transaction_read_only=on'"
+    t.is_true(endpoint_read_only(t, target_new(read_only)))
+    let writable = Target { conninfo: read_only, setup: "SET default_transaction_read_only = off" }
+    t.contains(failure_of(writable), "read only")
+    t.is_false(endpoint_read_only(t, Target { conninfo: "host=db", setup: writable.setup }))
+}
+
+fn test_missing_certificate_files_are_reported(t: *testing.T) {
+    let missing = failure_of(target_new("host=db sslmode=verify-full sslrootcert='C:\\nowhere\\root.crt'"))
+    t.contains(missing, "root certificate file")
+    let unpaired = failure_of(target_new("host=db sslcert='C:\\nowhere\\client.crt'"))
+    t.contains(unpaired, "needs its key")
+}
+
+fn addresses_of_text(t: *testing.T, conninfo: str) -> str[] {
+    let endpoint = endpoint_parse(target_new(conninfo)) catch {
+        e => {
+            t.fatal("expected {conninfo} to parse: {e}")
+            return []
+        }
+    }
+    var shown: str[] = []
+    for address in endpoint.addresses {
+        shown.push("{address.host}:{address.port}")
+    }
+    shown
+}
+
+fn test_hosts_and_ports_pair_up_in_the_order_given(t: *testing.T) {
+    t.equal_slice(addresses_of_text(t, "user=u"), ["localhost:5432"])
+    t.equal_slice(addresses_of_text(t, "host=a,b port=5433"), ["a:5433", "b:5433"])
+    t.equal_slice(addresses_of_text(t, "host=a,b port=1,2"), ["a:1", "b:2"])
+    t.equal_slice(addresses_of_text(t, "postgres://u@a:1,b/db"), ["a:1", "b:5432"])
+    t.contains(failure_of(target_new("host=a,b port=1,2,3")), "number of ports")
+    t.contains(failure_of(target_new("host=a port=many")), "invalid port many")
+    t.contains(failure_of(target_new("host=/var/run/postgresql")), "Unix socket")
+}
+
+fn test_unknown_options_are_refused_and_known_ones_are_kept(t: *testing.T) {
+    t.contains(failure_of(target_new("host=db colour=red")), "unknown option colour")
+    t.equal(failure_of(target_new("host=db user=u connect_timeout=5 keepalives=1 application_name=x")), "")
+}
+
+fn test_application_and_startup_settings_come_from_the_connection_string(t: *testing.T) {
+    let plain = endpoint_parse(target_new("host=db")) catch {
+        e => {
+            t.fatal(describe_endpoint_error(e))
+            return
+        }
+    }
+    t.equal(plain.application, "Datum")
+    t.equal(plain.startup.len, 0)
+    let named = endpoint_parse(target_new("host=db application_name=report options='-c search_path=a,b -c default_transaction_read_only=on'")) catch {
+        e => {
+            t.fatal(describe_endpoint_error(e))
+            return
+        }
+    }
+    t.equal(named.application, "report")
+    t.equal(named.startup.len, 2)
+    t.equal(named.startup[0].key, "search_path")
+    t.equal(named.startup[1].value, "on")
+    t.is_true(named.read_only)
+}
+
+fn test_startup_options_become_quoted_set_config_calls(t: *testing.T) {
+    let startup = [Setting { key: "search_path", value: "a,b" }, Setting { key: "application_name", value: "it's" }]
+    let expected = "SELECT set_config('search_path', 'a,b', false);\nSELECT set_config('application_name', 'it''s', false)"
+    t.equal(startup_sql(startup), expected)
+    let dashed = [Setting { key: "statement-timeout", value: "5s" }]
+    t.equal(startup_sql(dashed), "SELECT set_config('statement_timeout', '5s', false)")
+}

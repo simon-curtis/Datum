@@ -1,0 +1,102 @@
+import core
+import mssql
+import std/time
+import std/ui
+
+fn dashboard_priority(level: u8) -> str {
+    match level {
+        1 => "Urgent"
+        2 => "High"
+        3 => "Medium"
+        _ => "Low"
+    }
+}
+
+fn dashboard_finding_cell(value: str) -> core.Cell {
+    if value == "" {
+        return core.Cell { value: none }
+    }
+    core.Cell { value: some(value) }
+}
+
+/// The findings as a table of priority, area, finding, object and detail, a row to a finding.
+pub fn dashboard_findings_table(findings: mssql.Finding[]) -> core.Table {
+    var rows: core.Cell[][] = []
+    for found in findings {
+        rows.push([dashboard_finding_cell(dashboard_priority(found.priority)), dashboard_finding_cell(found.area), dashboard_finding_cell(found.finding), dashboard_finding_cell(found.object), dashboard_finding_cell(found.detail)])
+    }
+    core.Table { columns: ["priority", "area", "finding", "object", "detail"], rows, truncated: false }
+}
+
+fn dashboard_findings_result(answer: core.Answer[mssql.Finding[]]) -> DashboardResult {
+    let findings = answer.value ?? {
+        return DashboardResult { failure: some(answer.failure ?? "The request was dropped") }
+    }
+    var fixes: str?[] = []
+    for found in findings {
+        fixes.push(found.fix)
+    }
+    DashboardResult { table: some(dashboard_findings_table(findings)), fixes }
+}
+
+fn dashboard_table_result(answer: core.Answer[core.Table]) -> DashboardResult {
+    let table = answer.value ?? {
+        return DashboardResult { failure: some(answer.failure ?? "The request was dropped") }
+    }
+    DashboardResult { table: some(table) }
+}
+
+fn dashboard_statement_results(database: str, statements: str[], poll: fn(str, str) -> core.Answer[core.Table]) -> DashboardResult[] {
+    var results: DashboardResult[] = []
+    for sql in statements {
+        let answer = poll(database, sql)
+        let result = dashboard_table_result(answer)
+        results.push(result)
+        let reason = result.failure ?? continue
+        if core.is_unanswered(reason) {
+            break
+        }
+    }
+    results
+}
+
+fn dashboard_job_results(plan: DashboardPlan, job: DashboardJob, poll: fn(str, str) -> core.Answer[core.Table], heavy: fn(str, str) -> core.Answer[core.Table]) -> DashboardResult[] {
+    let heavy_ask = fn(sql: str) -> core.Answer[core.Table] { heavy(plan.database, sql) }
+    match job {
+        Statements(sql) => dashboard_statement_results(plan.database, sql, poll)
+        Health => [dashboard_findings_result(mssql.health_check(heavy_ask))]
+        Indexes(database) => [dashboard_findings_result(mssql.index_review(database, heavy_ask))]
+        Deadlocks => [dashboard_table_result(mssql.deadlocks_read(heavy_ask))]
+    }
+}
+
+/// Reads what `plan` asks for. `poll` runs a statement of a page that repeats, on the lane that never waits behind a tool window; `heavy` runs the statements of the health check, the index review and the deadlock read. The activity sample is taken first, and a sample the server cannot give is a failure of the Activity page when nothing else is read.
+pub fn dashboard_read(plan: DashboardPlan, poll: fn(str, str) -> core.Answer[core.Table], heavy: fn(str, str) -> core.Answer[core.Table]) -> DashboardPolled {
+    var sample: mssql.Sample? = none
+    var taken_at: i64 = 0
+    var results: DashboardResult[] = []
+    if plan.sample {
+        let ask = fn(sql: str) -> core.Answer[core.Table] { poll(plan.database, sql) }
+        let taken = mssql.sample_taken(ask)
+        taken_at = time.now_millis()
+        sample = taken.value
+        if sample == none && plan.job == none {
+            results.push(DashboardResult { failure: some(taken.failure ?? "The request was dropped") })
+        }
+    }
+    let job = plan.job ?? {
+        return DashboardPolled { page: plan.page, chosen: plan.chosen, results, sample, taken: taken_at }
+    }
+    results = dashboard_job_results(plan, job, poll, heavy)
+    DashboardPolled { page: plan.page, chosen: plan.chosen, results, sample, taken: taken_at }
+}
+
+/// Runs `plan` on the connection of `server` away from the window thread, and hands what it read to `done` on the window thread. Returns false when there is no connection to run on.
+pub fn dashboard_polling(state: ui.Signal[Shell], server: str, plan: DashboardPlan, done: fn(DashboardPolled)) -> bool {
+    let work = fn(link: *EngineLink) -> DashboardPolled {
+        let poll = fn(database: str, sql: str) -> core.Answer[core.Table] { engine_poll(link, database, sql) }
+        let heavy = fn(database: str, sql: str) -> core.Answer[core.Table] { engine_table(link, database, sql) }
+        dashboard_read(plan, poll, heavy)
+    }
+    tree_sql(state, server, work, done)
+}

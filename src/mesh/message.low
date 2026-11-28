@@ -1,0 +1,495 @@
+import std/base64
+import std/json
+import std/text
+import crdt
+
+pub const share_protocol = 1
+
+const unsigned_limit = 4294967295
+
+pub struct Profile {
+    pub name: str
+    pub colour: str
+    pub seed: str
+    pub picture: u8[]
+}
+
+pub struct AnchorPair {
+    pub anchor: crdt.Anchor
+    pub head: crdt.Anchor
+}
+
+pub struct Person {
+    pub replica: i64
+    pub profile: Profile
+    pub selection: AnchorPair?
+}
+
+pub enum Message {
+    Join(protocol: i64, profile: Profile)
+    Welcome(replica: i64, title: str, base: str, operations: crdt.Operation[], people: Person[])
+    Operations(operations: crdt.Operation[])
+    Arrived(person: Person)
+    Profile(replica: i64, profile: Profile)
+    Presence(replica: i64, selection: AnchorPair?)
+    Left(replica: i64)
+    Refused(reason: str)
+}
+
+pub enum MessageError {
+    Unreadable(reason: str)
+}
+
+fn unreadable(detail: str) -> MessageError {
+    MessageError.Unreadable("a message could not be read: {detail}")
+}
+
+fn quote(value: str) -> str {
+    var out: u8[] = []
+    out.push('"')
+    for at in 0..value.len {
+        let byte = value[at]
+        match byte {
+            '"' => text.append(mut out, "\\\"")
+            '\\' => text.append(mut out, "\\\\")
+            '\n' => text.append(mut out, "\\n")
+            '\r' => text.append(mut out, "\\r")
+            '\t' => text.append(mut out, "\\t")
+            8 => text.append(mut out, "\\b")
+            12 => text.append(mut out, "\\f")
+            < 32 => {
+                text.append(mut out, "\\u")
+                text.append_hex(mut out, i64(byte), 4, false)
+            }
+            _ => out.push(byte)
+        }
+    }
+    out.push('"')
+    str(out)
+}
+
+fn write_text(writer: *json.Writer, value: str) {
+    json.raw(writer, quote(value))
+}
+
+fn write_id(writer: *json.Writer, id: crdt.OperationId) {
+    json.start_object(writer)
+    json.property(writer, "replica")
+    json.integer(writer, id.replica)
+    json.property(writer, "counter")
+    json.integer(writer, id.counter)
+    json.end_object(writer)
+}
+
+fn write_bias(writer: *json.Writer, bias: crdt.Bias) {
+    match bias {
+        Left => json.raw(writer, "\"Left\"")
+        Right => json.raw(writer, "\"Right\"")
+    }
+}
+
+fn write_anchor(writer: *json.Writer, anchor: crdt.Anchor) {
+    match anchor {
+        Start => json.raw(writer, "\"Start\"")
+        End => json.raw(writer, "\"End\"")
+        Char(insertion, offset, bias) => {
+            json.start_object(writer)
+            json.property(writer, "Char")
+            json.start_object(writer)
+            json.property(writer, "insertion")
+            writer.write_id(insertion)
+            json.property(writer, "offset")
+            json.integer(writer, offset)
+            json.property(writer, "bias")
+            writer.write_bias(bias)
+            json.end_object(writer)
+            json.end_object(writer)
+        }
+    }
+}
+
+fn write_selection(writer: *json.Writer, selection: AnchorPair?) {
+    match selection {
+        some(pair) => {
+            json.start_array(writer)
+            writer.write_anchor(pair.anchor)
+            writer.write_anchor(pair.head)
+            json.end_array(writer)
+        }
+        none => json.null(writer)
+    }
+}
+
+fn write_operation(writer: *json.Writer, operation: crdt.Operation) {
+    json.start_object(writer)
+    match operation {
+        Insert(id, lamport, after, body) => {
+            json.property(writer, "Insert")
+            json.start_object(writer)
+            json.property(writer, "id")
+            writer.write_id(id)
+            json.property(writer, "lamport")
+            json.integer(writer, lamport)
+            json.property(writer, "after")
+            json.start_object(writer)
+            json.property(writer, "insertion")
+            writer.write_id(after.insertion)
+            json.property(writer, "offset")
+            json.integer(writer, after.offset)
+            json.end_object(writer)
+            json.property(writer, "text")
+            writer.write_text(body)
+            json.end_object(writer)
+        }
+        Delete(id, lamport, ranges) => {
+            json.property(writer, "Delete")
+            json.start_object(writer)
+            json.property(writer, "id")
+            writer.write_id(id)
+            json.property(writer, "lamport")
+            json.integer(writer, lamport)
+            json.property(writer, "ranges")
+            json.start_array(writer)
+            for range in ranges {
+                json.start_object(writer)
+                json.property(writer, "insertion")
+                writer.write_id(range.insertion)
+                json.property(writer, "start")
+                json.integer(writer, range.start)
+                json.property(writer, "end")
+                json.integer(writer, range.end)
+                json.end_object(writer)
+            }
+            json.end_array(writer)
+            json.end_object(writer)
+        }
+        Undo(id, lamport, counts) => {
+            json.property(writer, "Undo")
+            json.start_object(writer)
+            json.property(writer, "id")
+            writer.write_id(id)
+            json.property(writer, "lamport")
+            json.integer(writer, lamport)
+            json.property(writer, "counts")
+            json.start_array(writer)
+            for count in counts {
+                json.start_object(writer)
+                json.property(writer, "target")
+                writer.write_id(count.target)
+                json.property(writer, "count")
+                json.integer(writer, count.count)
+                json.end_object(writer)
+            }
+            json.end_array(writer)
+            json.end_object(writer)
+        }
+    }
+    json.end_object(writer)
+}
+
+fn write_operations(writer: *json.Writer, operations: crdt.Operation[]) {
+    json.start_array(writer)
+    for operation in operations {
+        writer.write_operation(operation)
+    }
+    json.end_array(writer)
+}
+
+fn write_profile(writer: *json.Writer, profile: Profile) {
+    json.start_object(writer)
+    json.property(writer, "name")
+    writer.write_text(profile.name)
+    json.property(writer, "colour")
+    writer.write_text(profile.colour)
+    json.property(writer, "seed")
+    writer.write_text(profile.seed)
+    json.property(writer, "picture")
+    writer.write_text(base64.encode(profile.picture))
+    json.end_object(writer)
+}
+
+fn write_person(writer: *json.Writer, person: Person) {
+    json.start_object(writer)
+    json.property(writer, "replica")
+    json.integer(writer, person.replica)
+    json.property(writer, "profile")
+    writer.write_profile(person.profile)
+    json.property(writer, "selection")
+    writer.write_selection(person.selection)
+    json.end_object(writer)
+}
+
+fn write_message(writer: *json.Writer, message: Message) {
+    match message {
+        Left(replica) => {
+            json.start_object(writer)
+            json.property(writer, "Left")
+            json.integer(writer, replica)
+            json.end_object(writer)
+        }
+        Refused(reason) => {
+            json.start_object(writer)
+            json.property(writer, "Refused")
+            writer.write_text(reason)
+            json.end_object(writer)
+        }
+        Operations(operations) => {
+            json.start_object(writer)
+            json.property(writer, "Operations")
+            writer.write_operations(operations)
+            json.end_object(writer)
+        }
+        Arrived(person) => {
+            json.start_object(writer)
+            json.property(writer, "Arrived")
+            writer.write_person(person)
+            json.end_object(writer)
+        }
+        Join(protocol, profile) => {
+            json.start_object(writer)
+            json.property(writer, "Join")
+            json.start_object(writer)
+            json.property(writer, "protocol")
+            json.integer(writer, protocol)
+            json.property(writer, "profile")
+            writer.write_profile(profile)
+            json.end_object(writer)
+            json.end_object(writer)
+        }
+        Welcome(replica, title, base, operations, people) => {
+            json.start_object(writer)
+            json.property(writer, "Welcome")
+            json.start_object(writer)
+            json.property(writer, "replica")
+            json.integer(writer, replica)
+            json.property(writer, "title")
+            writer.write_text(title)
+            json.property(writer, "base")
+            writer.write_text(base)
+            json.property(writer, "operations")
+            writer.write_operations(operations)
+            json.property(writer, "people")
+            json.start_array(writer)
+            for person in people {
+                writer.write_person(person)
+            }
+            json.end_array(writer)
+            json.end_object(writer)
+            json.end_object(writer)
+        }
+        Profile(replica, profile) => {
+            json.start_object(writer)
+            json.property(writer, "Profile")
+            json.start_object(writer)
+            json.property(writer, "replica")
+            json.integer(writer, replica)
+            json.property(writer, "profile")
+            writer.write_profile(profile)
+            json.end_object(writer)
+            json.end_object(writer)
+        }
+        Presence(replica, selection) => {
+            json.start_object(writer)
+            json.property(writer, "Presence")
+            json.start_object(writer)
+            json.property(writer, "replica")
+            json.integer(writer, replica)
+            json.property(writer, "selection")
+            writer.write_selection(selection)
+            json.end_object(writer)
+            json.end_object(writer)
+        }
+    }
+}
+
+pub fn encode_message(message: Message) -> u8[] {
+    let writer = json.writer(0)
+    writer.write_message(message)
+    json.written_bytes(writer)
+}
+
+fn member(value: json.Value, name: str) -> json.Value ! MessageError {
+    json.get(value, name) ?? fail unreadable("missing field `{name}`")
+}
+
+fn optional_member(value: json.Value, name: str) -> json.Value {
+    json.get(value, name) ?? json.Value.Null
+}
+
+fn unsigned(value: json.Value, name: str) -> i64 ! MessageError {
+    match value {
+        Int(number) => {
+            if number < 0 || number > unsigned_limit {
+                fail unreadable("{name} is out of range")
+            }
+            number
+        }
+        _ => fail unreadable("{name} is not an unsigned integer")
+    }
+}
+
+fn text_of(value: json.Value, name: str) -> str ! MessageError {
+    match value {
+        Str(content) => content
+        _ => fail unreadable("{name} is not a string")
+    }
+}
+
+fn items_of(value: json.Value, name: str) -> json.Value[] ! MessageError {
+    match value {
+        Array(items) => items
+        _ => fail unreadable("{name} is not a sequence")
+    }
+}
+
+fn unsigned_member(value: json.Value, name: str) -> i64 ! MessageError {
+    unsigned(member(value, name)?, name)?
+}
+
+fn text_member(value: json.Value, name: str) -> str ! MessageError {
+    text_of(member(value, name)?, name)?
+}
+
+fn tagged(value: json.Value, what: str) -> json.Member ! MessageError {
+    match value {
+        Object(members) => {
+            if members.len != 1 {
+                fail unreadable("{what} must be a map with a single key")
+            }
+            members[0]
+        }
+        _ => fail unreadable("{what} is not a map")
+    }
+}
+
+fn id_from(value: json.Value) -> crdt.OperationId ! MessageError {
+    crdt.operation_id(unsigned_member(value, "replica")?, unsigned_member(value, "counter")?)
+}
+
+fn bias_from(value: json.Value) -> crdt.Bias ! MessageError {
+    let name = text_of(value, "bias")?
+    match name {
+        "Left" => crdt.Bias.Left
+        "Right" => crdt.Bias.Right
+        _ => fail unreadable("unknown variant `{name}`")
+    }
+}
+
+fn anchor_from(value: json.Value) -> crdt.Anchor ! MessageError {
+    match value {
+        Str(name) => {
+            match name {
+                "Start" => crdt.Anchor.Start
+                "End" => crdt.Anchor.End
+                _ => fail unreadable("unknown variant `{name}`")
+            }
+        }
+        _ => {
+            let entry = tagged(value, "an anchor")?
+            if entry.name != "Char" {
+                fail unreadable("unknown variant `{entry.name}`")
+            }
+            let insertion = id_from(member(entry.value, "insertion")?)?
+            let offset = unsigned_member(entry.value, "offset")?
+            let bias = bias_from(member(entry.value, "bias")?)?
+            crdt.Anchor.Char(insertion, offset, bias)
+        }
+    }
+}
+
+fn selection_from(value: json.Value) -> AnchorPair? ! MessageError {
+    match value {
+        Null => none
+        Array(items) => {
+            if items.len != 2 {
+                fail unreadable("a selection holds two anchors")
+            }
+            AnchorPair { anchor: anchor_from(items[0])?, head: anchor_from(items[1])? }
+        }
+        _ => fail unreadable("a selection is not a sequence")
+    }
+}
+
+fn insertion_point_from(value: json.Value) -> crdt.InsertionPoint ! MessageError {
+    crdt.InsertionPoint { insertion: id_from(member(value, "insertion")?)?, offset: unsigned_member(value, "offset")? }
+}
+
+fn operation_from(value: json.Value) -> crdt.Operation ! MessageError {
+    let entry = tagged(value, "an operation")?
+    let body = entry.value
+    let id = id_from(member(body, "id")?)?
+    let lamport = unsigned_member(body, "lamport")?
+    match entry.name {
+        "Insert" => {
+            let after = insertion_point_from(member(body, "after")?)?
+            crdt.Operation.Insert(id, lamport, after, text_member(body, "text")?)
+        }
+        "Delete" => {
+            var ranges: crdt.CharRange[] = []
+            for item in items_of(member(body, "ranges")?, "ranges")? {
+                let insertion = id_from(member(item, "insertion")?)?
+                ranges.push(crdt.CharRange { insertion, start: unsigned_member(item, "start")?, end: unsigned_member(item, "end")? })
+            }
+            crdt.Operation.Delete(id, lamport, ranges)
+        }
+        "Undo" => {
+            var counts: crdt.UndoCount[] = []
+            for item in items_of(member(body, "counts")?, "counts")? {
+                let target = id_from(member(item, "target")?)?
+                counts.push(crdt.UndoCount { target, count: unsigned_member(item, "count")? })
+            }
+            crdt.Operation.Undo(id, lamport, counts)
+        }
+        _ => fail unreadable("unknown variant `{entry.name}`")
+    }
+}
+
+fn operations_from(value: json.Value) -> crdt.Operation[] ! MessageError {
+    var operations: crdt.Operation[] = []
+    for item in items_of(value, "operations")? {
+        operations.push(operation_from(item)?)
+    }
+    operations
+}
+
+fn profile_from(value: json.Value) -> Profile ! MessageError {
+    let encoded = text_member(value, "picture")?
+    let picture = base64.decode(encoded) catch { error => fail unreadable("the picture is not base64") }
+    Profile { name: text_member(value, "name")?, colour: text_member(value, "colour")?, seed: text_member(value, "seed")?, picture }
+}
+
+fn person_from(value: json.Value) -> Person ! MessageError {
+    Person {
+        replica: unsigned_member(value, "replica")?
+        profile: profile_from(member(value, "profile")?)?
+        selection: selection_from(optional_member(value, "selection"))?
+    }
+}
+
+fn message_from(value: json.Value) -> Message ! MessageError {
+    let entry = tagged(value, "a message")?
+    let body = entry.value
+    match entry.name {
+        "Join" => Message.Join(unsigned_member(body, "protocol")?, profile_from(member(body, "profile")?)?)
+        "Welcome" => {
+            var people: Person[] = []
+            for item in items_of(member(body, "people")?, "people")? {
+                people.push(person_from(item)?)
+            }
+            let operations = operations_from(member(body, "operations")?)?
+            Message.Welcome(unsigned_member(body, "replica")?, text_member(body, "title")?, text_member(body, "base")?, operations, people)
+        }
+        "Operations" => Message.Operations(operations_from(body)?)
+        "Arrived" => Message.Arrived(person_from(body)?)
+        "Profile" => Message.Profile(unsigned_member(body, "replica")?, profile_from(member(body, "profile")?)?)
+        "Presence" => Message.Presence(unsigned_member(body, "replica")?, selection_from(optional_member(body, "selection"))?)
+        "Left" => Message.Left(unsigned(body, "Left")?)
+        "Refused" => Message.Refused(text_of(body, "Refused")?)
+        _ => fail unreadable("unknown variant `{entry.name}`")
+    }
+}
+
+pub fn decode_message(bytes: u8[]) -> Message ! MessageError {
+    let value = json.parse(bytes) catch { error => fail unreadable("the text is not valid JSON") }
+    message_from(value)?
+}

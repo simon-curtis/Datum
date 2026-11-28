@@ -1,0 +1,217 @@
+import core
+import std/sql
+import std/testing
+
+fn unreachable_catalog() -> *Catalog {
+    catalog_new(target_new("postgres://nobody@127.0.0.1:1/none")) or panic("no catalog")
+}
+
+fn cells_of_text(values: str[]) -> core.Cell[] {
+    var cells: core.Cell[] = []
+    for value in values {
+        if value == "" {
+            cells.push(core.Cell { value: none })
+        } else {
+            cells.push(core.Cell { value: some(value) })
+        }
+    }
+    cells
+}
+
+fn texts_of(values: sql.Value[]) -> str[] {
+    var texts: str[] = []
+    for value in values {
+        match value {
+            Text(characters) => texts.push(characters)
+            _ => texts.push("not text")
+        }
+    }
+    texts
+}
+
+fn rows_table(rows: str[][]) -> core.Table {
+    var made: core.Cell[][] = []
+    for row in rows {
+        made.push(cells_of_text(row))
+    }
+    core.Table { columns: [], rows: made, truncated: false }
+}
+
+fn entry(parent: core.Path, kind: core.Kind, oid: u32, name: str) -> core.Path {
+    core.Path.Entry(new(parent), kind, oid, name, "")
+}
+
+fn searched_path(t: *testing.T, row: str[]) -> core.Node {
+    match searched("sales", cells_of_text(row)) {
+        some(node) => node
+        none => {
+            t.fatal("the row was dropped")
+            core.new_node(core.Path.Server, none)
+        }
+    }
+}
+
+fn test_search_words_match_literally_whatever_like_would_read_into_them(t: *testing.T) {
+    t.equal(search_pattern("order"), "%order%")
+    t.equal(search_pattern("50%_off"), "%50\\%\\_off%")
+    t.equal(search_pattern("a\\b"), "%a\\\\b%")
+    t.equal(search_pattern("\\%"), "%\\\\\\%%")
+}
+
+fn test_a_schema_row_is_a_schema_of_the_database_and_a_relation_row_hangs_under_its_schema(t: *testing.T) {
+    let schemas = core.path_group(core.Path.Database("sales"), core.Kind.Schema)
+    let schema = entry(schemas, core.Kind.Schema, 2200, "shop")
+    let found = searched_path(t, ["schema", "2200", "shop", "schema", "", "", "", "2200", "shop", ""])
+    t.is_true(core.paths_equal(found.path, schema))
+    let relation = searched_path(t, ["materialized-view", "16400", "totals", "materialized-view", "", "", "", "2200", "shop", ""])
+    t.is_true(core.paths_equal(relation.path, entry(core.path_group(schema, core.Kind.MaterializedView), core.Kind.MaterializedView, 16400, "totals")))
+    let routine = searched_path(t, ["function", "16500", "add", "function", "", "", "", "2200", "shop", "a integer, b integer"])
+    t.is_true(core.paths_equal(routine.path, entry(core.path_group(schema, core.Kind.Function), core.Kind.Function, 16500, "add")))
+    t.equal(routine.detail, some("a integer, b integer"))
+    t.is_none(relation.detail)
+}
+
+fn test_a_row_held_by_a_relation_hangs_under_it_and_a_partitioned_table_is_listed_among_tables(t: *testing.T) {
+    let schemas = core.path_group(core.Path.Database("sales"), core.Kind.Schema)
+    let schema = entry(schemas, core.Kind.Schema, 2200, "shop")
+    let orders = entry(core.path_group(schema, core.Kind.Table), core.Kind.Table, 16401, "orders")
+    let column = searched_path(t, ["column", "2", "total", "column", "table", "16401", "orders", "2200", "shop", ""])
+    t.is_true(core.paths_equal(column.path, entry(core.path_group(orders, core.Kind.Column), core.Kind.Column, 2, "total")))
+    let events = entry(core.path_group(schema, core.Kind.Table), core.Kind.PartitionedTable, 16402, "events")
+    let partition = searched_path(t, ["table", "16403", "events_2026", "partition", "partitioned-table", "16402", "events", "2200", "shop", "FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')"])
+    t.is_true(core.paths_equal(partition.path, entry(core.path_group(events, core.Kind.Partition), core.Kind.Table, 16403, "events_2026")))
+    t.equal(partition.detail, some("FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')"))
+}
+
+fn test_a_search_row_the_tree_cannot_place_is_dropped(t: *testing.T) {
+    t.is_none(searched("sales", cells_of_text(["schema", "2200", "shop", "schema", "", "", "", "none", "shop", ""])))
+    t.is_none(searched("sales", cells_of_text(["gadget", "1", "x", "gadget", "", "", "", "2200", "shop", ""])))
+    t.is_none(searched("sales", cells_of_text(["column", "2", "total", "column", "table", "oops", "orders", "2200", "shop", ""])))
+    t.is_none(searched("sales", cells_of_text(["column", "2", "total", "column", "gadget", "16401", "orders", "2200", "shop", ""])))
+}
+
+fn test_listing_rows_become_children_that_keep_a_detail_when_there_is_one(t: *testing.T) {
+    let table = rows_table([["id", "integer, not null"], ["", "no name"], ["note", ""], ["total"]])
+    let orders = core.Path.Object("sales", core.Folder.Tables, "shop", "orders")
+    let columns = children_of(orders, table)
+    t.equal(columns.len, 3)
+    t.is_true(core.paths_equal(columns[0].path, core.Path.Column("sales", core.Folder.Tables, "shop", "orders", "id")))
+    t.equal(columns[0].detail, some("integer, not null"))
+    t.is_none(columns[1].detail)
+    t.is_none(columns[2].detail)
+    let databases = children_of(core.Path.Server, rows_table([["sales"], ["audit"]]))
+    t.is_true(core.paths_equal(databases[1].path, core.Path.Database("audit")))
+    let functions = children_of(core.Path.Object("sales", core.Folder.Functions, "shop", "add"), rows_table([["a"]]))
+    t.equal(functions.len, 0)
+}
+
+fn test_entry_rows_hang_under_their_group_and_rows_of_unknown_kinds_are_dropped(t: *testing.T) {
+    let group = core.path_group(core.Path.Database("sales"), core.Kind.Schema)
+    let table = rows_table([["schema", "2200", "shop", "alice"], ["gadget", "1", "odd", ""], ["schema", "x", "odd", ""], ["schema", "2201", "audit", ""]])
+    let nodes = catalog_entry_nodes(group, table)
+    t.equal(nodes.len, 2)
+    t.is_true(core.paths_equal(nodes[0].path, entry(group, core.Kind.Schema, 2200, "shop")))
+    t.equal(nodes[0].detail, some("alice"))
+    t.is_none(nodes[1].detail)
+}
+
+fn test_object_rows_become_objects_of_their_folder_and_routines_keep_their_arguments(t: *testing.T) {
+    let table = rows_table([["sales", "shop", "orders", "T"], ["sales", "shop", "add", "F", "a integer, b integer"], ["sales", "shop", "odd", "?"]])
+    let nodes = objects_of(table)
+    t.equal(nodes.len, 2)
+    t.is_true(core.paths_equal(nodes[0].path, core.Path.Object("sales", core.Folder.Tables, "shop", "orders")))
+    t.equal(nodes[1].detail, some("a integer, b integer"))
+}
+
+fn test_a_folder_reads_its_relation_kinds_and_an_object_reads_its_columns_in_the_folders_database(t: *testing.T) {
+    let views = path_query(core.Path.Folder("sales", core.Folder.Views), false) ?? Query { database: "", sql: "", values: [] }
+    t.equal(views.database, "sales")
+    t.equal_slice(texts_of(views.values), ["{{v,m}}", "V"])
+    let procedures = path_query(core.Path.Folder("sales", core.Folder.Procedures), false) ?? Query { database: "", sql: "", values: [] }
+    t.equal_slice(texts_of(procedures.values), ["{{p}}", "P"])
+    t.not_equal(views.sql, procedures.sql)
+    let columns = path_query(core.Path.Object("sales", core.Folder.Tables, "shop", "orders"), false) ?? Query { database: "", sql: "", values: [] }
+    t.equal(columns.database, "sales")
+    t.equal_slice(texts_of(columns.values), ["shop", "orders"])
+    t.is_none(path_query(core.Path.Database("sales"), false))
+    t.is_none(path_query(core.Path.Column("sales", core.Folder.Tables, "shop", "orders", "id"), false))
+}
+
+fn test_the_server_lists_its_own_databases_only_when_system_objects_are_shown(t: *testing.T) {
+    let shown = path_query(core.Path.Server, true) ?? Query { database: "x", sql: "", values: [] }
+    let hidden = path_query(core.Path.Server, false) ?? Query { database: "x", sql: "", values: [] }
+    t.equal(shown.database, "")
+    t.equal(hidden.database, "")
+    t.not_equal(shown.sql, hidden.sql)
+}
+
+fn test_system_objects_widen_the_statements_that_hide_them_and_no_others(t: *testing.T) {
+    t.not_equal(entries_statement(core.Kind.Role, true), entries_statement(core.Kind.Role, false))
+    t.not_equal(entries_statement(core.Kind.Schema, true), entries_statement(core.Kind.Schema, false))
+    t.not_equal(entries_statement(core.Kind.Cast, true), entries_statement(core.Kind.Cast, false))
+    t.equal(entries_statement(core.Kind.Table, true), entries_statement(core.Kind.Table, false))
+    t.not_equal(search_statement(true), search_statement(false))
+}
+
+fn test_the_kinds_a_database_and_an_entry_hold_are_answered_without_connecting(t: *testing.T) {
+    let catalog = unreachable_catalog()
+    defer catalog_close(catalog)
+    let database = core.Path.Database("sales")
+    let groups = catalog_children(catalog, database) or []
+    t.equal(groups.len, core.database_kinds().len)
+    t.is_true(core.paths_equal(groups[0].path, core.path_group(database, core.Kind.Cast)))
+    let schema = entry(core.path_group(database, core.Kind.Schema), core.Kind.Schema, 2200, "shop")
+    let held = catalog_children(catalog, schema) or []
+    t.equal(held.len, core.schema_kinds().len)
+    let orders = entry(core.path_group(schema, core.Kind.Table), core.Kind.Table, 16401, "orders")
+    let collections = catalog_children(catalog, orders) or []
+    t.equal(collections.len, 6)
+    let column = entry(core.path_group(orders, core.Kind.Column), core.Kind.Column, 1, "id")
+    t.equal((catalog_children(catalog, column) or []).len, 0)
+    t.equal((catalog_children(catalog, core.Path.Section(none, core.Section.Logins)) or []).len, 0)
+}
+
+fn test_a_server_that_cannot_be_reached_is_reported_by_every_lookup(t: *testing.T) {
+    let catalog = unreachable_catalog()
+    defer catalog_close(catalog)
+    var failures = 0
+    catalog_names(catalog) catch {
+        e => {
+            failures += 1
+            []
+        }
+    }
+    catalog_children(catalog, core.Path.Server) catch {
+        e => {
+            failures += 1
+            []
+        }
+    }
+    catalog_children(catalog, core.path_group(core.Path.Database("sales"), core.Kind.Schema)) catch {
+        e => {
+            failures += 1
+            []
+        }
+    }
+    catalog_search(catalog, "", "orders", none) catch {
+        e => {
+            failures += 1
+            []
+        }
+    }
+    t.equal(failures, 4)
+}
+
+fn scripted_offline(catalog: *Catalog, path: core.Path, script: core.Script) -> str {
+    catalog_script(catalog, path, script) catch {
+        e => describe_session_error(e)
+    }
+}
+
+fn test_a_database_drops_and_every_other_path_has_no_script_without_asking_the_server(t: *testing.T) {
+    let catalog = unreachable_catalog()
+    t.equal(scripted_offline(catalog, core.Path.Database("sales"), core.Script.Drop(false)), "DROP DATABASE \"sales\";")
+    t.equal(scripted_offline(catalog, core.Path.Database("a\"b"), core.Script.Drop(true)), "DROP DATABASE \"a\"\"b\" WITH (FORCE);")
+    t.equal(scripted_offline(catalog, core.Path.Server, core.Script.Select), "There is no script for this item")
+    t.equal(scripted_offline(catalog, core.Path.Folder("sales", core.Folder.Tables), core.Script.Drop(false)), "There is no script for this item")
+}

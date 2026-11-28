@@ -1,0 +1,329 @@
+import git
+import std/filepath
+import std/text
+import std/time
+import std/time/duration
+import std/ui
+import std/unicode
+import win32
+
+const status_settle_ms: i64 = 300
+
+/// A batch of changes below a watched folder: the paths changed, or `overflow` when the system lost track and anything below the folder may have changed.
+pub struct FolderChanges {
+    pub folder: str
+    pub paths: str[] = []
+    pub overflow: bool = false
+}
+
+/// Starts watching a folder, and every folder below it when asked, handing each batch of changes to a function on the watch's own green thread. Returns what stops the watch, or none when the folder cannot be watched.
+pub struct Watcher {
+    pub start: fn(str, bool, fn(FolderChanges)) -> fn()?
+}
+
+pub struct WatchPlace {
+    pub folder: str
+    pub recursive: bool
+}
+
+struct Watched {
+    place: WatchPlace
+    stop: fn()
+}
+
+/// The folders being watched, the open files and folders they were chosen for, and whether a status refresh is waiting for changes to settle.
+pub struct Watching {
+    watched: Watched[] = []
+    key: str = ""
+    settling: bool = false
+}
+
+fn watcher_native_changes(folder: str, read: win32.DirectoryChanges) -> FolderChanges {
+    var paths: str[] = []
+    for change in read.changes {
+        paths.push(change.path)
+    }
+    FolderChanges { folder, paths, overflow: read.overflow }
+}
+
+fn watcher_native_run(watch: *win32.DirectoryWatch, deliver: fn(FolderChanges)) {
+    win32.watch_changes(watch, fn(read: win32.DirectoryChanges) { deliver(watcher_native_changes(watch.path, read)) }) or {}
+}
+
+fn watcher_native_start(folder: str, recursive: bool, deliver: fn(FolderChanges)) -> fn()? {
+    let directory = win32.watch_directory(folder, recursive) catch { error => return none }
+    spawn watcher_native_run(directory, deliver)
+    some(fn() { win32.watch_stop(directory) })
+}
+
+/// Watches folders through Windows' directory change notifications.
+pub fn watcher_native() -> Watcher {
+    Watcher { start: watcher_native_start }
+}
+
+fn place_parts(location: str) -> str[] {
+    var parts: str[] = []
+    var start = 0
+    for at in 0..location.len + 1 {
+        if at == location.len || filepath.is_separator(location[at]) {
+            if at > start {
+                parts.push(unicode.lower(location[start..at]))
+            }
+            start = at + 1
+        }
+    }
+    parts
+}
+
+/// Whether `location` is `outer` or lies below it, ignoring case and which separator each uses.
+pub fn place_within(outer: str, location: str) -> bool {
+    let base = place_parts(outer)
+    let inner = place_parts(location)
+    if base.len == 0 || inner.len < base.len {
+        return false
+    }
+    for at in 0..base.len {
+        if inner[at] != base[at] {
+            return false
+        }
+    }
+    true
+}
+
+fn place_covered(folders: str[], location: str) -> bool {
+    for folder in folders {
+        if place_within(folder, location) {
+            return true
+        }
+    }
+    false
+}
+
+fn deep_folders(roots: str[]) -> str[] {
+    var deep: str[] = []
+    for root in roots {
+        if root.len == 0 || place_covered(deep, root) {
+            continue
+        }
+        var kept: str[] = []
+        for folder in deep {
+            if !place_within(root, folder) {
+                kept.push(folder)
+            }
+        }
+        kept.push(root)
+        deep = kept
+    }
+    deep
+}
+
+/// The folders to watch: each root with everything below it, once, leaving out a root inside another; and, for each file outside every root, the folder holding it alone. A watched folder cannot have a folder above it renamed, so a file is never watched through a folder further up.
+pub fn watch_places(roots: str[], files: str[]) -> WatchPlace[] {
+    let deep = deep_folders(roots)
+    var places: WatchPlace[] = []
+    for folder in deep {
+        places.push(WatchPlace { folder, recursive: true })
+    }
+    var shallow: str[] = []
+    for path in files {
+        if place_covered(deep, path) {
+            continue
+        }
+        let folder = filepath.dir(path)
+        var known = false
+        for seen in shallow {
+            if place_within(seen, folder) && place_within(folder, seen) {
+                known = true
+            }
+        }
+        if !known {
+            shallow.push(folder)
+            places.push(WatchPlace { folder, recursive: false })
+        }
+    }
+    places
+}
+
+fn watch_roots(shell: Shell) -> str[] {
+    var roots = scm_folders(shell)
+    for tracked in shell.source_control.tracked {
+        roots.push(tracked.repository.root)
+        roots.push(tracked.repository.git_dir)
+        roots.push(tracked.repository.common_dir)
+    }
+    roots
+}
+
+fn watch_files(tabs: Tabs) -> str[] {
+    var files: str[] = []
+    for tab in tabs.items {
+        match tab.document.path {
+            some(path) => files.push(path)
+            none => {}
+        }
+    }
+    files
+}
+
+fn watching_updated(state: ui.Signal[Shell], change: fn(Watching) -> Watching) {
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var next = shell
+        next.watching = change(shell.watching)
+        next
+    })
+}
+
+fn watched_place(watched: Watched[], place: WatchPlace) -> bool {
+    for kept in watched {
+        if kept.place == place {
+            return true
+        }
+    }
+    false
+}
+
+fn place_planned(places: WatchPlace[], place: WatchPlace) -> bool {
+    for planned in places {
+        if planned == place {
+            return true
+        }
+    }
+    false
+}
+
+fn watching_delivered(post: ui.Handle, state: ui.Signal[Shell]) -> fn(FolderChanges) {
+    fn(changes: FolderChanges) { ui.post(post, fn() { watching_changed(state, changes) }) }
+}
+
+/// Watches the workspace folders, the repositories Source control tracks and the folders of open files outside them, starting and stopping watches as those change. The shell calls it for every frame.
+pub fn watching_sync(state: ui.Signal[Shell]) {
+    let shell = ui.get(state)
+    let watcher = shell.host.watcher ?? return
+    let post = shell.host.post ?? return
+    let roots = watch_roots(shell)
+    let files = watch_files(shell.tabs)
+    let key = "{text.join(roots, "\n")}\n\n{text.join(files, "\n")}"
+    if key == shell.watching.key {
+        return
+    }
+    let places = watch_places(roots, files)
+    var watched: Watched[] = []
+    for place in places {
+        if watched_place(shell.watching.watched, place) {
+            continue
+        }
+        match watcher.start(place.folder, place.recursive, watching_delivered(post, state)) {
+            some(stop) => watched.push(Watched { place, stop })
+            none => {}
+        }
+    }
+    for kept in shell.watching.watched {
+        if place_planned(places, kept.place) {
+            watched.push(kept)
+        } else {
+            kept.stop()
+        }
+    }
+    watching_updated(state, fn(watching: Watching) -> Watching {
+        var next = watching
+        next.watched = watched
+        next.key = key
+        next
+    })
+}
+
+/// Stops every watch.
+pub fn watching_stopped(state: ui.Signal[Shell]) {
+    for kept in ui.get(state).watching.watched {
+        kept.stop()
+    }
+    watching_updated(state, fn(watching: Watching) -> Watching { Watching {} })
+}
+
+fn changes_touch(changes: FolderChanges, path: str) -> bool {
+    if changes.overflow {
+        return place_within(changes.folder, path)
+    }
+    for changed in changes.paths {
+        if path_same(changed, path) {
+            return true
+        }
+    }
+    false
+}
+
+fn changes_move_status(changes: FolderChanges, repository: git.Repository) -> bool {
+    if changes.overflow {
+        return true
+    }
+    for changed in changes.paths {
+        if git.moves_status(repository, changed) {
+            return true
+        }
+    }
+    false
+}
+
+fn status_settled(post: ui.Handle, state: ui.Signal[Shell]) {
+    time.sleep_for(duration.milliseconds(status_settle_ms))
+    ui.post(post, fn() {
+        watching_updated(state, fn(watching: Watching) -> Watching {
+            var next = watching
+            next.settling = false
+            next
+        })
+        annotate_stale(state)
+        scm_refresh(state)
+    })
+}
+
+fn status_settling(state: ui.Signal[Shell]) {
+    let shell = ui.get(state)
+    if shell.watching.settling {
+        return
+    }
+    let post = shell.host.post ?? return
+    watching_updated(state, fn(watching: Watching) -> Watching {
+        var next = watching
+        next.settling = true
+        next
+    })
+    spawn status_settled(post, state)
+}
+
+/// Checks each open file a batch of changes touches against the disk, and refreshes Source control once changes to a repository it tracks settle.
+pub fn watching_changed(state: ui.Signal[Shell], changes: FolderChanges) {
+    let shell = ui.get(state)
+    for tab in shell.tabs.items {
+        let path = tab.document.path ?? continue
+        if changes_touch(changes, path) {
+            disk_checked(state, tab.id)
+        }
+    }
+    for tracked in shell.source_control.tracked {
+        if changes_move_status(changes, tracked.repository) {
+            status_settling(state)
+            return
+        }
+    }
+}
+
+/// Checks every open file against the disk, asks each tab to read HEAD again and refreshes Source control, for when the window comes back to the front.
+pub fn watching_activated(state: ui.Signal[Shell]) {
+    for tab in ui.get(state).tabs.items {
+        if tab.document.path != none {
+            disk_checked(state, tab.id)
+        }
+    }
+    annotate_stale(state)
+    scm_refresh(state)
+}
+
+/// Runs `watching_activated` each time the window gains focus.
+pub fn watching_attach(cx: ui.Context, state: ui.Signal[Shell]) {
+    ui.on_focus_changed(cx, fn(focused: bool) {
+        if focused {
+            watching_activated(state)
+        }
+    })
+}

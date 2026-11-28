@@ -1,0 +1,158 @@
+import std/builder
+import std/compress/deflate
+import std/file
+import std/hash
+import std/io
+
+const zip_flush_bytes: i64 = 65536
+const zip_level: i64 = 6
+const zip_limit: i64 = 4294967295
+const zip_utf8: i64 = 2048
+const zip_deflated: i64 = 8
+const zip_version: i64 = 20
+const zip_date: i64 = 33
+const zip_local_signature: i64 = 67324752
+const zip_central_signature: i64 = 33639248
+const zip_end_signature: i64 = 101010256
+const zip_crc_at: i64 = 14
+
+pub struct ZipEntry {
+    name: str
+    offset: i64
+    crc: i64
+    packed: i64
+    size: i64
+}
+
+/// The parts of a zip archive written so far, which the central directory lists once the archive is finished.
+pub struct ZipDirectory {
+    entries: ZipEntry[]
+}
+
+/// One part of a `ZipFile` that is open for writing.
+pub struct ZipPart {
+    name: str
+    header: i64
+    data: i64
+    size: i64
+    crc: *hash.Crc32
+    encoder: *deflate.Encoder
+    pending: builder.Builder
+}
+
+fn zip_local_header(name: str) -> u8[] {
+    var header: u8[] = []
+    io.put_le32(mut header, zip_local_signature)
+    io.put_le16(mut header, zip_version)
+    io.put_le16(mut header, zip_utf8)
+    io.put_le16(mut header, zip_deflated)
+    io.put_le16(mut header, 0)
+    io.put_le16(mut header, zip_date)
+    io.put_le32(mut header, 0)
+    io.put_le32(mut header, 0)
+    io.put_le32(mut header, 0)
+    io.put_le16(mut header, name.len)
+    io.put_le16(mut header, 0)
+    header.text_append(name)
+    header
+}
+
+fn text_append(mut data: u8[], value: str) {
+    for index in 0..value.len {
+        data.push(value[index])
+    }
+}
+
+/// Starts the part `name`, which `zip_put` fills and `zip_close_part` completes.
+pub fn zip_open_part(output: file.File, name: str) -> *ZipPart ! io.Error {
+    let header = file.seek(output, 0, Current)?
+    file.write_all(output, zip_local_header(name))?
+    let data = header + 30 + name.len
+    let handle = output.handle
+    let encoder = deflate.encoder(Raw, zip_level, fn(chunk: u8[]) ! io.Error { file.write_all_on(handle, chunk)? })
+    new(ZipPart { name, header, data, size: 0, crc: hash.crc32_new(), encoder, pending: builder.with_capacity(zip_flush_bytes + 4096) })
+}
+
+fn zip_flush(part: *ZipPart) ! io.Error {
+    if builder.len(part.pending) == 0 {
+        return
+    }
+    let chunk = builder.to_bytes(part.pending)
+    hash.crc32_update(part.crc, chunk)
+    part.size += chunk.len
+    deflate.encode(part.encoder, chunk)?
+    builder.reset(mut part.pending)
+}
+
+/// Appends `piece` to the part, compressing and writing what has gathered once it passes 64 KiB.
+pub fn zip_put(part: *ZipPart, piece: str) ! io.Error {
+    builder.write(mut part.pending, piece)
+    if builder.len(part.pending) >= zip_flush_bytes {
+        part.zip_flush()?
+    }
+}
+
+/// Finishes the part and writes its checksum and sizes into the header the part began with.
+pub fn zip_close_part(output: file.File, mut directory: ZipDirectory, part: *ZipPart) ! io.Error {
+    part.zip_flush()?
+    deflate.finish(part.encoder)?
+    let end = file.seek(output, 0, Current)?
+    let packed = end - part.data
+    if part.size > zip_limit || packed > zip_limit {
+        fail Invalid
+    }
+    let crc = i64(hash.crc32_sum(part.crc))
+    var fields: u8[] = []
+    io.put_le32(mut fields, crc)
+    io.put_le32(mut fields, packed)
+    io.put_le32(mut fields, part.size)
+    let _ = file.seek(output, part.header + zip_crc_at, Start)?
+    file.write_all(output, fields)?
+    let _ = file.seek(output, 0, End)?
+    directory.entries.push(ZipEntry { name: part.name, offset: part.header, crc, packed, size: part.size })
+}
+
+fn zip_central_record(entry: ZipEntry) -> u8[] {
+    var record: u8[] = []
+    io.put_le32(mut record, zip_central_signature)
+    io.put_le16(mut record, zip_version)
+    io.put_le16(mut record, zip_version)
+    io.put_le16(mut record, zip_utf8)
+    io.put_le16(mut record, zip_deflated)
+    io.put_le16(mut record, 0)
+    io.put_le16(mut record, zip_date)
+    io.put_le32(mut record, entry.crc)
+    io.put_le32(mut record, entry.packed)
+    io.put_le32(mut record, entry.size)
+    io.put_le16(mut record, entry.name.len)
+    io.put_le16(mut record, 0)
+    io.put_le16(mut record, 0)
+    io.put_le16(mut record, 0)
+    io.put_le16(mut record, 0)
+    io.put_le32(mut record, 0)
+    io.put_le32(mut record, entry.offset)
+    record.text_append(entry.name)
+    record
+}
+
+/// Writes the central directory and the end of the archive.
+pub fn zip_finish(output: file.File, directory: ZipDirectory) ! io.Error {
+    let start = file.seek(output, 0, Current)?
+    var listing: u8[] = []
+    for entry in directory.entries {
+        for byte in zip_central_record(entry) {
+            listing.push(byte)
+        }
+    }
+    file.write_all(output, listing)?
+    var end: u8[] = []
+    io.put_le32(mut end, zip_end_signature)
+    io.put_le16(mut end, 0)
+    io.put_le16(mut end, 0)
+    io.put_le16(mut end, directory.entries.len)
+    io.put_le16(mut end, directory.entries.len)
+    io.put_le32(mut end, listing.len)
+    io.put_le32(mut end, start)
+    io.put_le16(mut end, 0)
+    file.write_all(output, end)?
+}

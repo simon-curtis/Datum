@@ -1,0 +1,239 @@
+import islands = std/ui/islands
+import rope
+import sql
+import std/slices
+import std/time
+import std/time/duration
+import std/ui
+
+const problems_pause_ms: i64 = 300
+
+/// How a tab's checks are scheduled. Only the window thread reads or writes the flags; the check job holds the checker while `running`.
+pub struct ProblemWatch {
+    pub checker: *sql.Checker
+    pub waiting: bool = false
+    pub running: bool = false
+    pub due: bool = false
+    pub edited: i64 = 0
+}
+
+/// The problems found in the text of one revision of a tab, checked as one dialect, in ascending line order. An edit carries them to the new revision with the lines they sit on moved, and marks them `carried` until a check of that revision lands.
+pub struct ProblemSet {
+    pub found: sql.Problem[] = []
+    pub checked: bool = false
+    pub carried: bool = false
+    pub revision: u64 = 0
+    pub dialect: sql.Dialect = sql.Dialect.TSql
+}
+
+/// Returns whether the problems of the tab are drawn: they sit on the lines of its text as they stand now, as carried through the edits since the last check, and were found for its dialect.
+pub fn problems_shown(tab: Tab) -> bool {
+    tab.problems.checked && tab.problems.revision == tab.revision && tab.problems.dialect == tab_dialect(tab)
+}
+
+/// Returns whether a check has found the problems of the text and dialect of the tab as they stand now.
+pub fn problems_current(tab: Tab) -> bool {
+    problems_shown(tab) && !tab.problems.carried
+}
+
+fn problems_line_shift(region: LineRegion) -> i64 {
+    (region.new_last - region.new_first) - (region.old_last - region.old_first)
+}
+
+/// Returns the problems carried across an edit that replaced the line regions, which are in ascending order and in the lines before the edit. A problem on a line an edit touched is dropped, and one below a region moves by the lines the regions before it added or removed. Problems of any other revision or dialect are returned as they are.
+pub fn problems_carried(tab: Tab, regions: LineRegion[], revision: u64) -> ProblemSet {
+    var next = tab.problems
+    if !problems_shown(tab) {
+        return next
+    }
+    var kept: sql.Problem[] = []
+    var at = 0
+    var shift = 0
+    for problem in tab.problems.found {
+        for at < regions.len && regions[at].old_last < problem.line {
+            shift += problems_line_shift(regions[at])
+            at += 1
+        }
+        if at < regions.len && regions[at].old_first <= problem.line {
+            continue
+        }
+        kept.push(sql.Problem { line: problem.line + shift, start: problem.start, end: problem.end, message: problem.message })
+    }
+    next.found = kept
+    next.carried = true
+    next.revision = revision
+    next
+}
+
+fn problems_first_from(found: sql.Problem[], line: i64) -> i64 {
+    var low = 0
+    var high = found.len
+    for low < high {
+        let middle = (low + high) / 2
+        if found[middle].line < line {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+/// Returns whether a problem lies on `line` of the tab, among those drawn.
+pub fn problems_on(tab: Tab, line: i64) -> bool {
+    if !problems_shown(tab) {
+        return false
+    }
+    let at = problems_first_from(tab.problems.found, line)
+    at < tab.problems.found.len && tab.problems.found[at].line == line
+}
+
+/// Returns the messages of the problems on `line`, in the order the checker gave them.
+pub fn problems_messages(tab: Tab, line: i64) -> str[] {
+    var messages: str[] = []
+    if !problems_shown(tab) {
+        return messages
+    }
+    let found = tab.problems.found
+    var at = problems_first_from(found, line)
+    for at < found.len && found[at].line == line {
+        messages.push(found[at].message)
+        at += 1
+    }
+    messages
+}
+
+/// Returns the gutter marks of lines `first` up to but not including `last`, one for each line holding a problem.
+pub fn problems_marks(tab: Tab, first: i64, last: i64) -> islands.GutterMark[] {
+    var marks: islands.GutterMark[] = []
+    if !problems_shown(tab) {
+        return marks
+    }
+    let found = tab.problems.found
+    var at = problems_first_from(found, first)
+    for at < found.len && found[at].line < last {
+        let line = found[at].line
+        var notes: str[] = []
+        for at < found.len && found[at].line == line {
+            notes.push(found[at].message)
+            at += 1
+        }
+        marks.push(islands.GutterMark { line, notes })
+    }
+    marks
+}
+
+/// Returns what the status bar says of `line`: the first message there, with the count of the others after it.
+pub fn problems_status(tab: Tab, line: i64) -> str? {
+    let messages = problems_messages(tab, line)
+    match messages.len {
+        0 => none
+        1 => some(messages[0])
+        _ => some("{messages[0]} (+{messages.len - 1} more)")
+    }
+}
+
+fn problems_waited(post: ui.Handle, state: ui.Signal[Shell], id: i64, revision: u64, pause_ms: i64) {
+    if pause_ms > 0 {
+        time.sleep_for(duration.milliseconds(pause_ms))
+    }
+    ui.post(post, fn() { problems_due(state, id, revision) })
+}
+
+fn problems_by_line(left: sql.Problem, problem: sql.Problem) -> bool {
+    left.line < problem.line
+}
+
+fn problems_job(post: ui.Handle, state: ui.Signal[Shell], id: i64, revision: u64, dialect: sql.Dialect, document: rope.Rope, indexed: sql.LineInfo[], watch: *ProblemWatch) {
+    let lines = sql.Lines { count: rope.len_lines(document), text: fn(line: i64) -> str { rope_line(document, line) }, indexed }
+    let began = time.monotonic()
+    let checked = sql.checked_lines(watch.checker, lines, dialect, fn() -> bool { watch.edited <= began })
+    match checked {
+        some(found) => {
+            var ordered = found
+            slices.sort_stable_by(mut ordered, problems_by_line)
+            ui.post(post, fn() { problems_landed(state, id, revision, dialect, ordered) })
+        }
+        none => ui.post(post, fn() { problems_finished(state, id) })
+    }
+}
+
+fn problems_scheduled(state: ui.Signal[Shell], post: ui.Handle, tab: Tab, pause_ms: i64) {
+    tab.watch.waiting = true
+    spawn problems_waited(post, state, tab.id, tab.revision, pause_ms)
+}
+
+fn problems_started(state: ui.Signal[Shell], post: ui.Handle, tab: Tab) {
+    tab.watch.running = true
+    tab.watch.due = false
+    spawn problems_job(post, state, tab.id, tab.revision, tab_dialect(tab), tab.text, tab.lines, tab.watch)
+}
+
+fn problems_pause_for(tab: Tab) -> i64 {
+    if tab.problems.checked && tab.problems.dialect == tab_dialect(tab) {
+        return problems_pause_ms
+    }
+    0
+}
+
+fn problems_due(state: ui.Signal[Shell], id: i64, asked: u64) {
+    let shell = ui.get(state)
+    let tab = tabs_find(shell.tabs, id) ?? return
+    tab.watch.waiting = false
+    let post = shell.host.post ?? return
+    if tab.revision != asked {
+        problems_scheduled(state, post, tab, problems_pause_ms)
+        return
+    }
+    if problems_current(tab) {
+        return
+    }
+    if tab.watch.running {
+        tab.watch.due = true
+        return
+    }
+    problems_started(state, post, tab)
+}
+
+fn problems_set(found: sql.Problem[], revision: u64, dialect: sql.Dialect) -> fn(Tab) -> Tab {
+    fn(current: Tab) -> Tab {
+        var next = current
+        next.problems = ProblemSet { found, checked: true, carried: false, revision, dialect }
+        next
+    }
+}
+
+fn problems_landed(state: ui.Signal[Shell], id: i64, revision: u64, dialect: sql.Dialect, found: sql.Problem[]) {
+    let before = ui.get(state)
+    let tab = tabs_find(before.tabs, id) ?? return
+    if tab.revision == revision && tab_dialect(tab) == dialect {
+        tab_swapped(state, id, problems_set(found, revision, dialect))
+    }
+    problems_finished(state, id)
+}
+
+fn problems_finished(state: ui.Signal[Shell], id: i64) {
+    let before = ui.get(state)
+    let tab = tabs_find(before.tabs, id) ?? return
+    tab.watch.running = false
+    let shell = ui.get(state)
+    let fresh = tabs_find(shell.tabs, id) ?? return
+    let post = shell.host.post ?? return
+    if problems_current(fresh) || fresh.watch.waiting {
+        return
+    }
+    if fresh.watch.due {
+        problems_started(state, post, fresh)
+        return
+    }
+    problems_scheduled(state, post, fresh, problems_pause_ms)
+}
+
+/// Starts a check of the tab once typing has paused, when its problems do not describe its text and dialect as they stand and no check is waiting or running; called as the editor draws. The first check of a tab, and the first after a change of dialect, start at once. The check, and the copy of the text it reads, run off the window thread, and a result lands only if the revision and dialect it was made for are still the tab's. A change that arrives while a check runs is checked after that one lands.
+pub fn problems_watched(state: ui.Signal[Shell], shell: Shell, tab: Tab) {
+    if problems_current(tab) || tab.watch.waiting || tab.watch.running {
+        return
+    }
+    let post = shell.host.post ?? return
+    problems_scheduled(state, post, tab, problems_pause_for(tab))
+}

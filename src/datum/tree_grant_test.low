@@ -1,0 +1,145 @@
+import std/testing
+import std/ui
+
+fn grant_table() -> TreeGrantTarget {
+    TreeGrantTarget.Object("TABLE", "\"public\".\"orders\"")
+}
+
+fn grant_object(grantee: str, privileges: bool[]) -> TreeGrantValues {
+    TreeGrantValues { target: grant_table(), grantee, privileges }
+}
+
+fn test_a_grant_on_an_object_needs_a_role_and_a_privilege_and_quotes_the_role(t: *testing.T) {
+    let selected = tree_grant_privileges_ticked(grant_table())
+    t.equal_slice(selected, [true, false, false, false, false, false, false])
+    t.equal_slice(tree_grant_statements(grant_object("", selected)), [])
+    t.equal_slice(tree_grant_statements(grant_object("reader", [false, false, false, false, false, false, false])), [])
+    t.equal_slice(tree_grant_statements(grant_object(" re\"ader ", selected)), ["GRANT SELECT ON TABLE \"public\".\"orders\" TO \"re\"\"ader\";"])
+    t.equal_slice(tree_grant_statements(grant_object("reader", [true, true, false, false, false, false, true])), ["GRANT SELECT, INSERT, TRIGGER ON TABLE \"public\".\"orders\" TO \"reader\";"])
+}
+
+fn test_public_in_any_case_is_a_keyword_and_the_grant_option_goes_only_on_a_grant(t: *testing.T) {
+    let selected = tree_grant_privileges_ticked(grant_table())
+    var v = grant_object("Public", selected)
+    v.grant_option = true
+    t.equal_slice(tree_grant_statements(v), ["GRANT SELECT ON TABLE \"public\".\"orders\" TO PUBLIC WITH GRANT OPTION;"])
+    v.revoking = true
+    t.equal_slice(tree_grant_statements(v), ["REVOKE SELECT ON TABLE \"public\".\"orders\" FROM PUBLIC;"])
+}
+
+fn test_the_privileges_offered_depend_on_what_is_granted_on_and_the_only_one_starts_ticked(t: *testing.T) {
+    t.equal_slice(tree_grant_privileges(TreeGrantTarget.Object("SEQUENCE", "s")), ["USAGE", "SELECT", "UPDATE"])
+    t.equal_slice(tree_grant_privileges(TreeGrantTarget.Object("PROCEDURE", "p()")), ["EXECUTE"])
+    t.equal_slice(tree_grant_privileges(TreeGrantTarget.Object("SCHEMA", "s")), ["USAGE", "CREATE"])
+    t.equal_slice(tree_grant_privileges(TreeGrantTarget.Object("DATABASE", "d")), ["CONNECT", "CREATE", "TEMPORARY"])
+    t.equal_slice(tree_grant_privileges(TreeGrantTarget.Object("TYPE", "t")), ["USAGE"])
+    t.equal_slice(tree_grant_privileges_ticked(TreeGrantTarget.Object("FUNCTION", "f()")), [true])
+    t.equal_slice(tree_grant_privileges_ticked(TreeGrantTarget.Object("SEQUENCE", "s")), [false, true, false])
+    t.equal(tree_grant_word("MATERIALIZED VIEW"), "TABLE")
+    t.equal(tree_grant_word("FOREIGN TABLE"), "TABLE")
+    t.equal(tree_grant_word("VIEW"), "TABLE")
+    t.equal(tree_grant_word("SEQUENCE"), "SEQUENCE")
+}
+
+fn test_a_schema_grant_makes_a_statement_for_each_ticked_kind_with_the_privileges_that_kind_takes(t: *testing.T) {
+    let target = TreeGrantTarget.Schema("sa\"les")
+    let all = [true, false, false, false, false, false, false, true, true]
+    let v = TreeGrantValues { target, grantee: "reader", privileges: all, kinds: [true, true, true] }
+    t.equal_slice(tree_grant_statements(v), [
+        "GRANT SELECT ON ALL TABLES IN SCHEMA \"sa\"\"les\" TO \"reader\";",
+        "GRANT SELECT, USAGE ON ALL SEQUENCES IN SCHEMA \"sa\"\"les\" TO \"reader\";",
+        "GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA \"sa\"\"les\" TO \"reader\";",
+    ])
+    let none_ticked = TreeGrantValues { target, grantee: "reader", privileges: all, kinds: [false, false, false] }
+    t.equal_slice(tree_grant_statements(none_ticked), [])
+    let usage_only = TreeGrantValues { target, grantee: "reader", privileges: [false, false, false, false, false, false, false, true, false], kinds: [true, false, false] }
+    t.equal_slice(tree_grant_statements(usage_only), [])
+}
+
+fn test_default_privileges_alter_the_schema_and_a_revoke_drops_the_option(t: *testing.T) {
+    let target = TreeGrantTarget.Defaults("sales")
+    t.equal_slice(tree_grant_kinds(target), ["TABLES", "SEQUENCES", "FUNCTIONS", "TYPES"])
+    t.equal_slice(tree_grant_kinds_ticked(target), [true, false, false, false])
+    let privileges = [true, false, false, false, false, false, false, true, false]
+    let granted = TreeGrantValues { target, grantee: "PUBLIC", privileges, kinds: [true, false, false, true], grant_option: true }
+    t.equal_slice(tree_grant_statements(granted), [
+        "ALTER DEFAULT PRIVILEGES IN SCHEMA \"sales\" GRANT SELECT ON TABLES TO PUBLIC WITH GRANT OPTION;",
+        "ALTER DEFAULT PRIVILEGES IN SCHEMA \"sales\" GRANT USAGE ON TYPES TO PUBLIC WITH GRANT OPTION;",
+    ])
+    var revoked = granted
+    revoked.revoking = true
+    t.equal_slice(tree_grant_statements(revoked), [
+        "ALTER DEFAULT PRIVILEGES IN SCHEMA \"sales\" REVOKE SELECT ON TABLES FROM PUBLIC;",
+        "ALTER DEFAULT PRIVILEGES IN SCHEMA \"sales\" REVOKE USAGE ON TYPES FROM PUBLIC;",
+    ])
+}
+
+fn test_a_grant_form_is_titled_for_what_it_grants_on(t: *testing.T) {
+    t.equal(tree_grant_title(TreeGrantTarget.Schema("sales")), "Grant on everything in sales")
+    t.equal(tree_grant_title(TreeGrantTarget.Defaults("sales")), "Default privileges in sales")
+    t.equal(tree_grant_title(grant_table()), "Grant on \"public\".\"orders\"")
+}
+
+fn grant_revealed(id: str) -> TreeRig {
+    let tr = pg_rig(id)
+    tree_connect_with(tr, pg_seeds())
+    tree_reveal(tr.r.state, id, pg_orders())
+    tr
+}
+
+fn test_the_grant_wizard_waits_for_a_role_then_saves_on_enter_and_reports_in_the_status_strip(t: *testing.T) {
+    let id = "ag1"
+    defer tree_sql_forgotten(id)
+    let tr = grant_revealed(id)
+    pg_choose(pg_menu(tr, "public"), "Grant wizard…")
+    shot(tr.r)
+    t.is_true(ui.overlay_open(tr.r.cx, tree_grant_dialog_id))
+    t.equal(ui.focused(tr.r.cx), "{tree_grant_grantee_id}-entry")
+    admin_enter(tr.r)
+    click_centre(tr.r, "dialog-save")
+    t.is_true(ui.overlay_open(tr.r.cx, tree_grant_dialog_id))
+    t.is_false(pg_reported(tr.r))
+    typed(tr.r, "reader")
+    click_centre(tr.r, "tree-grant-kind-1")
+    admin_enter(tr.r)
+    t.is_false(ui.overlay_open(tr.r.cx, tree_grant_dialog_id))
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_reported(tr.r) }))
+}
+
+fn test_the_default_privileges_form_of_a_schema_opens_and_cancel_runs_nothing(t: *testing.T) {
+    let id = "ag2"
+    defer tree_sql_forgotten(id)
+    let tr = grant_revealed(id)
+    pg_choose(pg_menu(tr, "public"), "Default privileges…")
+    shot(tr.r)
+    t.is_true(ui.overlay_open(tr.r.cx, tree_grant_dialog_id))
+    t.is_true(admin_drawn(tr.r, "tree-grant-kind-3"))
+    typed(tr.r, "reader")
+    click_centre(tr.r, "dialog-cancel")
+    t.is_false(ui.overlay_open(tr.r.cx, tree_grant_dialog_id))
+    t.is_false(pg_reported(tr.r))
+}
+
+fn test_the_grant_item_reads_the_object_before_it_opens_and_reports_a_read_that_fails(t: *testing.T) {
+    let id = "ag3"
+    defer tree_sql_forgotten(id)
+    let tr = grant_revealed(id)
+    pg_choose(pg_menu(tr, "orders"), "Grant…")
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_reported(tr.r) }))
+    t.is_true(pg_status(tr.r).failed)
+    t.is_false(ui.overlay_open(tr.r.cx, tree_grant_dialog_id))
+}
+
+fn test_a_grant_on_one_object_offers_no_kinds_and_saves_once_it_has_a_role(t: *testing.T) {
+    let id = "ag4"
+    defer tree_sql_forgotten(id)
+    let tr = grant_revealed(id)
+    tree_grant_shown(tr.r.state, admin_subject(id), pg_orders(), grant_table())
+    shot(tr.r)
+    t.is_true(ui.overlay_open(tr.r.cx, tree_grant_dialog_id))
+    t.is_false(admin_drawn(tr.r, "tree-grant-kind-0"))
+    typed(tr.r, "reader")
+    click_centre(tr.r, "dialog-save")
+    t.is_false(ui.overlay_open(tr.r.cx, tree_grant_dialog_id))
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_reported(tr.r) }))
+}

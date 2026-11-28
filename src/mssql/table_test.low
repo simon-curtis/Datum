@@ -1,0 +1,60 @@
+import std/testing
+import std/text
+
+fn plain_column(name: str, data_type: str, nullable: bool) -> Column {
+    Column { name, data_type, nullable, identity: none, default_value: none, computed: none }
+}
+
+fn orders() -> Table {
+    let id = Column { name: "Id", data_type: "int", nullable: false, identity: Identity { seed: "1", step: "1" }, default_value: none, computed: none }
+    let placed = Column { name: "Placed", data_type: "datetime2(7)", nullable: false, identity: none, default_value: Constraint { name: "DF_Orders_Placed", system_named: false, body: "DEFAULT (sysdatetime())" }, computed: none }
+    let total = Column { name: "Total", data_type: "decimal(10,2)", nullable: true, identity: none, default_value: none, computed: "([Price]*(2))" }
+    Table {
+        name: "dbo.Orders",
+        qualified: "[dbo].[Orders]",
+        columns: [id, placed, plain_column("Customer", "int", true), total],
+        keys: [Constraint { name: "PK__Orders__3214EC07", system_named: true, body: "PRIMARY KEY CLUSTERED ([Id])" }],
+        checks: [Constraint { name: "CK_Orders_Id", system_named: false, body: "CHECK ([Id]>(0))" }],
+        foreign_keys: [Constraint { name: "FK_Orders_Customers", system_named: false, body: "FOREIGN KEY ([Customer]) REFERENCES [dbo].[Customers] ([Id]) ON DELETE CASCADE" }],
+        indexes: [Index { name: "IX_Orders_Placed", head: "NONCLUSTERED", columns: "([Placed] DESC) INCLUDE ([Customer]) WHERE ([Customer] IS NOT NULL)" }]
+    }
+}
+
+fn test_tables_script_their_columns_keys_checks_foreign_keys_and_indexes_leaving_generated_names_out(t: *testing.T) {
+    let table = orders()
+    let expected = text.join([
+        "CREATE TABLE [dbo].[Orders] (\n    [Id] int IDENTITY(1,1) NOT NULL,\n    [Placed] datetime2(7) NOT NULL CONSTRAINT [DF_Orders_Placed] DEFAULT (sysdatetime()),\n    [Customer] int NULL,\n    [Total] AS ([Price]*(2)),\n    PRIMARY KEY CLUSTERED ([Id]),\n    CONSTRAINT [CK_Orders_Id] CHECK ([Id]>(0))\n);",
+        "ALTER TABLE [dbo].[Orders] ADD CONSTRAINT [FK_Orders_Customers] FOREIGN KEY ([Customer]) REFERENCES [dbo].[Customers] ([Id]) ON DELETE CASCADE;",
+        "CREATE NONCLUSTERED INDEX [IX_Orders_Placed] ON [dbo].[Orders] ([Placed] DESC) INCLUDE ([Customer]) WHERE ([Customer] IS NOT NULL);"
+    ], "\n\n")
+    t.equal(table_whole(table), expected)
+    t.is_true(!column_writable(table.columns[0]) && column_writable(table.columns[1]) && !column_writable(table.columns[3]))
+    t.equal(table_dropping(table, table.keys[0]), "ALTER TABLE [dbo].[Orders] DROP CONSTRAINT [PK__Orders__3214EC07];")
+}
+
+fn test_catalog_rows_decode_into_columns_constraints_and_indexes(t: *testing.T) {
+    let column = column_of(row_of(["1", "Id", "int", "0", "1", "1", "1", "DF_Id", "((0))", "0", ""]))
+    t.equal(column_declaration(column), "[Id] int IDENTITY(1,1) NOT NULL CONSTRAINT [DF_Id] DEFAULT ((0))")
+    t.equal(column_placeholder(column), "<Id, int,>")
+    t.equal(column_shape(column), "int NOT NULL")
+    let sets = [
+        [row_of(["7", "dbo.Orders", "[dbo].[Orders]"])],
+        [row_of(["7", "Id", "int", "0", "0", "", "", "", "", "0", ""])],
+        [row_of(["7", "PK_Orders", "0", "PK ", "CLUSTERED", "[Id]"]), row_of(["7", "UQ_Orders", "1", "UQ", "NONCLUSTERED", "[Total]"])],
+        [row_of(["7", "CK_Orders", "0", "([Id]>(0))"])],
+        [row_of(["7", "FK_Orders", "0", "[Customer]", "[dbo].[Customers]", "[Id]", "CASCADE", "SET_NULL"]), row_of(["7", "FK_Quiet", "1", "[A]", "[dbo].[B]", "[C]", "NO_ACTION", "NO_ACTION"])],
+        [row_of(["7", "IX_Orders", "1", "NONCLUSTERED", "[Total] DESC", "[Id]", "([Id] > 0)"])]
+    ]
+    let tables = tables_of(sets)
+    t.equal(tables.len, 1)
+    let table = tables[0]
+    t.equal(table.name, "dbo.Orders")
+    t.equal(table.keys[0].body, "PRIMARY KEY CLUSTERED ([Id])")
+    t.equal(table.keys[1].body, "UNIQUE NONCLUSTERED ([Total])")
+    t.equal(table.checks[0].body, "CHECK ([Id]>(0))")
+    t.equal(table.foreign_keys[0].body, "FOREIGN KEY ([Customer]) REFERENCES [dbo].[Customers] ([Id]) ON DELETE CASCADE ON UPDATE SET NULL")
+    t.equal(table.foreign_keys[1].body, "FOREIGN KEY ([A]) REFERENCES [dbo].[B] ([C])")
+    t.equal(table.indexes[0].head, "UNIQUE NONCLUSTERED")
+    t.equal(table.indexes[0].columns, "([Total] DESC) INCLUDE ([Id]) WHERE ([Id] > 0)")
+    t.equal(table_queries("[Db]", "= 1").len, 6)
+}

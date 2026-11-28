@@ -1,0 +1,753 @@
+import core
+import std/testing
+import std/text
+
+const guid: str = "626F8426-B6B6-4F21-B780-D08A1456F23C"
+
+fn agent_table(rows: str[][]) -> core.Table {
+    var cells: core.Cell[][] = []
+    for row in rows {
+        var line: core.Cell[] = []
+        for value in row {
+            line.push(core.Cell { value: some(value) })
+        }
+        cells.push(line)
+    }
+    core.Table { columns: [], rows: cells, truncated: false }
+}
+
+fn agent_step_row(id: str, name: str, command: str, success: str, success_step: str, on_failure: str, proxy: str) -> str[] {
+    [id, name, "TSQL", command, "master", success, success_step, on_failure, "0", "0", "0", "0", "", "", "0", proxy, "", ""]
+}
+
+fn agent_job_row(name: str) -> str[] {
+    [guid, name, "1", "Maintenance", "sa", "", "0", ""]
+}
+
+fn agent_daily_row(id: str, name: str, interval: str) -> str[] {
+    [id, name, "1", "4", interval, "1", "0", "0", "0", "20250101", "99991231", "20000", "235959", "0"]
+}
+
+fn agent_read(t: *testing.T, steps: str[][], schedules: str[][]) -> AgentDraft {
+    let job = AgentJob { id: guid, name: "nightly", enabled: true, category: "Maintenance", owner: "sa", description: "", running: false, last_step: 0, last_step_name: "", outcome: "", last_run: "", next_run: "" }
+    let detail = agent_detail_of(agent_table([agent_job_row("nightly")]), agent_table(steps), agent_table(schedules)) ?? {
+        t.fatal("the job was not read")
+        return agent_draft_of(job)
+    }
+    agent_detail_applied(agent_draft_of(job), detail)
+}
+
+fn agent_sql(t: *testing.T, draft: AgentDraft) -> str {
+    agent_save_sql(draft) catch {
+        Invalid(reason) => {
+            t.fatal("expected the draft to save: {reason}")
+            ""
+        }
+    }
+}
+
+fn agent_refusal(draft: AgentDraft) -> str {
+    var reason = ""
+    agent_save_sql(draft) catch {
+        Invalid(held) => {
+            reason = held
+            ""
+        }
+    }
+    reason
+}
+
+fn agent_count(haystack: str, needle: str) -> i64 {
+    text.count(haystack, needle)
+}
+
+fn agent_two_steps(t: *testing.T) -> AgentDraft {
+    agent_read(t, [agent_step_row("1", "First", "SELECT 1", "3", "0", "2", ""), agent_step_row("2", "Second", "SELECT 2", "1", "0", "2", "")], [agent_daily_row("8", "Nightly", "1")])
+}
+
+fn test_start_stop_enable_and_delete_name_the_job_by_its_id(t: *testing.T) {
+    t.equal(agent_start_sql(guid, none) or "", "EXEC msdb.dbo.sp_start_job @job_id = N'{guid}'")
+    t.equal(agent_start_sql(guid, some("Step ]'one")) or "", "EXEC msdb.dbo.sp_start_job @job_id = N'{guid}', @step_name = N'Step ]''one'")
+    t.equal(agent_stop_sql(guid) or "", "EXEC msdb.dbo.sp_stop_job @job_id = N'{guid}'")
+    t.equal(agent_enabled_sql(guid, false) or "", "EXEC msdb.dbo.sp_update_job @job_id = N'{guid}', @enabled = 0")
+    t.equal(agent_delete_sql(guid) or "", "EXEC msdb.dbo.sp_delete_job @job_id = N'{guid}', @delete_history = 1, @delete_unused_schedule = 1")
+}
+
+fn test_an_id_that_is_not_a_guid_is_refused_before_it_reaches_a_statement(t: *testing.T) {
+    for id in ["", "nightly", "{guid}'; DROP TABLE x; --", "626F8426-B6B6-4F21-B780-D08A1456F23", "626F8426B6B64F21B780D08A1456F23CXXXX", "ZZZZZZZZ-B6B6-4F21-B780-D08A1456F23C"] {
+        var refused = false
+        agent_delete_sql(id) catch {
+            Invalid(reason) => {
+                refused = true
+                ""
+            }
+        }
+        t.is_true(refused)
+    }
+}
+
+fn test_a_new_job_is_added_with_its_steps_and_schedules_in_one_transaction_that_rolls_back_whole(t: *testing.T) {
+    var draft = agent_new_draft("shop")
+    var fields = draft.fields
+    fields.name = "Nightly ]'job"
+    fields.description = "it's"
+    draft.fields = fields
+    var step = draft.steps[0]
+    step.name = "Run ]it"
+    step.command = "EXEC dbo.p @x = 'a'"
+    draft.steps = [step]
+    draft.schedules = [agent_new_schedule("2026-11-20")]
+    let sql = agent_sql(t, draft)
+    t.is_true(text.starts_with(sql, "SET XACT_ABORT ON;\nBEGIN TRY\nBEGIN TRANSACTION;\nDECLARE @rc int, @job_id uniqueidentifier;\n"))
+    t.is_true(text.ends_with(sql, "COMMIT TRANSACTION;\nEND TRY\nBEGIN CATCH\nIF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;\nTHROW;\nEND CATCH"))
+    t.is_true(text.contains(sql, "sp_add_job @job_name = N'Nightly ]''job', @enabled = 1, @description = N'it''s', @category_name = N'[Uncategorized (Local)]', @owner_login_name = N'shop', @job_id = @job_id OUTPUT;"))
+    t.is_true(text.contains(sql, "sp_add_jobstep @job_id = @job_id, @step_id = 1, @step_name = N'Run ]it', @subsystem = N'TSQL', @command = N'EXEC dbo.p @x = ''a''', @database_name = N'master', @on_success_action = 1, @on_success_step_id = 0, @on_fail_action = 2, @on_fail_step_id = 0, @retry_attempts = 0, @retry_interval = 0;"))
+    t.is_true(text.contains(sql, "sp_add_jobschedule @job_id = @job_id, @name = N'Daily', @enabled = 1, @freq_type = 4, @freq_interval = 1, @freq_subday_type = 1, @freq_subday_interval = 0, @freq_relative_interval = 0, @freq_recurrence_factor = 0, @active_start_date = 20261120, @active_end_date = 99991231, @active_start_time = 0, @active_end_time = 235959;"))
+    t.is_true(text.contains(sql, "sp_add_jobserver @job_id = @job_id, @server_name = N'(local)';"))
+    t.equal(agent_count(sql, "IF @rc <> 0 THROW 50000, N'SQL Server Agent refused the change', 1;"), 4)
+    let add = text.index(sql, "sp_add_job ")
+    let step_at = text.index(sql, "sp_add_jobstep")
+    let schedule_at = text.index(sql, "sp_add_jobschedule")
+    let server_at = text.index(sql, "sp_add_jobserver")
+    t.is_true(add < step_at && step_at < schedule_at && schedule_at < server_at)
+}
+
+fn test_a_new_job_needs_a_name_an_owner_and_a_step_and_names_its_operator_when_it_notifies(t: *testing.T) {
+    let blank = agent_new_draft("shop")
+    t.equal(agent_refusal(blank), "The job needs a name")
+    var named = blank
+    var fields = named.fields
+    fields.name = "j"
+    named.fields = fields
+    var step = named.steps[0]
+    step.command = ""
+    named.steps = [step]
+    t.equal(agent_refusal(named), "Step 1: it has no command to run")
+    named.steps = []
+    t.equal(agent_refusal(named), "The job needs at least one step")
+    var notified = agent_new_draft("shop")
+    var loud = notified.fields
+    loud.name = "j"
+    loud.notify_level = agent_notify_failure
+    notified.fields = loud
+    var worker = notified.steps[0]
+    worker.command = "SELECT 1"
+    notified.steps = [worker]
+    t.equal(agent_refusal(notified), "Choose the operator to notify")
+    loud.operator_name = "DBA ]'team"
+    notified.fields = loud
+    let sql = agent_sql(t, notified)
+    t.is_true(text.contains(sql, "@notify_level_email = 2, @notify_email_operator_name = N'DBA ]''team', @job_id = @job_id OUTPUT;"))
+}
+
+fn test_two_steps_with_the_same_name_are_refused(t: *testing.T) {
+    var draft = agent_new_draft("shop")
+    var fields = draft.fields
+    fields.name = "j"
+    draft.fields = fields
+    var first = draft.steps[0]
+    first.command = "SELECT 1"
+    var second = first
+    second.name = "STEP 1"
+    draft.steps = [first, second]
+    t.equal(agent_refusal(draft), "Two steps are called STEP 1")
+}
+
+fn test_a_job_read_back_and_saved_unchanged_has_nothing_to_save(t: *testing.T) {
+    let draft = agent_two_steps(t)
+    t.equal(agent_sql(t, draft), "")
+}
+
+fn test_a_job_that_has_not_been_read_cannot_be_saved_as_if_all_its_steps_were_removed(t: *testing.T) {
+    let job = AgentJob { id: guid, name: "nightly", enabled: true, category: "Maintenance", owner: "sa", description: "", running: false, last_step: 0, last_step_name: "", outcome: "", last_run: "", next_run: "" }
+    t.equal(agent_refusal(agent_draft_of(job)), "The job is still being read")
+}
+
+fn test_editing_one_step_updates_only_that_step_and_sends_the_columns_the_form_hides(t: *testing.T) {
+    var draft = agent_read(t, [agent_step_row("1", "First", "SELECT 1", "3", "0", "2", "Etl proxy"), agent_step_row("2", "Second", "SELECT 2", "1", "0", "2", "")], [])
+    var step = draft.steps[0]
+    step.command = "SELECT 11"
+    step.extras.output_file = "C:\\out.txt"
+    draft.steps = [step, draft.steps[1]]
+    let sql = agent_sql(t, draft)
+    t.equal(agent_count(sql, "sp_update_jobstep"), 1)
+    t.is_true(text.contains(sql, "sp_update_jobstep @job_id = @job_id, @step_id = 1, @step_name = N'First', @subsystem = N'TSQL', @command = N'SELECT 11', @database_name = N'master', @on_success_action = 3, @on_success_step_id = 0, @on_fail_action = 2, @on_fail_step_id = 0, @retry_attempts = 0, @retry_interval = 0, @cmdexec_success_code = 0, @additional_parameters = N'', @output_file_name = N'C:\\out.txt', @flags = 0, @proxy_name = N'Etl proxy', @server = N'', @database_user_name = N'';"))
+    t.is_false(text.contains(sql, "sp_add_job"))
+    t.is_false(text.contains(sql, "sp_delete_jobstep"))
+    t.is_false(text.contains(sql, "sp_update_job "))
+    t.is_true(text.contains(sql, "DECLARE @rc int, @job_id uniqueidentifier = N'{guid}';"))
+}
+
+fn test_a_step_changed_only_in_a_column_the_form_hides_is_still_saved(t: *testing.T) {
+    var draft = agent_read(t, [agent_step_row("1", "First", "SELECT 1", "1", "0", "2", "Etl proxy")], [])
+    var step = draft.steps[0]
+    step.extras.proxy = "Other proxy"
+    draft.steps = [step]
+    t.is_true(text.contains(agent_sql(t, draft), "@proxy_name = N'Other proxy'"))
+}
+
+fn test_adding_a_step_adds_it_at_its_place_and_removing_the_last_deletes_from_the_end(t: *testing.T) {
+    var grown = agent_two_steps(t)
+    grown.steps = agent_steps_appended(grown.steps)
+    var added = grown.steps[2]
+    added.command = "SELECT 3"
+    grown.steps = [grown.steps[0], grown.steps[1], added]
+    let growing = agent_sql(t, grown)
+    t.equal(agent_count(growing, "sp_add_jobstep"), 1)
+    t.is_true(text.contains(growing, "sp_add_jobstep @job_id = @job_id, @step_id = 3, @step_name = N'Step 3'"))
+    t.equal(agent_count(growing, "sp_update_jobstep"), 1)
+    t.is_true(text.contains(growing, "sp_update_jobstep @job_id = @job_id, @step_id = 2, @step_name = N'Second', @subsystem = N'TSQL', @command = N'SELECT 2', @database_name = N'master', @on_success_action = 3"))
+
+    var shrunk = agent_read(t, [agent_step_row("1", "A", "x", "3", "0", "2", ""), agent_step_row("2", "B", "x", "3", "0", "2", ""), agent_step_row("3", "C", "x", "1", "0", "2", ""), agent_step_row("4", "D", "x", "1", "0", "2", "")], [])
+    shrunk.steps = [shrunk.steps[0], shrunk.steps[1]]
+    let shrinking = agent_sql(t, shrunk)
+    let first = text.index(shrinking, "sp_delete_jobstep @job_id = @job_id, @step_id = 4;")
+    let second = text.index(shrinking, "sp_delete_jobstep @job_id = @job_id, @step_id = 3;")
+    t.is_true(first >= 0 && second > first)
+    t.equal(agent_count(shrinking, "sp_delete_jobstep"), 2)
+}
+
+fn test_a_second_save_after_the_job_is_read_again_adds_and_deletes_nothing(t: *testing.T) {
+    var draft = agent_two_steps(t)
+    draft.steps = agent_steps_appended(draft.steps)
+    var added = draft.steps[2]
+    added.command = "SELECT 3"
+    draft.steps = [draft.steps[0], draft.steps[1], added]
+    draft.schedules = [draft.schedules[0], agent_new_schedule("2026-11-20")]
+    let first = agent_sql(t, draft)
+    t.is_true(text.contains(first, "sp_add_jobstep"))
+    t.is_true(text.contains(first, "sp_add_jobschedule"))
+    let reread = agent_read(t, [agent_step_row("1", "First", "SELECT 1", "3", "0", "2", ""), agent_step_row("2", "Second", "SELECT 2", "3", "0", "2", ""), agent_step_row("3", "Step 3", "SELECT 3", "1", "0", "2", "")], [agent_daily_row("8", "Nightly", "1"), agent_daily_row("9", "Daily", "1")])
+    let again = agent_detail_of(agent_table([agent_job_row("nightly")]), agent_table([agent_step_row("1", "First", "SELECT 1", "3", "0", "2", ""), agent_step_row("2", "Second", "SELECT 2", "3", "0", "2", ""), agent_step_row("3", "Step 3", "SELECT 3", "1", "0", "2", "")]), agent_table([agent_daily_row("8", "Nightly", "1"), agent_daily_row("9", "Daily", "1")])) ?? {
+        t.fatal("not read")
+        return
+    }
+    let applied = agent_detail_applied(draft, again)
+    t.equal(applied.steps.len, 3)
+    t.equal(agent_sql(t, applied), "")
+    t.equal(agent_sql(t, reread), "")
+}
+
+fn test_a_saved_job_is_unread_until_the_server_gives_it_back_and_its_steps_are_not_counted_twice(t: *testing.T) {
+    var draft = agent_two_steps(t)
+    draft.steps = agent_steps_appended(draft.steps)
+    var added = draft.steps[2]
+    added.command = "SELECT 3"
+    draft.steps = [draft.steps[0], draft.steps[1], added]
+    let unread = agent_draft_unread(draft)
+    t.equal(agent_refusal(unread), "The job is still being read")
+    t.equal(unread.steps.len, 0)
+    let detail = agent_detail_of(agent_table([agent_job_row("nightly")]), agent_table([agent_step_row("1", "First", "SELECT 1", "3", "0", "2", ""), agent_step_row("2", "Second", "SELECT 2", "3", "0", "2", ""), agent_step_row("3", "Step 3", "SELECT 3", "1", "0", "2", "")]), agent_table([agent_daily_row("8", "Nightly", "1")])) ?? {
+        t.fatal("not read")
+        return
+    }
+    let again = agent_detail_applied(unread, detail)
+    t.equal(again.steps.len, 3)
+    t.equal(agent_sql(t, again), "")
+}
+
+fn agent_before(t: *testing.T, sql: str, first: str, second: str) {
+    let at = text.index(sql, first)
+    let later = text.index(sql, second)
+    if at < 0 || later < 0 || at >= later {
+        t.fatal("expected {first} before {second} in {sql}")
+    }
+}
+
+fn test_swapping_two_steps_gives_each_a_temporary_name_before_either_takes_the_other_s_and_moves_the_columns_it_carries(t: *testing.T) {
+    var draft = agent_read(t, [agent_step_row("1", "A", "a", "4", "3", "2", "Proxy A"), agent_step_row("2", "B", "b", "3", "0", "2", ""), agent_step_row("3", "C", "c", "1", "0", "2", "")], [])
+    draft.steps = agent_steps_moved(draft.steps, 0, 1)
+    t.equal(draft.steps[0].name, "B")
+    t.equal(draft.steps[1].name, "A")
+    t.equal(draft.steps[1].success_step, "3")
+    t.equal(draft.steps[1].extras.proxy, "Proxy A")
+    let sql = agent_sql(t, draft)
+    t.equal(agent_count(sql, "sp_update_jobstep"), 4)
+    t.equal(agent_count(sql, "@step_name = N'datum-step-"), 2)
+    t.is_true(text.contains(sql, "@step_id = 2, @step_name = N'A', @subsystem = N'TSQL', @command = N'a', @database_name = N'master', @on_success_action = 4, @on_success_step_id = 3,"))
+    t.is_true(text.contains(sql, "@proxy_name = N'Proxy A'"))
+    t.is_false(text.contains(sql, "@step_id = 3"))
+    agent_before(t, sql, "@step_id = 1, @step_name = N'datum-step-1';", "@step_id = 1, @step_name = N'B', @subsystem")
+    agent_before(t, sql, "@step_id = 2, @step_name = N'datum-step-2';", "@step_id = 1, @step_name = N'B', @subsystem")
+    agent_before(t, sql, "@step_id = 1, @step_name = N'datum-step-1';", "@step_id = 2, @step_name = N'A', @subsystem")
+    agent_before(t, sql, "@step_id = 2, @step_name = N'datum-step-2';", "@step_id = 2, @step_name = N'A', @subsystem")
+    draft.steps = agent_steps_moved(draft.steps, 2, 1)
+    t.equal(draft.steps[2].name, "C")
+}
+
+fn agent_going_to(row: str[], action: str, target: str) -> str[] {
+    var changed = row
+    changed[7] = action
+    changed[8] = target
+    changed
+}
+
+fn test_deleting_the_first_step_deletes_from_the_end_then_renames_each_place_through_a_temporary_name_with_the_go_tos_renumbered(t: *testing.T) {
+    var draft = agent_read(t, [agent_step_row("1", "A", "a", "3", "0", "2", ""), agent_step_row("2", "B", "b", "3", "0", "2", ""), agent_going_to(agent_step_row("3", "C", "c", "1", "0", "2", ""), "4", "2")], [])
+    draft.steps = agent_steps_dropped(draft.steps, 0)
+    t.equal(draft.steps.len, 2)
+    let sql = agent_sql(t, draft)
+    t.equal(agent_count(sql, "sp_delete_jobstep"), 1)
+    t.equal(agent_count(sql, "sp_add_jobstep"), 0)
+    agent_before(t, sql, "sp_delete_jobstep @job_id = @job_id, @step_id = 3;", "@step_id = 1, @step_name = N'datum-step-1';")
+    agent_before(t, sql, "sp_delete_jobstep @job_id = @job_id, @step_id = 3;", "@step_id = 2, @step_name = N'datum-step-2';")
+    agent_before(t, sql, "@step_id = 2, @step_name = N'datum-step-2';", "@step_id = 1, @step_name = N'B', @subsystem")
+    agent_before(t, sql, "@step_id = 1, @step_name = N'datum-step-1';", "@step_id = 2, @step_name = N'C', @subsystem")
+    t.is_true(text.contains(sql, "@step_id = 2, @step_name = N'C', @subsystem = N'TSQL', @command = N'c', @database_name = N'master', @on_success_action = 1, @on_success_step_id = 0, @on_fail_action = 4, @on_fail_step_id = 1,"))
+}
+
+fn test_a_step_added_under_the_name_another_step_is_giving_up_is_added_after_that_step_is_renamed(t: *testing.T) {
+    var draft = agent_two_steps(t)
+    var first = draft.steps[0]
+    first.name = "Renamed"
+    draft.steps = agent_steps_appended([first, draft.steps[1]])
+    var added = draft.steps[2]
+    added.name = "First"
+    added.command = "SELECT 3"
+    draft.steps = [draft.steps[0], draft.steps[1], added]
+    let sql = agent_sql(t, draft)
+    agent_before(t, sql, "@step_id = 1, @step_name = N'datum-step-1';", "sp_add_jobstep @job_id = @job_id, @step_id = 3, @step_name = N'First'")
+    agent_before(t, sql, "sp_add_jobstep @job_id = @job_id, @step_id = 3, @step_name = N'First'", "@step_id = 1, @step_name = N'Renamed', @subsystem")
+}
+
+fn test_moving_a_step_swaps_the_go_to_targets_that_named_either(t: *testing.T) {
+    let steps = agent_steps_moved([agent_new_step(1), agent_new_step(2), agent_new_step(3)], 0, 1)
+    t.equal(steps[0].name, "Step 2")
+    var wired = [agent_new_step(1), agent_new_step(2), agent_new_step(3)]
+    wired[2].on_fail = agent_goto_step
+    wired[2].fail_step = "1"
+    wired[0].on_success = agent_goto_step
+    wired[0].success_step = "2"
+    let moved = agent_steps_moved(wired, 0, 1)
+    t.equal(moved[2].fail_step, "2")
+    t.equal(moved[1].success_step, "1")
+}
+
+fn test_removing_a_step_renumbers_later_go_tos_and_a_step_that_went_to_it_now_quits(t: *testing.T) {
+    var steps = [agent_new_step(1), agent_new_step(2), agent_new_step(3)]
+    steps[0].on_success = agent_goto_step
+    steps[0].success_step = "2"
+    steps[0].on_fail = agent_goto_step
+    steps[0].fail_step = "2"
+    steps[2].on_fail = agent_goto_step
+    steps[2].fail_step = "3"
+    steps[1].on_fail = agent_goto_step
+    steps[1].fail_step = "3"
+    let after = agent_steps_dropped(steps, 1)
+    t.equal(after.len, 2)
+    t.equal(after[0].on_success, agent_quit_success)
+    t.equal(after[0].success_step, "")
+    t.equal(after[0].on_fail, agent_quit_failure)
+    t.equal(after[0].fail_step, "")
+    t.equal(after[1].on_fail, agent_goto_step)
+    t.equal(after[1].fail_step, "2")
+}
+
+fn test_a_go_to_step_must_name_another_step_of_the_job(t: *testing.T) {
+    var draft = agent_two_steps(t)
+    var first = draft.steps[0]
+    first.on_success = agent_goto_step
+    first.success_step = "1"
+    draft.steps = [first, draft.steps[1]]
+    t.equal(agent_refusal(draft), "First: a step cannot go to itself on success")
+    first.success_step = "7"
+    draft.steps = [first, draft.steps[1]]
+    t.equal(agent_refusal(draft), "First: the step to go to on success is 1 to 2")
+    first.success_step = "x"
+    draft.steps = [first, draft.steps[1]]
+    t.equal(agent_refusal(draft), "First: the step to go to on success must be a number")
+    first.success_step = "2"
+    draft.steps = [first, draft.steps[1]]
+    t.is_true(text.contains(agent_sql(t, draft), "@on_success_action = 4, @on_success_step_id = 2"))
+}
+
+fn test_editing_the_job_fields_updates_only_the_fields_that_changed_and_clears_a_dropped_notification(t: *testing.T) {
+    var draft = agent_two_steps(t)
+    var fields = draft.fields
+    fields.name = "renamed ]'"
+    fields.enabled = false
+    draft.fields = fields
+    let sql = agent_sql(t, draft)
+    t.is_true(text.contains(sql, "sp_update_job @job_id = @job_id, @new_name = N'renamed ]''', @enabled = 0;"))
+    t.is_false(text.contains(sql, "@owner_login_name"))
+    t.is_false(text.contains(sql, "sp_update_jobstep"))
+
+    let notified = agent_detail_of(agent_table([[guid, "nightly", "1", "Maintenance", "sa", "", "2", "DBA"]]), agent_table([agent_step_row("1", "First", "x", "1", "0", "2", "")]), agent_table([])) ?? {
+        t.fatal("not read")
+        return
+    }
+    let job = AgentJob { id: guid, name: "nightly", enabled: true, category: "Maintenance", owner: "sa", description: "", running: false, last_step: 0, last_step_name: "", outcome: "", last_run: "", next_run: "" }
+    var held = agent_detail_applied(agent_draft_of(job), notified)
+    var quiet = held.fields
+    quiet.notify_level = agent_notify_never
+    held.fields = quiet
+    t.is_true(text.contains(agent_sql(t, held), "@notify_level_email = 0, @notify_email_operator_name = N'';"))
+}
+
+fn test_the_first_read_keeps_the_fields_changed_while_it_loaded_and_takes_the_rest_from_the_server(t: *testing.T) {
+    let job = AgentJob { id: guid, name: "old name", enabled: true, category: "Maintenance", owner: "sa", description: "", running: false, last_step: 0, last_step_name: "", outcome: "", last_run: "", next_run: "" }
+    var draft = agent_draft_of(job)
+    var fields = draft.fields
+    fields.description = "typed while loading"
+    draft.fields = fields
+    let detail = agent_detail_of(agent_table([[guid, "renamed elsewhere", "0", "Maintenance", "sa", "", "0", ""]]), agent_table([agent_step_row("1", "Existing", "x", "1", "0", "2", "")]), agent_table([agent_daily_row("8", "Nightly", "1")])) ?? {
+        t.fatal("not read")
+        return
+    }
+    let applied = agent_detail_applied(draft, detail)
+    t.equal(applied.fields.name, "renamed elsewhere")
+    t.is_false(applied.fields.enabled)
+    t.equal(applied.fields.description, "typed while loading")
+    t.equal(applied.steps.len, 1)
+    t.equal(applied.steps[0].name, "Existing")
+    t.equal(applied.schedules.len, 1)
+    t.equal(applied.schedules[0].name, "Nightly")
+}
+
+fn test_a_job_is_loaded_for_editing_once_it_is_new_or_has_been_read(t: *testing.T) {
+    let job = AgentJob { id: guid, name: "nightly", enabled: true, category: "Maintenance", owner: "sa", description: "", running: false, last_step: 0, last_step_name: "", outcome: "", last_run: "", next_run: "" }
+    t.is_false(agent_draft_loaded(agent_draft_of(job)))
+    t.is_true(agent_draft_loaded(agent_new_draft("shop")))
+    t.is_true(agent_draft_loaded(agent_two_steps(t)))
+    t.is_false(agent_draft_loaded(agent_draft_unread(agent_two_steps(t))))
+}
+
+fn test_a_notification_chosen_while_the_job_loaded_survives_the_first_read_and_an_untouched_one_takes_the_server_s(t: *testing.T) {
+    let job = AgentJob { id: guid, name: "nightly", enabled: true, category: "Maintenance", owner: "sa", description: "", running: false, last_step: 0, last_step_name: "", outcome: "", last_run: "", next_run: "" }
+    let served = agent_detail_of(agent_table([[guid, "nightly", "1", "Maintenance", "sa", "", "3", "Night"]]), agent_table([agent_step_row("1", "First", "SELECT 1", "1", "0", "2", "")]), agent_table([])) ?? {
+        t.fatal("not read")
+        return
+    }
+    let untouched = agent_detail_applied(agent_draft_of(job), served)
+    t.equal(untouched.fields.notify_level, agent_notify_completion)
+    t.equal(untouched.fields.operator_name, "Night")
+    var chosen = agent_draft_of(job)
+    var fields = chosen.fields
+    fields.notify_level = agent_notify_failure
+    fields.operator_name = "Day"
+    chosen.fields = fields
+    let kept = agent_detail_applied(chosen, served)
+    t.equal(kept.fields.notify_level, agent_notify_failure)
+    t.equal(kept.fields.operator_name, "Day")
+    let sql = agent_sql(t, kept)
+    t.is_true(text.contains(sql, "@notify_level_email = 2, @notify_email_operator_name = N'Day'"))
+}
+
+fn test_reading_a_job_that_is_gone_gives_nothing(t: *testing.T) {
+    let none_found = agent_detail_of(agent_table([]), agent_table([]), agent_table([]))
+    t.is_none(none_found)
+}
+
+fn test_schedules_are_updated_by_id_added_attached_and_detached_by_what_differs(t: *testing.T) {
+    var draft = agent_read(t, [agent_step_row("1", "First", "x", "1", "0", "2", "")], [agent_daily_row("8", "Nightly", "1"), agent_daily_row("9", "Weekly job ]'", "2")])
+    var changed = draft.schedules[0]
+    changed.interval = "3"
+    changed.name = "Every ]' three"
+    var attached = agent_new_schedule("2026-11-20")
+    attached.id = some(40)
+    attached.name = "Shared"
+    var added = agent_new_schedule("2026-11-20")
+    added.name = "Fresh"
+    draft.schedules = [changed, attached, added]
+    let sql = agent_sql(t, draft)
+    t.is_true(text.contains(sql, "sp_update_schedule @schedule_id = 8, @new_name = N'Every ]'' three', @enabled = 1, @freq_type = 4, @freq_interval = 3,"))
+    t.is_true(text.contains(sql, "sp_attach_schedule @job_id = @job_id, @schedule_id = 40;"))
+    t.is_true(text.contains(sql, "sp_add_jobschedule @job_id = @job_id, @name = N'Fresh'"))
+    t.is_true(text.contains(sql, "sp_detach_schedule @job_id = @job_id, @schedule_id = 9, @delete_unused_schedule = 1;"))
+    t.equal(agent_count(sql, "sp_update_schedule"), 1)
+}
+
+fn agent_attached_draft(t: *testing.T, changed: bool) -> AgentDraft {
+    var draft = agent_read(t, [agent_step_row("1", "First", "x", "1", "0", "2", "")], [agent_daily_row("8", "Nightly", "1")])
+    var offered = agent_new_schedule("2026-11-20")
+    offered.id = some(40)
+    offered.name = "Shared"
+    var edited = offered
+    if changed {
+        edited.interval = "3"
+        edited.name = "Shared ]'"
+    }
+    draft.schedules = [draft.schedules[0], edited]
+    draft.attached = [offered]
+    draft
+}
+
+fn test_a_schedule_attached_and_then_changed_is_attached_and_rewritten_in_that_order(t: *testing.T) {
+    let sql = agent_sql(t, agent_attached_draft(t, true))
+    t.equal(agent_count(sql, "sp_attach_schedule"), 1)
+    t.equal(agent_count(sql, "sp_update_schedule"), 1)
+    agent_before(t, sql, "sp_attach_schedule @job_id = @job_id, @schedule_id = 40;", "sp_update_schedule @schedule_id = 40, @new_name = N'Shared ]''', @enabled = 1, @freq_type = 4, @freq_interval = 3,")
+}
+
+fn test_a_schedule_attached_and_left_as_it_was_read_is_only_attached(t: *testing.T) {
+    let sql = agent_sql(t, agent_attached_draft(t, false))
+    t.equal(agent_count(sql, "sp_attach_schedule"), 1)
+    t.equal(agent_count(sql, "sp_update_schedule"), 0)
+}
+
+fn test_a_new_job_saves_a_changed_attached_schedule_after_attaching_it(t: *testing.T) {
+    var draft = agent_new_draft("shop")
+    var fields = draft.fields
+    fields.name = "Fresh"
+    draft.fields = fields
+    var step = draft.steps[0]
+    step.command = "SELECT 1"
+    draft.steps = [step]
+    var offered = agent_new_schedule("2026-11-20")
+    offered.id = some(40)
+    var edited = offered
+    edited.interval = "5"
+    draft.schedules = [edited]
+    draft.attached = [offered]
+    let sql = agent_sql(t, draft)
+    agent_before(t, sql, "sp_attach_schedule @job_id = @job_id, @schedule_id = 40;", "sp_update_schedule @schedule_id = 40")
+}
+
+fn weekly_from(start: str, end: str) -> AgentSchedule {
+    var schedule = agent_new_schedule("2026-11-20")
+    schedule.freq = agent_weekly
+    schedule.weekdays = agent_weekdays_of(2)
+    schedule.start_date = start
+    schedule.end_date = end
+    schedule
+}
+
+fn agent_schedule_refusal(schedule: AgentSchedule) -> str {
+    var reason = ""
+    agent_schedule_values(schedule) catch {
+        Invalid(held) => {
+            reason = held
+            return reason
+        }
+    }
+    reason
+}
+
+fn test_a_schedule_that_cannot_run_is_refused_with_what_to_put_right(t: *testing.T) {
+    var named = agent_new_schedule("2026-11-20")
+    named.name = " "
+    t.equal(agent_schedule_refusal(named), "Every schedule needs a name")
+    named.name = "all"
+    t.equal(agent_schedule_refusal(named), "A schedule cannot be named ALL")
+
+    var none_chosen = weekly_from("2026-11-20", "")
+    none_chosen.weekdays = agent_weekdays_none()
+    t.equal(agent_schedule_refusal(none_chosen), "Schedule Daily: choose at least one weekday")
+
+    t.equal(agent_schedule_refusal(weekly_from("2026-11-20", "2026-11-19")), "Schedule Daily: the end date is before the start date")
+    t.equal(agent_schedule_refusal(weekly_from("2026-02-30", "")), "Schedule Daily: 2026-02-30 is not a date from 1990-01-01, written yyyy-mm-dd")
+    t.equal(agent_schedule_refusal(weekly_from("", "")), "Schedule Daily: it needs a start date")
+    t.equal(agent_schedule_refusal(weekly_from("1989-12-31", "")), "Schedule Daily: 1989-12-31 is not a date from 1990-01-01, written yyyy-mm-dd")
+
+    var days = agent_new_schedule("2026-11-20")
+    days.interval = "0"
+    t.equal(agent_schedule_refusal(days), "Schedule Daily: the number of days must be at least 1")
+    days.interval = "x"
+    t.equal(agent_schedule_refusal(days), "Schedule Daily: the number of days must be a whole number")
+
+    var month = agent_new_schedule("2026-11-20")
+    month.freq = agent_monthly
+    month.interval = "32"
+    t.equal(agent_schedule_refusal(month), "Schedule Daily: the day of the month is 1 to 31")
+    month.interval = "31"
+    month.recurrence = "0"
+    t.equal(agent_schedule_refusal(month), "Schedule Daily: the number of months must be at least 1")
+
+    var relative = agent_new_schedule("2026-11-20")
+    relative.freq = agent_relative
+    relative.relative = 3
+    t.equal(agent_schedule_refusal(relative), "Schedule Daily: choose first, second, third, fourth or last")
+    relative.relative = 16
+    relative.relative_day = 11
+    t.equal(agent_schedule_refusal(relative), "Schedule Daily: choose a day of the week, day, weekday or weekend day")
+
+    var seconds = agent_new_schedule("2026-11-20")
+    seconds.subday = agent_subday_seconds
+    seconds.subday_interval = "9"
+    t.equal(agent_schedule_refusal(seconds), "Schedule Daily: the repeat interval must be at least 10")
+    seconds.subday = agent_subday_minutes
+    seconds.subday_interval = "0"
+    t.equal(agent_schedule_refusal(seconds), "Schedule Daily: the repeat interval must be at least 1")
+    seconds.subday_interval = "15"
+    seconds.start_time = "08:00"
+    seconds.end_time = "08:00:00"
+    t.equal(agent_schedule_refusal(seconds), "Schedule Daily: a schedule that repeats within a day needs an end time other than its start time")
+
+    var late = agent_new_schedule("2026-11-20")
+    late.start_time = "24:00:00"
+    t.equal(agent_schedule_refusal(late), "Schedule Daily: 24:00:00 is not a time, written hh:mm:ss")
+}
+
+fn test_every_kind_of_schedule_becomes_the_numbers_agent_stores(t: *testing.T) {
+    let once = agent_values_of(t, AgentSchedule { id: none, name: "Once", enabled: true, freq: agent_once, interval: "9", recurrence: "9", weekdays: agent_weekdays_none(), relative: 1, relative_day: 1, subday: agent_subday_hours, subday_interval: "9", start_date: "2026-12-31", end_date: "", start_time: "9:05", end_time: "", shared: 0 })
+    t.equal(once.freq, 1)
+    t.equal(once.interval, 0)
+    t.equal(once.subday, 0)
+    t.equal(once.recurrence, 0)
+    t.equal(once.start_date, 20261231)
+    t.equal(once.start_time, 90500)
+    t.equal(once.end_date, 99991231)
+    t.equal(once.end_time, 235959)
+
+    var weekly = weekly_from("2026-11-20", "2027-01-31")
+    weekly.weekdays = agent_weekdays_of(1 + 4 + 64)
+    weekly.recurrence = "2"
+    weekly.subday = agent_subday_hours
+    weekly.subday_interval = "4"
+    weekly.start_time = "22:00:00"
+    weekly.end_time = "06:00:00"
+    let w = agent_values_of(t, weekly)
+    t.equal(w.interval, 1 + 4 + 64)
+    t.equal(w.recurrence, 2)
+    t.equal(w.subday, 8)
+    t.equal(w.subday_interval, 4)
+    t.equal(w.start_time, 220000)
+    t.equal(w.end_time, 60000)
+    t.equal(w.end_date, 20270131)
+
+    var relative = agent_new_schedule("2026-11-20")
+    relative.freq = agent_relative
+    relative.relative = 16
+    relative.relative_day = 9
+    relative.recurrence = "3"
+    let r = agent_values_of(t, relative)
+    t.equal(r.freq, 32)
+    t.equal(r.relative, 16)
+    t.equal(r.interval, 9)
+    t.equal(r.recurrence, 3)
+}
+
+fn agent_values_of(t: *testing.T, schedule: AgentSchedule) -> AgentScheduleValues {
+    agent_schedule_values(schedule) catch {
+        Invalid(reason) => {
+            t.fatal("expected the schedule to be accepted: {reason}")
+            return AgentScheduleValues { freq: 0, interval: 0, subday: 0, subday_interval: 0, relative: 0, recurrence: 0, start_date: 0, end_date: 0, start_time: 0, end_time: 0 }
+        }
+    }
+}
+
+fn test_dates_and_times_are_real_ones(t: *testing.T) {
+    t.equal(agent_date_number("2028-02-29") ?? 0, 20280229)
+    t.is_none(agent_date_number("2027-02-29"))
+    t.is_none(agent_date_number("2027-13-01"))
+    t.is_none(agent_date_number("27-01-01"))
+    t.is_none(agent_date_number("10000-01-01"))
+    t.equal(agent_time_number("23:59:59") ?? -1, 235959)
+    t.equal(agent_time_number("0:30") ?? -1, 3000)
+    t.is_none(agent_time_number("12:60"))
+    t.is_none(agent_time_number("12"))
+    t.equal(agent_date_text(20250101), "2025-01-01")
+    t.equal(agent_time_text(20000), "02:00:00")
+}
+
+fn test_a_schedule_agent_starts_itself_is_left_alone(t: *testing.T) {
+    let rows = agent_schedules_of(agent_table([["5", "On start", "1", "64", "0", "0", "0", "0", "0", "20250101", "99991231", "0", "235959", "0"]]))
+    t.is_true(agent_schedule_fixed(rows[0]))
+    let idle = agent_schedules_of(agent_table([["6", "When idle", "1", "128", "0", "0", "0", "0", "0", "20250101", "99991231", "0", "235959", "0"]]))
+    t.is_true(agent_schedule_fixed(idle[0]))
+    t.is_false(agent_schedule_fixed(agent_new_schedule("2026-11-20")))
+    var draft = agent_read(t, [agent_step_row("1", "First", "x", "1", "0", "2", "")], [["5", "On start", "1", "64", "0", "0", "0", "0", "0", "20250101", "99991231", "0", "235959", "0"]])
+    var kept = draft.schedules[0]
+    kept.name = "ignored edit"
+    draft.schedules = [kept]
+    t.equal(agent_sql(t, draft), "")
+}
+
+fn test_a_schedule_is_read_into_the_fields_a_person_edits(t: *testing.T) {
+    let rows = agent_schedules_of(agent_table([
+        ["8", "Weekdays", "1", "8", "62", "1", "0", "0", "1", "20250101", "20261231", "73000", "235959", "2"],
+        ["9", "Last Friday", "0", "32", "6", "4", "30", "16", "1", "20250101", "99991231", "0", "235959", "0"],
+    ]))
+    t.equal(rows[0].id, some(8))
+    t.equal_slice(rows[0].weekdays, [false, true, true, true, true, true, false])
+    t.equal(rows[0].end_date, "2026-12-31")
+    t.equal(rows[0].start_time, "07:30:00")
+    t.equal(rows[0].shared, 2)
+    t.equal(rows[1].relative, 16)
+    t.equal(rows[1].relative_day, 6)
+    t.equal(rows[1].subday, agent_subday_minutes)
+    t.equal(rows[1].subday_interval, "30")
+    t.equal(rows[1].end_date, "")
+    t.is_false(rows[1].enabled)
+}
+
+fn test_the_job_list_reads_status_outcome_and_times(t: *testing.T) {
+    let jobs = agent_jobs_of(agent_table([[guid, "nightly", "1", "Maintenance", "sa", "d", "1", "Load", "1", "2026-11-19 02:00", "2026-11-20 02:00", "2"], ["abc", "idle", "0", "", "", "", "0", "", "", "", "", "0"], ["def", "starting", "1", "", "", "", "1", "", "", "", "", "0"], ["ghi", "unnamed", "1", "", "", "", "1", "", "", "", "", "4"]]))
+    t.equal(jobs.len, 4)
+    t.equal(agent_status_label(jobs[0]), "Running, after step 2: Load")
+    t.equal(agent_status_label(jobs[1]), "Idle")
+    t.equal(agent_status_label(jobs[2]), "Running, starting")
+    t.equal(agent_status_label(jobs[3]), "Running, after step 4")
+    t.equal(agent_outcome_label(agent_outcome_of(jobs[0].outcome)), "Succeeded")
+    t.equal(agent_outcome_label(agent_outcome_of(jobs[1].outcome)), "Never run")
+    t.equal(jobs[0].next_run, "2026-11-20 02:00")
+    let found = agent_job_with(jobs, "abc") ?? jobs[0]
+    t.equal(found.name, "idle")
+    t.is_none(agent_job_with(jobs, "gone"))
+}
+
+fn test_the_service_state_is_running_stopped_or_unknown_and_a_denied_read_is_not_stopped(t: *testing.T) {
+    t.is_true(agent_service_of(agent_table([["Running"]])) == AgentService.Running)
+    t.is_true(agent_service_of(agent_table([])) == AgentService.Unknown)
+    match agent_service_of(agent_table([["Stopped"]])) {
+        Stopped(state) => t.equal(state, "Stopped")
+        _ => t.fatal("expected stopped")
+    }
+    t.equal(agent_failure("The SELECT permission was denied on the object 'sysjobs', database 'msdb', schema 'dbo'."), "{agent_rights_text}: The SELECT permission was denied on the object 'sysjobs', database 'msdb', schema 'dbo'.")
+    t.equal(agent_failure("Login timeout"), "Login timeout")
+}
+
+fn test_history_rows_show_outcomes_steps_messages_and_durations(t: *testing.T) {
+    let rows = agent_history_of(agent_table([["12", "0", "(Job outcome)", "0", "2026-11-19 02:00:03", "135", "The job failed.", "0"], ["11", "1", "Load", "0", "2026-11-19 02:00:00", "10203", "Msg 50000", "1"]]))
+    t.equal(rows[0].step, 0)
+    t.equal(rows[0].duration, "00:01:35")
+    t.equal(rows[1].duration, "01:02:03")
+    t.equal(rows[1].retries, 1)
+    t.equal(agent_status_text(rows[1].status), "Failed")
+}
+
+fn test_lookups_split_categories_operators_and_the_login(t: *testing.T) {
+    let lookups = agent_lookups_of(agent_table([["category", "Maintenance"], ["category", "Data Collector"], ["operator", "DBA"], ["login", "shop"]]))
+    t.equal_slice(lookups.categories, ["Maintenance", "Data Collector"])
+    t.equal_slice(lookups.operators, ["DBA"])
+    t.equal(lookups.login, "shop")
+}
+
+fn test_operators_are_added_renamed_and_deleted_with_quoted_names(t: *testing.T) {
+    let added = agent_operator_add_sql(AgentOperator { name: " DBA ]'team ", enabled: true, address: " ops@example.test " }) or ""
+    t.equal(added, "EXEC msdb.dbo.sp_add_operator @name = N'DBA ]''team', @enabled = 1, @email_address = N'ops@example.test'")
+    let renamed = agent_operator_update_sql("old ]'", AgentOperator { name: "new", enabled: false, address: "" }) or ""
+    t.equal(renamed, "EXEC msdb.dbo.sp_update_operator @name = N'old ]''', @new_name = N'new', @enabled = 0, @email_address = N''")
+    let same = agent_operator_update_sql("same", AgentOperator { name: "same", enabled: true, address: "a@b.test" }) or ""
+    t.is_false(text.contains(same, "@new_name"))
+    t.equal(agent_operator_delete_sql("x'y"), "EXEC msdb.dbo.sp_delete_operator @name = N'x''y'")
+    t.equal(agent_operator_sql("x'y"), "SELECT o.name, o.enabled, ISNULL(o.email_address, N'') FROM msdb.dbo.sysoperators o WHERE o.name = N'x''y'")
+}
+
+fn test_an_operator_needs_a_name_and_a_usable_address(t: *testing.T) {
+    var failure = ""
+    agent_operator_add_sql(AgentOperator { name: " ", enabled: true, address: "" }) catch {
+        Invalid(reason) => {
+            failure = reason
+            ""
+        }
+    }
+    t.equal(failure, "The operator needs a name")
+    agent_operator_add_sql(AgentOperator { name: "DBA", enabled: true, address: "not an address" }) catch {
+        Invalid(reason) => {
+            failure = reason
+            ""
+        }
+    }
+    t.equal(failure, "The address needs an @")
+}
+
+fn test_the_operator_read_gives_none_when_the_operator_is_gone(t: *testing.T) {
+    t.is_none(agent_operator_of(agent_table([])))
+    let found = agent_operator_of(agent_table([["DBA", "1", "ops@example.test"]])) ?? {
+        t.fatal("not read")
+        return
+    }
+    t.equal(found.name, "DBA")
+    t.is_true(found.enabled)
+}

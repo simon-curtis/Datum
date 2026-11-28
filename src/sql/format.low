@@ -1,0 +1,789 @@
+import std/builder
+import std/text
+import std/unicode
+
+const format_inline_limit: i64 = 50
+const format_indent: str = "    "
+const format_query_gap: i64 = 2
+
+enum FormatIndent {
+    Top
+    Block
+}
+
+struct FormatSpan {
+    full: i64
+    newline_after: bool
+}
+
+struct FormatPrevious {
+    top: i64
+    span: FormatSpan
+    reserved: i64
+}
+
+struct Formatter {
+    tokens: FormatToken[]
+    index: i64
+    out: builder.Builder
+    levels: FormatIndent[]
+    spans: FormatSpan[]
+    previous: FormatPrevious[]
+    inline_level: i64
+    block_level: i64
+}
+
+fn format_last(formatter: *Formatter) -> u8 {
+    let size = builder.len(formatter.out)
+    if size == 0 {
+        return 0
+    }
+    builder.to_bytes(formatter.out)[size - 1]
+}
+
+fn format_trim_spaces(formatter: *Formatter) {
+    for builder.len(formatter.out) > 0 {
+        let last = format_last(formatter)
+        if last != ' ' && last != '\t' {
+            break
+        }
+        builder.truncate(mut formatter.out, builder.len(formatter.out) - 1)
+    }
+}
+
+fn format_trim_all(formatter: *Formatter) {
+    for builder.len(formatter.out) > 0 {
+        let last = format_last(formatter)
+        if last != ' ' && last != '\t' && last != '\n' && last != '\r' && last != 11 && last != 12 {
+            break
+        }
+        builder.truncate(mut formatter.out, builder.len(formatter.out) - 1)
+    }
+}
+
+fn format_write(formatter: *Formatter, value: str) {
+    builder.write(mut formatter.out, value)
+}
+
+fn format_new_line(formatter: *Formatter) {
+    formatter.format_trim_spaces()
+    if format_last(formatter) != '\n' {
+        builder.write_byte(mut formatter.out, '\n')
+    }
+    builder.write_repeat(mut formatter.out, format_indent, formatter.levels.len)
+}
+
+fn format_equalized(value: str) -> str {
+    var kept: u8[] = []
+    var pending = false
+    var index = 0
+    for index < value.len {
+        let rune = unicode.decode_rune(value, index)
+        if unicode.is_space(rune.code) {
+            pending = kept.len > 0
+            index += rune.size
+            continue
+        }
+        if pending {
+            kept.push(' ')
+            pending = false
+        }
+        for at in 0..rune.size {
+            kept.push(value[index + at])
+        }
+        index += rune.size
+    }
+    str(kept)
+}
+
+fn format_reserved_word(value: str) -> str {
+    format_equalized(text.upper(value))
+}
+
+fn format_token_at(formatter: *Formatter, at: i64) -> FormatToken? {
+    if at < 0 || at >= formatter.tokens.len {
+        return none
+    }
+    some(formatter.tokens[at])
+}
+
+fn format_previous_token(formatter: *Formatter, back: i64) -> FormatToken? {
+    format_token_at(formatter, formatter.index - back)
+}
+
+fn format_previous_filled(formatter: *Formatter) -> FormatToken? {
+    var at = formatter.index - 1
+    for at >= 0 {
+        if formatter.tokens[at].kind != FormatKind.Whitespace {
+            return some(formatter.tokens[at])
+        }
+        at -= 1
+    }
+    none
+}
+
+fn format_next_filled(formatter: *Formatter) -> FormatToken? {
+    for at in formatter.index + 1..formatter.tokens.len {
+        if formatter.tokens[at].kind != FormatKind.Whitespace {
+            return some(formatter.tokens[at])
+        }
+    }
+    none
+}
+
+fn format_increase_top(formatter: *Formatter, span: FormatSpan) {
+    formatter.levels.push(FormatIndent.Top)
+    formatter.spans.push(span)
+}
+
+fn format_increase_block(formatter: *Formatter) {
+    formatter.levels.push(FormatIndent.Block)
+    formatter.previous.push(FormatPrevious { top: -1, span: FormatSpan { full: 0, newline_after: false }, reserved: -1 })
+}
+
+fn format_pop_previous(formatter: *Formatter) {
+    if formatter.previous.len > 0 {
+        formatter.previous.truncate(formatter.previous.len - 1)
+    }
+}
+
+fn format_decrease_top(formatter: *Formatter) {
+    if formatter.levels.len > 0 && formatter.levels[formatter.levels.len - 1] == FormatIndent.Top {
+        formatter.levels.truncate(formatter.levels.len - 1)
+        formatter.spans.truncate(formatter.spans.len - 1)
+        formatter.format_pop_previous()
+    }
+}
+
+fn format_decrease_block(formatter: *Formatter) {
+    for formatter.levels.len > 0 {
+        let kind = formatter.levels[formatter.levels.len - 1]
+        formatter.levels.truncate(formatter.levels.len - 1)
+        formatter.format_pop_previous()
+        if kind != FormatIndent.Top {
+            break
+        }
+        formatter.spans.truncate(formatter.spans.len - 1)
+    }
+}
+
+fn format_reset_indentation(formatter: *Formatter) {
+    formatter.levels.truncate(0)
+    formatter.spans.truncate(0)
+    formatter.previous.truncate(0)
+}
+
+fn format_set_reserved(formatter: *Formatter) {
+    if formatter.previous.len > 0 {
+        formatter.previous[formatter.previous.len - 1].reserved = formatter.index
+        return
+    }
+    formatter.previous.push(FormatPrevious { top: -1, span: FormatSpan { full: 0, newline_after: false }, reserved: formatter.index })
+}
+
+fn format_set_top(formatter: *Formatter, span: FormatSpan) {
+    if formatter.previous.len > 0 {
+        formatter.previous[formatter.previous.len - 1].top = formatter.index
+        formatter.previous[formatter.previous.len - 1].span = span
+        return
+    }
+    formatter.previous.push(FormatPrevious { top: formatter.index, span, reserved: formatter.index })
+}
+
+fn format_span(formatter: *Formatter) -> FormatSpan {
+    var depth = formatter.block_level
+    var full = 0
+    for at in formatter.index + 1..formatter.tokens.len {
+        let token = formatter.tokens[at]
+        match token.kind {
+            OpenParen => { depth += 1 }
+            CloseParen => {
+                depth = if depth > 0 { depth - 1 } else { 0 }
+                if depth < formatter.block_level {
+                    break
+                }
+            }
+            ReservedTopLevel => {
+                if depth == formatter.block_level {
+                    break
+                }
+            }
+            ReservedTopLevelNoIndent => {
+                if depth == formatter.block_level {
+                    break
+                }
+            }
+            ReservedNewlineAfter => {
+                if depth == formatter.block_level {
+                    break
+                }
+            }
+            Whitespace => {
+                full += 1
+                continue
+            }
+            _ => {}
+        }
+        full += token.value.len
+    }
+    FormatSpan { full, newline_after: full > 0 }
+}
+
+fn format_block_fits(formatter: *Formatter) -> bool {
+    var length = 0
+    var depth = 0
+    var span = 0
+    var start_top = -1
+    var start_span = 0
+    var forbidden = false
+    var newlines = false
+    for at in formatter.index..formatter.tokens.len {
+        let token = formatter.tokens[at]
+        length += token.value.len
+        if length > format_inline_limit {
+            return false
+        }
+        match token.kind {
+            ReservedTopLevel => {
+                if start_top != -1 {
+                    if start_top == depth {
+                        span = if length - start_span > span { length - start_span } else { span }
+                        start_top = -1
+                    }
+                } else {
+                    start_top = depth
+                    start_span = length
+                }
+            }
+            ReservedTopLevelNoIndent => {
+                if start_top != -1 {
+                    if start_top == depth {
+                        span = if length - start_span > span { length - start_span } else { span }
+                        start_top = -1
+                    }
+                } else {
+                    start_top = depth
+                    start_span = length
+                }
+            }
+            ReservedNewline => { newlines = true }
+            OpenParen => { depth += 1 }
+            CloseParen => {
+                depth -= 1
+                if depth == 0 {
+                    break
+                }
+            }
+            _ => {}
+        }
+        if token.kind == FormatKind.LineComment || token.kind == FormatKind.BlockComment || token.value == ";" {
+            forbidden = true
+        }
+    }
+    !forbidden && span <= 0 && !newlines
+}
+
+fn format_begin_inline(formatter: *Formatter) {
+    if formatter.inline_level == 0 {
+        if format_block_fits(formatter) {
+            formatter.inline_level = 1
+        }
+    } else {
+        formatter.inline_level += 1
+    }
+}
+
+fn format_end_inline(formatter: *Formatter) {
+    formatter.inline_level -= 1
+}
+
+fn format_with_spaces(formatter: *Formatter, token: FormatToken) {
+    if token.kind == FormatKind.Reserved {
+        formatter.format_write(format_reserved_word(token.value))
+    } else {
+        formatter.format_write(token.value)
+    }
+    builder.write_byte(mut formatter.out, ' ')
+}
+
+fn format_with_space_after(formatter: *Formatter, value: str) {
+    formatter.format_trim_spaces()
+    formatter.format_write(value)
+    builder.write_byte(mut formatter.out, ' ')
+}
+
+fn format_without_spaces(formatter: *Formatter, value: str) {
+    formatter.format_trim_spaces()
+    formatter.format_write(value)
+}
+
+fn format_indented_comment(formatter: *Formatter, comment: str) -> str {
+    var combined = builder.builder()
+    let lines = text.split(comment, '\n')
+    for at, line in lines {
+        if at == 0 {
+            builder.write(mut combined, line)
+        } else if line.len > 0 && (line[0] == ' ' || line[0] == '\t') {
+            builder.write_byte(mut combined, '\n')
+            builder.write_repeat(mut combined, format_indent, formatter.levels.len)
+            builder.write_byte(mut combined, ' ')
+            builder.write(mut combined, text.trim_start(line))
+        } else {
+            builder.write_byte(mut combined, '\n')
+            builder.write(mut combined, line)
+        }
+    }
+    builder.to_str(combined)
+}
+
+fn format_line_comment(formatter: *Formatter, token: FormatToken) {
+    var broken = false
+    let after = format_token_at(formatter, formatter.index + 1)
+    match after {
+        some(gap) => {
+            if gap.kind == FormatKind.Whitespace {
+                match format_token_at(formatter, formatter.index + 2) {
+                    some(next) => { broken = next.kind != FormatKind.Operator }
+                    none => {}
+                }
+            }
+        }
+        none => {}
+    }
+    let previous = format_previous_token(formatter, 1)
+    let after_newline = match previous {
+        some(before) => text.index_byte(before.value, '\n') >= 0
+        none => false
+    }
+    if after_newline && broken {
+        formatter.format_new_line()
+    } else {
+        match format_previous_token(formatter, 2) {
+            some(before) => {
+                if before.value == "," {
+                    formatter.format_trim_all()
+                    formatter.format_write("  ")
+                }
+            }
+            none => {}
+        }
+    }
+    formatter.format_write(token.value)
+    formatter.format_new_line()
+}
+
+fn format_block_comment(formatter: *Formatter, token: FormatToken) {
+    formatter.format_new_line()
+    formatter.format_write(format_indented_comment(formatter, token.value))
+    formatter.format_new_line()
+}
+
+fn format_type_written(formatter: *Formatter, token: FormatToken) {
+    formatter.format_trim_all()
+    formatter.format_write(token.value)
+    match format_next_filled(formatter) {
+        some(next) => {
+            if next.kind == FormatKind.Reserved || next.kind == FormatKind.ReservedNewline || next.kind == FormatKind.ReservedNewlineAfter {
+                builder.write_byte(mut formatter.out, ' ')
+            }
+        }
+        none => {}
+    }
+}
+
+fn format_top_level_written(formatter: *Formatter, token: FormatToken, indented: bool) -> FormatSpan {
+    let span = format_span(formatter)
+    formatter.format_decrease_top()
+    formatter.format_new_line()
+    formatter.format_write(format_reserved_word(token.value))
+    if span.newline_after && (!indented || token.alias != "CREATE") {
+        if indented {
+            formatter.format_increase_top(span)
+        }
+        formatter.format_new_line()
+    } else {
+        builder.write_byte(mut formatter.out, ' ')
+    }
+    span
+}
+
+fn format_newline_after_written(formatter: *Formatter, token: FormatToken) -> FormatSpan {
+    let span = format_span(formatter)
+    formatter.format_decrease_top()
+    formatter.format_new_line()
+    formatter.format_write(format_reserved_word(token.value))
+    formatter.format_increase_top(span)
+    formatter.format_new_line()
+    span
+}
+
+fn format_newline_written(formatter: *Formatter, token: FormatToken) {
+    var after_comment = false
+    match format_previous_filled(formatter) {
+        some(before) => { after_comment = before.kind == FormatKind.LineComment }
+        none => {}
+    }
+    if after_comment || formatter.inline_level == 0 {
+        if formatter.previous.len > 0 {
+            let entry = formatter.previous[formatter.previous.len - 1]
+            if entry.top >= 0 && !entry.span.newline_after {
+                formatter.format_increase_top(entry.span)
+            }
+        }
+        if after_comment {
+            formatter.format_trim_spaces()
+        }
+        formatter.format_new_line()
+    } else {
+        formatter.format_trim_spaces()
+        builder.write_byte(mut formatter.out, ' ')
+    }
+    formatter.format_write(format_reserved_word(token.value))
+    builder.write_byte(mut formatter.out, ' ')
+}
+
+fn format_opening_written(formatter: *Formatter, token: FormatToken) {
+    formatter.block_level += 1
+    formatter.format_begin_inline()
+    let filled = format_previous_filled(formatter)
+    let previous = format_previous_token(formatter, 1)
+    var preserved = false
+    match previous {
+        some(before) => { preserved = before.kind == FormatKind.Whitespace || before.kind == FormatKind.OpenParen || before.kind == FormatKind.LineComment }
+        none => {}
+    }
+    var array_after = false
+    match filled {
+        some(before) => { array_after = token.value == "[" && (before.kind == FormatKind.CloseParen || before.kind == FormatKind.Word || before.kind == FormatKind.Reserved) }
+        none => {}
+    }
+    if !preserved || array_after {
+        formatter.format_trim_spaces()
+    }
+    match filled {
+        some(before) => {
+            if token.value != "[" && (before.kind == FormatKind.CloseParen || before.kind == FormatKind.Reserved) {
+                formatter.format_trim_spaces()
+                builder.write_byte(mut formatter.out, ' ')
+            }
+        }
+        none => {}
+    }
+    formatter.format_increase_block()
+    formatter.format_write(text.upper(token.value))
+    if formatter.inline_level == 0 {
+        formatter.format_new_line()
+    } else if text.lower(token.value) == "case" {
+        builder.write_byte(mut formatter.out, ' ')
+    }
+}
+
+fn format_closing_written(formatter: *Formatter, token: FormatToken) {
+    formatter.block_level = if formatter.block_level > 0 { formatter.block_level - 1 } else { 0 }
+    let upper = text.upper(token.value)
+    formatter.format_decrease_block()
+    let closing = FormatToken { kind: token.kind, value: upper, alias: upper }
+    if formatter.inline_level > 0 {
+        formatter.format_end_inline()
+        if text.lower(upper) == "end" {
+            formatter.format_trim_spaces()
+            builder.write_byte(mut formatter.out, ' ')
+            formatter.format_with_spaces(closing)
+        } else {
+            formatter.format_with_space_after(upper)
+        }
+    } else {
+        formatter.format_new_line()
+        formatter.format_with_spaces(closing)
+    }
+}
+
+fn format_comma_written(formatter: *Formatter, token: FormatToken) {
+    formatter.format_trim_spaces()
+    formatter.format_write(token.value)
+    builder.write_byte(mut formatter.out, ' ')
+    if formatter.inline_level > 0 {
+        return
+    }
+    if formatter.previous.len > 0 {
+        let entry = formatter.previous[formatter.previous.len - 1]
+        if entry.reserved >= 0 && text.lower(formatter.tokens[entry.reserved].value) == "limit" {
+            return
+        }
+        if entry.top >= 0 && entry.span.full == 0 {
+            return
+        }
+    }
+    formatter.format_new_line()
+}
+
+fn format_separator_written(formatter: *Formatter, token: FormatToken) {
+    formatter.format_reset_indentation()
+    formatter.format_trim_spaces()
+    formatter.format_write(token.value)
+    builder.write_repeat(mut formatter.out, "\n", format_query_gap)
+}
+
+fn format_plain_written(formatter: *Formatter, token: FormatToken) {
+    match token.value {
+        "," => formatter.format_comma_written(token)
+        ":" => formatter.format_with_space_after(token.value)
+        "." => formatter.format_without_spaces(token.value)
+        ";" => formatter.format_separator_written(token)
+        _ => formatter.format_with_spaces(token)
+    }
+}
+
+fn format_token_written(formatter: *Formatter, token: FormatToken) {
+    match token.kind {
+        Whitespace => {}
+        LineComment => formatter.format_line_comment(token)
+        BlockComment => formatter.format_block_comment(token)
+        ReservedTopLevel => {
+            let span = formatter.format_top_level_written(token, true)
+            formatter.format_set_top(span)
+        }
+        ReservedTopLevelNoIndent => {
+            let span = formatter.format_top_level_written(token, false)
+            formatter.format_set_top(span)
+        }
+        ReservedNewlineAfter => {
+            let span = formatter.format_newline_after_written(token)
+            formatter.format_set_top(span)
+        }
+        ReservedNewline => {
+            formatter.format_newline_written(token)
+            formatter.format_set_reserved()
+        }
+        Reserved => {
+            formatter.format_with_spaces(token)
+            formatter.format_set_reserved()
+        }
+        OpenParen => formatter.format_opening_written(token)
+        CloseParen => formatter.format_closing_written(token)
+        Placeholder => {
+            formatter.format_write(token.value)
+            builder.write_byte(mut formatter.out, ' ')
+        }
+        TypeSpecifier => formatter.format_type_written(token)
+        _ => formatter.format_plain_written(token)
+    }
+}
+
+fn format_directive(comment: str) -> bool? {
+    var state = 0
+    for at in 0..comment.len {
+        let byte = comment[at]
+        let lower = byte | 0x20
+        if (state == 0 || state == 1) && byte == '-' {
+            state += 1
+        } else if state == 2 && byte == ' ' {
+        } else if state == 2 && lower == 'f' {
+            state = 3
+        } else if state == 3 && lower == 'm' {
+            state = 4
+        } else if state == 4 && lower == 't' {
+            state = 5
+        } else if state == 5 && byte == ' ' {
+        } else if state == 5 && byte == ':' {
+            state = 6
+        } else if state == 6 && byte == ' ' {
+        } else if state == 6 && lower == 'o' {
+            state = 7
+        } else if state == 7 && lower == 'n' {
+            return some(false)
+        } else if state == 7 && lower == 'f' {
+            state = 8
+        } else if state == 8 && lower == 'f' {
+            return some(true)
+        } else {
+            return none
+        }
+    }
+    none
+}
+
+fn format_run(formatter: *Formatter) {
+    var enabled = true
+    var skip = false
+    for at in 0..formatter.tokens.len {
+        let token = formatter.tokens[at]
+        if skip {
+            skip = false
+            continue
+        }
+        var directive: bool? = none
+        if token.kind == FormatKind.LineComment || token.kind == FormatKind.BlockComment {
+            directive = format_directive(token.value)
+        }
+        match directive {
+            some(off) => {
+                enabled = !off
+                skip = true
+                continue
+            }
+            none => {}
+        }
+        formatter.index = at
+        if enabled {
+            formatter.format_token_written(token)
+        } else {
+            formatter.format_write(token.value)
+        }
+    }
+}
+
+fn format_skip_quoted(body: str, from: i64, quote: u8) -> i64 {
+    var at = from + 1
+    for at < body.len {
+        if body[at] == quote {
+            if at + 1 < body.len && body[at + 1] == quote {
+                at += 2
+                continue
+            }
+            return at + 1
+        }
+        at += 1
+    }
+    body.len
+}
+
+fn format_dollar_tag(body: str, at: i64) -> i64 {
+    var name = 0
+    for at + 1 + name < body.len && (format_is_ascii_word(body[at + 1 + name])) {
+        name += 1
+    }
+    let close = at + 1 + name
+    if close >= body.len || body[close] != '$' {
+        return -1
+    }
+    if name > 0 && body[at + 1] >= '0' && body[at + 1] <= '9' {
+        return -1
+    }
+    name + 2
+}
+
+fn format_is_ascii_word(byte: u8) -> bool {
+    byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || byte >= '0' && byte <= '9' || byte == '_'
+}
+
+fn format_dollar_bodies(body: str) -> Range[] {
+    var bodies: Range[] = []
+    var at = 0
+    for at < body.len {
+        let byte = body[at]
+        let next = if at + 1 < body.len { body[at + 1] } else { 0 }
+        if byte == '-' && next == '-' {
+            let found = text.index_byte(body[at..], '\n')
+            at = if found >= 0 { at + found } else { body.len }
+        } else if byte == '/' && next == '*' {
+            let found = text.index(body[at + 2..], "*/")
+            at = if found >= 0 { at + 2 + found + 2 } else { body.len }
+        } else if byte == '\'' || byte == '"' {
+            at = format_skip_quoted(body, at, byte)
+        } else if byte == '$' {
+            let length = format_dollar_tag(body, at)
+            if length < 0 {
+                at += 1
+            } else {
+                let tag = body[at..at + length]
+                let found = text.index(body[at + length..], tag)
+                let end = if found >= 0 { at + length + found + length } else { body.len }
+                bodies.push(Range { start: at, end })
+                at = end
+            }
+        } else {
+            at += 1
+        }
+    }
+    bodies
+}
+
+fn format_batch(body: str, dialect: Dialect) -> str {
+    if trim_whitespace(body).len == 0 {
+        return ""
+    }
+    var protected = body
+    var bodies: Range[] = []
+    let mark = text.from_char(1)
+    if dialect == Dialect.Postgres {
+        bodies = format_dollar_bodies(body)
+        if bodies.len > 0 {
+            var swapped = builder.builder()
+            var from = 0
+            for at, found in bodies {
+                builder.write(mut swapped, body[from..found.start])
+                builder.write(mut swapped, "'{mark}{at}{mark}'")
+                from = found.end
+            }
+            builder.write(mut swapped, body[from..])
+            protected = builder.to_str(swapped)
+        }
+    }
+    let formatter = new(Formatter {
+        tokens: format_tokens(protected, dialect),
+        index: 0,
+        out: builder.builder(),
+        levels: [],
+        spans: [],
+        previous: [],
+        inline_level: 0,
+        block_level: 0,
+    })
+    formatter.format_run()
+    var formatted = trim_whitespace(builder.to_str(formatter.out))
+    for at, found in bodies {
+        formatted = text.replace(formatted, "'{mark}{at}{mark}'", body[found.start..found.end])
+    }
+    formatted
+}
+
+fn format_batches(body: str) -> str {
+    var parts: str[] = []
+    var current = builder.builder()
+    var state = State.Code
+    let lines = text.split(body, '\n')
+    var pieces: FormatPiece[] = []
+    for line in lines {
+        if is_batch_separator(line, state, Dialect.TSql) {
+            pieces.push(FormatPiece { body: builder.to_str(current), separator: some(trim_whitespace(line)) })
+            builder.reset(mut current)
+        } else {
+            builder.write(mut current, line)
+            builder.write_byte(mut current, '\n')
+        }
+        state = end_state(line, state, Dialect.TSql)
+    }
+    pieces.push(FormatPiece { body: builder.to_str(current), separator: none })
+    for piece in pieces {
+        let formatted = format_batch(piece.body, Dialect.TSql)
+        var joined = formatted
+        match piece.separator {
+            some(line) => {
+                joined = if formatted.len == 0 { line } else { "{formatted}\n{line}" }
+            }
+            none => {}
+        }
+        if joined.len > 0 {
+            parts.push(joined)
+        }
+    }
+    text.join(parts, "\n")
+}
+
+struct FormatPiece {
+    body: str
+    separator: str?
+}
+
+/// Formats a script the way Rust's Format SQL does: a SQL Server script batch by batch with its `GO` lines kept, a Postgres script whole with its dollar-quoted bodies untouched. Line breaks leave as `ending`, and a script that ended with a line break still does.
+pub fn format_script(body: str, dialect: Dialect, ending: str) -> str {
+    let normalised = text.replace(body, "\r\n", "\n")
+    let formatted = match dialect {
+        Postgres => format_batch(normalised, dialect)
+        TSql => format_batches(normalised)
+    }
+    let tail = if text.ends_with(body, "\n") { "\n" } else { "" }
+    let joined = "{trim_whitespace(formatted)}{tail}"
+    text.replace(joined, "\n", ending)
+}

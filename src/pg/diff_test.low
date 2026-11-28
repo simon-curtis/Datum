@@ -1,0 +1,128 @@
+import core
+import std/testing
+import std/text
+
+fn definition(kind: core.Kind, name: str, qualified: str, ddl: str) -> Definition {
+    Definition { kind, name, qualified, ddl, columns: [], constraints: [] }
+}
+
+fn column(name: str, data_type: str, default_value: str?, not_null: bool) -> Column {
+    Column { name, data_type, collation: none, default_value, generated: none, not_null }
+}
+
+fn snapshot(schema: str, definitions: Definition[]) -> Snapshot {
+    Snapshot { schema, quoted: schema, definitions }
+}
+
+fn default_options() -> core.DiffOptions {
+    core.DiffOptions { ignore_owner: false, ignore_grants: false, ignore_whitespace: false }
+}
+
+fn owner_options() -> core.DiffOptions {
+    core.DiffOptions { ignore_owner: true, ignore_grants: false, ignore_whitespace: false }
+}
+
+fn expect_statuses(t: *testing.T, differences: core.Difference[], names: str[], statuses: core.DiffStatus[]) {
+    t.equal(differences.len, names.len)
+    if differences.len != names.len {
+        return
+    }
+    for i in 0..names.len {
+        t.equal(differences[i].name, names[i])
+        t.equal(differences[i].status, statuses[i])
+    }
+}
+
+fn test_a_changed_table_is_altered_in_place_with_removals_before_column_changes(t: *testing.T) {
+    let function = "CREATE OR REPLACE FUNCTION shop.touch()\n RETURNS integer\n LANGUAGE plpgsql\nAS $function$\nBEGIN\n\n    RETURN 1;\nEND;\n$function$;\n\nALTER FUNCTION shop.touch() OWNER TO app;"
+    let constraints = [Constraint { name: "orders_pkey", definition: "PRIMARY KEY (id)" }]
+    let wanted = Definition {
+        kind: core.Kind.Table,
+        name: "orders",
+        qualified: "shop.orders",
+        ddl: "CREATE TABLE shop.orders (\n    id integer NOT NULL,\n    total numeric(10,2) DEFAULT 0,\n    note text,\n    CONSTRAINT orders_pkey PRIMARY KEY (id)\n);\n\nALTER TABLE shop.orders OWNER TO app;\n\nGRANT SELECT ON TABLE shop.orders TO reader;\n\nCREATE INDEX orders_total ON shop.orders USING btree (total);",
+        columns: [column("id", "integer", none, true), column("total", "numeric(10,2)", "0", false), column("note", "text", none, false)],
+        constraints
+    }
+    let present = Definition {
+        kind: core.Kind.Table,
+        name: "orders",
+        qualified: "shop.orders",
+        ddl: "CREATE TABLE shop.orders (\n    id integer NOT NULL,\n    total integer,\n    legacy text,\n    CONSTRAINT orders_pkey PRIMARY KEY (id)\n);\n\nALTER TABLE shop.orders OWNER TO app;\n\nGRANT SELECT ON TABLE shop.orders TO writer;\n\nCREATE INDEX orders_old ON shop.orders USING btree (legacy);",
+        columns: [column("id", "integer", none, true), column("total", "integer", none, false), column("legacy", "text", none, false)],
+        constraints
+    }
+    let source = snapshot("shop", [wanted, definition(core.Kind.Function, "touch()", "shop.touch()", function)])
+    let target = snapshot("shop", [present, definition(core.Kind.View, "recent", "shop.recent", "CREATE OR REPLACE VIEW shop.recent AS\n SELECT 1;")])
+
+    let differences = compare(source, target, default_options())
+
+    expect_statuses(t, differences, ["touch()", "orders", "recent"], [core.DiffStatus.SourceOnly, core.DiffStatus.Different, core.DiffStatus.TargetOnly])
+    t.equal(differences[0].source, function)
+    let expected = [
+        "SET check_function_bodies = false;",
+        "DROP VIEW shop.recent;",
+        function,
+        "REVOKE SELECT ON TABLE shop.orders FROM writer;",
+        "DROP INDEX shop.orders_old;",
+        "ALTER TABLE shop.orders DROP COLUMN legacy;",
+        "ALTER TABLE shop.orders ALTER COLUMN total TYPE numeric(10,2) USING total::numeric(10,2);",
+        "ALTER TABLE shop.orders ALTER COLUMN total SET DEFAULT 0;",
+        "ALTER TABLE shop.orders ADD COLUMN note text;",
+        "GRANT SELECT ON TABLE shop.orders TO reader;",
+        "CREATE INDEX orders_total ON shop.orders USING btree (total);",
+        "RESET check_function_bodies;"
+    ]
+    t.equal(script(differences), text.join(expected, "\n\n"))
+}
+
+fn test_another_schema_is_matched_by_name_with_enums_extended_and_sequence_ownership_last(t: *testing.T) {
+    let source = snapshot("shop", [
+        definition(core.Kind.Domain, "code", "shop.code", "CREATE DOMAIN shop.code AS text;\n\nALTER DOMAIN shop.code OWNER TO app;"),
+        definition(core.Kind.Type, "mood", "shop.mood", "CREATE TYPE shop.mood AS ENUM (\n    'sad',\n    'ok',\n    'happy'\n);\n\nALTER TYPE shop.mood OWNER TO app;"),
+        definition(core.Kind.Sequence, "ids", "shop.ids", "CREATE SEQUENCE shop.ids\n    AS bigint\n    INCREMENT BY 1;\n\nALTER SEQUENCE shop.ids OWNED BY shop.orders.id;"),
+        definition(core.Kind.Table, "orders", "shop.orders", "CREATE TABLE shop.orders (\n    id bigint DEFAULT nextval('shop.ids'::regclass)\n);")
+    ])
+    let target = snapshot("audit", [
+        definition(core.Kind.Domain, "code", "audit.code", "CREATE DOMAIN audit.code AS text;\n\nALTER DOMAIN audit.code OWNER TO admin;"),
+        definition(core.Kind.Type, "mood", "audit.mood", "CREATE TYPE audit.mood AS ENUM (\n    'sad',\n    'happy'\n);"),
+        definition(core.Kind.Sequence, "ids", "audit.ids", "CREATE SEQUENCE audit.ids\n    AS bigint\n    INCREMENT BY 5;")
+    ])
+
+    let differences = compare(source, target, owner_options())
+
+    expect_statuses(t, differences, ["code", "mood", "ids", "orders"], [core.DiffStatus.Identical, core.DiffStatus.Different, core.DiffStatus.Different, core.DiffStatus.SourceOnly])
+    let expected = [
+        "ALTER TYPE audit.mood ADD VALUE 'ok' AFTER 'sad';",
+        "ALTER SEQUENCE audit.ids\n    AS bigint\n    INCREMENT BY 1;",
+        "CREATE TABLE audit.orders (\n    id bigint DEFAULT nextval('audit.ids'::regclass)\n);",
+        "ALTER SEQUENCE audit.ids OWNED BY audit.orders.id;"
+    ]
+    t.equal(script(differences), text.join(expected, "\n\n"))
+}
+
+fn test_whole_databases_create_schemas_first_and_change_their_owner_in_place(t: *testing.T) {
+    let source = snapshot("", [
+        definition(core.Kind.Schema, "audit", "audit", "CREATE SCHEMA IF NOT EXISTS audit AUTHORIZATION app;"),
+        definition(core.Kind.Schema, "sales", "sales", "CREATE SCHEMA IF NOT EXISTS sales AUTHORIZATION app;"),
+        definition(core.Kind.Table, "audit.log", "audit.log", "CREATE TABLE audit.log (\n    id integer\n);")
+    ])
+    let target = snapshot("", [definition(core.Kind.Schema, "sales", "sales", "CREATE SCHEMA IF NOT EXISTS sales AUTHORIZATION admin;")])
+
+    let differences = compare(source, target, default_options())
+    let expected = [
+        "CREATE SCHEMA IF NOT EXISTS audit AUTHORIZATION app;",
+        "ALTER SCHEMA sales OWNER TO app;",
+        "CREATE TABLE audit.log (\n    id integer\n);"
+    ]
+    t.equal(script(differences), text.join(expected, "\n\n"))
+
+    let ignoring = compare(source, target, owner_options())
+    var identical = false
+    for difference in ignoring {
+        if difference.name == "sales" && difference.status == core.DiffStatus.Identical {
+            identical = true
+        }
+    }
+    t.is_true(identical)
+}

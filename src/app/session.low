@@ -1,0 +1,288 @@
+import std/file
+import std/json
+import std/sync
+import std/text
+import std/unicode
+import rope
+
+const session_file = "session.json"
+const held_extension = "sql"
+const selection_length = 2
+
+pub struct Tab {
+    pub id: u64
+    pub title: str
+    pub path: str? = none
+    pub modified: SystemTime? = none
+    pub dirty: bool = false
+    pub profile: str? = none
+    pub connection: str? = none
+    pub database: str? = none
+    pub selection: u64[] = [0, 0]
+}
+
+pub struct Snapshot {
+    pub tab: Tab
+    pub revision: u64
+    pub text: rope.Rope
+}
+
+struct Record {
+    tabs: Tab[]
+    active: i64
+    untitled: i64
+    recent: str[]? = none
+}
+
+pub struct Restored {
+    pub tab: Tab
+    pub opened: Opened
+}
+
+pub struct Loaded {
+    pub tabs: Restored[] = []
+    pub active: i64 = 0
+    pub recent: str[] = []
+    pub problems: str[] = []
+}
+
+struct Stored {
+    generation: i64
+}
+
+pub struct Store {
+    directory: str
+    guard: sync.Mutex
+    stored: *Stored
+}
+
+struct HeldText {
+    id: u64
+    text: rope.Rope
+}
+
+pub struct Job {
+    store: Store
+    generation: i64
+    record: Record
+    content: str
+    texts: HeldText[]
+}
+
+pub struct Session {
+    store: Store
+    resumed: bool
+    generation: i64
+    written: [u64: u64]
+    last: str?
+}
+
+pub fn tab_held(tab: Tab) -> bool {
+    tab.path == none || tab.dirty
+}
+
+fn held_name(id: u64) -> str {
+    "{id}.{held_extension}"
+}
+
+fn held_path(store: Store, id: u64) -> str {
+    file.child_path(store.directory, held_name(id))
+}
+
+fn session_path(store: Store) -> str {
+    file.child_path(store.directory, session_file)
+}
+
+fn record_content(record: Record) -> str {
+    json.serialize_with(record, json.Options { indent: 2, omit_none: true })
+}
+
+fn invalid_record(record: Record) -> str? {
+    if record.active < 0 || record.untitled < 0 {
+        return "a position is negative"
+    }
+    for tab in record.tabs {
+        if tab.selection.len != selection_length {
+            return "the selection of {tab.title} is not a start and an end"
+        }
+    }
+    none
+}
+
+fn reopen(store: Store, tab: Tab) -> Opened ! SettingsError {
+    var held: str? = none
+    if tab_held(tab) {
+        let location = held_path(store, tab.id)
+        let content = file.read_text(location) catch {
+            error => fail SettingsError.Message("{tab.title} cannot be reopened: {location} cannot be read: {describe_io(error)}")
+        }
+        if !unicode.utf8_valid(content) {
+            fail SettingsError.Message("{tab.title} cannot be reopened: {location} cannot be read: stream did not contain valid UTF-8")
+        }
+        held = content
+    }
+    match tab.path {
+        some(path) => match held {
+            some(content) => resumed_document(path, tab.modified, content)
+            none => open_document(path)?
+        }
+        none => untitled_document(tab.title, held ?? "")
+    }
+}
+
+pub fn load_session(store: Store) -> Loaded ! SettingsError {
+    let location = session_path(store)
+    let content = read_if_present(location) catch {
+        error => fail SettingsError.Message("{location} cannot be read: {describe_io(error)}")
+    }
+    let data = content ?? return Loaded {}
+    let record = json.deserialize[Record](bytes(data)) catch {
+        error => fail SettingsError.Message("{location} is not a valid session: {describe_serde(error)}")
+    }
+    let invalid = invalid_record(record)
+    match invalid {
+        some(reason) => fail SettingsError.Message("{location} is not a valid session: {reason}")
+        none => {}
+    }
+    var loaded = Loaded { active: record.active, recent: record.recent ?? [] }
+    for tab in record.tabs {
+        let opened = reopen(store, tab) catch {
+            Message(problem) => {
+                loaded.problems.push(problem)
+                continue
+            }
+        }
+        loaded.tabs.push(Restored { tab, opened })
+    }
+    loaded
+}
+
+fn write_held(store: Store, held: HeldText) ! SettingsError {
+    let location = held_path(store, held.id)
+    let temporary = with_extension(location, "{held_extension}.saving")
+    write_rope_file(temporary, held.text, false) catch {
+        error => fail SettingsError.Message("{temporary} cannot be written: {describe_io(error)}")
+    }
+    file.rename(temporary, location) catch {
+        error => fail SettingsError.Message("{location} cannot be replaced: {describe_io(error)}")
+    }
+}
+
+fn is_listed(names: str[], name: str) -> bool {
+    for listed in names {
+        if listed == name {
+            return true
+        }
+    }
+    false
+}
+
+fn prune(store: Store, record: Record) ! SettingsError {
+    var kept: str[] = []
+    for tab in record.tabs {
+        if tab_held(tab) {
+            kept.push(held_name(tab.id))
+        }
+    }
+    let names = file.list(store.directory) catch {
+        error => fail SettingsError.Message("{store.directory} cannot be listed: {describe_io(error)}")
+    }
+    for name in names {
+        let held_text = name.len > held_extension.len + 1 && text.ends_with(name, ".{held_extension}")
+        if !held_text || is_listed(kept, name) {
+            continue
+        }
+        let location = file.child_path(store.directory, name)
+        file.remove(location) catch {
+            NotFound => {}
+            error => fail SettingsError.Message("{location} cannot be removed: {describe_io(error)}")
+        }
+    }
+}
+
+fn write_store(store: Store, job: Job) ! SettingsError {
+    sync.lock(store.guard)
+    defer sync.unlock(store.guard)
+    if store.stored.generation >= job.generation {
+        return
+    }
+    file.mkdir_all(store.directory) catch {
+        error => fail SettingsError.Message("{store.directory} cannot be created: {describe_io(error)}")
+    }
+    for held in job.texts {
+        write_held(store, held)?
+    }
+    write_json_file(session_path(store), job.content)?
+    prune(store, job.record)?
+    store.stored.generation = job.generation
+}
+
+pub fn write_job(job: Job) ! SettingsError {
+    job.store.write_store(job)?
+}
+
+pub fn job_text_ids(job: Job) -> u64[] {
+    var ids: u64[] = []
+    for held in job.texts {
+        ids.push(held.id)
+    }
+    ids
+}
+
+pub fn new_session(directory: str) -> Session {
+    let store = Store { directory, guard: sync.mutex(), stored: new(Stored { generation: 0 }) }
+    Session { store, resumed: false, generation: 0, written: [:], last: none }
+}
+
+pub fn session_store(session: Session) -> Store {
+    session.store
+}
+
+pub fn session_resume(mut session: Session, ids: u64[]) {
+    let written: [u64: u64] = [:]
+    for id in ids {
+        written[id] = 0
+    }
+    session.written = written
+    session.resumed = true
+}
+
+pub fn session_forget(mut session: Session) {
+    session.written = [:]
+    session.last = none
+}
+
+fn recent_kept(recent: str[]) -> str[]? {
+    if recent.len == 0 {
+        return none
+    }
+    recent
+}
+
+pub fn session_job(mut session: Session, snapshots: Snapshot[], active: i64, untitled: i64, recent: str[]) -> Job? {
+    if !session.resumed {
+        return none
+    }
+    var texts: HeldText[] = []
+    let written: [u64: u64] = [:]
+    var tabs: Tab[] = []
+    for snapshot in snapshots {
+        tabs.push(snapshot.tab)
+        if !tab_held(snapshot.tab) {
+            continue
+        }
+        written[snapshot.tab.id] = snapshot.revision
+        if session.written[snapshot.tab.id] != snapshot.revision {
+            texts.push(HeldText { id: snapshot.tab.id, text: snapshot.text })
+        }
+    }
+    let record = Record { tabs, active, untitled, recent: recent_kept(recent) }
+    let content = record_content(record)
+    if texts.len == 0 && session.last == content {
+        return none
+    }
+    session.generation += 1
+    session.written = written
+    session.last = content
+    Job { store: session.store, generation: session.generation, record, content, texts }
+}

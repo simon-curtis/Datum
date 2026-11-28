@@ -1,0 +1,258 @@
+import core
+import islands = std/ui/islands
+import profiles
+import std/maps
+import std/testing
+import std/text
+
+const tree_test_server: str = "1"
+
+fn tree_test_source() -> TreeSource {
+    TreeSource { kind: profiles.Kind.SqlServer, databases: [], colour: "" }
+}
+
+fn tree_test_database(name: str) -> core.Node {
+    core.new_node(core.Path.Database(name), some("ONLINE"))
+}
+
+fn tree_test_databases() -> core.Node[] {
+    [tree_test_database("master"), tree_test_database("tempdb"), tree_test_database("Sales"), tree_test_database("Archive")]
+}
+
+fn tree_test_table(schema: str, name: str) -> core.Node {
+    core.new_node(core.Path.Object("Sales", core.Folder.Tables, schema, name), none)
+}
+
+fn tree_test_filled(tree: ServerTree, server: str, path: core.Path, load: TreeLoad) -> ServerTree {
+    var next = tree_cached(tree, server, path, load)
+    match load {
+        Loaded(_) => {
+            if core.paths_equal(path, core.Path.Server) {
+                var verified = maps.clone(tree.verified)
+                verified[server] = true
+                next.verified = verified
+            }
+        }
+        _ => {}
+    }
+    next
+}
+
+fn tree_test_loaded(tree: ServerTree, path: core.Path, nodes: core.Node[]) -> ServerTree {
+    tree_test_filled(tree, tree_test_server, path, TreeLoad.Loaded(nodes))
+}
+
+fn tree_test_open(tree: ServerTree, key: str) -> ServerTree {
+    tree_opened(tree, key, TreeOpen { server: tree_test_server })
+}
+
+fn tree_test_connected() -> ServerTree {
+    let loaded = tree_test_loaded(ServerTree {}, core.Path.Server, tree_test_databases())
+    tree_test_open(loaded, tree_key_databases(tree_test_server))
+}
+
+fn tree_test_names(rows: ServerRow[]) -> str[] {
+    var names: str[] = []
+    for row in rows {
+        let pad = text.repeat("  ", row.depth - 1)
+        names.push("{pad}{row.label}")
+    }
+    names
+}
+
+fn tree_test_rows(tree: ServerTree, source: TreeSource) -> ServerRow[] {
+    tree_rows_under(tree, tree_test_server, source, 1)
+}
+
+fn tree_test_span(names: str[], from: i64, to: i64) -> str[] {
+    var kept: str[] = []
+    for at in from..to {
+        kept.push(names[at])
+    }
+    kept
+}
+
+fn tree_test_row(rows: ServerRow[], label: str) -> ServerRow {
+    for row in rows {
+        if row.label == label {
+            return row
+        }
+    }
+    panic("no row is labelled {label}")
+}
+
+fn test_an_open_sql_server_lists_its_databases_then_its_security_and_agent_sections(t: *testing.T) {
+    let rows = tree_test_rows(tree_test_connected(), tree_test_source())
+    t.equal_slice(tree_test_names(rows), ["Databases", "  System Databases", "  Sales", "  Archive", "Security", "SQL Server Agent"])
+    t.equal(tree_test_row(rows, "Sales").detail, "ONLINE")
+    t.equal(tree_test_row(rows, "Databases").glyph, "database")
+    t.equal(tree_test_row(rows, "System Databases").glyph, "folder")
+    t.is_true(tree_test_row(rows, "System Databases").quiet)
+}
+
+fn test_system_databases_sit_under_their_own_folder_and_the_connection_filter_hides_the_rest(t: *testing.T) {
+    let opened = tree_test_open(tree_test_connected(), tree_key_system(tree_test_server))
+    let source = TreeSource { kind: profiles.Kind.SqlServer, databases: ["sales"], colour: "" }
+    let rows = tree_test_rows(opened, source)
+    t.equal_slice(tree_test_names(rows), ["Databases", "  System Databases", "    master", "    tempdb", "  Sales", "Security", "SQL Server Agent"])
+}
+
+fn test_a_connection_that_has_not_listed_its_databases_shows_connecting_and_a_failed_list_shows_its_reason(t: *testing.T) {
+    let waiting = tree_test_rows(ServerTree {}, tree_test_source())
+    t.equal_slice(tree_test_names(waiting), ["Connecting…"])
+    t.is_false(waiting[0].failed)
+    let failed = tree_test_filled(ServerTree {}, tree_test_server, core.Path.Server, TreeLoad.Failed("login failed"))
+    let rows = tree_test_rows(failed, tree_test_source())
+    t.equal_slice(tree_test_names(rows), ["login failed"])
+    t.is_true(rows[0].failed)
+    t.is_true(tree_failed(failed, tree_test_server))
+}
+
+fn test_an_empty_database_list_shows_none_and_a_folder_being_read_shows_loading(t: *testing.T) {
+    let empty = tree_test_loaded(tree_test_connected(), core.Path.Server, [])
+    t.equal_slice(tree_test_span(tree_test_names(tree_test_rows(empty, tree_test_source())), 0, 3), ["Databases", "  System Databases", "  None"])
+    let folder = core.Path.Folder("Sales", core.Folder.Tables)
+    var tree = tree_test_database_tree()
+    tree = tree_test_filled(tree, tree_test_server, folder, TreeLoad.Loading(1))
+    tree = tree_test_open(tree, tree_key_path(tree_test_server, folder))
+    let rows = tree_test_rows(tree, tree_test_source())
+    t.equal_slice(tree_test_span(tree_test_names(rows), 3, 5), ["    Tables", "      Loading…"])
+    t.is_false(rows[4].failed)
+}
+
+fn tree_test_database_tree() -> ServerTree {
+    let sales = core.Path.Database("Sales")
+    var tree = tree_test_connected()
+    tree = tree_test_loaded(tree, sales, core.path_fixed(sales) ?? [])
+    tree_test_open(tree, tree_key_path(tree_test_server, sales))
+}
+
+fn test_a_database_lists_its_kinds_in_the_usual_order_and_folds_the_rare_ones(t: *testing.T) {
+    let rows = tree_test_rows(tree_test_database_tree(), tree_test_source())
+    let names = tree_test_names(rows)
+    t.equal(names[2], "  Sales")
+    t.equal_slice(tree_test_span(names, 3, 11), ["    Tables", "    Views", "    Functions", "    Procedures", "    Sequences", "    Types", "    Security", "    2 more object types"])
+    let folded = tree_test_row(rows, "2 more object types")
+    t.equal_slice(folded.names, ["Synonyms", "Database Triggers"])
+    t.equal(folded.kind, RowKind.More)
+}
+
+fn test_opening_the_folded_row_lists_the_rare_kinds_one_level_in(t: *testing.T) {
+    let sales = core.Path.Database("Sales")
+    let opened = tree_test_open(tree_test_database_tree(), tree_key_more(tree_test_server, sales))
+    let names = tree_test_names(tree_test_rows(opened, tree_test_source()))
+    t.equal_slice(tree_test_span(names, 10, 13), ["    2 more object types", "      Synonyms", "      Database Triggers"])
+}
+
+fn test_the_objects_of_a_folder_group_under_their_schema_and_open_to_their_parts(t: *testing.T) {
+    let folder = core.Path.Folder("Sales", core.Folder.Tables)
+    let orders = core.Path.Object("Sales", core.Folder.Tables, "dbo", "Orders")
+    var tree = tree_test_database_tree()
+    tree = tree_test_loaded(tree, folder, [tree_test_table("dbo", "Orders"), tree_test_table("dbo", "Customers"), tree_test_table("sales", "Targets")])
+    tree = tree_test_open(tree, tree_key_path(tree_test_server, folder))
+    var rows = tree_test_rows(tree, tree_test_source())
+    t.equal_slice(tree_test_span(tree_test_names(rows), 3, 6), ["    Tables", "      dbo", "      sales"])
+    tree = tree_test_open(tree, tree_key_schema(tree_test_server, folder, "dbo"))
+    rows = tree_test_rows(tree, tree_test_source())
+    t.equal_slice(tree_test_span(tree_test_names(rows), 3, 8), ["    Tables", "      dbo", "        Orders", "        Customers", "      sales"])
+    t.equal(tree_test_row(rows, "Orders").glyph, "table")
+    tree = tree_test_loaded(tree, orders, core.path_fixed(orders) ?? [])
+    tree = tree_test_open(tree, tree_key_path(tree_test_server, orders))
+    rows = tree_test_rows(tree, tree_test_source())
+    t.equal_slice(tree_test_span(tree_test_names(rows), 5, 12), ["        Orders", "          Columns", "          Keys", "          Constraints", "          Triggers", "          Indexes", "          Statistics"])
+}
+
+fn test_a_folder_with_no_objects_shows_none_in_place_of_schemas(t: *testing.T) {
+    let folder = core.Path.Folder("Sales", core.Folder.Tables)
+    var tree = tree_test_database_tree()
+    tree = tree_test_loaded(tree, folder, [])
+    tree = tree_test_open(tree, tree_key_path(tree_test_server, folder))
+    let names = tree_test_names(tree_test_rows(tree, tree_test_source()))
+    t.equal_slice(tree_test_span(names, 3, 5), ["    Tables", "      None"])
+}
+
+fn test_paths_that_differ_never_share_a_key(t: *testing.T) {
+    let split = core.Path.Object("a", core.Folder.Tables, "bc", "d")
+    let shifted = core.Path.Object("ab", core.Folder.Tables, "c", "d")
+    t.not_equal(tree_path_key(split), tree_path_key(shifted))
+    let table = core.Path.Object("a", core.Folder.Tables, "b", "c")
+    let view = core.Path.Object("a", core.Folder.Views, "b", "c")
+    t.not_equal(tree_path_key(table), tree_path_key(view))
+    let one = core.Path.Item(new(core.Path.Database("x")), "y")
+    let other = core.Path.Item(new(core.Path.Database("xy")), "")
+    t.not_equal(tree_path_key(one), tree_path_key(other))
+    t.not_equal(tree_key_path("1", core.Path.Server), tree_key_path("11", core.Path.Server))
+}
+
+fn test_forgetting_a_connection_keeps_what_belongs_to_the_others(t: *testing.T) {
+    var tree = tree_test_connected()
+    tree = tree_test_filled(tree, "2", core.Path.Server, TreeLoad.Loaded(tree_test_databases()))
+    tree = tree_opened(tree, tree_key_databases("2"), TreeOpen { server: "2" })
+    let forgotten = tree_forgotten(tree, tree_test_server)
+    t.is_none(tree_load_of(forgotten, tree_test_server, core.Path.Server))
+    t.is_false(tree_held(forgotten, tree_test_server))
+    t.is_true(tree_verified(forgotten, "2"))
+    t.is_true(tree_is_open(forgotten, tree_key_databases("2")))
+}
+
+fn tree_test_every_path() -> core.Path[] {
+    var paths: core.Path[] = [core.Path.Server, core.Path.Database("d")]
+    let object = core.Path.Object("d", core.Folder.Tables, "s", "o")
+    for folder in core.all_folders() {
+        paths.push(core.Path.Folder("d", folder))
+        paths.push(core.Path.Object("d", folder, "s", "o"))
+    }
+    paths.push(core.Path.Column("d", core.Folder.Tables, "s", "o", "c"))
+    for part in [core.Part.Columns, core.Part.Keys, core.Part.Constraints, core.Part.Triggers, core.Part.Indexes, core.Part.Statistics, core.Part.Parameters] {
+        let owner = core.Path.Part(new(object), part)
+        paths.push(owner)
+        paths.push(core.Path.Item(new(owner), "i"))
+    }
+    for section in [core.Section.Security, core.Section.Logins, core.Section.ServerRoles, core.Section.Credentials, core.Section.Agent, core.Section.Jobs, core.Section.Alerts, core.Section.Operators, core.Section.Users, core.Section.Roles, core.Section.Schemas, core.Section.Sequences, core.Section.Types, core.Section.Synonyms, core.Section.DatabaseTriggers] {
+        let owner = core.Path.Section(none, section)
+        paths.push(owner)
+        paths.push(core.Path.Item(new(owner), "i"))
+    }
+    for kind in core.all_kinds() {
+        paths.push(core.path_group(core.Path.Server, kind))
+        paths.push(core.Path.Entry(new(core.Path.Server), kind, 1, "e", ""))
+    }
+    paths
+}
+
+fn test_every_node_the_catalog_can_name_gets_an_icon_the_app_carries(t: *testing.T) {
+    for path in tree_test_every_path() {
+        t.is_true(islands.icon_known(tree_glyph(path, false)))
+        t.is_true(islands.icon_known(tree_glyph(path, true)))
+    }
+}
+
+fn test_icons_tell_a_table_from_a_view_and_an_open_unnamed_folder_from_a_closed_one(t: *testing.T) {
+    let table = tree_glyph(core.Path.Object("d", core.Folder.Tables, "s", "o"), false)
+    let view = tree_glyph(core.Path.Object("d", core.Folder.Views, "s", "o"), false)
+    t.not_equal(table, view)
+    let unnamed = core.Path.Section(none, core.Section.Synonyms)
+    t.not_equal(tree_glyph(unnamed, true), tree_glyph(unnamed, false))
+    let named = core.Path.Folder("d", core.Folder.Tables)
+    t.equal(tree_glyph(named, true), tree_glyph(named, false))
+}
+
+fn test_a_part_keeps_the_place_the_catalog_gave_it_among_its_siblings(t: *testing.T) {
+    let object = core.Path.Object("d", core.Folder.Tables, "s", "o")
+    let keys = core.new_node(core.Path.Part(new(object), core.Part.Keys), none)
+    let item = core.new_node(core.Path.Item(new(object), "i"), none)
+    let ordered = tree_ranked([keys, item])
+    t.is_true(core.paths_equal(ordered[0].path, keys.path))
+    t.is_true(core.paths_equal(ordered[1].path, item.path))
+}
+
+fn test_only_groupings_with_no_icon_of_their_own_are_folded_away(t: *testing.T) {
+    t.is_true(tree_rare(core.Path.Section(none, core.Section.Synonyms)))
+    t.is_false(tree_rare(core.Path.Folder("d", core.Folder.Tables)))
+    t.is_false(tree_rare(core.Path.Database("d")))
+}
+
+fn test_a_table_or_view_opens_as_a_query_for_its_own_engine(t: *testing.T) {
+    t.equal(tree_select_top(profiles.Kind.SqlServer, "dbo", "Or]ders"), "SELECT TOP (1000) *\r\nFROM [dbo].[Or]]ders]\r\nORDER BY 1 DESC;\r\n")
+    t.equal(tree_select_top(profiles.Kind.Postgres, "public", "or\"ders"), "SELECT *\r\nFROM \"public\".\"or\"\"ders\"\r\nORDER BY 1 DESC\r\nLIMIT 1000;\r\n")
+}

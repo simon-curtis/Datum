@@ -1,0 +1,503 @@
+import core
+import islands = std/ui/islands
+import mssql
+import std/slices
+import std/text
+import std/ui
+
+pub const security_permission_dialog_id: str = "security-permission-dialog"
+pub const security_permission_filter_id: str = "security-permission-filter"
+pub const security_permission_rows: i64 = 8
+
+/// Who the permissions belong to: a login or server role, which hold server permissions, or a user or database role of `database`, which hold the permissions of what that database holds.
+pub struct SecurityPermissionModel {
+    pub grantee: str
+    pub scoped: bool
+    pub database: str
+}
+
+pub struct SecurityName {
+    pub schema: str
+    pub name: str
+}
+
+/// What the form is showing: the kind of securable, the securables of that kind found, the one chosen, and the permissions read for it with the state the person has put each in, 0 for none, 1 for Grant, 2 for With grant and 3 for Deny.
+pub struct SecurityPermissionState {
+    pub kind: mssql.SecurableKind
+    pub names: SecurityName[]
+    pub filter: str
+    pub chosen: i64
+    pub loading: bool
+    pub ticket: i64
+    pub failure: str
+    pub before: mssql.PermissionEntry[]
+    pub states: i64[]
+    pub columns: str[]
+    pub column_permission: i64
+    pub column_states: i64[]
+}
+
+/// The kinds of securable a user or database role can hold permissions on, in the order they are offered.
+pub fn security_permission_kinds() -> mssql.SecurableKind[] {
+    [mssql.SecurableKind.Database, mssql.SecurableKind.Schema, mssql.SecurableKind.Table, mssql.SecurableKind.View, mssql.SecurableKind.Procedure, mssql.SecurableKind.Function, mssql.SecurableKind.TableFunction, mssql.SecurableKind.Sequence, mssql.SecurableKind.Type]
+}
+
+fn security_permission_kind_label(kind: mssql.SecurableKind) -> str {
+    match kind {
+        Server => "Server"
+        Database => "Database"
+        Schema => "Schema"
+        Table => "Table"
+        View => "View"
+        Procedure => "Procedure"
+        Function => "Function"
+        TableFunction => "Table function"
+        Sequence => "Sequence"
+        Type => "Type"
+    }
+}
+
+fn security_state_code(state: mssql.PermissionState) -> i64 {
+    match state {
+        Unset => 0
+        Grant => 1
+        WithGrant => 2
+        Deny => 3
+    }
+}
+
+fn security_code_state(code: i64) -> mssql.PermissionState {
+    match code {
+        1 => mssql.PermissionState.Grant
+        2 => mssql.PermissionState.WithGrant
+        3 => mssql.PermissionState.Deny
+        _ => mssql.PermissionState.Unset
+    }
+}
+
+fn security_zeros(count: i64) -> i64[] {
+    var codes: i64[] = []
+    for _ in 0..count {
+        codes.push(0)
+    }
+    codes
+}
+
+/// The permissions held, from the rows of `security_permissions_statement`.
+pub fn security_permission_entries(table: core.Table) -> mssql.PermissionEntry[] {
+    var entries: mssql.PermissionEntry[] = []
+    for row in table.rows {
+        entries.push(mssql.PermissionEntry { permission: security_cell(row, 0), column: security_cell(row, 2), state: mssql.security_state_of(security_cell(row, 1)) })
+    }
+    entries
+}
+
+fn security_entry_code(entries: mssql.PermissionEntry[], permission: str, column: str) -> i64 {
+    for entry in entries {
+        if entry.permission == permission && entry.column == column {
+            return security_state_code(entry.state)
+        }
+    }
+    0
+}
+
+/// The state each permission the kind offers is in among `entries`.
+pub fn security_permission_states_of(kind: mssql.SecurableKind, entries: mssql.PermissionEntry[]) -> i64[] {
+    var codes: i64[] = []
+    for permission in mssql.security_permissions_of(kind) {
+        codes.push(security_entry_code(entries, permission, ""))
+    }
+    codes
+}
+
+/// The state each column of the securable is in for each of the column permissions, one run of columns after another.
+pub fn security_permission_column_states_of(columns: str[], entries: mssql.PermissionEntry[]) -> i64[] {
+    var codes: i64[] = []
+    for permission in mssql.security_column_permissions() {
+        for column in columns {
+            codes.push(security_entry_code(entries, permission, column))
+        }
+    }
+    codes
+}
+
+/// The permissions the person has put the securable in, those with no state left out.
+pub fn security_permission_after(state: SecurityPermissionState) -> mssql.PermissionEntry[] {
+    var after: mssql.PermissionEntry[] = []
+    for position, permission in mssql.security_permissions_of(state.kind) {
+        let code = state.states[position]
+        if code != 0 {
+            after.push(mssql.PermissionEntry { permission, column: "", state: security_code_state(code) })
+        }
+    }
+    if !mssql.security_has_columns(state.kind) {
+        return after
+    }
+    for position, permission in mssql.security_column_permissions() {
+        for at, column in state.columns {
+            let code = state.column_states[position * state.columns.len + at]
+            if code != 0 {
+                after.push(mssql.PermissionEntry { permission, column, state: security_code_state(code) })
+            }
+        }
+    }
+    after
+}
+
+/// The permissions held that the form offers a state for. The rest are left as they are, so saving never revokes what the form cannot show.
+pub fn security_permission_listed(state: SecurityPermissionState) -> mssql.PermissionEntry[] {
+    let offered = mssql.security_permissions_of(state.kind)
+    let columned = mssql.security_column_permissions()
+    var listed: mssql.PermissionEntry[] = []
+    for entry in state.before {
+        if entry.column == "" && slices.contains(offered, entry.permission) {
+            listed.push(entry)
+        }
+        if entry.column != "" && mssql.security_has_columns(state.kind) && slices.contains(columned, entry.permission) && slices.contains(state.columns, entry.column) {
+            listed.push(entry)
+        }
+    }
+    listed
+}
+
+/// The securable the form is on, or none until one is chosen.
+pub fn security_permission_securable(model: SecurityPermissionModel, state: SecurityPermissionState) -> mssql.Securable? {
+    match state.kind {
+        Server => some(mssql.Securable { kind: mssql.SecurableKind.Server, database: "", schema: "", name: "" })
+        Database => some(mssql.Securable { kind: mssql.SecurableKind.Database, database: model.database, schema: "", name: "" })
+        _ => {
+            if state.chosen < 0 || state.chosen >= state.names.len {
+                return none
+            }
+            let found = state.names[state.chosen]
+            some(mssql.Securable { kind: state.kind, database: model.database, schema: found.schema, name: found.name })
+        }
+    }
+}
+
+/// The steps that bring the permissions on the chosen securable to the states the person set, and the reason there is nothing to save yet.
+pub fn security_permission_plan(model: SecurityPermissionModel, state: SecurityPermissionState) -> SecurityPlan {
+    if state.failure != "" {
+        return SecurityPlan { steps: [], problem: some(state.failure) }
+    }
+    let securable = security_permission_securable(model, state) ?? return SecurityPlan { steps: [], problem: some("Choose what to set permissions on") }
+    if state.loading {
+        return SecurityPlan { steps: [], problem: some("Reading the permissions held") }
+    }
+    let steps = mssql.security_permission_steps(securable, model.grantee, security_permission_listed(state), security_permission_after(state))
+    SecurityPlan { steps, problem: none }
+}
+
+/// `state` for a securable of `kind` whose permissions are still to be read.
+pub fn security_permission_switched(state: SecurityPermissionState, kind: mssql.SecurableKind) -> SecurityPermissionState {
+    var next = state
+    next.kind = kind
+    next.names = []
+    next.filter = ""
+    next.chosen = -1
+    next.loading = true
+    next.ticket = state.ticket + 1
+    next.failure = ""
+    next.before = []
+    next.states = security_zeros(mssql.security_permissions_of(kind).len)
+    next.columns = []
+    next.column_permission = 0
+    next.column_states = []
+    next
+}
+
+/// `state` with the permission at `at` put in `code`.
+pub fn security_permission_set(state: SecurityPermissionState, at: i64, code: i64) -> SecurityPermissionState {
+    var next = state
+    next.states = slice_replaced(state.states, at, code)
+    next
+}
+
+/// `state` with the column at `at` put in `code` for the column permission being edited.
+pub fn security_permission_column_set(state: SecurityPermissionState, at: i64, code: i64) -> SecurityPermissionState {
+    var next = state
+    next.column_states = slice_replaced(state.column_states, state.column_permission * state.columns.len + at, code)
+    next
+}
+
+fn security_permission_empty(kind: mssql.SecurableKind) -> SecurityPermissionState {
+    SecurityPermissionState { kind, names: [], filter: "", chosen: -1, loading: false, ticket: 0, failure: "", before: [], states: security_zeros(mssql.security_permissions_of(kind).len), columns: [], column_permission: 0, column_states: [] }
+}
+
+fn security_permission_statements(model: SecurityPermissionModel, securable: mssql.Securable) -> str[] {
+    var statements = [mssql.security_permissions_statement(securable, model.grantee)]
+    if mssql.security_has_columns(securable.kind) {
+        statements.push(mssql.security_columns_statement(securable.database, securable.schema, securable.name))
+    }
+    statements
+}
+
+fn security_permission_arrived(values: ui.Signal[SecurityPermissionState], tables: core.Table[]) {
+    ui.update(values, fn(security_permission: SecurityPermissionState) -> SecurityPermissionState {
+        var next = security_permission
+        next.loading = false
+        next.before = security_permission_entries(tables[0])
+        next.states = security_permission_states_of(security_permission.kind, next.before)
+        if tables.len > 1 {
+            next.columns = security_column(tables[1], 0)
+            next.column_states = security_permission_column_states_of(next.columns, next.before)
+        }
+        next
+    })
+}
+
+fn security_permission_failed(values: ui.Signal[SecurityPermissionState], reason: str) {
+    ui.update(values, fn(security_permission: SecurityPermissionState) -> SecurityPermissionState {
+        var next = security_permission
+        next.loading = false
+        next.failure = reason
+        next
+    })
+}
+
+fn security_permission_read(state: ui.Signal[Shell], server: str, model: SecurityPermissionModel, values: ui.Signal[SecurityPermissionState], securable: mssql.Securable) {
+    let ticket = ui.get(values).ticket
+    let current = fn() -> bool { ui.get(values).ticket == ticket }
+    let shown = fn(tables: core.Table[]) { security_permission_arrived(values, tables) }
+    let failed = fn(reason: str) { security_permission_failed(values, reason) }
+    security_read_again(state, server, security_permission_statements(model, securable), current, shown, failed)
+}
+
+fn security_permission_names_arrived(values: ui.Signal[SecurityPermissionState], tables: core.Table[]) {
+    ui.update(values, fn(security_permission: SecurityPermissionState) -> SecurityPermissionState {
+        var next = security_permission
+        var names: SecurityName[] = []
+        for row in tables[0].rows {
+            names.push(SecurityName { schema: security_cell(row, 0), name: security_cell(row, 1) })
+        }
+        next.loading = false
+        next.names = names
+        return next
+    })
+}
+
+fn security_permission_kind_chosen(state: ui.Signal[Shell], server: str, model: SecurityPermissionModel, values: ui.Signal[SecurityPermissionState], kind: mssql.SecurableKind) {
+    ui.update(values, fn(security_permission: SecurityPermissionState) -> SecurityPermissionState { security_permission_switched(security_permission, kind) })
+    let now = ui.get(values)
+    let securable = security_permission_securable(model, now)
+    match securable {
+        some(found) => return security_permission_read(state, server, model, values, found)
+        none => {}
+    }
+    let ticket = now.ticket
+    let current = fn() -> bool { ui.get(values).ticket == ticket }
+    let shown = fn(tables: core.Table[]) { security_permission_names_arrived(values, tables) }
+    let failed = fn(reason: str) { security_permission_failed(values, reason) }
+    security_read_again(state, server, [mssql.security_securables_statement(model.database, kind)], current, shown, failed)
+}
+
+fn security_permission_name_chosen(state: ui.Signal[Shell], server: str, model: SecurityPermissionModel, values: ui.Signal[SecurityPermissionState], at: i64) {
+    ui.update(values, fn(security_permission: SecurityPermissionState) -> SecurityPermissionState {
+        var next = security_permission
+        next.chosen = at
+        next.loading = true
+        next.ticket = security_permission.ticket + 1
+        next.failure = ""
+        next.before = []
+        next.states = security_zeros(mssql.security_permissions_of(security_permission.kind).len)
+        next.columns = []
+        next.column_states = []
+        next
+    })
+    let securable = security_permission_securable(model, ui.get(values)) ?? return
+    security_permission_read(state, server, model, values, securable)
+}
+
+fn security_permission_levels(look: islands.Theme, id: str, current: i64, chosen: fn(i64)) -> ui.Element {
+    let labels = ["None", "Grant", "With grant", "Deny"]
+    var segments: ui.Element[] = []
+    for position, label in labels {
+        let code = position
+        segments.push(islands.segment(look, "{id}-{position}", label, position == current, fn() { chosen(code) }))
+    }
+    islands.segmented(look, segments)
+}
+
+fn security_permission_row(look: islands.Theme, id: str, label: str, current: i64, chosen: fn(i64)) -> ui.Element {
+    let name = ui.row(ui.div()).grow(1.0).basis(0.0).min_width(0.0).items_center().child(ui.text(label).ellipsis())
+    ui.row(ui.div()).items_center().gap(islands.step(2.0)).child(name).child(security_permission_levels(look, id, current, chosen))
+}
+
+fn security_permission_kind_row(look: islands.Theme, state: ui.Signal[Shell], server: str, model: SecurityPermissionModel, values: ui.Signal[SecurityPermissionState]) -> ui.Element {
+    let current = ui.get(values).kind
+    var segments: ui.Element[] = []
+    for kind in security_permission_kinds() {
+        let target = kind
+        let chosen = fn() { security_permission_kind_chosen(state, server, model, values, target) }
+        segments.push(islands.segment(look, "security-permission-kind-{security_permission_kind_label(kind)}", security_permission_kind_label(kind), kind == current, chosen))
+    }
+    ui.row(ui.div()).flex_wrap().gap(2.0).children(segments)
+}
+
+/// The positions of the securables whose name holds the filter, at most `security_permission_rows` of them.
+pub fn security_permission_matches(names: SecurityName[], filter: str) -> i64[] {
+    var found: i64[] = []
+    let wanted = text.lower(text.trim(filter))
+    for position, name in names {
+        if found.len >= security_permission_rows {
+            break
+        }
+        let label = text.lower("{name.schema}.{name.name}")
+        if wanted == "" || text.contains(label, wanted) {
+            found.push(position)
+        }
+    }
+    found
+}
+
+fn security_permission_securables(look: islands.Theme, state: ui.Signal[Shell], server: str, model: SecurityPermissionModel, values: ui.Signal[SecurityPermissionState]) -> ui.Element[] {
+    let current = ui.get(values)
+    if current.kind == mssql.SecurableKind.Database || current.kind == mssql.SecurableKind.Server {
+        return []
+    }
+    let filter = islands.form_field(look, security_permission_filter_id, "Find", current.filter, "Part of a name", fn(entered: str) { ui.update(values, fn(security_permission: SecurityPermissionState) -> SecurityPermissionState {
+        var next = security_permission
+        next.filter = entered
+        return next
+    }) })
+    var parts: ui.Element[] = [filter]
+    for position in security_permission_matches(current.names, current.filter) {
+        let at = position
+        let found = current.names[position]
+        let label = if found.schema == "" { found.name } else { "{found.schema}.{found.name}" }
+        let row = islands.row(look, "security-permission-securable-{position}", position == current.chosen, fn() { security_permission_name_chosen(state, server, model, values, at) }).child(ui.text(label).ellipsis())
+        parts.push(row)
+    }
+    if current.names.len == 0 && !current.loading {
+        parts.push(islands.form_caption(look, "Nothing of this kind is in the database"))
+    }
+    parts
+}
+
+fn security_permission_columns(look: islands.Theme, values: ui.Signal[SecurityPermissionState]) -> ui.Element[] {
+    let current = ui.get(values)
+    if !mssql.security_has_columns(current.kind) || current.columns.len == 0 {
+        return []
+    }
+    var parts: ui.Element[] = [security_heading(look, "Column permissions")]
+    var segments: ui.Element[] = []
+    for position, permission in mssql.security_column_permissions() {
+        let target = position
+        segments.push(islands.segment(look, "security-permission-column-permission-{position}", permission, position == current.column_permission, fn() { ui.update(values, fn(security_permission: SecurityPermissionState) -> SecurityPermissionState {
+            var next = security_permission
+            next.column_permission = target
+            return next
+        }) }))
+    }
+    parts.push(ui.row(ui.div()).child(islands.segmented(look, segments)))
+    for position, column in current.columns {
+        let at = position
+        let held = current.column_states[current.column_permission * current.columns.len + position]
+        let chosen = fn(code: i64) { ui.update(values, fn(security_permission: SecurityPermissionState) -> SecurityPermissionState { security_permission_column_set(security_permission, at, code) }) }
+        parts.push(security_permission_row(look, "security-permission-column-{position}", column, held, chosen))
+    }
+    parts
+}
+
+fn security_permission_fields(look: islands.Theme, state: ui.Signal[Shell], server: str, model: SecurityPermissionModel, values: ui.Signal[SecurityPermissionState]) -> ui.Element[] {
+    let current = ui.get(values)
+    var fields: ui.Element[] = []
+    if model.scoped {
+        fields.push(security_permission_kind_row(look, state, server, model, values))
+        for part in security_permission_securables(look, state, server, model, values) {
+            fields.push(part)
+        }
+    }
+    if security_permission_securable(model, current) != none && !current.loading {
+        for position, permission in mssql.security_permissions_of(current.kind) {
+            let at = position
+            let chosen = fn(code: i64) { ui.update(values, fn(security_permission: SecurityPermissionState) -> SecurityPermissionState { security_permission_set(security_permission, at, code) }) }
+            fields.push(security_permission_row(look, "security-permission-{position}", permission, current.states[position], chosen))
+        }
+        for part in security_permission_columns(look, values) {
+            fields.push(part)
+        }
+    }
+    fields
+}
+
+fn security_permission_saved(cx: ui.Context, run: fn(TreeStatement), server: str, path: core.Path, model: SecurityPermissionModel, values: ui.Signal[SecurityPermissionState]) -> fn() {
+    fn() {
+        let plan = security_permission_plan(model, ui.get(values))
+        security_saved(cx, run, security_permission_dialog_id, server, path, plan.steps, TreeAfter.Changed, "Saved permissions of {mssql.identifier(model.grantee)}")
+    }
+}
+
+fn security_permission_card(cx: ui.Context, look: islands.Theme, state: ui.Signal[Shell], run: fn(TreeStatement), server: str, path: core.Path, model: SecurityPermissionModel, values: ui.Signal[SecurityPermissionState]) -> ui.Element {
+    let plan = security_permission_plan(model, ui.get(values))
+    let save = security_permission_saved(cx, run, server, path, model, values)
+    let fields = security_permission_fields(look, state, server, model, values)
+    security_card(cx, look, security_permission_dialog_id, "Permissions of {model.grantee}", "Save", plan, fields, save)
+}
+
+/// Opens the form on `model`, starting on the securable `first` and the permissions read for it, saving through `run`.
+pub fn security_permission_shown(state: ui.Signal[Shell], run: fn(TreeStatement), server: str, path: core.Path, model: SecurityPermissionModel, first: mssql.SecurableKind, held: core.Table) {
+    let cx = ui.get(state).host.context ?? return
+    var start = security_permission_empty(first)
+    start.before = security_permission_entries(held)
+    start.states = security_permission_states_of(first, start.before)
+    let values = ui.signal(cx, start)
+    let card = fn(context: ui.Context, look: islands.Theme) -> ui.Element { security_permission_card(context, look, state, run, server, path, model, values) }
+    security_shown(state, security_permission_dialog_id, "", card)
+}
+
+/// Why the permissions of the principal read as `found` cannot be edited, or none: it is gone, or it is a fixed role, whose permissions the server does not let anyone change. `public` is not fixed in that sense.
+pub fn security_permission_refusal(section: core.Section, grantee: str, found: core.Table) -> str? {
+    if found.rows.len == 0 {
+        return some("{grantee} no longer exists")
+    }
+    let role = section == core.Section.ServerRoles || section == core.Section.Roles
+    if role && grantee != "public" && security_flag(found.rows[0], 2) {
+        return some("{grantee} is a fixed role and its permissions cannot be changed")
+    }
+    none
+}
+
+fn security_permission_read_shown(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path, section: core.Section, model: SecurityPermissionModel, tables: core.Table[]) {
+    match security_permission_refusal(section, model.grantee, tables[0]) {
+        some(reason) => return security_refused(state, reason)
+        none => {}
+    }
+    let first = if model.scoped { mssql.SecurableKind.Database } else { mssql.SecurableKind.Server }
+    security_permission_shown(state, security_run(state), subject.server, path, model, first, tables[1])
+}
+
+fn security_permission_exists(section: core.Section, database: str, name: str) -> str {
+    match section {
+        Logins => mssql.security_login_statement(name)
+        ServerRoles => mssql.security_server_role_statement(name)
+        Users => mssql.security_user_statement(database, name)
+        _ => mssql.security_role_statement(database, name)
+    }
+}
+
+/// The section a principal's row sits in, for a path that names one.
+pub fn security_principal_section(path: core.Path) -> core.Section? {
+    match path {
+        Item(parent, _) => {
+            match *parent {
+                Section(_, section) => some(section)
+                _ => none
+            }
+        }
+        _ => none
+    }
+}
+
+/// Opens the form that sets what the login, server role, user or database role at `path` is granted, denied or has revoked.
+pub fn security_permission_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let section = security_principal_section(path) ?? return
+    let name = core.path_name(path)
+    let scoped = section == core.Section.Users || section == core.Section.Roles
+    let database = core.path_database(path) ?? ""
+    let model = SecurityPermissionModel { grantee: name, scoped, database }
+    let first = if scoped { mssql.Securable { kind: mssql.SecurableKind.Database, database, schema: "", name: "" } } else { mssql.Securable { kind: mssql.SecurableKind.Server, database: "", schema: "", name: "" } }
+    let reads = [security_permission_exists(section, database, name), mssql.security_permissions_statement(first, name)]
+    let shown = fn(tables: core.Table[]) { security_permission_read_shown(state, subject, path, section, model, tables) }
+    security_read_opened(state, subject.server, reads, shown)
+}

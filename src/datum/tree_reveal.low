@@ -1,0 +1,129 @@
+import core
+import std/ui
+
+/// What the status strip says when a searched object is not in the tree once its group has been read again.
+pub fn tree_reveal_missing_note(name: str) -> str {
+    "Could not find {name} in the tree"
+}
+
+/// The paths above `path` whose rows must be open for its own row to show, outermost first, not counting the server.
+pub fn tree_reveal_chain(path: core.Path) -> core.Path[] {
+    var inner: core.Path[] = []
+    var current = core.path_parent(path)
+    for {
+        let here = current ?? break
+        if core.paths_equal(here, core.Path.Server) {
+            break
+        }
+        inner.push(here)
+        current = core.path_parent(here)
+    }
+    var outer: core.Path[] = []
+    var at = inner.len
+    for at > 0 {
+        at -= 1
+        outer.push(inner[at])
+    }
+    outer
+}
+
+fn tree_reveal_opened_above(tree: ServerTree, server: str, ancestor: core.Path, link: *EngineLink?) -> ServerTree {
+    var next = tree
+    if !core.path_is_leaf(ancestor) {
+        next = tree_ensured(next, server, ancestor, link)
+    }
+    let parent = core.path_parent(ancestor) ?? core.Path.Server
+    if tree_rare(ancestor) {
+        next = tree_opened(next, tree_key_more(server, parent), TreeOpen { server })
+    }
+    tree_opened(next, tree_key_path(server, ancestor), TreeOpen { server, path: some(ancestor) })
+}
+
+/// Opens the connection, its database list and every row above `path`, reads what has not been read, and notes `path` as the row to select once it shows.
+pub fn tree_revealed_in(tree: ServerTree, server: str, path: core.Path, link: *EngineLink?) -> ServerTree {
+    var next = tree_opened(tree, tree_key_server(server), TreeOpen { server })
+    next = tree_opened(next, tree_key_databases(server), TreeOpen { server })
+    for ancestor in tree_reveal_chain(path) {
+        next = tree_reveal_opened_above(next, server, ancestor, link)
+    }
+    next.revealing = some(TreeReveal { server, path })
+    next
+}
+
+fn tree_reveal_waiting(tree: ServerTree, wanted: TreeReveal) -> bool {
+    if tree.queued.len > 0 {
+        return true
+    }
+    for ancestor in tree_reveal_chain(wanted.path) {
+        let load = tree_load_of(tree, wanted.server, ancestor) ?? continue
+        match load {
+            Loading(_) => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+fn tree_reveal_ended(shell: Shell) -> Shell {
+    var tree = shell.servers.tree
+    tree.revealing = none
+    tree_with(shell, tree)
+}
+
+fn tree_reveal_missed(shell: Shell, wanted: TreeReveal) -> Shell {
+    let ended = tree_reveal_ended(shell)
+    let note = tree_reveal_missing_note(core.path_name(wanted.path))
+    tree_with(ended, tree_reported(ended.servers.tree, note, true))
+}
+
+fn tree_reveal_finished(state: ui.Signal[Shell], row: ServerRow, index: i64) {
+    ui.update(state, tree_reveal_ended)
+    tree_selected(state, row)
+    let chrome = ui.get(state).chrome ?? return
+    ui.scroll_to_item(chrome.scroll, index, ui.ScrollStrategy.Center)
+}
+
+fn tree_reveal_group_reloaded(shell: Shell, wanted: TreeReveal) -> Shell {
+    let group = core.path_parent(wanted.path) ?? core.Path.Server
+    var tree = tree_reloaded(shell.servers.tree, wanted.server, group, tree_link(shell, wanted.server))
+    tree.revealing = some(TreeReveal { server: wanted.server, path: wanted.path, reloaded: true })
+    tree_with(shell, tree)
+}
+
+fn tree_reveal_absent(state: ui.Signal[Shell], wanted: TreeReveal) {
+    if wanted.reloaded {
+        ui.update(state, fn(shell: Shell) -> Shell { tree_reveal_missed(shell, wanted) })
+        return
+    }
+    ui.update(state, fn(shell: Shell) -> Shell { tree_reveal_group_reloaded(shell, wanted) })
+    tree_pump(state)
+}
+
+/// Selects and scrolls to the row a reveal waits for once it is in the tree. When nothing more is being read and the row is not there, the group that should hold it is read once more, and a note says so if it is still missing.
+pub fn tree_reveal_checked(state: ui.Signal[Shell]) {
+    let shell = ui.get(state)
+    let wanted = shell.servers.tree.revealing ?? return
+    let key = tree_key_path(wanted.server, wanted.path)
+    let rows = engine_rows(shell, list_rows(shell.servers))
+    for at, row in rows {
+        if row.key == key {
+            tree_reveal_finished(state, row, at)
+            return
+        }
+    }
+    if !tree_reveal_waiting(shell.servers.tree, wanted) {
+        tree_reveal_absent(state, wanted)
+    }
+}
+
+/// Shows the object at `path` in the Servers tree: the panel opens, every row above it opens, and the row is selected and scrolled into the middle of the list as soon as it exists.
+pub fn tree_reveal(state: ui.Signal[Shell], server: str, path: core.Path) {
+    let current = ui.get(state)
+    let link = tree_link(current, server)
+    ui.update(state, fn(shell: Shell) -> Shell {
+        let shown = servers_shown(shell)
+        tree_with(shown, tree_revealed_in(shown.servers.tree, server, path, link))
+    })
+    tree_pump(state)
+    tree_reveal_checked(state)
+}

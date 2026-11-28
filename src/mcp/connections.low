@@ -1,0 +1,92 @@
+import app
+import profiles
+import std/json
+import std/text
+
+const no_connections: str = "No connections are available to agents. The user can make one available in Datum under Settings, AI agents."
+
+struct Labelled {
+    label: str
+    profile: profiles.Profile
+}
+
+fn engine_name(kind: profiles.Kind) -> str {
+    match kind {
+        SqlServer => "SQL Server"
+        Postgres => "Postgres"
+    }
+}
+
+fn connection_label(allowed: profiles.Profile[], profile: profiles.Profile) -> str {
+    var same_name = 0
+    var same_database = 0
+    for other in allowed {
+        if other.name == profile.name {
+            same_name += 1
+            if other.database == profile.database {
+                same_database += 1
+            }
+        }
+    }
+    if same_name == 1 {
+        return profile.name
+    }
+    if same_database == 1 {
+        return "{profile.name} ({profile.database})"
+    }
+    "{profile.name} ({profile.database}, {profile.id})"
+}
+
+fn labelled(items: profiles.Profile[], agents: app.Agents) -> Labelled[] {
+    var allowed: profiles.Profile[] = []
+    for profile in items {
+        if app.agents_allows(agents, profile.id) {
+            allowed.push(profile)
+        }
+    }
+    var named: Labelled[] = []
+    for profile in allowed {
+        let entry = Labelled { label: connection_label(allowed, profile), profile }
+        named.push(entry)
+    }
+    named
+}
+
+fn without_directory(directory: str, problem: str) -> str {
+    if directory.len == 0 {
+        return problem
+    }
+    let relative = text.trim_prefix(problem, directory)
+    let unrooted = text.trim_prefix(relative, "\\")
+    text.trim_prefix(unrooted, "/")
+}
+
+fn connections_listing(directory: str) -> str ! ToolError {
+    let loaded = profiles.profiles_load(directory)
+    match loaded.error {
+        some(problem) => fail ToolError.Refused(without_directory(directory, problem))
+        none => {}
+    }
+    let agents = app.load_agents(directory) catch {
+        error => fail ToolError.Refused(without_directory(directory, profiles.failure_text(error)))
+    }
+    let named = labelled(loaded.store.items, agents)
+    if named.len == 0 {
+        return no_connections
+    }
+    var lines: str[] = []
+    for entry in named {
+        lines.push("{entry.label}: {engine_name(entry.profile.kind)}, database {entry.profile.database}")
+    }
+    text.join(lines, "\n")
+}
+
+/// The `list_connections` tool: the saved connections in `directory` that its agent settings allow, with their engines and default databases and nothing that identifies a server or a login. Both files are read again on every call.
+pub fn connections_tool(directory: str) -> Tool {
+    let input = json.object_value([json.text_member("type", "object"), json.object_member("properties", [])])
+    let run = fn(arguments: json.Value) -> str ! ToolError {
+        let listing = connections_listing(directory)?
+        listing
+    }
+    Tool { name: "list_connections", description: "List the database connections Datum's user has made available to agents, with each one's engine and default database.", input, run }
+}

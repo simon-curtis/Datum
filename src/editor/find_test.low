@@ -1,0 +1,169 @@
+import std/testing
+import std/text
+
+fn compiled(t: *testing.T, query: str, options: Options) -> Matcher {
+    let made = matcher_new(query, options) catch {
+        Invalid(message) => {
+            t.fatal("the query does not compile: {message}")
+            return Matcher.Plain("")
+        }
+    }
+    match made {
+        some(matcher) => matcher
+        none => {
+            t.fatal("the query is empty")
+            Matcher.Plain("")
+        }
+    }
+}
+
+fn characters_between(body: str, from: i64, to: i64) -> str {
+    text.join(text.chars(body)[from..to], "")
+}
+
+fn found_texts(t: *testing.T, body: str, query: str, options: Options) -> str {
+    var found: str[] = []
+    for hit in matcher_hits(compiled(t, query, options), body, 0) {
+        found.push(characters_between(body, hit.start, hit.end))
+    }
+    text.join(found, "|")
+}
+
+fn hit_texts(hits: Hit[]) -> str {
+    var out: str[] = []
+    for hit in hits {
+        out.push("{hit.start}-{hit.end}")
+    }
+    text.join(out, "|")
+}
+
+fn is_rejected(query: str, options: Options) -> bool {
+    matcher_new(query, options) catch {
+        Invalid(message) => return true
+    }
+    false
+}
+
+fn replaced_texts(t: *testing.T, body: str, query: str, options: Options, with: str) -> str {
+    var out: str[] = []
+    for planned in matcher_replacements(compiled(t, query, options), body, 0, with) {
+        out.push("{characters_between(body, planned.start, planned.end)}>{planned.text}")
+    }
+    text.join(out, "|")
+}
+
+fn test_matches_are_case_insensitive_character_ranges_across_ascii_and_non_ascii_lines(t: *testing.T) {
+    let body = "RAISERROR('a')\r\nPRINT 'café raiserror'\r\nselect 1 -- RaisError RAISERROR\r\n"
+    t.equal(found_texts(t, body, "raiserror", Options {}), "RAISERROR|raiserror|RaisError|RAISERROR")
+}
+
+fn test_a_match_carries_the_offset_of_the_text_it_was_cut_from(t: *testing.T) {
+    let plain = compiled(t, "go", Options {})
+    t.equal(hit_texts(matcher_hits(plain, "x GO\r\ngo", 100)), "102-104|106-108")
+    let cut = compiled(t, "go", Options { word: true })
+    t.equal(hit_texts(matcher_hits(cut, "x GO\r\ngo", 100)), "102-104|106-108")
+}
+
+fn test_case_words_and_patterns_narrow_the_matches(t: *testing.T) {
+    let body = "SELECT id, ID, idea FROM café_id\n"
+    t.equal(found_texts(t, body, "ID", Options { case: true }), "ID")
+    t.equal(found_texts(t, body, "id", Options { word: true }), "id|ID")
+    t.equal(found_texts(t, body, "\\bi\\w+", Options { regex: true }), "id|ID|idea")
+    t.is_true(is_rejected("(", Options { regex: true }))
+    t.is_true(!is_rejected("", Options {}))
+}
+
+fn test_a_query_is_a_text_unless_the_regex_switch_is_on(t: *testing.T) {
+    let body = "a.b axb a+b\r\n(x) [y] {{z}} $1 ^2 a|b c\\d\r\n"
+    t.equal(found_texts(t, body, "a.b", Options { case: true }), "a.b")
+    t.equal(found_texts(t, body, "a+b", Options { word: true }), "a+b")
+    t.equal(found_texts(t, body, "(x)", Options { case: true }), "(x)")
+    t.equal(found_texts(t, body, "[y]", Options { case: true }), "[y]")
+    t.equal(found_texts(t, body, "{{z}}", Options { case: true }), "{{z}}")
+    t.equal(found_texts(t, body, "$1", Options { case: true }), "$1")
+    t.equal(found_texts(t, body, "^2", Options { case: true }), "^2")
+    t.equal(found_texts(t, body, "a|b", Options { case: true }), "a|b")
+    t.equal(found_texts(t, body, "c\\d", Options { case: true }), "c\\d")
+    t.equal(found_texts(t, body, "a.b", Options { regex: true, case: true }), "a.b|axb|a+b|a|b")
+}
+
+fn test_a_match_never_crosses_a_line_and_an_empty_match_is_dropped(t: *testing.T) {
+    t.equal(found_texts(t, "ab\r\ncd", "b\\s+c", Options { regex: true }), "")
+    t.equal(found_texts(t, "ab\r\ncd", "x*", Options { regex: true }), "")
+    t.equal(found_texts(t, "ab\r\ncd", "^", Options { regex: true }), "")
+    t.equal(found_texts(t, "ab\r\ncd", "b$", Options { regex: true }), "b")
+}
+
+fn test_an_invalid_pattern_is_rejected_with_the_reason(t: *testing.T) {
+    matcher_new("(", Options { regex: true }) catch {
+        Invalid(message) => {
+            t.is_true(message.len > 0)
+            return
+        }
+    }
+    t.error("an unterminated group compiled")
+}
+
+fn test_replacements_expand_captures_on_each_line(t: *testing.T) {
+    let body = "a1 b2\r\nc3\r\n"
+    t.equal(replaced_texts(t, body, "([a-z])(\\d)", Options { regex: true }, "${{2}}${{1}}"), "a1>1a|b2>2b|c3>3c")
+}
+
+fn test_a_replacement_expands_dollar_references_as_the_regex_crate_does(t: *testing.T) {
+    let options = Options { regex: true }
+    t.equal(replaced_texts(t, "ab", "(a)(b)", options, "$2$1"), "ab>ba")
+    t.equal(replaced_texts(t, "ab", "(a)(b)", options, "$$1"), "ab>$1")
+    t.equal(replaced_texts(t, "ab", "(a)(b)", options, "${{1}}x"), "ab>ax")
+    t.equal(replaced_texts(t, "ab", "(a)(b)", options, "$1x"), "ab>")
+    t.equal(replaced_texts(t, "ab", "(a)(b)", options, "$9"), "ab>")
+    t.equal(replaced_texts(t, "ab", "(a)(b)", options, "$0!"), "ab>ab!")
+    t.equal(replaced_texts(t, "ab", "(a)(b)", options, "$"), "ab>$")
+    t.equal(replaced_texts(t, "ab", "(a)(b)", options, "${{1"), "ab>${{1")
+    t.equal(replaced_texts(t, "ab", "(a)(b)", options, "$-"), "ab>$-")
+    t.equal(replaced_texts(t, "ab", "(a)(b)", options, "${{0}}"), "ab>ab")
+    t.equal(replaced_texts(t, "ab", "(a)(b)", options, "é$1é"), "ab>éaé")
+}
+
+fn test_only_the_unswitched_text_query_replaces_with_the_text_as_typed(t: *testing.T) {
+    t.equal(replaced_texts(t, "a1 A1", "a", Options {}, "$1"), "a>$1|A>$1")
+    t.equal(replaced_texts(t, "a1 A1", "a", Options { case: true }, "$1"), "a>")
+}
+
+fn test_the_replacement_of_one_match_is_found_by_where_it_starts(t: *testing.T) {
+    let matcher = compiled(t, "(\\w)(\\d)", Options { regex: true })
+    t.equal(matcher_replacement(matcher, "a1 b2", 3, "$2$1"), "2b")
+    t.equal(matcher_replacement(matcher, "a1 b2", 0, "$2$1"), "1a")
+    t.equal(matcher_replacement(matcher, "a1 b2", 1, "$2$1"), "$2$1")
+}
+
+fn test_the_first_match_from_an_offset_does_not_wrap(t: *testing.T) {
+    let hits = [Hit { start: 2, end: 3 }, Hit { start: 6, end: 7 }, Hit { start: 9, end: 10 }]
+    t.equal(hits_from(hits, 0), 0)
+    t.equal(hits_from(hits, 3), 1)
+    t.equal(hits_from(hits, 9), 2)
+    t.equal(hits_from(hits, 10), 3)
+    t.equal(hits_from([], 0), 0)
+}
+
+fn test_next_and_previous_wrap_around_the_matches(t: *testing.T) {
+    let hits = [Hit { start: 2, end: 3 }, Hit { start: 6, end: 7 }, Hit { start: 9, end: 10 }]
+    t.equal(hits_after(hits, 0) ?? -1, 0)
+    t.equal(hits_after(hits, 3) ?? -1, 1)
+    t.equal(hits_after(hits, 6) ?? -1, 1)
+    t.equal(hits_after(hits, 7) ?? -1, 2)
+    t.equal(hits_after(hits, 10) ?? -1, 0)
+    t.equal(hits_before(hits, 6) ?? -1, 0)
+    t.equal(hits_before(hits, 7) ?? -1, 1)
+    t.equal(hits_before(hits, 2) ?? -1, 2)
+    t.equal(hits_before(hits, 0) ?? -1, 2)
+    t.equal(hits_before(hits, 100) ?? -1, 2)
+    t.equal(hits_after([], 0) ?? -1, -1)
+    t.equal(hits_before([], 0) ?? -1, -1)
+}
+
+fn test_the_first_new_match_from_the_caret_is_found_among_the_new_hits(t: *testing.T) {
+    let hits = [Hit { start: 2, end: 3 }, Hit { start: 6, end: 7 }, Hit { start: 9, end: 10 }]
+    t.equal(hits_found_from(hits, 1, 7) ?? -1, 2)
+    t.equal(hits_found_from(hits, 1, 0) ?? -1, 1)
+    t.equal(hits_found_from(hits, 1, 10) ?? -1, -1)
+}

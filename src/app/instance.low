@@ -1,0 +1,139 @@
+import std/hash
+import std/io
+import std/json
+import std/text
+import std/time
+import std/unicode
+import win32
+
+const pipe_attempts = 40
+const pipe_pause_ms = 50
+const acknowledged = "ok\n"
+const incoming_capacity = 64
+const read_chunk = 4096
+const no_pipe: i64 = -1
+
+pub enum Instance {
+    First(incoming: chan[str[]])
+    Forwarded
+}
+
+pub fn pipe_name(directory: str) -> str {
+    let folded = unicode.lower(directory)
+    let digest = hash.fnv1a_64(bytes(folded))
+    var digits: u8[] = []
+    text.append_hex(mut digits, i64(digest >> 32), 8, false)
+    text.append_hex(mut digits, i64(digest & 0xFFFFFFFF), 8, false)
+    "\\\\.\\pipe\\datum-{str(digits)}"
+}
+
+pub fn claim(name: str, paths: str[], patience_ms: i64) -> Instance {
+    let incoming = chan[str[]](incoming_capacity)
+    let started = time.now_millis()
+    var server = no_pipe
+    for {
+        let created = win32.pipe_listen(name, true) or no_pipe
+        if created != no_pipe {
+            server = created
+            break
+        }
+        if time.now_millis() - started >= patience_ms {
+            break
+        }
+        sleep(pipe_pause_ms)
+    }
+    if server != no_pipe {
+        spawn serve(server, name, incoming)
+        return First(incoming)
+    }
+    if forward(name, paths) {
+        return Forwarded
+    }
+    close(incoming)
+    First(incoming)
+}
+
+fn accepted(server: i64) -> bool {
+    win32.pipe_accept(server) or return false
+    true
+}
+
+fn serve(first: i64, name: str, incoming: chan[str[]]) {
+    var server = first
+    for {
+        let connected = accepted(server)
+        let next = win32.pipe_listen(name, false) or {
+            win32.pipe_close(server)
+            return
+        }
+        let client = server
+        server = next
+        if connected {
+            spawn receive(client, incoming)
+        } else {
+            win32.pipe_close(client)
+        }
+    }
+}
+
+fn receive(client: i64, incoming: chan[str[]]) {
+    defer win32.pipe_close(client)
+    let line = read_line(client, -1) or return
+    let paths = json.deserialize[str[]](bytes(text.trim(line))) or return
+    incoming <- paths
+    win32.pipe_write(client, bytes(acknowledged), -1) or {}
+}
+
+fn read_line(pipe: i64, timeout_ms: i64) -> str ! win32.PipeError {
+    let deadline = time.now_millis() + timeout_ms
+    var line: u8[] = []
+    let chunk = io.buffer(read_chunk)
+    for {
+        var remaining: i64 = -1
+        if timeout_ms >= 0 {
+            remaining = deadline - time.now_millis()
+            if remaining <= 0 {
+                fail TimedOut
+            }
+        }
+        let count = win32.pipe_read(pipe, chunk, remaining)?
+        if count == 0 {
+            break
+        }
+        let newline = text.index_byte(str(chunk[..count]), '\n')
+        if newline >= 0 {
+            io.append(mut line, chunk[..newline + 1])
+            break
+        }
+        io.append(mut line, chunk[..count])
+    }
+    str(line)
+}
+
+fn dial_with_patience(name: str) -> i64 {
+    for _ in 0..pipe_attempts {
+        let dialled = win32.pipe_dial(name) catch {
+            Busy => no_pipe
+            NotFound => no_pipe
+            error => return no_pipe
+        }
+        if dialled != no_pipe {
+            return dialled
+        }
+        sleep(pipe_pause_ms)
+    }
+    no_pipe
+}
+
+fn forward(name: str, paths: str[]) -> bool {
+    let client = dial_with_patience(name)
+    if client == no_pipe {
+        return false
+    }
+    defer win32.pipe_close(client)
+    win32.allow_activation()
+    let message = "{json.serialize(paths)}\n"
+    win32.pipe_write(client, bytes(message), pipe_attempts * pipe_pause_ms) or return false
+    let answer = read_line(client, pipe_attempts * pipe_pause_ms) or return false
+    answer == acknowledged
+}

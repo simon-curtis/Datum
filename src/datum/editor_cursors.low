@@ -1,0 +1,232 @@
+import editor
+import rope
+import std/text
+import std/ui
+
+/// What Ctrl+D remembers between presses: the word it selected on an empty selection, whether the next occurrences must be whole words, and the selection it added last.
+pub struct Occurrence {
+    pub seed: editor.Selection[] = []
+    pub whole_words: bool = false
+    pub newest: editor.Selection[] = []
+}
+
+fn range_text(document: rope.Rope, chosen: editor.Selection) -> str {
+    rope.slice_to_string(rope.slice(document, selection_start(chosen), selection_end(chosen)))
+}
+
+fn has_break(value: str) -> bool {
+    text.index_byte(value, '\r') >= 0 || text.index_byte(value, '\n') >= 0
+}
+
+fn is_word_at(document: rope.Rope, at: i64) -> bool {
+    word_class(rope.char(document, at)) == WordClass.Word
+}
+
+fn word_at_caret(document: rope.Rope, caret: i64) -> editor.Selection? {
+    var start = caret
+    for start > 0 && is_word_at(document, start - 1) {
+        start -= 1
+    }
+    let total = rope.len_chars(document)
+    var end = caret
+    for end < total && is_word_at(document, end) {
+        end += 1
+    }
+    if start == end {
+        return none
+    }
+    some(editor.Selection { anchor: start, head: end })
+}
+
+fn selections_with(all: editor.Selection[], added: editor.Selection) -> editor.Selection[] {
+    var next = all
+    next.push(added)
+    editor.selections_sorted(next)
+}
+
+fn selections_without(all: editor.Selection[], held: editor.Selection) -> editor.Selection[] {
+    let range = selection_normal(held)
+    var next: editor.Selection[] = []
+    var dropped = false
+    for one in all {
+        let normal = selection_normal(one)
+        if !dropped && normal.anchor == range.anchor && normal.head == range.head {
+            dropped = true
+            continue
+        }
+        next.push(one)
+    }
+    next
+}
+
+fn selections_hold(all: editor.Selection[], held: editor.Selection) -> bool {
+    let range = selection_normal(held)
+    editor.selections_cover(all, range.anchor, range.head)
+}
+
+/// Returns the selection the commands act on as the primary one: the one added last while it is still selected, else the last in the document.
+fn cursors_primary(tab: Tab, all: editor.Selection[]) -> editor.Selection {
+    if tab.occurrence.newest.len == 1 {
+        let held = tab.occurrence.newest[0]
+        if selections_hold(all, held) {
+            return held
+        }
+    }
+    all[all.len - 1]
+}
+
+fn cursors_kept(state: ui.Signal[Shell], site: EditorSite, all: editor.Selection[], occurrence: Occurrence) {
+    tab_swapped(state, site.tab.id, fn(current: Tab) -> Tab {
+        var next = current
+        next.occurrence = occurrence
+        next
+    })
+    site_selected_all(state, site, all)
+}
+
+fn cursors_kept_at(state: ui.Signal[Shell], site: EditorSite, all: editor.Selection[], occurrence: Occurrence, at: i64) {
+    cursors_kept(state, site, all, occurrence)
+    site_revealed(state, site, at)
+}
+
+fn occurrence_seeded(state: ui.Signal[Shell], site: EditorSite, all: editor.Selection[], primary: editor.Selection, word: editor.Selection) {
+    var occurrence = site.tab.occurrence
+    occurrence.seed = [word]
+    occurrence.newest = [word]
+    let rest = selections_without(all, primary)
+    cursors_kept(state, site, selections_with(rest, word), occurrence)
+}
+
+fn occurrence_whole_words(tab: Tab, all: editor.Selection[], primary: editor.Selection) -> bool {
+    if all.len > 1 {
+        return tab.occurrence.whole_words
+    }
+    if tab.occurrence.seed.len == 0 {
+        return false
+    }
+    let seed = tab.occurrence.seed[0]
+    let range = selection_normal(primary)
+    seed.anchor == range.anchor && seed.head == range.head
+}
+
+fn occurrence_selected(state: ui.Signal[Shell], move: bool) {
+    let site = editor_site(state) ?? return
+    let all = site_selections(site)
+    let primary = cursors_primary(site.tab, all)
+    if primary.anchor == primary.head {
+        let word = word_at_caret(site.tab.text, primary.head) ?? return
+        occurrence_seeded(state, site, all, primary, word)
+        return
+    }
+    let needle = range_text(site.tab.text, primary)
+    if has_break(needle) {
+        return
+    }
+    var occurrence = site.tab.occurrence
+    occurrence.whole_words = occurrence_whole_words(site.tab, all, primary)
+    let after = selection_end(primary)
+    let hit = occurrence_found(site.tab.text, needle, after, occurrence.whole_words, all) ?? return
+    let added = hit_selection(hit)
+    occurrence.newest = [added]
+    let kept = if move { selections_without(all, primary) } else { all }
+    cursors_kept_at(state, site, selections_with(kept, added), occurrence, added.head)
+}
+
+/// Ctrl+D. On an empty selection it selects the word at the caret and stops. On a selection it adds the next occurrence of its text, ignoring letter case, after it and wrapping past the end of the script, and skips one already selected. An occurrence found from a word the first press selected is a whole word. A selection over two lines finds nothing.
+pub fn occurrence_next_selected(state: ui.Signal[Shell]) {
+    occurrence_selected(state, false)
+}
+
+/// Ctrl+K Ctrl+D. Finds the occurrence Ctrl+D would add, and takes the last selection there instead of keeping it, so the other selections stay as they are.
+pub fn occurrence_last_moved(state: ui.Signal[Shell]) {
+    occurrence_selected(state, true)
+}
+
+/// Ctrl+Shift+D. Selects every occurrence of the selected text, or of the word at the caret, ignoring letter case, up to the first 10000, which the tab reports.
+pub fn occurrences_all_selected(state: ui.Signal[Shell]) {
+    let site = editor_site(state) ?? return
+    let all = site_selections(site)
+    var primary = cursors_primary(site.tab, all)
+    var occurrence = site.tab.occurrence
+    if primary.anchor == primary.head {
+        let word = word_at_caret(site.tab.text, primary.head) ?? return
+        occurrence.seed = [word]
+        occurrence.whole_words = true
+        primary = word
+    } else {
+        occurrence.whole_words = occurrence_whole_words(site.tab, all, primary)
+    }
+    let needle = range_text(site.tab.text, primary)
+    if has_break(needle) {
+        return
+    }
+    let hits = occurrences_listed(site.tab.text, needle, occurrence.whole_words)
+    var chosen: editor.Selection[] = []
+    for hit in hits {
+        chosen.push(hit_selection(hit))
+    }
+    if !selections_hold(chosen, primary) {
+        chosen = selections_with(chosen, selection_normal(primary))
+    }
+    occurrence.newest = [primary]
+    cursors_kept(state, site, chosen, occurrence)
+    if hits.len >= editor.most_occurrences {
+        noticed(state, "Selected the first {editor.most_occurrences} occurrences")
+    }
+}
+
+/// Shift+Alt+I. Puts a caret at the end of every line the selections touch, in place of the selections, up to the first 10000, which the tab reports. A selection inside one line, or a caret, gives one at the end of that line.
+pub fn cursors_at_line_ends(state: ui.Signal[Shell]) {
+    let site = editor_site(state) ?? return
+    let document = site.tab.text
+    var ends: editor.Selection[] = []
+    for span in lines_touched_by(document, site_selections(site)) {
+        for line in span.first..span.end {
+            if ends.len >= editor.most_occurrences {
+                break
+            }
+            let at = content_end(document, line)
+            ends.push(editor.Selection { anchor: at, head: at })
+        }
+    }
+    var occurrence = site.tab.occurrence
+    occurrence.seed = []
+    occurrence.newest = []
+    cursors_kept(state, site, ends, occurrence)
+    if ends.len >= editor.most_occurrences {
+        noticed(state, "Placed the first {editor.most_occurrences} carets")
+    }
+}
+
+fn cursor_added(state: ui.Signal[Shell], rows: i64) {
+    let site = editor_site(state) ?? return
+    let document = site.tab.text
+    let all = site_selections(site)
+    let primary = cursors_primary(site.tab, all)
+    var edge = all[0].head
+    for one in all {
+        if (rows < 0 && one.head < edge) || (rows > 0 && one.head > edge) {
+            edge = one.head
+        }
+    }
+    let line = rope.char_to_line(document, edge) + rows
+    if line < 0 || line >= rope.len_lines(document) {
+        return
+    }
+    let column = primary.head - rope.line_to_char(document, rope.char_to_line(document, primary.head))
+    let room = content_end(document, line) - rope.line_to_char(document, line)
+    let offset = rope.line_to_char(document, line) + (if column < room { column } else { room })
+    var occurrence = site.tab.occurrence
+    occurrence.newest = [primary]
+    cursors_kept_at(state, site, selections_with(all, editor.Selection { anchor: offset, head: offset }), occurrence, offset)
+}
+
+/// Ctrl+Shift+Up or Ctrl+Alt+Up. Adds a caret on the line above the topmost one, in the column of the primary caret, or as far along as the line goes.
+pub fn cursor_added_above(state: ui.Signal[Shell]) {
+    cursor_added(state, -1)
+}
+
+/// Ctrl+Shift+Down or Ctrl+Alt+Down. Adds a caret on the line below the lowest one, in the column of the primary caret, or as far along as the line goes.
+pub fn cursor_added_below(state: ui.Signal[Shell]) {
+    cursor_added(state, 1)
+}

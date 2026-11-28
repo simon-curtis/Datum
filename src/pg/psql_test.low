@@ -1,0 +1,137 @@
+import std/testing
+import std/text
+
+fn psql_bytes_of(value: str) -> u8[] {
+    var bytes: u8[] = []
+    for index in 0..value.len {
+        bytes.push(value[index])
+    }
+    bytes
+}
+
+fn psql_command_of(t: *testing.T, conninfo: str) -> PsqlCommand {
+    psql_command(conninfo) catch {
+        Invalid(reason) => {
+            t.fatal("rejected: {reason}")
+            PsqlCommand { args: [], password: none }
+        }
+    }
+}
+
+fn psql_fed(splitter: *PsqlSplitter, value: str) -> PsqlLine[] {
+    psql_splitter_feed(splitter, psql_bytes_of(value), value.len, PsqlKind.Output)
+}
+
+fn psql_texts(lines: PsqlLine[]) -> str[] {
+    var found: str[] = []
+    for line in lines {
+        found.push(line.text)
+    }
+    found
+}
+
+fn psql_numbered(from: i64, to: i64) -> PsqlLine[] {
+    var lines: PsqlLine[] = []
+    for number in from..to {
+        lines.push(psql_line("line {number}", PsqlKind.Output))
+    }
+    lines
+}
+
+fn test_a_line_keeps_four_thousand_characters_and_counts_the_rest(t: *testing.T) {
+    let exact = text.repeat("a", psql_line_characters)
+    t.equal(psql_line(exact, PsqlKind.Output).text, exact)
+    let over = "{exact}bcd"
+    t.equal(psql_line(over, PsqlKind.Output).text, "{exact}… (3 more characters)")
+}
+
+fn test_a_cut_counts_characters_not_bytes(t: *testing.T) {
+    let kept = text.repeat("é", psql_line_characters)
+    let over = "{kept}日本語"
+    t.equal(psql_line(over, PsqlKind.Output).text, "{kept}… (3 more characters)")
+    t.equal(psql_line(kept, PsqlKind.Output).text, kept)
+}
+
+fn test_the_log_keeps_the_newest_lines_in_order_and_counts_every_line_it_was_given(t: *testing.T) {
+    let log = psql_log_new(3)
+    psql_log_push(log, psql_numbered(0, 2))
+    t.equal_slice(psql_texts(psql_log_range(log, 0, 10)), ["line 0", "line 1"])
+    psql_log_push(log, psql_numbered(2, 6))
+    t.equal(psql_log_count(log), 3)
+    t.equal(psql_log_total(log), 6)
+    t.equal_slice(psql_texts(psql_log_range(log, 0, 3)), ["line 3", "line 4", "line 5"])
+    t.equal_slice(psql_texts(psql_log_range(log, 1, 2)), ["line 4"])
+}
+
+fn test_the_console_log_is_bounded_at_ten_thousand_lines(t: *testing.T) {
+    let log = psql_log_new(psql_scrollback)
+    psql_log_push(log, psql_numbered(0, psql_scrollback + 25))
+    t.equal(psql_log_count(log), psql_scrollback)
+    t.equal(psql_log_range(log, 0, 1)[0].text, "line 25")
+    t.equal(psql_log_range(log, psql_scrollback - 1, psql_scrollback)[0].text, "line {psql_scrollback + 24}")
+}
+
+fn test_a_line_split_across_reads_comes_out_once_whole(t: *testing.T) {
+    let splitter = psql_splitter_new()
+    t.equal_slice(psql_texts(psql_fed(splitter, "SELECT 1")), [])
+    t.equal_slice(psql_texts(psql_fed(splitter, ";\r\n ?column?\n")), ["SELECT 1;", " ?column?"])
+    t.equal_slice(psql_texts(psql_fed(splitter, "\n")), [""])
+}
+
+fn test_the_last_line_of_a_stream_without_a_line_feed_is_flushed_and_an_empty_end_is_not(t: *testing.T) {
+    let splitter = psql_splitter_new()
+    psql_fed(splitter, "done\npartial")
+    t.equal_slice(psql_texts(psql_splitter_flush(splitter, PsqlKind.Error)), ["partial"])
+    t.equal_slice(psql_texts(psql_splitter_flush(splitter, PsqlKind.Error)), [])
+}
+
+fn test_the_splitter_marks_each_line_with_the_stream_it_came_from(t: *testing.T) {
+    let splitter = psql_splitter_new()
+    let lines = psql_splitter_feed(splitter, psql_bytes_of("boom\n"), 5, PsqlKind.Error)
+    t.equal(lines.len, 1)
+    t.is_true(lines[0].kind == PsqlKind.Error)
+}
+
+fn test_invalid_bytes_become_replacement_characters(t: *testing.T) {
+    let splitter = psql_splitter_new()
+    let lines = psql_splitter_feed(splitter, [97, 255, 98, 10], 4, PsqlKind.Output)
+    t.equal_slice(psql_texts(lines), ["a\u{FFFD}b"])
+}
+
+fn test_a_line_longer_than_the_buffer_keeps_its_start_and_counts_what_follows(t: *testing.T) {
+    let splitter = psql_splitter_new()
+    let long = text.repeat("x", 20000)
+    let lines = psql_fed(splitter, "{long}\n")
+    t.equal(lines.len, 1)
+    t.equal(lines[0].text, "{text.repeat("x", psql_line_characters)}… (16000 more characters)")
+}
+
+fn test_psql_starts_without_a_pager_and_with_errors_echoed_and_the_password_only_in_the_environment(t: *testing.T) {
+    let command = psql_command_of(t, "host=db.example port=5432 dbname=sales user=reader password=s3cret")
+    t.equal(command.args.len, 3)
+    t.is_false(text.contains(command.args[0], "s3cret"))
+    t.is_true(text.contains(command.args[0], "dbname='sales'"))
+    t.equal(command.args[1], "--pset=pager=off")
+    t.equal(command.args[2], "--echo-errors")
+    t.equal(command.password, some("s3cret"))
+    let base: [str: str] = [:]
+    base["PATH"] = "c:\\tools"
+    let environment = psql_environment(base, command.password)
+    t.equal(environment["PGPASSWORD"] ?? "", "s3cret")
+    t.equal(environment["PGCLIENTENCODING"] ?? "", "UTF8")
+    t.equal(environment["PATH"] ?? "", "c:\\tools")
+}
+
+fn test_a_connection_without_a_password_leaves_pgpassword_out(t: *testing.T) {
+    let command = psql_command_of(t, "host=db.example dbname=sales user=reader")
+    t.is_none(command.password)
+    let base: [str: str] = [:]
+    let environment = psql_environment(base, command.password)
+    t.is_none(environment["PGPASSWORD"])
+}
+
+fn test_a_typed_line_is_echoed_after_the_prompt_of_its_database(t: *testing.T) {
+    let echoed = psql_echo("sales", "\\dt")
+    t.equal(echoed.text, "sales=> \\dt")
+    t.is_true(echoed.kind == PsqlKind.Input)
+}

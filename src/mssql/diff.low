@@ -1,0 +1,476 @@
+import core
+import std/slices
+import std/text
+
+const phase_drop_foreign_keys = 0
+const phase_drop_modules = 1
+const phase_drop_constraints = 2
+const phase_drop_tables = 3
+const phase_create_schemas = 4
+const phase_create_tables = 5
+const phase_alter_columns = 6
+const phase_add_constraints = 7
+const phase_add_foreign_keys = 8
+const phase_functions = 9
+const phase_views = 10
+const phase_procedures = 11
+const phase_triggers = 12
+const phase_drop_schemas = 13
+
+pub enum Body {
+    Schema(owner: str)
+    Table(table: Table)
+    Module(definition: str, ansi_nulls: bool, quoted_identifier: bool)
+}
+
+pub struct Definition {
+    pub kind: core.Kind
+    pub name: str
+    pub qualified: str
+    pub body: Body
+}
+
+pub struct Snapshot {
+    pub definitions: Definition[]
+}
+
+struct Step {
+    phase: i64
+    statement: str
+}
+
+struct Key {
+    rank: u8
+    code: str
+    name: str
+}
+
+pub fn module_kind(code: str) -> core.Kind? {
+    match trim_white_space(code) {
+        "V" => core.Kind.View
+        "FN" => core.Kind.Function
+        "IF" => core.Kind.Function
+        "TF" => core.Kind.Function
+        "P" => core.Kind.Procedure
+        "TR" => core.Kind.Trigger
+        _ => none
+    }
+}
+
+fn kind_rank(kind: core.Kind) -> u8 {
+    match kind {
+        Schema => 0
+        Table => 1
+        Function => 2
+        View => 3
+        Procedure => 4
+        _ => 5
+    }
+}
+
+fn creating(kind: core.Kind) -> i64 {
+    match kind {
+        Function => phase_functions
+        View => phase_views
+        Procedure => phase_procedures
+        _ => phase_triggers
+    }
+}
+
+fn kind_keyword(kind: core.Kind) -> str {
+    match kind {
+        Table => "TABLE"
+        View => "VIEW"
+        Function => "FUNCTION"
+        Procedure => "PROCEDURE"
+        Trigger => "TRIGGER"
+        _ => "SCHEMA"
+    }
+}
+
+fn normal(value: str, options: core.DiffOptions) -> str {
+    if options.ignore_whitespace {
+        return core.squeeze(value)
+    }
+    var kept: str[] = []
+    for line in text.lines(text.replace(value, "\r\n", "\n")) {
+        kept.push(trim_end_white_space(line))
+    }
+    trim_white_space(text.join(kept, "\n"))
+}
+
+fn shown(definition: Definition, options: core.DiffOptions) -> str {
+    match definition.body {
+        Schema(owner) => {
+            if options.ignore_owner {
+                return "CREATE SCHEMA {definition.qualified};"
+            }
+            "CREATE SCHEMA {definition.qualified} AUTHORIZATION {identifier(owner)};"
+        }
+        Table(table) => table_whole(table)
+        Module(body, _, _) => trim_white_space(body)
+    }
+}
+
+fn signature(definition: Definition, options: core.DiffOptions) -> str {
+    normal(shown(definition, options), options)
+}
+
+fn add_all(mut steps: Step[], more: Step[]) {
+    for step in more {
+        steps.push(step)
+    }
+}
+
+fn header_steps(definition: Definition) -> Step[] {
+    match definition.body {
+        Module(_, ansi_nulls, quoted_identifier) => {
+            let nulls = if ansi_nulls { "ON" } else { "OFF" }
+            let quoted = if quoted_identifier { "ON" } else { "OFF" }
+            [Step { phase: creating(definition.kind), statement: "SET ANSI_NULLS {nulls};\nSET QUOTED_IDENTIFIER {quoted};" }]
+        }
+        _ => []
+    }
+}
+
+fn created(definition: Definition, options: core.DiffOptions) -> Step[] {
+    match definition.body {
+        Schema(_) => [Step { phase: phase_create_schemas, statement: shown(definition, options) }]
+        Table(table) => {
+            var steps = [Step { phase: phase_create_tables, statement: table_create(table) }]
+            for statement in table_index_statements(table) {
+                steps.push(Step { phase: phase_create_tables, statement })
+            }
+            for statement in table_foreign_key_statements(table) {
+                steps.push(Step { phase: phase_add_foreign_keys, statement })
+            }
+            steps
+        }
+        Module(body, _, _) => {
+            var steps = header_steps(definition)
+            steps.push(Step { phase: creating(definition.kind), statement: trim_white_space(body) })
+            steps
+        }
+    }
+}
+
+fn dropped(definition: Definition) -> Step[] {
+    var phase = phase_drop_modules
+    match definition.kind {
+        Schema => {
+            phase = phase_drop_schemas
+        }
+        Table => {
+            phase = phase_drop_tables
+        }
+        _ => {}
+    }
+    [Step { phase, statement: "DROP {kind_keyword(definition.kind)} {definition.qualified};" }]
+}
+
+fn changed(definition: Definition, present: Definition, options: core.DiffOptions) -> Step[] {
+    match definition.body {
+        Schema(owner) => [Step { phase: phase_create_schemas, statement: "ALTER AUTHORIZATION ON SCHEMA::{definition.qualified} TO {identifier(owner)};" }]
+        Table(wanted) => match present.body {
+            Table(existing) => table_steps(wanted, existing)
+            _ => replaced(definition, present, options)
+        }
+        Module(body, _, _) => {
+            var steps = header_steps(definition)
+            steps.push(Step { phase: creating(definition.kind), statement: altered(trim_white_space(body)) })
+            steps
+        }
+    }
+}
+
+fn replaced(definition: Definition, present: Definition, options: core.DiffOptions) -> Step[] {
+    var steps = dropped(present)
+    steps.add_all(created(definition, options))
+    steps
+}
+
+fn written_of(constraint: Constraint?) -> str? {
+    match constraint {
+        some(found) => constraint_written(found)
+        none => none
+    }
+}
+
+fn identity_text_of(identity: Identity?) -> str? {
+    match identity {
+        some(found) => "{found.seed},{found.step}"
+        none => none
+    }
+}
+
+fn missing_constraints(from: Constraint[], other: Constraint[]) -> Constraint[] {
+    var present: str[] = []
+    for item in other {
+        present.push(constraint_written(item))
+    }
+    var found: Constraint[] = []
+    for item in from {
+        if !slices.contains(present, constraint_written(item)) {
+            found.push(item)
+        }
+    }
+    found
+}
+
+fn missing_indexes(from: Index[], other: Index[]) -> Index[] {
+    var present: str[] = []
+    for item in other {
+        present.push(index_create(item, ""))
+    }
+    var found: Index[] = []
+    for item in from {
+        if !slices.contains(present, index_create(item, "")) {
+            found.push(item)
+        }
+    }
+    found
+}
+
+fn column_named(columns: Column[], lowered: str) -> Column? {
+    for column in columns {
+        if text.lower(column.name) == lowered {
+            return column
+        }
+    }
+    none
+}
+
+fn column_steps(wanted: Table, existing: Table) -> Step[] {
+    let table = existing.qualified
+    var steps: Step[] = []
+    var gone: Column[] = []
+    for column in existing.columns {
+        if column_named(wanted.columns, text.lower(column.name)) == none {
+            gone.push(column)
+        }
+    }
+    slices.sort_stable_by(mut gone, fn(left: Column, right: Column) -> bool { text.lower(left.name) < text.lower(right.name) })
+    for column in gone {
+        match column.default_value {
+            some(default_constraint) => steps.push(Step { phase: phase_drop_constraints, statement: table_dropping(existing, default_constraint) })
+            none => {}
+        }
+        steps.push(Step { phase: phase_alter_columns, statement: "ALTER TABLE {table} DROP COLUMN {identifier(column.name)};" })
+    }
+    for column in wanted.columns {
+        match column_named(existing.columns, text.lower(column.name)) {
+            some(present) => steps.add_all(column_changes(existing, column, present))
+            none => steps.push(Step { phase: phase_alter_columns, statement: "ALTER TABLE {table} ADD {column_declaration(column)};" })
+        }
+    }
+    steps
+}
+
+fn column_changes(existing: Table, column: Column, present: Column) -> Step[] {
+    let table = existing.qualified
+    let name = identifier(column.name)
+    var steps: Step[] = []
+    if column.computed != present.computed || identity_text_of(column.identity) != identity_text_of(present.identity) {
+        steps.push(Step { phase: phase_alter_columns, statement: "-- {table}.{name}: its identity or computed definition differs; recreate the column to match" })
+        return steps
+    }
+    if column.computed == none && column_shape(column) != column_shape(present) {
+        steps.push(Step { phase: phase_alter_columns, statement: "ALTER TABLE {table} ALTER COLUMN {name} {column_shape(column)};" })
+    }
+    if written_of(column.default_value) != written_of(present.default_value) {
+        match present.default_value {
+            some(default_constraint) => steps.push(Step { phase: phase_drop_constraints, statement: table_dropping(existing, default_constraint) })
+            none => {}
+        }
+        match column.default_value {
+            some(default_constraint) => steps.push(Step { phase: phase_add_constraints, statement: "ALTER TABLE {table} ADD {constraint_written(default_constraint)} FOR {name};" })
+            none => {}
+        }
+    }
+    steps
+}
+
+fn table_steps(wanted: Table, existing: Table) -> Step[] {
+    var steps: Step[] = []
+    for key in missing_constraints(existing.foreign_keys, wanted.foreign_keys) {
+        steps.push(Step { phase: phase_drop_foreign_keys, statement: table_dropping(existing, key) })
+    }
+    for index in missing_indexes(existing.indexes, wanted.indexes) {
+        steps.push(Step { phase: phase_drop_constraints, statement: "DROP INDEX {identifier(index.name)} ON {existing.qualified};" })
+    }
+    for constraint in missing_constraints(existing.keys, wanted.keys) {
+        steps.push(Step { phase: phase_drop_constraints, statement: table_dropping(existing, constraint) })
+    }
+    for constraint in missing_constraints(existing.checks, wanted.checks) {
+        steps.push(Step { phase: phase_drop_constraints, statement: table_dropping(existing, constraint) })
+    }
+    steps.add_all(column_steps(wanted, existing))
+    for constraint in missing_constraints(wanted.keys, existing.keys) {
+        steps.push(Step { phase: phase_add_constraints, statement: table_adding(existing, constraint) })
+    }
+    for constraint in missing_constraints(wanted.checks, existing.checks) {
+        steps.push(Step { phase: phase_add_constraints, statement: table_adding(existing, constraint) })
+    }
+    for index in missing_indexes(wanted.indexes, existing.indexes) {
+        steps.push(Step { phase: phase_add_constraints, statement: index_create(index, existing.qualified) })
+    }
+    for key in missing_constraints(wanted.foreign_keys, existing.foreign_keys) {
+        steps.push(Step { phase: phase_add_foreign_keys, statement: table_adding(existing, key) })
+    }
+    steps
+}
+
+fn render(steps: Step[]) -> str {
+    var ordered: Step[] = []
+    ordered.add_all(steps)
+    slices.sort_stable_by(mut ordered, fn(left: Step, right: Step) -> bool { left.phase < right.phase })
+    var blocks: str[] = []
+    for step in ordered {
+        blocks.push("{step.statement}\nGO")
+    }
+    text.join(blocks, "\n\n")
+}
+
+fn key_of(definition: Definition) -> Key {
+    Key { rank: kind_rank(definition.kind), code: core.kind_code(definition.kind), name: definition.name }
+}
+
+fn key_text(key: Key) -> str {
+    "{key.rank}\n{key.code}\n{key.name}"
+}
+
+fn key_before(left: Key, key: Key) -> bool {
+    if left.rank != key.rank {
+        return left.rank < key.rank
+    }
+    if left.code != key.code {
+        return left.code < key.code
+    }
+    left.name < key.name
+}
+
+fn keyed(snapshot: Snapshot) -> [str: Definition] {
+    let found: [str: Definition] = [:]
+    for definition in snapshot.definitions {
+        found[key_text(key_of(definition))] = definition
+    }
+    found
+}
+
+fn steps_for(wanted: Definition?, present: Definition?, options: core.DiffOptions) -> Step[] {
+    match wanted {
+        some(source) => match present {
+            some(target) => {
+                if signature(source, options) != signature(target, options) {
+                    return changed(source, target, options)
+                }
+                []
+            }
+            none => created(source, options)
+        }
+        none => match present {
+            some(target) => dropped(target)
+            none => []
+        }
+    }
+}
+
+fn status_of(wanted: Definition?, present: Definition?, options: core.DiffOptions) -> core.DiffStatus {
+    match wanted {
+        some(source) => match present {
+            some(target) => {
+                if signature(source, options) == signature(target, options) {
+                    return core.DiffStatus.Identical
+                }
+                core.DiffStatus.Different
+            }
+            none => core.DiffStatus.SourceOnly
+        }
+        none => core.DiffStatus.TargetOnly
+    }
+}
+
+fn shown_of(definition: Definition?, options: core.DiffOptions) -> str? {
+    match definition {
+        some(found) => shown(found, options)
+        none => none
+    }
+}
+
+fn first_of(wanted: Definition?, present: Definition?) -> Definition? {
+    match wanted {
+        some(found) => found
+        none => present
+    }
+}
+
+fn sorted_keys(source: Snapshot, target: Snapshot) -> Key[] {
+    let seen: [str: bool] = [:]
+    var keys: Key[] = []
+    for definition in source.definitions {
+        let text_key = key_text(key_of(definition))
+        if seen[text_key] == none {
+            seen[text_key] = true
+            keys.push(key_of(definition))
+        }
+    }
+    for definition in target.definitions {
+        let text_key = key_text(key_of(definition))
+        if seen[text_key] == none {
+            seen[text_key] = true
+            keys.push(key_of(definition))
+        }
+    }
+    slices.sort_stable_by(mut keys, key_before)
+    keys
+}
+
+pub fn snapshot_compare(source: Snapshot, target: Snapshot, options: core.DiffOptions) -> core.Difference[] {
+    let sources = keyed(source)
+    let targets = keyed(target)
+    var differences: core.Difference[] = []
+    for key in sorted_keys(source, target) {
+        let text_key = key_text(key)
+        let wanted = sources[text_key]
+        let present = targets[text_key]
+        let definition = first_of(wanted, present) ?? continue
+        let status = status_of(wanted, present, options)
+        let script = render(steps_for(wanted, present, options))
+        differences.push(core.Difference { kind: definition.kind, name: definition.name, status, source: shown_of(wanted, options), target: shown_of(present, options), script })
+    }
+    differences
+}
+
+pub fn snapshot_script(source: Snapshot, target: Snapshot, chosen: core.Difference[], options: core.DiffOptions) -> str {
+    let sources = keyed(source)
+    let targets = keyed(target)
+    var steps: Step[] = []
+    for difference in chosen {
+        let key = key_text(Key { rank: kind_rank(difference.kind), code: core.kind_code(difference.kind), name: difference.name })
+        steps.add_all(steps_for(sources[key], targets[key], options))
+    }
+    render(steps)
+}
+
+pub fn schema_owners_query(scope: str) -> str {
+    "SELECT s.name, p.name FROM {scope}.sys.schemas s JOIN {scope}.sys.database_principals p ON p.principal_id = s.principal_id WHERE s.schema_id BETWEEN 5 AND 16383"
+}
+
+pub fn snapshot_modules_query(scope: str) -> str {
+    "SELECT o.type, s.name + N'.' + o.name, QUOTENAME(s.name) + N'.' + QUOTENAME(o.name), m.definition, m.uses_ansi_nulls, m.uses_quoted_identifier FROM {scope}.sys.objects o JOIN {scope}.sys.schemas s ON s.schema_id = o.schema_id JOIN {scope}.sys.sql_modules m ON m.object_id = o.object_id WHERE o.is_ms_shipped = 0 AND o.type IN ('V', 'FN', 'IF', 'TF', 'P', 'TR')"
+}
+
+pub fn snapshot_of(schemas: core.Cell[][], tables: Table[], modules: core.Cell[][]) -> Snapshot {
+    var definitions: Definition[] = []
+    for row in schemas {
+        definitions.push(Definition { kind: core.Kind.Schema, name: cell(row, 0), qualified: identifier(cell(row, 0)), body: Body.Schema(cell(row, 1)) })
+    }
+    for table in tables {
+        definitions.push(Definition { kind: core.Kind.Table, name: table.name, qualified: table.qualified, body: Body.Table(table) })
+    }
+    for row in modules {
+        let kind = module_kind(cell(row, 0)) ?? continue
+        definitions.push(Definition { kind, name: cell(row, 1), qualified: cell(row, 2), body: Body.Module(cell(row, 3), flag(row, 4), flag(row, 5)) })
+    }
+    Snapshot { definitions }
+}

@@ -1,0 +1,290 @@
+import std/file
+import std/io
+import std/text
+import std/unicode
+
+const cached_chunks = 4
+const spill_pattern = "datum-spill-*.bin"
+const spill_flush_bytes = 1048576
+
+struct Encoder {
+    bytes: u8[]
+}
+
+struct Decoder {
+    data: u8[]
+    at: i64
+}
+
+struct Codec[T] {
+    encode: fn(T, *Encoder)
+    decode: fn(*Decoder) -> T ! io.Error
+}
+
+struct Spill {
+    path: str
+    offsets: i64[]
+    written: i64
+    flushed: i64 = 0
+    pending: u8[] = []
+}
+
+struct CachedChunk[T] {
+    index: i64
+    items: T[]
+}
+
+struct Chunks[T] {
+    size: i64
+    codec: Codec[T]
+    tail: T[]
+    spill: *Spill?
+    cached: CachedChunk[T][]
+}
+
+fn new_encoder() -> *Encoder {
+    new(Encoder { bytes: [] })
+}
+
+fn new_decoder(data: u8[]) -> *Decoder {
+    new(Decoder { data, at: 0 })
+}
+
+fn encode_byte(encoder: *Encoder, value: u8) {
+    encoder.bytes.push(value)
+}
+
+fn encode_number(encoder: *Encoder, value: u64) {
+    var rest = value
+    for rest >= 0x80 {
+        encoder.bytes.push(u8(rest) | 0x80)
+        rest = rest >> 7
+    }
+    encoder.bytes.push(u8(rest))
+}
+
+fn encode_text(encoder: *Encoder, value: str) {
+    encoder.encode_number(u64(value.len))
+    text.append(mut encoder.bytes, value)
+}
+
+fn encode_optional_text(encoder: *Encoder, value: str?) {
+    match value {
+        some(present) => {
+            encoder.encode_byte(1)
+            encoder.encode_text(present)
+        }
+        none => encoder.encode_byte(0)
+    }
+}
+
+fn decode_byte(decoder: *Decoder) -> u8 ! io.Error {
+    if decoder.at >= decoder.data.len {
+        fail Eof
+    }
+    let value = decoder.data[decoder.at]
+    decoder.at += 1
+    value
+}
+
+fn decode_number(decoder: *Decoder) -> u64 ! io.Error {
+    var value: u64 = 0
+    for step in 0..10 {
+        let byte = decoder.decode_byte()?
+        value |= u64(byte & 0x7f) << u64(step * 7)
+        if byte & 0x80 == 0 {
+            return value
+        }
+    }
+    fail Malformed
+}
+
+fn decode_count(decoder: *Decoder) -> i64 ! io.Error {
+    let count = decoder.decode_number()?
+    if count > u64(decoder.data.len - decoder.at) {
+        fail Eof
+    }
+    i64(count)
+}
+
+fn decode_text(decoder: *Decoder) -> str ! io.Error {
+    let length = decoder.decode_count()?
+    let value = str(decoder.data[decoder.at..decoder.at + length])
+    decoder.at += length
+    if !unicode.utf8_valid(value) {
+        fail Malformed
+    }
+    value
+}
+
+fn decode_optional_text(decoder: *Decoder) -> str? ! io.Error {
+    match decoder.decode_byte()? {
+        0 => none
+        _ => decoder.decode_text()?
+    }
+}
+
+fn new_chunks[T](size: i64, codec: Codec[T]) -> *Chunks[T] {
+    new(Chunks[T] { size, codec, tail: [], spill: none, cached: [] })
+}
+
+fn spilled_count[T](chunks: *Chunks[T]) -> i64 {
+    match chunks.spill {
+        some(spill) => spill.offsets.len * chunks.size
+        none => 0
+    }
+}
+
+fn chunks_len[T](chunks: *Chunks[T]) -> i64 {
+    spilled_count(chunks) + chunks.tail.len
+}
+
+fn chunks_push[T](chunks: *Chunks[T], item: T) ! io.Error {
+    chunks.tail.push(item)
+    if chunks.tail.len == chunks.size {
+        chunks.spill_tail()?
+    }
+}
+
+fn open_spill[T](chunks: *Chunks[T]) -> *Spill ! io.Error {
+    match chunks.spill {
+        some(spill) => return spill
+        none => {}
+    }
+    using var temporary = file.temp_file("", spill_pattern)?
+    let path = file.keep(mut temporary)
+    let spill = new(Spill { path, offsets: [], written: 0 })
+    chunks.spill = spill
+    spill
+}
+
+fn flush_spill(spill: *Spill) ! io.Error {
+    if spill.pending.len == 0 {
+        return
+    }
+    using spill_file = file.append(spill.path)?
+    file.write_all(spill_file, spill.pending)?
+    spill.flushed = spill.written
+    spill.pending.truncate(0)
+}
+
+fn chunks_settled[T](chunks: *Chunks[T]) {
+    match chunks.spill {
+        some(spill) => spill.flush_spill() or {}
+        none => {}
+    }
+}
+
+fn spill_tail[T](chunks: *Chunks[T]) ! io.Error {
+    let spill = chunks.open_spill()?
+    let encoder = new_encoder()
+    for item in chunks.tail {
+        chunks.codec.encode(item, encoder)
+    }
+    spill.offsets.push(spill.written)
+    spill.written += encoder.bytes.len
+    for byte in encoder.bytes {
+        spill.pending.push(byte)
+    }
+    chunks.tail.truncate(0)
+    if spill.pending.len >= spill_flush_bytes {
+        spill.flush_spill()?
+    }
+}
+
+fn spill_end(spill: *Spill, index: i64) -> i64 {
+    if index + 1 < spill.offsets.len {
+        return spill.offsets[index + 1]
+    }
+    spill.written
+}
+
+fn read_spilled(spill: *Spill, index: i64) -> u8[] ! io.Error {
+    let start = spill.offsets[index]
+    if start >= spill.flushed {
+        return spill.pending[start - spill.flushed..spill_end(spill, index) - spill.flushed]
+    }
+    using spill_file = file.open(spill.path)?
+    let _ = file.seek(spill_file, start, Start)?
+    let reader = io.reader(file.stream(spill_file))
+    io.read_exact(reader, spill_end(spill, index) - start)?
+}
+
+fn load_chunk[T](chunks: *Chunks[T], index: i64) -> T[] ! io.Error {
+    let spill = chunks.spill ?? fail Malformed
+    let decoder = new_decoder(read_spilled(spill, index)?)
+    var items: T[] = []
+    for _ in 0..chunks.size {
+        items.push(chunks.codec.decode(decoder)?)
+    }
+    items
+}
+
+fn cached_position[T](chunks: *Chunks[T], index: i64) -> i64? {
+    for position, entry in chunks.cached {
+        if entry.index == index {
+            return position
+        }
+    }
+    none
+}
+
+fn remove_cached[T](chunks: *Chunks[T], position: i64) {
+    for at in position + 1..chunks.cached.len {
+        chunks.cached[at - 1] = chunks.cached[at]
+    }
+    chunks.cached.truncate(chunks.cached.len - 1)
+}
+
+fn chunk[T](chunks: *Chunks[T], index: i64) -> T[] ! io.Error {
+    match cached_position(chunks, index) {
+        some(position) => {
+            let hit = chunks.cached[position]
+            chunks.remove_cached(position)
+            chunks.cached.push(hit)
+        }
+        none => {
+            let items = load_chunk(chunks, index)?
+            if chunks.cached.len == cached_chunks {
+                chunks.remove_cached(0)
+            }
+            chunks.cached.push(CachedChunk[T] { index, items })
+        }
+    }
+    chunks.cached[chunks.cached.len - 1].items
+}
+
+fn chunks_read[T](chunks: *Chunks[T], start: i64, end: i64) -> T[] ! io.Error {
+    let stop = if end < chunks_len(chunks) { end } else { chunks_len(chunks) }
+    var items: T[] = []
+    var index = if start < 0 { 0 } else { start }
+    for index < stop {
+        let spilled = spilled_count(chunks)
+        if index >= spilled {
+            for at in index - spilled..stop - spilled {
+                items.push(chunks.tail[at])
+            }
+            break
+        }
+        let within = index % chunks.size
+        var take = chunks.size - within
+        if take > stop - index {
+            take = stop - index
+        }
+        let loaded = chunks.chunk(index / chunks.size)?
+        for at in within..within + take {
+            items.push(loaded[at])
+        }
+        index += take
+    }
+    items
+}
+
+fn release_chunks[T](chunks: *Chunks[T]) {
+    match chunks.spill {
+        some(spill) => file.remove(spill.path) or {}
+        none => {}
+    }
+    chunks.spill = none
+    chunks.cached.truncate(0)
+}

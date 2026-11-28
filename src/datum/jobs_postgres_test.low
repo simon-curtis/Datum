@@ -1,0 +1,136 @@
+import backup
+import core
+import std/testing
+import std/ui
+
+fn jobs_postgres_work() -> JobWork {
+    JobWork { steps: [JobStep { program: "pg_restore", arguments: ["--dbname=host=db", "a.dump"], list: none }], password: none, output: none }
+}
+
+fn jobs_postgres_settled(b: BackupRig, id: i64) -> bool {
+    engine_eventually(b.tr.r, fn() -> bool {
+        let job = jobs_find(ui.get(b.tr.r.state).jobs, id) ?? return false
+        job.settled
+    })
+}
+
+fn test_jobs_postgres_a_finished_job_reloads_the_node_it_names_and_a_failed_one_leaves_the_tree_alone(t: *testing.T) {
+    let id = "jp1"
+    defer tree_sql_forgotten(id)
+    let finished = backup_rig(t, id, FakeProcess {})
+    let refresh = JobRefresh { server: id, path: core.Path.Server }
+    t.is_true(tree_has(finished.tr.r, pg_db))
+    let ok = jobs_started(finished.tr.r.state, "Restore", jobs_postgres_work(), some(refresh))
+    t.is_true(jobs_postgres_settled(finished, ok))
+    t.is_false(tree_has(finished.tr.r, pg_db))
+    let other = "jp2"
+    defer tree_sql_forgotten(other)
+    let failed = backup_rig(t, other, FakeProcess { ok: false, text: "status 1" })
+    let bad = jobs_started(failed.tr.r.state, "Restore", jobs_postgres_work(), some(JobRefresh { server: other, path: core.Path.Server }))
+    t.is_true(jobs_postgres_settled(failed, bad))
+    t.is_true(tree_has(failed.tr.r, pg_db))
+}
+
+fn job_hold_plan() -> backup.Plan {
+    backup.Plan { title: "Backup", steps: [backup.Step { program: "pg_dump", database: none, arguments: ["--format=c"], list: none }], output: none, refresh: backup.Refresh.Nothing }
+}
+
+fn job_hold_rig(t: *testing.T, id: str, tools: JobTools) -> HeldRig {
+    let h = held_rig(id)
+    tree_connect_with(h.tr, pg_seeds())
+    t.is_true(tree_has(h.tr.r, pg_db))
+    ui.update(h.tr.r.state, fn(s: Shell) -> Shell {
+        var jobs = s.jobs
+        jobs.tools = tools
+        jobs_with(s, jobs)
+    })
+    h
+}
+
+fn job_hold_settled(h: HeldRig) -> bool {
+    engine_eventually(h.tr.r, fn() -> bool {
+        let entries = ui.get(h.tr.r.state).jobs.entries
+        entries.len > 0 && entries[0].settled
+    })
+}
+
+fn job_hold_state_of(h: HeldRig) -> JobState {
+    jobs_feed_state(ui.get(h.tr.r.state).jobs.entries[0].feed)
+}
+
+fn test_job_postgres_a_job_that_finishes_gives_back_its_hold(t: *testing.T) {
+    let id = "jh1"
+    defer tree_sql_forgotten(id)
+    let h = job_hold_rig(t, id, fake_machine(FakeProcess {}).tools)
+    t.is_none(jobs_plan_started(h.tr.r.state, id, job_hold_plan()))
+    t.is_true(job_hold_settled(h))
+    t.equal(job_detail(job_hold_state_of(h)), "finished ")
+    engine_disconnect(h.tr.r.state, id)
+    t.is_true(held_ended(h.ended))
+}
+
+fn test_job_postgres_a_job_that_fails_gives_back_its_hold(t: *testing.T) {
+    let id = "jh2"
+    defer tree_sql_forgotten(id)
+    let h = job_hold_rig(t, id, fake_machine(FakeProcess { ok: false, text: "status 1" }).tools)
+    t.is_none(jobs_plan_started(h.tr.r.state, id, job_hold_plan()))
+    t.is_true(job_hold_settled(h))
+    t.equal(job_detail(job_hold_state_of(h)), "failed it exited with status 1")
+    engine_disconnect(h.tr.r.state, id)
+    t.is_true(held_ended(h.ended))
+}
+
+fn test_job_postgres_a_process_that_cannot_start_gives_back_its_hold(t: *testing.T) {
+    let id = "jh3"
+    defer tree_sql_forgotten(id)
+    var tools = fake_machine(FakeProcess {}).tools
+    tools.start = fn(request: JobProcess) -> JobStarted {
+        JobStarted { child: none, failure: some("pg_dump could not be started") }
+    }
+    let h = job_hold_rig(t, id, tools)
+    t.is_none(jobs_plan_started(h.tr.r.state, id, job_hold_plan()))
+    t.is_true(job_hold_settled(h))
+    t.equal(job_detail(job_hold_state_of(h)), "failed pg_dump could not be started")
+    engine_disconnect(h.tr.r.state, id)
+    t.is_true(held_ended(h.ended))
+}
+
+fn test_job_postgres_a_running_job_keeps_the_server_serving_after_disconnect_and_a_cancel_gives_back_its_hold(t: *testing.T) {
+    let id = "jh4"
+    defer tree_sql_forgotten(id)
+    let machine = fake_machine(FakeProcess { hangs: true })
+    let h = job_hold_rig(t, id, machine.tools)
+    t.is_none(jobs_plan_started(h.tr.r.state, id, job_hold_plan()))
+    <-machine.started
+    engine_disconnect(h.tr.r.state, id)
+    t.is_false(engine_connected(ui.get(h.tr.r.state), id))
+    t.is_true(held_serving(h.ended))
+    jobs_cancelled(h.tr.r.state, ui.get(h.tr.r.state).jobs.entries[0].id)
+    t.is_true(job_hold_settled(h))
+    t.is_true(held_ended(h.ended))
+}
+
+fn test_job_postgres_a_plan_that_cannot_be_made_gives_back_its_hold(t: *testing.T) {
+    let id = "jh5"
+    defer tree_sql_forgotten(id)
+    let machine = fake_machine(FakeProcess { missing: some("pg_dump was not found") })
+    let h = job_hold_rig(t, id, machine.tools)
+    t.equal(jobs_plan_started(h.tr.r.state, id, job_hold_plan()), some("pg_dump was not found"))
+    t.equal(ui.get(h.tr.r.state).jobs.entries.len, 0)
+    engine_disconnect(h.tr.r.state, id)
+    t.is_true(held_ended(h.ended))
+}
+
+fn test_job_postgres_a_job_with_no_window_to_report_to_gives_back_its_hold(t: *testing.T) {
+    let id = "jh6"
+    defer tree_sql_forgotten(id)
+    let h = job_hold_rig(t, id, fake_machine(FakeProcess {}).tools)
+    ui.update(h.tr.r.state, fn(s: Shell) -> Shell {
+        var host = s.host
+        host.post = none
+        with_host(s, host)
+    })
+    t.equal(jobs_plan_started(h.tr.r.state, id, job_hold_plan()), some(jobs_unready_reason))
+    engine_disconnect(h.tr.r.state, id)
+    t.is_true(held_ended(h.ended))
+}

@@ -1,0 +1,181 @@
+import git
+
+/// A line in one half of a graph row, from a lane at the half's top to a lane at its bottom.
+pub struct GraphLink {
+    pub from: i64
+    pub to: i64
+    pub colour: i64
+}
+
+/// How one commit's row of the graph is drawn: its dot's lane and colour, the lines in the half above the dot and the half below, and the lanes that carry on past it, which rows listed under the commit draw straight.
+pub struct GraphRow {
+    pub lane: i64
+    pub colour: i64
+    pub above: GraphLink[] = []
+    pub below: GraphLink[] = []
+    pub through: GraphLink[] = []
+    pub width: i64 = 1
+}
+
+struct Lane {
+    commit: str
+    colour: i64
+}
+
+struct Lanes {
+    open: Lane?[] = []
+    colours: i64 = 0
+}
+
+fn lane_expecting(lanes: Lanes, id: str) -> i64? {
+    for at, slot in lanes.open {
+        match slot {
+            some(lane) => {
+                if lane.commit == id {
+                    return at
+                }
+            }
+            none => {}
+        }
+    }
+    none
+}
+
+fn lane_free(lanes: Lanes) -> i64 {
+    for at, slot in lanes.open {
+        if slot == none {
+            return at
+        }
+    }
+    lanes.open.len
+}
+
+fn lane_taken(mut lanes: Lanes, at: i64, commit: str, colour: i64) {
+    for lanes.open.len <= at {
+        lanes.open.push(none)
+    }
+    lanes.open[at] = some(Lane { commit, colour })
+}
+
+fn lane_coloured(mut lanes: Lanes) -> i64 {
+    let colour = lanes.colours
+    lanes.colours += 1
+    colour
+}
+
+fn lanes_trimmed(mut lanes: Lanes) {
+    var end = lanes.open.len
+    for end > 0 && lanes.open[end - 1] == none {
+        end -= 1
+    }
+    lanes.open = lanes.open[..end]
+}
+
+fn lane_colour(lanes: Lanes, at: i64) -> i64 {
+    match lanes.open[at] {
+        some(lane) => lane.colour
+        none => 0
+    }
+}
+
+fn listed(values: i64[], value: i64) -> bool {
+    for each in values {
+        if each == value {
+            return true
+        }
+    }
+    false
+}
+
+fn graph_above(lanes: Lanes, id: str, lane: i64) -> GraphLink[] {
+    var links: GraphLink[] = []
+    for at, slot in lanes.open {
+        match slot {
+            some(open) => links.push(GraphLink { from: at, to: if open.commit == id { lane } else { at }, colour: open.colour })
+            none => {}
+        }
+    }
+    links
+}
+
+fn graph_straight(lanes: Lanes, except: i64[]) -> GraphLink[] {
+    var links: GraphLink[] = []
+    for at, slot in lanes.open {
+        match slot {
+            some(open) => {
+                if !listed(except, at) {
+                    links.push(GraphLink { from: at, to: at, colour: open.colour })
+                }
+            }
+            none => {}
+        }
+    }
+    links
+}
+
+fn graph_row(mut lanes: Lanes, commit: git.Commit) -> GraphRow {
+    let expected = lane_expecting(lanes, commit.id)
+    let lane = expected ?? lane_free(lanes)
+    let colour = match expected {
+        some(at) => lane_colour(lanes, at)
+        none => lanes.lane_coloured()
+    }
+    let above = graph_above(lanes, commit.id, lane)
+    let before = lanes.open.len
+    for at, slot in lanes.open {
+        match slot {
+            some(open) => {
+                if open.commit == commit.id {
+                    lanes.open[at] = none
+                }
+            }
+            none => {}
+        }
+    }
+    var started: i64[] = []
+    var joins: GraphLink[] = []
+    for at, parent in commit.parents {
+        match lane_expecting(lanes, parent) {
+            some(waiting) => {
+                if at == 0 && waiting > lane {
+                    let joining = lane_colour(lanes, waiting)
+                    lanes.open[waiting] = none
+                    lanes.lane_taken(lane, parent, colour)
+                    started.push(lane)
+                    joins.push(GraphLink { from: lane, to: lane, colour })
+                    joins.push(GraphLink { from: waiting, to: lane, colour: joining })
+                } else {
+                    joins.push(GraphLink { from: lane, to: waiting, colour: if at == 0 { colour } else { lane_colour(lanes, waiting) } })
+                }
+            }
+            none => {
+                let landing = if at == 0 { lane } else { lane_free(lanes) }
+                let tint = if at == 0 { colour } else { lanes.lane_coloured() }
+                lanes.lane_taken(landing, parent, tint)
+                started.push(landing)
+                joins.push(GraphLink { from: lane, to: landing, colour: tint })
+            }
+        }
+    }
+    var below = graph_straight(lanes, started)
+    for join in joins {
+        below.push(join)
+    }
+    lanes.lanes_trimmed()
+    let after = lanes.open.len
+    var width = if before > after { before } else { after }
+    if width <= lane {
+        width = lane + 1
+    }
+    GraphRow { lane, colour, above, below, through: graph_straight(lanes, []), width }
+}
+
+/// Lays the commits out in lanes, children before parents as the log lists them: a commit takes the lane of the first child that named it, its first parent carries on in that lane, and each further parent joins the lane already waiting for it or opens one of its own colour.
+pub fn graph_rows(commits: git.Commit[]) -> GraphRow[] {
+    var lanes = Lanes {}
+    var rows: GraphRow[] = []
+    for commit in commits {
+        rows.push(lanes.graph_row(commit))
+    }
+    rows
+}

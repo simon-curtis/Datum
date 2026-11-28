@@ -1,0 +1,1146 @@
+import app
+import islands = std/ui/islands
+import std/file
+import std/filepath
+import std/maps
+import std/os
+import std/slices
+import std/testing
+import std/text
+import std/time
+import std/time/duration
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+import std/ui/scene
+
+const files_missing_note: str = "cannot be read"
+
+fn files_file_labels() -> str[] {
+    ["Reveal in File Explorer", "Copy path", "Select for compare", "Duplicate…", "Rename…", "Delete"]
+}
+
+fn files_folder_labels() -> str[] {
+    ["New file…", "New folder…", "Reveal in File Explorer", "Copy path", "Find in folder", "Duplicate…", "Rename…", "Delete"]
+}
+
+fn files_root_labels() -> str[] {
+    ["New file…", "New folder…", "Reveal in File Explorer", "Copy path", "Find in folder", "Remove folder from workspace"]
+}
+
+fn files_at(base: str, name: str) -> str {
+    filepath.join([base, name])
+}
+
+fn files_scratch(t: *testing.T) -> str {
+    file.temp_dir("datum-files-") catch { e => t.unexpected(e, "") }
+}
+
+fn files_folder(t: *testing.T, path: str) {
+    file.mkdir_all(path) catch { e => t.fatal("{path} was not created: {app.describe_io(e)}") }
+}
+
+fn files_put(t: *testing.T, path: str, content: str) {
+    file.write_text(path, content) catch { e => t.fatal("{path} was not written: {app.describe_io(e)}") }
+}
+
+fn files_sample(t: *testing.T) -> str {
+    let top = files_scratch(t)
+    for name in [".git", "zeta", "Apple", "beta.txt", "Alpha.SQL", "readme.md"] {
+        if name == "zeta" || name == "Apple" || name == ".git" {
+            files_folder(t, files_at(top, name))
+        } else {
+            files_put(t, files_at(top, name), "-- {name}")
+        }
+    }
+    files_put(t, files_at(files_at(top, "zeta"), "inner.sql"), "select 1")
+    files_folder(t, files_at(files_at(top, "zeta"), "deep"))
+    top
+}
+
+fn files_row_text(shown: FileRow) -> str {
+    match shown.kind {
+        Root(entry) => "{shown.depth} root {entry.name}{files_open_mark(shown)}"
+        Item(entry) => "{shown.depth} {entry.name}{files_folder_mark(entry)}{files_open_mark(shown)}"
+        Note(content, failed) => "{shown.depth} {files_note_label(failed)} {content}"
+    }
+}
+
+fn files_folder_mark(entry: FileEntry) -> str {
+    if entry.folder { "/" } else { "" }
+}
+
+fn files_note_label(failed: bool) -> str {
+    if failed { "failed" } else { "note" }
+}
+
+fn files_open_mark(shown: FileRow) -> str {
+    if shown.expanded { "*" } else { "" }
+}
+
+fn files_texts(tree: FilesTree) -> str[] {
+    var lines: str[] = []
+    for shown in files_rows(tree) {
+        lines.push(files_row_text(shown))
+    }
+    lines
+}
+
+fn files_settled_tree(tree: FilesTree) -> FilesTree {
+    var next = tree
+    for path in tree.queued {
+        next = files_loaded(next, path, files_listed(path))
+    }
+    files_drained(next)
+}
+
+fn files_opened_tree(path: str) -> FilesTree {
+    files_settled_tree(files_opened(app.folder_workspace(path)))
+}
+
+fn test_a_listing_puts_folders_first_in_name_order_and_hides_git(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    match files_listed(top) {
+        Loaded(entries) => {
+            var names: str[] = []
+            var folders: bool[] = []
+            for entry in entries {
+                names.push(entry.name)
+                folders.push(entry.folder)
+            }
+            t.equal_slice(names, ["Apple", "zeta", "Alpha.SQL", "beta.txt", "readme.md"])
+            t.equal_slice(folders, [true, true, false, false, false])
+            t.equal(entries[0].path, files_at(top, "Apple"))
+        }
+        _ => t.error("the folder did not list")
+    }
+}
+
+fn test_sorting_ignores_case_and_keeps_folders_before_files(t: *testing.T) {
+    let entries = [
+        FileEntry { path: "z", name: "b.txt", folder: false },
+        FileEntry { path: "y", name: "B", folder: true },
+        FileEntry { path: "x", name: "A.txt", folder: false },
+        FileEntry { path: "w", name: "a", folder: true },
+        FileEntry { path: "v", name: ".git", folder: true },
+    ]
+    var names: str[] = []
+    for entry in files_arranged(entries) {
+        names.push(entry.name)
+    }
+    t.equal_slice(names, ["a", "B", "A.txt", "b.txt"])
+}
+
+fn test_sorting_lowercases_beyond_ascii(t: *testing.T) {
+    let entries = [
+        FileEntry { path: "a", name: "Ézz", folder: false },
+        FileEntry { path: "b", name: "éaa", folder: false },
+    ]
+    var names: str[] = []
+    for entry in files_arranged(entries) {
+        names.push(entry.name)
+    }
+    t.equal_slice(names, ["éaa", "Ézz"])
+}
+
+fn test_only_dot_git_is_hidden(t: *testing.T) {
+    let kept = files_arranged([FileEntry { path: ".github", name: ".github", folder: true }, FileEntry { path: ".git", name: ".git", folder: false }, FileEntry { path: "a", name: ".gitignore", folder: false }])
+    t.equal(kept.len, 2)
+    t.equal(kept[0].name, ".github")
+    t.equal(kept[1].name, ".gitignore")
+}
+
+fn test_an_unreadable_folder_fails_with_its_path_in_the_message(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    let missing = files_at(top, "nowhere")
+    match files_listed(missing) {
+        Failed(message) => {
+            t.contains(message, missing)
+            t.contains(message, files_missing_note)
+        }
+        _ => t.error("a missing folder listed")
+    }
+}
+
+fn test_a_single_folder_shows_its_children_without_a_root_row(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let opened = files_opened(app.folder_workspace(top))
+    t.equal_slice(files_texts(opened), ["0 note Loading…"])
+    t.equal(opened.queued.len, 1)
+    t.equal_slice(files_texts(files_settled_tree(opened)), ["0 Apple/", "0 zeta/", "0 Alpha.SQL", "0 beta.txt", "0 readme.md"])
+}
+
+fn test_an_empty_folder_shows_an_empty_note(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    t.equal_slice(files_texts(files_opened_tree(top)), ["0 note Empty"])
+}
+
+fn test_a_failed_folder_shows_its_error_as_a_failed_note(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    let gone = files_at(top, "gone")
+    let lines = files_texts(files_opened_tree(gone))
+    t.equal(lines.len, 1)
+    t.contains(lines[0], "0 failed {gone} {files_missing_note}")
+}
+
+fn test_two_folders_each_show_a_root_row_with_children_one_level_down(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let other = files_scratch(t)
+    defer file.remove_all(other) or {}
+    files_put(t, files_at(other, "one.sql"), "")
+    var workspace = app.folder_workspace(top)
+    t.is_true(app.add_root(mut workspace, other))
+    let tree = files_settled_tree(files_opened(workspace))
+    let lines = files_texts(tree)
+    t.equal(lines[0], "0 root {workspace.roots[0].name}*")
+    t.equal_slice(lines[1..6], ["1 Apple/", "1 zeta/", "1 Alpha.SQL", "1 beta.txt", "1 readme.md"])
+    t.equal(lines[6], "0 root {workspace.roots[1].name}*")
+    t.equal(lines[7], "1 one.sql")
+    t.equal(lines.len, 8)
+}
+
+fn test_a_named_workspace_shows_a_root_row_even_for_one_folder(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    files_put(t, files_at(top, "a.sql"), "")
+    let workspace = app.Workspace { file: files_at(top, "Mine.code-workspace"), roots: [app.new_root(top)] }
+    let tree = files_settled_tree(files_opened(workspace))
+    let lines = files_texts(tree)
+    t.equal(lines.len, 2)
+    t.equal(lines[1], "1 a.sql")
+    t.equal(files_title(tree) ?? "", "Mine")
+}
+
+fn test_collapsing_a_root_hides_its_children_and_expanding_it_shows_them_again(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let other = files_scratch(t)
+    defer file.remove_all(other) or {}
+    var workspace = app.folder_workspace(top)
+    t.is_true(app.add_root(mut workspace, other))
+    let tree = files_settled_tree(files_opened(workspace))
+    let closed = files_toggled(tree, workspace.roots[0].path)
+    t.equal(files_rows(closed).len, 3)
+    t.equal(files_texts(closed)[0], "0 root {workspace.roots[0].name}")
+    let reopened = files_toggled(closed, workspace.roots[0].path)
+    t.equal(reopened.queued.len, 0)
+    t.equal(files_rows(reopened).len, files_rows(tree).len)
+}
+
+fn test_expanding_a_folder_queues_one_read_and_shows_a_loading_note(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let tree = files_opened_tree(top)
+    let sub = files_at(top, "zeta")
+    let expanded = files_toggled(tree, sub)
+    t.equal_slice(expanded.queued, [sub])
+    t.equal_slice(files_texts(expanded)[0..3], ["0 Apple/", "0 zeta/*", "1 note Loading…"])
+    let done = files_settled_tree(expanded)
+    t.equal_slice(files_texts(done)[0..5], ["0 Apple/", "0 zeta/*", "1 deep/", "1 inner.sql", "0 Alpha.SQL"])
+}
+
+fn test_collapsing_a_folder_keeps_its_listing_so_reopening_reads_nothing(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let sub = files_at(top, "zeta")
+    let tree = files_settled_tree(files_toggled(files_opened_tree(top), sub))
+    let closed = files_toggled(tree, sub)
+    t.equal(files_rows(closed).len, 5)
+    let again = files_toggled(closed, sub)
+    t.equal(again.queued.len, 0)
+    t.equal(files_rows(again).len, files_rows(tree).len)
+}
+
+fn test_expanding_a_failed_folder_reads_it_again(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let sub = files_at(top, "zeta")
+    var tree = files_toggled(files_opened_tree(top), sub)
+    tree = files_drained(files_loaded(tree, sub, FileLoad.Failed("denied")))
+    let closed = files_toggled(tree, sub)
+    t.equal(closed.queued.len, 0)
+    let retried = files_toggled(closed, sub)
+    t.equal_slice(retried.queued, [sub])
+}
+
+fn test_a_listing_for_a_folder_no_longer_in_the_cache_is_dropped(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let tree = files_opened_tree(top)
+    let stray = files_loaded(tree, files_at(top, "zeta"), FileLoad.Loaded([FileEntry { path: "p", name: "ghost", folder: false }]))
+    t.equal_slice(files_texts(stray), files_texts(tree))
+    t.is_false(maps.has(stray.cache, files_at(top, "zeta")))
+}
+
+fn test_refreshing_clears_the_cache_and_reads_every_expanded_folder_again(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let sub = files_at(top, "zeta")
+    let tree = files_settled_tree(files_toggled(files_opened_tree(top), sub))
+    let refreshed = files_refreshed(tree)
+    t.equal(refreshed.queued.len, 2)
+    t.is_true(maps.has(refreshed.expanded, sub))
+    t.equal(files_texts(refreshed)[0], "0 note Loading…")
+    t.equal(files_texts(files_settled_tree(refreshed)).len, files_texts(tree).len)
+}
+
+fn test_collapsing_all_keeps_only_the_roots_expanded(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let sub = files_at(top, "zeta")
+    let tree = files_settled_tree(files_toggled(files_opened_tree(top), sub))
+    let collapsed = files_collapsed(tree)
+    t.is_true(files_is_open(collapsed, top))
+    t.is_false(files_is_open(collapsed, sub))
+    t.equal(files_rows(collapsed).len, 5)
+    t.equal(collapsed.queued.len, 0)
+}
+
+fn test_activating_a_file_selects_it_and_a_folder_selects_and_toggles_it(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let tree = files_opened_tree(top)
+    let readme = files_at(top, "readme.md")
+    let picked = files_activated(tree, readme, false)
+    t.equal(picked.selected ?? "", readme)
+    t.equal(files_rows(picked).len, files_rows(tree).len)
+    let sub = files_at(top, "zeta")
+    let opened = files_activated(picked, sub, true)
+    t.equal(opened.selected ?? "", sub)
+    t.is_true(files_is_open(opened, sub))
+    t.is_false(files_is_open(files_activated(opened, sub, true), sub))
+}
+
+fn test_opening_a_workspace_clears_the_selection_and_the_status(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    var tree = files_opened_tree(top)
+    tree = files_reported(files_activated(tree, files_at(top, "readme.md"), false), "broken")
+    t.equal(tree.status ?? "", "broken")
+    let fresh = files_opened(app.folder_workspace(top))
+    t.is_none(fresh.selected)
+    t.is_none(fresh.status)
+}
+
+fn test_adding_a_folder_expands_it_and_a_duplicate_is_ignored(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let other = files_scratch(t)
+    defer file.remove_all(other) or {}
+    let tree = files_opened_tree(top)
+    let added = files_added(tree, other)
+    t.equal(added.workspace.roots.len, 2)
+    t.equal_slice(added.queued, [other])
+    t.is_true(files_is_open(added, other))
+    let again = files_added(files_settled_tree(added), other)
+    t.equal(again.workspace.roots.len, 2)
+    t.equal(again.queued.len, 0)
+}
+
+fn test_removing_a_folder_drops_its_listings_and_expansion(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let other = files_scratch(t)
+    defer file.remove_all(other) or {}
+    let sub = files_at(top, "zeta")
+    let tree = files_settled_tree(files_added(files_toggled(files_opened_tree(top), sub), other))
+    let trimmed = files_removed(tree, top)
+    t.equal(trimmed.workspace.roots.len, 1)
+    t.is_false(maps.has(trimmed.cache, top))
+    t.is_false(maps.has(trimmed.cache, sub))
+    t.is_false(maps.has(trimmed.expanded, sub))
+    t.is_true(maps.has(trimmed.cache, other))
+    t.is_true(files_is_open(trimmed, other))
+}
+
+fn test_closing_the_workspace_empties_the_tree(t: *testing.T) {
+    let closed = files_closed()
+    t.is_false(files_has_folders(closed))
+    t.equal(files_rows(closed).len, 0)
+    t.is_none(files_title(closed))
+}
+
+fn test_icons_follow_the_entry_kind(t: *testing.T) {
+    let rows = [
+        FileRow { depth: 0, expanded: false, kind: FileLine.Item(FileEntry { path: "a", name: "a", folder: true }) },
+        FileRow { depth: 0, expanded: true, kind: FileLine.Item(FileEntry { path: "a", name: "a", folder: true }) },
+        FileRow { depth: 0, expanded: false, kind: FileLine.Item(FileEntry { path: "b", name: "Q.SQL", folder: false }) },
+        FileRow { depth: 0, expanded: false, kind: FileLine.Item(FileEntry { path: "c", name: "c.sqlx", folder: false }) },
+        FileRow { depth: 0, expanded: true, kind: FileLine.Root(FileEntry { path: "d", name: "d", folder: true }) },
+        FileRow { depth: 0, expanded: false, kind: FileLine.Note("x", false) },
+    ]
+    var glyphs: str[] = []
+    for shown in rows {
+        glyphs.push(files_glyph(shown))
+    }
+    t.equal_slice(glyphs, ["folder", "folder-open", "file-code", "file", "folder-tree", ""])
+}
+
+fn test_a_workspace_file_is_recognised_by_its_extension_in_any_case(t: *testing.T) {
+    t.is_true(files_is_workspace_file("C:\\Work\\Mine.code-workspace"))
+    t.is_true(files_is_workspace_file("Mine.CODE-WORKSPACE"))
+    t.is_false(files_is_workspace_file("Mine.sql"))
+    t.is_false(files_is_workspace_file("code-workspace"))
+}
+
+struct FilesRig {
+    cx: ui.Context
+    state: ui.Signal[Shell]
+    paint: fn() -> ui.Element
+}
+
+fn files_rig(initial_state: Shell, arguments: str[]) -> FilesRig {
+    let cx = ui.headless(islands.default_theme().canvas)
+    let state = ui.signal(cx, initial_state)
+    files_attach(state, ui.handle(cx))
+    if arguments.len > 1 {
+        files_visit(state, files_absolute(arguments[1]))
+    }
+    FilesRig { cx, state, paint: render(cx, state) }
+}
+
+fn files_frame(r: FilesRig) -> scene.Scene {
+    ui.frame(r.cx, r.paint, geometry.size(1360.0, 860.0), 1.0)
+}
+
+fn files_loading(r: FilesRig) -> bool {
+    files_reading(ui.get(r.state).files.tree)
+}
+
+fn files_settle(t: *testing.T, r: FilesRig) {
+    for _ in 0..400 {
+        files_frame(r)
+        if !files_loading(r) {
+            files_frame(r)
+            return
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    t.fatal("the folders did not finish loading")
+}
+
+fn files_click(r: FilesRig, x: f32, y: f32) {
+    files_frame(r)
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Left, x: x, y: y }))
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Left, x: x, y: y }))
+}
+
+fn files_row_y(index: i64) -> f32 {
+    islands.title_height + 1.0 + islands.header_height + islands.step(1.0) + files_row_height * f32(index) + files_row_height / 2.0
+}
+
+fn files_texts_of(r: FilesRig) -> str[] {
+    files_texts(ui.get(r.state).files.tree)
+}
+
+fn files_count_with(sc: scene.Scene, colour: geometry.Color) -> i64 {
+    var found = 0
+    for q in sc.quads {
+        if near(q.background.r, colour.r) && near(q.background.g, colour.g) && near(q.background.b, colour.b) && near(q.background.a, colour.a) {
+            found += 1
+        }
+    }
+    found
+}
+
+fn files_empty_buttons(sc: scene.Scene) -> i64 {
+    var found = 0
+    for q in sc.quads {
+        let top_strip = near(q.clip.x, q.bounds.x) && near(q.clip.y, q.bounds.y)
+        if top_strip && near(q.bounds.height, islands.control_height) && near(q.border_widths.top, 1.0) && q.bounds.x > 41.0 && q.bounds.x < 341.0 {
+            found += 1
+        }
+    }
+    found
+}
+
+fn test_the_files_panel_shows_the_empty_state_while_nothing_is_open(t: *testing.T) {
+    let r = files_rig(files_shown(initial()), ["datum"])
+    let sc = files_frame(r)
+    t.is_false(files_has_folders(ui.get(r.state).files.tree))
+    t.equal(files_empty_buttons(sc), 2)
+}
+
+fn test_a_workspace_without_folders_has_a_title_and_still_shows_the_empty_state(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    let location = files_at(top, "Bare.code-workspace")
+    files_put(t, location, "{{\"folders\": []}}")
+    let r = files_rig(initial(), ["datum", location])
+    let sc = files_frame(r)
+    t.equal(ui.get(r.state).workspace ?? "", "Bare")
+    t.is_false(files_has_folders(ui.get(r.state).files.tree))
+    t.equal(files_empty_buttons(sc), 2)
+}
+
+fn test_the_empty_state_gives_way_to_the_tree_once_a_folder_is_open(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_rig(initial(), ["datum", top])
+    files_settle(t, r)
+    t.equal(files_empty_buttons(files_frame(r)), 0)
+}
+
+fn test_children_carry_native_separators_after_the_root(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    match files_listed(top) {
+        Loaded(entries) => t.equal(entries[1].path, filepath.join([top, "zeta"]))
+        _ => t.error("the folder did not list")
+    }
+}
+
+fn test_a_folder_on_the_command_line_opens_into_the_files_panel(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_rig(initial(), ["datum", top])
+    files_settle(t, r)
+    let s = ui.get(r.state)
+    t.equal(s.panel, Panel.Files)
+    t.is_true(s.panel_open)
+    t.is_some(s.workspace)
+    t.equal_slice(files_texts_of(r), ["0 Apple/", "0 zeta/", "0 Alpha.SQL", "0 beta.txt", "0 readme.md"])
+    t.is_none(s.files.tree.status)
+    t.equal(s.folder ?? "", filepath.clean(top))
+}
+
+fn test_a_relative_folder_on_the_command_line_resolves_against_the_working_directory(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let here = os.getcwd() catch { e => t.unexpected(e, "") }
+    os.chdir(top) catch { e => t.fatal("the working directory was not changed") }
+    let r = files_rig(initial(), ["datum", "zeta"])
+    os.chdir(here) or {}
+    files_settle(t, r)
+    t.equal_slice(files_texts_of(r), ["0 deep/", "0 inner.sql"])
+}
+
+fn test_a_workspace_file_on_the_command_line_opens_its_folders(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    files_folder(t, files_at(top, "Orders"))
+    files_folder(t, files_at(top, "Staff"))
+    files_put(t, files_at(files_at(top, "Orders"), "a.sql"), "")
+    let location = files_at(top, "Harness.code-workspace")
+    files_put(t, location, "{{\"folders\": [{{\"path\": \"Orders\"}}, {{\"path\": \"Staff\", \"name\": \"Security\"}}]}}")
+    let r = files_rig(initial(), ["datum", location])
+    files_settle(t, r)
+    t.equal(ui.get(r.state).workspace ?? "", "Harness")
+    t.equal_slice(files_texts_of(r), ["0 root Orders*", "1 a.sql", "0 root Security*", "1 note Empty"])
+}
+
+fn test_an_unreadable_workspace_reports_the_error_and_still_shows_the_panel(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    let location = files_at(top, "Broken.code-workspace")
+    let r = files_rig(initial(), ["datum", location])
+    files_frame(r)
+    let s = ui.get(r.state)
+    t.equal(s.panel, Panel.Files)
+    t.is_true(s.panel_open)
+    t.is_false(files_has_folders(s.files.tree))
+    t.contains(s.files.tree.status ?? "", files_missing_note)
+}
+
+fn test_a_file_on_the_command_line_that_is_not_a_workspace_leaves_the_files_panel_alone(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_rig(initial(), ["datum", files_at(top, "readme.md")])
+    files_frame(r)
+    t.equal(ui.get(r.state).panel, Panel.Servers)
+    t.is_false(files_has_folders(ui.get(r.state).files.tree))
+}
+
+fn test_clicking_a_folder_row_expands_it_and_loads_its_children(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_rig(initial(), ["datum", top])
+    files_settle(t, r)
+    files_click(r, 150.0, files_row_y(1))
+    files_settle(t, r)
+    t.equal_slice(files_texts_of(r)[0..5], ["0 Apple/", "0 zeta/*", "1 deep/", "1 inner.sql", "0 Alpha.SQL"])
+    t.equal(ui.get(r.state).files.tree.selected ?? "", files_at(top, "zeta"))
+    files_click(r, 150.0, files_row_y(1))
+    files_settle(t, r)
+    t.equal(files_texts_of(r).len, 5)
+}
+
+fn test_clicking_a_file_row_selects_it_and_draws_the_selection(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_rig(initial(), ["datum", top])
+    files_settle(t, r)
+    let look = islands.default_theme()
+    t.equal(files_count_with(files_frame(r), look.selected), 0)
+    files_click(r, 150.0, files_row_y(3))
+    let sc = files_frame(r)
+    t.equal(ui.get(r.state).files.tree.selected ?? "", files_at(top, "beta.txt"))
+    t.equal(files_count_with(sc, look.selected), 1)
+    t.equal(files_texts_of(r).len, 5)
+}
+
+fn test_the_header_refresh_button_reads_the_folders_again(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_rig(initial(), ["datum", top])
+    files_settle(t, r)
+    files_put(t, files_at(top, "fresh.sql"), "")
+    t.equal(files_texts_of(r).len, 5)
+    files_click(r, 301.75, islands.title_height + 18.0)
+    files_settle(t, r)
+    t.equal(files_texts_of(r).len, 6)
+    t.equal(files_texts_of(r)[3], "0 beta.txt")
+    t.equal(files_texts_of(r)[4], "0 fresh.sql")
+}
+
+fn test_the_header_collapse_button_folds_every_folder_but_the_roots(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_rig(initial(), ["datum", top])
+    files_settle(t, r)
+    files_click(r, 150.0, files_row_y(1))
+    files_settle(t, r)
+    t.equal(files_texts_of(r).len, 7)
+    files_click(r, 329.75, islands.title_height + 18.0)
+    files_settle(t, r)
+    t.equal(files_texts_of(r).len, 5)
+}
+
+fn test_a_long_listing_scrolls_inside_the_panel(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    for index in 0..80 {
+        files_put(t, files_at(top, "script-{index}.sql"), "")
+    }
+    let r = files_rig(initial(), ["datum", top])
+    files_settle(t, r)
+    t.equal(ui.scroll_offset(r.cx, files_list_id).y, 0.0)
+    ui.dispatch(r.cx, platform.Event.PointerMoved(150.0, 300.0))
+    ui.dispatch(r.cx, platform.Event.Scrolled(0.0, 200.0, platform.Modifiers {}))
+    files_frame(r)
+    t.equal(ui.scroll_offset(r.cx, files_list_id).y, 200.0)
+    ui.dispatch(r.cx, platform.Event.Scrolled(0.0, 100000.0, platform.Modifiers {}))
+    files_frame(r)
+    let reached = ui.scroll_offset(r.cx, files_list_id).y
+    t.is_true(reached > 200.0)
+    t.is_true(reached < 80.0 * files_row_height)
+}
+
+
+fn files_hosted(r: FilesRig) {
+    ui.update(r.state, fn(s: Shell) -> Shell { with_host(s, Host { post: ui.handle(r.cx) }) })
+}
+
+fn files_press(r: FilesRig, button: platform.Button, x: f32, y: f32) {
+    files_frame(r)
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button, x, y }))
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button, x, y }))
+    files_frame(r)
+}
+
+fn files_right_click(r: FilesRig, x: f32, y: f32) {
+    files_press(r, platform.Button.Right, x, y)
+}
+
+fn files_menu_shown(r: FilesRig) -> bool {
+    match ui.get(r.state).files.menu {
+        some(chosen) => islands.menu_is_open(chosen.menu)
+        none => false
+    }
+}
+
+fn files_menu_items_of(r: FilesRig) -> islands.MenuItem[] {
+    files_menu_items(r.state, ui.get(r.state).files)
+}
+
+fn files_menu_labels(r: FilesRig) -> str[] {
+    var labels: str[] = []
+    for item in files_menu_items_of(r) {
+        labels.push(item.label)
+    }
+    labels
+}
+
+fn files_menu_icons(r: FilesRig) -> str[] {
+    var icons: str[] = []
+    for item in files_menu_items_of(r) {
+        icons.push(item.icon)
+    }
+    icons
+}
+
+fn files_menu_plain(r: FilesRig) -> bool {
+    for item in files_menu_items_of(r) {
+        if item.danger || item.separated || item.hint != none {
+            return false
+        }
+    }
+    true
+}
+
+fn files_menu_marked(r: FilesRig, marked: fn(islands.MenuItem) -> bool) -> str[] {
+    var labels: str[] = []
+    for item in files_menu_items_of(r) {
+        if marked(item) {
+            labels.push(item.label)
+        }
+    }
+    labels
+}
+
+fn files_menu_separated(r: FilesRig) -> str[] {
+    files_menu_marked(r, fn(item: islands.MenuItem) -> bool { item.separated })
+}
+
+fn files_menu_dangerous(r: FilesRig) -> str[] {
+    files_menu_marked(r, fn(item: islands.MenuItem) -> bool { item.danger })
+}
+
+fn files_menu_hinted(r: FilesRig) -> str[] {
+    files_menu_marked(r, fn(item: islands.MenuItem) -> bool { item.hint != none })
+}
+
+fn files_pick(t: *testing.T, r: FilesRig, index: i64) {
+    files_frame(r)
+    match ui.bounds_of(r.cx, "{files_menu_id}-{index}") {
+        some(place) => files_click(r, place.x + place.width / 2.0, place.y + place.height / 2.0)
+        none => t.fatal("the menu has no item {index}")
+    }
+}
+
+fn files_workspace_pair(t: *testing.T, top: str) -> str {
+    files_folder(t, files_at(top, "Orders"))
+    files_folder(t, files_at(top, "Staff"))
+    files_put(t, files_at(files_at(top, "Orders"), "a.sql"), "")
+    let location = files_at(top, "Harness.code-workspace")
+    files_put(t, location, "{{\"folders\": [{{\"path\": \"Orders\"}}, {{\"path\": \"Staff\", \"name\": \"Security\"}}]}}")
+    location
+}
+
+fn files_drop(r: FilesRig, paths: str[], x: f32, y: f32) {
+    files_frame(r)
+    ui.dispatch(r.cx, platform.Event.FileDragEntered(x, y, paths))
+    ui.dispatch(r.cx, platform.Event.FileDropped(x, y))
+}
+
+fn files_tab_paths(r: FilesRig) -> str[] {
+    var paths: str[] = []
+    for tab in ui.get(r.state).tabs.items {
+        paths.push(tab.document.path ?? "")
+    }
+    paths
+}
+
+fn files_await_tabs(t: *testing.T, r: FilesRig, count: i64) {
+    for _ in 0..400 {
+        files_frame(r)
+        if ui.get(r.state).tabs.items.len >= count {
+            return
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    t.fatal("the files did not open in tabs")
+}
+
+fn files_accent_borders(sc: scene.Scene) -> i64 {
+    let accent = islands.default_theme().accent
+    var found = 0
+    for q in sc.quads {
+        if q.bounds.width > 300.0 && q.border_widths.top > 0.0 && is_colour(q.border_color, accent) {
+            found += 1
+        }
+    }
+    found
+}
+
+fn test_right_clicking_a_file_row_selects_it_and_opens_the_reveal_and_copy_menu(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_rig(initial(), ["datum", top])
+    files_settle(t, r)
+    t.is_false(files_menu_shown(r))
+    files_right_click(r, 150.0, files_row_y(3))
+    t.is_true(files_menu_shown(r))
+    t.equal(ui.get(r.state).files.tree.selected ?? "", files_at(top, "beta.txt"))
+    t.equal_slice(files_menu_labels(r), files_file_labels())
+    t.equal_slice(files_menu_icons(r), ["external-link", "copy", "git-compare", "copy-plus", "pencil", "trash"])
+    t.equal_slice(files_menu_separated(r), ["Duplicate…"])
+    t.equal_slice(files_menu_dangerous(r), ["Delete"])
+    t.equal(files_menu_hinted(r).len, 0)
+    t.equal(files_texts_of(r).len, 5)
+}
+
+fn test_right_clicking_a_folder_row_selects_it_without_expanding_it(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_rig(initial(), ["datum", top])
+    files_settle(t, r)
+    files_right_click(r, 150.0, files_row_y(1))
+    t.is_true(files_menu_shown(r))
+    t.equal(ui.get(r.state).files.tree.selected ?? "", files_at(top, "zeta"))
+    t.equal_slice(files_menu_labels(r), files_folder_labels())
+    t.equal_slice(files_menu_icons(r), ["file-plus", "folder-plus", "external-link", "copy", "folder-search", "copy-plus", "pencil", "trash"])
+    t.equal_slice(files_menu_separated(r), ["Reveal in File Explorer", "Duplicate…"])
+    t.equal_slice(files_menu_dangerous(r), ["Delete"])
+    t.equal_slice(files_texts_of(r)[0..3], ["0 Apple/", "0 zeta/", "0 Alpha.SQL"])
+}
+
+fn test_choosing_copy_path_puts_the_row_path_on_the_clipboard_and_closes_the_menu(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_rig(initial(), ["datum", top])
+    files_settle(t, r)
+    files_right_click(r, 150.0, files_row_y(3))
+    files_pick(t, r, 1)
+    t.equal(ui.clipboard(r.cx) ?? "", files_at(top, "beta.txt"))
+    files_frame(r)
+    t.is_false(files_menu_shown(r))
+}
+
+fn test_choosing_find_in_folder_opens_the_search_panel_scoped_to_that_folder(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_rig(initial(), ["datum", top])
+    files_settle(t, r)
+    files_right_click(r, 150.0, files_row_y(1))
+    files_pick(t, r, 4)
+    files_frame(r)
+    let s = ui.get(r.state)
+    t.equal(s.panel, Panel.Search)
+    t.equal(s.search.scope ?? "", files_at(top, "zeta"))
+    t.is_false(files_menu_shown(r))
+}
+
+fn test_a_file_picked_for_compare_is_offered_on_the_other_files_by_name_and_choosing_it_asks_for_the_comparison(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_rig(initial(), ["datum", top])
+    files_settle(t, r)
+    files_right_click(r, 150.0, files_row_y(3))
+    files_pick(t, r, 2)
+    files_frame(r)
+    t.equal(ui.get(r.state).files.tree.compared ?? "", files_at(top, "beta.txt"))
+    files_right_click(r, 150.0, files_row_y(3))
+    t.equal_slice(files_menu_labels(r), files_file_labels())
+    files_right_click(r, 150.0, files_row_y(2))
+    t.equal_slice(files_menu_labels(r), ["Reveal in File Explorer", "Copy path", "Select for compare", "Compare with beta.txt", "Duplicate…", "Rename…", "Delete"])
+    t.equal_slice(files_menu_icons(r), ["external-link", "copy", "git-compare", "git-compare-arrows", "copy-plus", "pencil", "trash"])
+    files_pick(t, r, 3)
+    files_frame(r)
+    let asked = ui.get(r.state).files.comparison ?? Comparison { left: "", right: "" }
+    t.equal(asked.left, files_at(top, "beta.txt"))
+    t.equal(asked.right, files_at(top, "Alpha.SQL"))
+}
+
+fn test_a_folder_row_offers_no_compare(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_rig(initial(), ["datum", top])
+    files_settle(t, r)
+    files_right_click(r, 150.0, files_row_y(3))
+    files_pick(t, r, 2)
+    files_frame(r)
+    files_right_click(r, 150.0, files_row_y(1))
+    t.equal_slice(files_menu_labels(r), files_folder_labels())
+}
+
+fn test_a_second_right_click_moves_the_menu_to_the_new_row(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_rig(initial(), ["datum", top])
+    files_settle(t, r)
+    files_right_click(r, 150.0, files_row_y(3))
+    files_right_click(r, 150.0, files_row_y(2))
+    t.is_true(files_menu_shown(r))
+    t.equal(ui.get(r.state).files.tree.selected ?? "", files_at(top, "Alpha.SQL"))
+    files_pick(t, r, 1)
+    t.equal(ui.clipboard(r.cx) ?? "", files_at(top, "Alpha.SQL"))
+}
+
+fn test_a_workspace_root_row_offers_removal_and_removing_it_saves_the_workspace(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    let location = files_workspace_pair(t, top)
+    let r = files_rig(initial(), ["datum", location])
+    files_settle(t, r)
+    t.equal_slice(files_texts_of(r), ["0 root Orders*", "1 a.sql", "0 root Security*", "1 note Empty"])
+    files_right_click(r, 150.0, files_row_y(2))
+    t.equal_slice(files_menu_labels(r), files_root_labels())
+    t.equal_slice(files_menu_icons(r), ["file-plus", "folder-plus", "external-link", "copy", "folder-search", "folder-minus"])
+    files_pick(t, r, 5)
+    files_settle(t, r)
+    t.equal_slice(files_texts_of(r), ["0 root Orders*", "1 a.sql"])
+    t.equal(ui.get(r.state).folder ?? "", filepath.clean(files_at(top, "Orders")))
+    let saved = app.load_workspace(location) catch { e => t.unexpected(e, app.Workspace {}) }
+    t.equal(saved.roots.len, 1)
+    t.equal(saved.roots[0].name, "Orders")
+}
+
+fn test_a_folder_below_a_root_does_not_offer_removal(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    let location = files_workspace_pair(t, top)
+    files_folder(t, files_at(files_at(top, "Orders"), "inner"))
+    let r = files_rig(initial(), ["datum", location])
+    files_settle(t, r)
+    files_right_click(r, 150.0, files_row_y(1))
+    t.equal_slice(files_menu_labels(r), files_folder_labels())
+}
+
+fn test_right_clicking_the_empty_panel_body_offers_closing_the_workspace_last(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_rig(initial(), ["datum", top])
+    files_settle(t, r)
+    files_right_click(r, 150.0, 600.0)
+    t.is_true(files_menu_shown(r))
+    t.equal(files_menu_labels(r)[6], "Close workspace")
+    t.equal(files_menu_icons(r)[6], "x")
+    files_pick(t, r, 6)
+    files_frame(r)
+    t.is_false(files_has_folders(ui.get(r.state).files.tree))
+    t.is_none(ui.get(r.state).folder)
+    t.is_false(files_menu_shown(r))
+}
+
+fn test_right_clicking_the_panel_with_no_folder_open_offers_the_open_prompts_only(t: *testing.T) {
+    let r = files_rig(files_shown(initial()), ["datum"])
+    files_right_click(r, 150.0, 600.0)
+    t.is_true(files_menu_shown(r))
+    t.equal(files_menu_labels(r).len, 3)
+}
+
+fn test_a_long_listing_renders_only_the_rows_in_view(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    for index in 0..200 {
+        files_put(t, files_at(top, "script-{index}.sql"), "")
+    }
+    let r = files_rig(initial(), ["datum", top])
+    files_settle(t, r)
+    files_frame(r)
+    t.is_some(ui.bounds_of(r.cx, "file-0"))
+    t.is_none(ui.bounds_of(r.cx, "file-199"))
+    var drawn = 0
+    for index in 0..200 {
+        if ui.bounds_of(r.cx, "file-{index}") != none {
+            drawn += 1
+        }
+    }
+    t.is_true(drawn > 10)
+    t.is_true(drawn < 60)
+    ui.dispatch(r.cx, platform.Event.PointerMoved(150.0, 300.0))
+    ui.dispatch(r.cx, platform.Event.Scrolled(0.0, 1000.0, platform.Modifiers {}))
+    files_frame(r)
+    t.is_none(ui.bounds_of(r.cx, "file-0"))
+    t.is_some(ui.bounds_of(r.cx, "file-50"))
+}
+
+fn test_a_row_clicked_while_scrolled_activates_that_row(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    for index in 0..200 {
+        files_put(t, files_at(top, "script-{index}.sql"), "")
+    }
+    let r = files_rig(initial(), ["datum", top])
+    files_settle(t, r)
+    ui.dispatch(r.cx, platform.Event.PointerMoved(150.0, 300.0))
+    ui.dispatch(r.cx, platform.Event.Scrolled(0.0, 1000.0, platform.Modifiers {}))
+    files_frame(r)
+    let place = ui.bounds_of(r.cx, "file-50") ?? geometry.Rect {}
+    files_click(r, place.x + 20.0, place.y + place.height / 2.0)
+    let rows = files_texts_of(r)
+    let chosen = ui.get(r.state).files.tree.selected ?? ""
+    let expected = match files_rows(ui.get(r.state).files.tree)[50].kind {
+        Item(entry) => entry.name
+        _ => ""
+    }
+    t.is_true(expected.len > 0)
+    t.is_true(text.ends_with(chosen, expected))
+    t.equal(rows.len, 200)
+}
+
+fn test_dropping_a_folder_from_explorer_opens_it_in_the_files_panel(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_rig(initial(), ["datum"])
+    files_hosted(r)
+    files_drop(r, [filepath.clean(top)], 700.0, 300.0)
+    files_settle(t, r)
+    let s = ui.get(r.state)
+    t.equal(s.panel, Panel.Files)
+    t.is_true(s.panel_open)
+    t.equal(s.folder ?? "", filepath.clean(top))
+    t.equal_slice(files_texts_of(r), ["0 Apple/", "0 zeta/", "0 Alpha.SQL", "0 beta.txt", "0 readme.md"])
+    t.equal(s.tabs.items.len, 0)
+}
+
+fn test_dropping_a_workspace_file_opens_its_folders(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    let location = files_workspace_pair(t, top)
+    let r = files_rig(initial(), ["datum"])
+    files_hosted(r)
+    files_drop(r, [location], 700.0, 300.0)
+    files_settle(t, r)
+    t.equal(ui.get(r.state).workspace ?? "", "Harness")
+    t.equal_slice(files_texts_of(r), ["0 root Orders*", "1 a.sql", "0 root Security*", "1 note Empty"])
+}
+
+fn test_dropping_files_opens_each_in_a_tab(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_rig(initial(), ["datum"])
+    files_hosted(r)
+    let first = files_at(top, "Alpha.SQL")
+    let second = files_at(top, "readme.md")
+    files_drop(r, [first, second], 700.0, 300.0)
+    files_await_tabs(t, r, 2)
+    t.equal(files_tab_paths(r).len, 2)
+    t.is_true(slices.contains(files_tab_paths(r), first))
+    t.is_true(slices.contains(files_tab_paths(r), second))
+    t.is_false(files_has_folders(ui.get(r.state).files.tree))
+}
+
+fn test_dropping_a_file_that_is_already_open_selects_its_tab_without_a_second_one(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_rig(initial(), ["datum"])
+    files_hosted(r)
+    let first = files_at(top, "Alpha.SQL")
+    let second = files_at(top, "readme.md")
+    files_drop(r, [first, second], 700.0, 300.0)
+    files_await_tabs(t, r, 2)
+    files_drop(r, [first], 700.0, 300.0)
+    files_frame(r)
+    t.equal(ui.get(r.state).tabs.items.len, 2)
+    let active = tabs_active(ui.get(r.state).tabs) ?? return
+    t.equal(active.document.path ?? "", first)
+}
+
+fn test_a_single_click_on_a_file_row_opens_it_and_a_double_click_opens_no_second_tab(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_rig(initial(), ["datum", top])
+    files_hosted(r)
+    files_settle(t, r)
+    files_click(r, 150.0, files_row_y(3))
+    files_await_tabs(t, r, 1)
+    t.equal_slice(files_tab_paths(r), [files_at(top, "beta.txt")])
+    let y = files_row_y(3)
+    files_click(r, 150.0, y)
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Left, x: 150.0, y, clicks: 2 }))
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Left, x: 150.0, y, clicks: 2 }))
+    for _ in 0..40 {
+        files_frame(r)
+        time.sleep_for(duration.milliseconds(5))
+    }
+    t.equal(files_tab_paths(r).len, 1)
+}
+
+fn test_a_drag_of_files_over_the_editor_draws_the_accent_border_until_it_leaves(t: *testing.T) {
+    let r = files_rig(initial(), ["datum"])
+    let resting = files_accent_borders(files_frame(r))
+    ui.dispatch(r.cx, platform.Event.FileDragEntered(700.0, 300.0, ["C:/x/a.sql"]))
+    let over = files_accent_borders(files_frame(r))
+    t.equal(resting, 0)
+    t.is_true(over > 0)
+    ui.dispatch(r.cx, platform.Event.FileDragExited)
+    let after = files_accent_borders(files_frame(r))
+    t.equal(after, resting)
+}
+
+fn files_reveal_sample(t: *testing.T) -> str {
+    let top = files_sample(t)
+    files_put(t, files_at(files_at(files_at(top, "zeta"), "deep"), "x.sql"), "select 2")
+    top
+}
+
+fn files_reveal_rig(t: *testing.T, top: str) -> FilesRig {
+    let r = files_rig(initial(), ["datum", top])
+    files_settle(t, r)
+    ui.update(r.state, fn(shell: Shell) -> Shell {
+        var next = shell
+        next.panel = Panel.Servers
+        next
+    })
+    files_frame(r)
+    r
+}
+
+fn files_revealed(t: *testing.T, r: FilesRig, path: str) -> Shell {
+    files_reveal(r.state, path)
+    files_settle(t, r)
+    ui.get(r.state)
+}
+
+fn test_revealing_a_nested_file_opens_the_files_panel_and_its_folders_and_selects_it(t: *testing.T) {
+    let top = files_reveal_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_reveal_rig(t, top)
+    let path = files_at(files_at(files_at(top, "zeta"), "deep"), "x.sql")
+    let s = files_revealed(t, r, path)
+    t.equal(s.panel, Panel.Files)
+    t.equal(s.files.tree.selected ?? "", path)
+    t.is_none(s.files.tree.revealing)
+    t.equal_slice(files_texts_of(r)[0..5], ["0 Apple/", "0 zeta/*", "1 deep/*", "2 x.sql", "1 inner.sql"])
+}
+
+fn test_revealing_a_path_in_another_case_selects_the_row_as_the_listing_spells_it(t: *testing.T) {
+    let top = files_reveal_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_reveal_rig(t, top)
+    let s = files_revealed(t, r, files_at(files_at(files_at(top, "ZETA"), "DEEP"), "X.SQL"))
+    t.equal(s.files.tree.selected ?? "", files_at(files_at(files_at(top, "zeta"), "deep"), "x.sql"))
+    t.equal_slice(files_texts_of(r)[1..4], ["0 zeta/*", "1 deep/*", "2 x.sql"])
+}
+
+fn test_revealing_a_file_added_after_its_folder_was_read_reads_the_folder_again(t: *testing.T) {
+    let top = files_reveal_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_reveal_rig(t, top)
+    let late = files_at(top, "late.sql")
+    files_put(t, late, "")
+    let s = files_revealed(t, r, late)
+    t.equal(s.files.tree.selected ?? "", late)
+    t.is_none(s.files.tree.status)
+}
+
+fn test_revealing_a_missing_file_says_it_could_not_be_found(t: *testing.T) {
+    let top = files_reveal_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_reveal_rig(t, top)
+    let s = files_revealed(t, r, files_at(files_at(top, "zeta"), "gone.sql"))
+    t.equal(s.files.tree.status ?? "", files_reveal_missing_note("gone.sql"))
+    t.is_none(s.files.tree.revealing)
+}
+
+fn test_revealing_a_file_outside_the_workspace_says_it_could_not_be_found(t: *testing.T) {
+    let top = files_reveal_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_rig(initial(), ["datum", files_at(top, "zeta")])
+    files_settle(t, r)
+    let s = files_revealed(t, r, files_at(top, "beta.txt"))
+    t.equal(s.files.tree.status ?? "", files_reveal_missing_note("beta.txt"))
+}
+
+fn test_revealing_a_file_far_down_a_long_folder_scrolls_its_row_into_view(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    for at in 0..120 {
+        files_put(t, files_at(top, "f{at + 1000}.sql"), "")
+    }
+    let r = files_reveal_rig(t, top)
+    files_revealed(t, r, files_at(top, "f1110.sql"))
+    files_frame(r)
+    let chrome = ui.get(r.state).chrome ?? panic("the shell made no row chrome")
+    let seen = ui.visible_range(chrome.files_scroll)
+    t.is_true(seen.start <= 110)
+    t.is_true(110 < seen.end)
+}

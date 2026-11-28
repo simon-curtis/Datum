@@ -1,0 +1,69 @@
+import core
+import std/text
+
+const writes_list = " BACKUP BULK CHECKPOINT DBCC DENY DISABLE ENABLE EXEC EXECUTE GRANT KILL MOVE OPENDATASOURCE OPENQUERY OPENROWSET RECEIVE RECONFIGURE RESTORE REVOKE SEND SETUSER SHUTDOWN UPDATETEXT WRITETEXT "
+const targeted_list = " ALTER CREATE DELETE DROP INSERT INTO MERGE TRUNCATE UPDATE "
+const leading_list = " EXISTS FROM IF INTO TABLE "
+
+fn listed(list: str, word: str) -> bool {
+    text.contains(list, " {word} ")
+}
+
+fn word_of(token: Token) -> str? {
+    match token {
+        Word(word, _) => word
+        _ => none
+    }
+}
+
+fn scratch(after: Token[]) -> bool {
+    for token in after {
+        let word = word_of(token) ?? return false
+        if listed(leading_list, word) {
+            continue
+        }
+        return text.starts_with(word, "#") || text.starts_with(word, "@")
+    }
+    false
+}
+
+fn writes(name: str, after: Token[]) -> bool {
+    if name == "NEXT" {
+        if after.len == 0 {
+            return false
+        }
+        return word_of(after[0]) == "VALUE"
+    }
+    if listed(targeted_list, name) {
+        return !scratch(after)
+    }
+    listed(writes_list, name)
+}
+
+pub fn refusal(sql: str) -> core.Refusal? {
+    let tokens = tokenize(sql) catch {
+        Refused(reason) => {
+            let line_offset = text.count(sql, "\n")
+            return core.Refusal { line_offset, reason: "The batch cannot be checked for writes, which a read only connection needs: {reason}." }
+        }
+    }
+    for index in 0..tokens.len {
+        let found = refusal_at(sql, tokens, index) ?? continue
+        return found
+    }
+    none
+}
+
+fn refusal_at(sql: str, tokens: Token[], index: i64) -> core.Refusal? {
+    match tokens[index] {
+        Word(word, offset) => {
+            if !writes(word, tokens[index + 1..]) {
+                return none
+            }
+            let lowered = text.lower(word)
+            let line_offset = text.count(sql[..offset], "\n")
+            core.Refusal { line_offset, reason: "{word} is refused because the connection is read only. Only temporary tables and table variables can be written. If it names a column or table, put it in brackets, such as [{lowered}]." }
+        }
+        _ => none
+    }
+}

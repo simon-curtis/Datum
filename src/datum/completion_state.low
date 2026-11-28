@@ -1,0 +1,317 @@
+import complete
+import core
+import std/text
+
+/// What the catalog has answered for one connection and database: the objects, the databases of the server, the objects of other databases by lowercased name, the columns of tables by `column_key`, the reads still on their way, and for each read that failed the link it failed on, so that a link that is not the same asks again. Reads are told apart by `completion_names_load`, `completion_databases_load` or `want_key`.
+pub struct CompletionEntry {
+    pub objects: core.Node[]? = none
+    pub databases: str[]? = none
+    pub others: [str: core.Node[]] = [:]
+    pub columns: [str: complete.Column[]] = [:]
+    pub loading: [str: bool] = [:]
+    pub failed: [str: *EngineLink] = [:]
+}
+
+/// The tables a script defines near the caret, the revision of the text they were read from, and whether a read is under way.
+pub struct CompletionScript {
+    pub defined: complete.Defined[] = []
+    pub scanned: u64? = none
+    pub scanning: bool = false
+}
+
+/// What one tab has learned for completion: the key of the connection and database its session's columns were read for, the columns of its session's tables by lowercased name, the tables whose columns are being asked of the session, and its script's tables.
+pub struct CompletionTab {
+    pub key: str = ""
+    pub session: [str: complete.Column[]] = [:]
+    pub asking: [str: bool] = [:]
+    pub script: CompletionScript = CompletionScript {}
+}
+
+/// An open list: the tab, the connection it was made for, where the word it completes starts and where the caret was, in characters, the revision of the text, the items in order and the one chosen.
+pub struct CompletionPopup {
+    pub tab: i64
+    pub key: str
+    pub start: i64
+    pub caret: i64
+    pub revision: u64
+    pub items: complete.Item[]
+    pub selected: i64
+}
+
+/// A word that matched nothing before the catalog answered: the list opens when it does.
+pub struct CompletionWanted {
+    pub tab: i64
+    pub start: i64
+}
+
+/// A star Tab was pressed after while the columns it stands for were still being read.
+pub struct StarPending {
+    pub tab: i64
+    pub caret: i64
+}
+
+/// What was worked out for the caret that stands after a star: the tab, the revision of its text and the caret it is for, and the tables Tab would expand it to, or none when it would expand nothing.
+pub struct StarHint {
+    pub tab: i64
+    pub revision: u64
+    pub caret: i64
+    pub tables: str?
+}
+
+/// Everything completion holds: the catalog answers by connection and database, what each tab has learned, the open list, the word waiting for names, the star waiting for columns, and the star hint.
+pub struct Completion {
+    pub entries: [str: CompletionEntry] = [:]
+    pub tabs: [str: CompletionTab] = [:]
+    pub popup: CompletionPopup? = none
+    pub wanted: CompletionWanted? = none
+    pub star: StarPending? = none
+    pub hint: StarHint? = none
+}
+
+/// The key the catalog answers for a target are kept under: its connection and database.
+pub fn completion_key(target: Target) -> str {
+    "{target.id}|{target.database ?? ""}"
+}
+
+/// The key the catalog answers for the target of `tab` are kept under, or an empty one for a tab that has no target.
+pub fn completion_target_key(tab: Tab) -> str {
+    let target = tab.target ?? return ""
+    completion_key(target)
+}
+
+/// The key what a tab has learned is kept under.
+pub fn completion_tab_key(id: i64) -> str {
+    "{id}"
+}
+
+/// The key under which an entry notes that the objects of its database are being read.
+pub const completion_names_load: str = "names"
+
+/// The key under which an entry notes that the databases of its server are being read.
+pub const completion_databases_load: str = "databases"
+
+pub fn with_completion(shell: Shell, completion: Completion) -> Shell {
+    var next = shell
+    next.completion = completion
+    next
+}
+
+fn completion_entry_of(completion: Completion, key: str) -> CompletionEntry {
+    completion.entries[key] ?? CompletionEntry {}
+}
+
+fn completion_tab_of(completion: Completion, id: i64) -> CompletionTab {
+    completion.tabs[completion_tab_key(id)] ?? CompletionTab {}
+}
+
+fn completion_entry_held(shell: Shell, key: str, entry: CompletionEntry) -> Shell {
+    let next = shell.completion
+    next.entries[key] = entry
+    with_completion(shell, next)
+}
+
+fn completion_tab_held(shell: Shell, id: i64, held: CompletionTab) -> Shell {
+    let next = shell.completion
+    next.tabs[completion_tab_key(id)] = held
+    with_completion(shell, next)
+}
+
+fn completion_database_of(entry: CompletionEntry, target: Target) -> str {
+    let nodes = entry.objects ?? []
+    for node in nodes {
+        let named = core.path_database(node.path) ?? continue
+        return named
+    }
+    target.database ?? ""
+}
+
+/// What completion has to hand for `tab`: the answers kept for its target, what the tab has learned, and the dialect its target speaks.
+pub fn completion_known(shell: Shell, tab: Tab) -> complete.Known {
+    let held = completion_tab_of(shell.completion, tab.id)
+    var known = complete.Known { defined: held.script.defined, dialect: tab_dialect(tab) }
+    let target = tab.target ?? {
+        known.session = held.session
+        return known
+    }
+    let key = completion_key(target)
+    if held.key == key {
+        known.session = held.session
+    }
+    let entry = completion_entry_of(shell.completion, key)
+    known.objects = entry.objects
+    known.database = completion_database_of(entry, target)
+    known.databases = entry.databases ?? []
+    known.others = entry.others
+    known.columns = entry.columns
+    known.linked = true
+    known
+}
+
+/// Keeps the objects of the database a key stands for.
+pub fn completion_names_answered_in(shell: Shell, key: str, nodes: core.Node[]) -> Shell {
+    var entry = completion_entry_of(shell.completion, key)
+    entry.objects = some(nodes)
+    entry.loading[completion_names_load] = false
+    completion_entry_held(shell, key, entry)
+}
+
+/// Keeps the names of the databases of the server a key stands for, from the nodes of the server's children.
+pub fn completion_databases_answered_in(shell: Shell, key: str, nodes: core.Node[]) -> Shell {
+    var entry = completion_entry_of(shell.completion, key)
+    var names: str[] = []
+    for node in nodes {
+        match node.path {
+            Database(name) => names.push(name)
+            _ => {}
+        }
+    }
+    entry.databases = some(names)
+    entry.loading[completion_databases_load] = false
+    completion_entry_held(shell, key, entry)
+}
+
+/// Keeps the objects of another database of the server a key stands for, and ends the read that fetched them.
+pub fn completion_others_answered_in(shell: Shell, key: str, database: str, nodes: core.Node[]) -> Shell {
+    let entry = completion_entry_of(shell.completion, key)
+    let load = complete.want_key(complete.Want.Objects(database))
+    entry.others[text.lower(database)] = nodes
+    entry.loading[load] = false
+    completion_entry_held(shell, key, entry)
+}
+
+/// Keeps the columns of the table at `path`, from the nodes the catalog lists for it, and ends the read that fetched them.
+pub fn completion_columns_answered_in(shell: Shell, key: str, path: core.Path, nodes: core.Node[]) -> Shell {
+    let entry = completion_entry_of(shell.completion, key)
+    var listed: complete.Column[] = []
+    for node in nodes {
+        listed.push(complete.column_listed(node))
+    }
+    let load = complete.want_key(complete.Want.Columns(path))
+    entry.columns[complete.column_key(path)] = listed
+    entry.loading[load] = false
+    completion_entry_held(shell, key, entry)
+}
+
+/// Ends the read named `load` of the entry `key` without an answer, and notes the link it failed on so that the same link is not asked again.
+pub fn completion_read_failed_in(shell: Shell, key: str, load: str, link: *EngineLink) -> Shell {
+    let entry = completion_entry_of(shell.completion, key)
+    entry.loading[load] = false
+    entry.failed[load] = link
+    completion_entry_held(shell, key, entry)
+}
+
+/// Keeps the columns a tab's session answered for `table` when the tab is still on the connection and database `key` names, or ends the question when it could not answer, so that a later list asks again. Nothing is kept for a tab that has closed.
+pub fn completion_session_answered_in(shell: Shell, id: i64, key: str, table: str, columns: complete.Column[]?) -> Shell {
+    let tab = tabs_find(shell.tabs, id) ?? return shell
+    var held = completion_tab_of(shell.completion, id)
+    let name = text.lower(table)
+    held.asking[name] = false
+    let current = completion_target_key(tab)
+    match columns {
+        some(listed) => {
+            if current == key {
+                if held.key != key {
+                    held.session = [:]
+                    held.key = key
+                }
+                held.session[name] = listed
+            }
+        }
+        none => {}
+    }
+    completion_tab_held(shell, id, held)
+}
+
+/// Keeps the tables a script defines, read from the text at `revision`. Nothing is kept for a tab that has closed.
+pub fn completion_script_answered_in(shell: Shell, id: i64, defined: complete.Defined[], revision: u64) -> Shell {
+    if tabs_find(shell.tabs, id) == none {
+        return shell
+    }
+    var held = completion_tab_of(shell.completion, id)
+    held.script = CompletionScript { defined, scanned: some(revision), scanning: false }
+    completion_tab_held(shell, id, held)
+}
+
+/// Returns whether the tables a script defines, as read now, are not the ones kept for tab `id`, so that a list made from the ones kept is out of date.
+pub fn completion_script_changed(shell: Shell, id: i64, defined: complete.Defined[]) -> bool {
+    let held = completion_tab_of(shell.completion, id)
+    !complete.defined_equal(held.script.defined, defined)
+}
+
+/// Marks that the tables of a tab's script are being read.
+pub fn completion_script_scanning_in(shell: Shell, id: i64) -> Shell {
+    var held = completion_tab_of(shell.completion, id)
+    held.script.scanning = true
+    completion_tab_held(shell, id, held)
+}
+
+/// Keeps the list being shown and the word waiting for names, each of which may be none.
+pub fn completion_listed_in(shell: Shell, popup: CompletionPopup?, wanted: CompletionWanted?) -> Shell {
+    var next = shell.completion
+    next.popup = popup
+    next.wanted = wanted
+    with_completion(shell, next)
+}
+
+/// Closes the list and forgets the word waiting for names.
+pub fn completion_closed_in(shell: Shell) -> Shell {
+    completion_listed_in(shell, none, none)
+}
+
+/// Chooses row `index` of the open list.
+pub fn completion_selected_in(shell: Shell, index: i64) -> Shell {
+    var next = shell.completion
+    var popup = next.popup ?? return shell
+    popup.selected = index
+    next.popup = some(popup)
+    with_completion(shell, next)
+}
+
+/// Notes that the read named `load` of the entry `key` is under way, or has been made.
+pub fn completion_loading_in(shell: Shell, key: str, load: str) -> Shell {
+    let entry = completion_entry_of(shell.completion, key)
+    entry.loading[load] = true
+    completion_entry_held(shell, key, entry)
+}
+
+/// Notes that the columns of `table` are being asked of the session of a tab.
+pub fn completion_asking_in(shell: Shell, id: i64, table: str) -> Shell {
+    let held = completion_tab_of(shell.completion, id)
+    held.asking[text.lower(table)] = true
+    completion_tab_held(shell, id, held)
+}
+
+/// Forgets what the tabs that have closed learned.
+pub fn completion_tabs_pruned_in(shell: Shell) -> Shell {
+    let kept: [str: CompletionTab] = [:]
+    for tab in shell.tabs.items {
+        let key = completion_tab_key(tab.id)
+        let held = shell.completion.tabs[key]
+        match held {
+            some(learned) => {
+                kept[key] = learned
+            }
+            none => {}
+        }
+    }
+    var next = shell.completion
+    next.tabs = kept
+    with_completion(shell, next)
+}
+
+/// Forgets everything the catalog answered for the connection and database a key stands for, and what the session of tab `id` learned, so that the next list reads them again.
+pub fn completion_cache_cleared_in(shell: Shell, key: str, id: i64) -> Shell {
+    let next = shell.completion
+    next.entries[key] = CompletionEntry {}
+    completion_session_forgotten_in(with_completion(shell, next), id)
+}
+
+/// Forgets the columns a tab's session answered, which a run may have changed.
+pub fn completion_session_forgotten_in(shell: Shell, id: i64) -> Shell {
+    if tabs_find(shell.tabs, id) == none {
+        return shell
+    }
+    var held = completion_tab_of(shell.completion, id)
+    held.session = [:]
+    completion_tab_held(shell, id, held)
+}

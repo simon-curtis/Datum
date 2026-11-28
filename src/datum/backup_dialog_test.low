@@ -1,0 +1,272 @@
+import backup
+import core
+import std/file
+import std/os
+import std/slices
+import std/testing
+import std/text
+import std/time
+import std/time/duration
+import std/ui
+
+const backup_archive_listing: str = "; Archive created at 2026-01-01 10:00:00 UTC\n;     dbname: sales\n1; 1259 16385 TABLE public orders postgres\n2; 1259 16390 TABLE public lines postgres\n3; 1259 16395 INDEX public orders_pkey postgres\n"
+
+struct BackupRig {
+    tr: TreeRig
+    machine: FakeMachine
+}
+
+fn backup_rig(t: *testing.T, id: str, process: FakeProcess) -> BackupRig {
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    let machine = fake_machine(process)
+    ui.update(tr.r.state, fn(s: Shell) -> Shell {
+        var jobs = s.jobs
+        jobs.tools = machine.tools
+        jobs_with(s, jobs)
+    })
+    BackupRig { tr, machine }
+}
+
+fn backup_request(restoring: bool, target: backup.Target) -> backup.Request {
+    backup.Request { restoring, database: "sales", target, read_only: false }
+}
+
+fn backup_signalled(b: BackupRig, signal: chan[bool]) {
+    for _ in 0..600 {
+        shot(b.tr.r)
+        let found: bool? = select {
+            v = <-signal => v
+            else => none
+        }
+        if found != none {
+            return
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    panic("the tool was never looked for")
+}
+
+fn backup_probed(b: BackupRig, programs: i64) {
+    for _ in 0..programs {
+        backup_signalled(b, b.machine.located)
+    }
+    for _ in 0..20 {
+        shot(b.tr.r)
+        time.sleep_for(duration.milliseconds(5))
+    }
+}
+
+fn backup_taken(b: BackupRig) -> JobProcess {
+    for _ in 0..600 {
+        shot(b.tr.r)
+        let found: JobProcess? = select {
+            v = <-b.machine.seen => v
+            else => none
+        }
+        match found {
+            some(request) => return request
+            none => {}
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    panic("no process was started")
+}
+
+fn backup_dialog_open(b: BackupRig) -> bool {
+    shot(b.tr.r)
+    ui.bounds_of(b.tr.r.cx, "{backup_dialog_id}-card") != none
+}
+
+fn backup_argument(request: JobProcess, prefix: str) -> str {
+    for argument in request.arguments {
+        if text.starts_with(argument, prefix) {
+            return argument
+        }
+    }
+    ""
+}
+
+fn backup_archive_path(name: str) -> str {
+    file.child_path(os.temp_dir_path(), "datum-backup-test-{name}-{time.now_nanos()}.dump")
+}
+
+fn backup_form_of(restoring: bool, target: backup.Target) -> BackupForm {
+    backup_form_new("server", backup_request(restoring, target), "D:\\Docs")
+}
+
+fn backup_form_listed(form: BackupForm, archive: backup.Archive) -> BackupForm {
+    var next = form
+    next.choices.archive = archive
+    next.choices.contents = some(backup.parse_contents(backup_archive_listing))
+    next
+}
+
+fn backup_arguments_of(t: *testing.T, form: BackupForm) -> str[] {
+    let plan = backup_planned(form).plan ?? panic("the choices make no plan")
+    plan.steps[0].arguments
+}
+
+fn test_backup_dialog_a_database_backup_runs_pg_dump_in_the_chosen_format_with_the_password_kept_out_of_the_arguments(t: *testing.T) {
+    let id = "bk1"
+    defer tree_sql_forgotten(id)
+    let b = backup_rig(t, id, FakeProcess { hangs: true })
+    defer jobs_cancelled_all(b.tr.r.state)
+    backup_opened(b.tr.r.state, id, backup_request(false, backup.Target.Database))
+    backup_probed(b, 1)
+    t.is_true(backup_dialog_open(b))
+    click_centre(b.tr.r, "backup-format-tar")
+    click_centre(b.tr.r, "dialog-save")
+    let started = backup_taken(b)
+    t.equal(started.program, "pg_dump")
+    t.is_true(slices.contains(started.arguments, "--format=t"))
+    t.is_true(text.ends_with(backup_argument(started, "--file="), ".tar"))
+    t.is_true(text.contains(backup_argument(started, "--dbname="), "sales"))
+    t.equal(started.password ?? "", "secret")
+    for argument in started.arguments {
+        t.is_false(text.contains(argument, "secret"))
+    }
+    t.is_false(backup_dialog_open(b))
+    t.equal(ui.get(b.tr.r.state).jobs.entries.len, 1)
+    t.is_false(text.contains(ui.get(b.tr.r.state).jobs.entries[0].shown, "secret"))
+}
+
+fn test_backup_dialog_a_missing_pg_dump_keeps_the_dialog_open_and_starts_nothing(t: *testing.T) {
+    let id = "bk2"
+    defer tree_sql_forgotten(id)
+    let b = backup_rig(t, id, FakeProcess { missing: some("pg_dump was not found") })
+    backup_opened(b.tr.r.state, id, backup_request(false, backup.Target.Database))
+    backup_probed(b, 1)
+    click_centre(b.tr.r, "dialog-save")
+    t.is_true(backup_dialog_open(b))
+    t.equal(ui.get(b.tr.r.state).jobs.entries.len, 0)
+    t.equal(fake_started_count(b.machine), 0)
+}
+
+fn test_backup_dialog_a_restore_picked_with_browse_reads_the_archive_and_passes_the_unchosen_entries_in_a_list(t: *testing.T) {
+    let id = "bk3"
+    defer tree_sql_forgotten(id)
+    let archive = backup_archive_path("restore")
+    file.write_text(archive, "PGDMP") or {}
+    defer file.remove_all(archive) or {}
+    let b = backup_rig(t, id, FakeProcess { hangs: true, listing: backup_archive_listing })
+    defer jobs_cancelled_all(b.tr.r.state)
+    let script = dialogs_choosing([archive])
+    dialogs_attached(b.tr.r.cx, b.tr.r.state, script, true)
+    backup_opened(b.tr.r.state, id, backup_request(true, backup.Target.Database))
+    backup_probed(b, 2)
+    click_centre(b.tr.r, "backup-browse")
+    click_centre(b.tr.r, "backup-page-objects")
+    let listed = engine_eventually(b.tr.r, fn() -> bool { ui.bounds_of(b.tr.r.cx, "backup-entry-0") != none })
+    t.is_true(listed)
+    if !listed {
+        return
+    }
+    let asked = dialogs_asked(script)
+    t.equal(asked.len, 1)
+    t.is_false(asked[0].folders)
+    click_centre(b.tr.r, "backup-entry-0")
+    click_centre(b.tr.r, "dialog-save")
+    let started = backup_taken(b)
+    t.equal(started.program, "pg_restore")
+    let listed_at = backup_argument(started, "--use-list=")
+    t.is_true(listed_at.len > 0)
+    let list = file.read_text(listed_at["--use-list=".len..]) or { "" }
+    t.is_true(text.contains(list, ";1; 1259 16385 TABLE public orders"))
+    t.is_true(text.contains(list, "\n2; 1259 16390 TABLE public lines"))
+    t.is_true(text.contains(list, "\n3; 1259 16395 INDEX public orders_pkey"))
+    t.equal(ui.get(b.tr.r.state).jobs.entries.len, 1)
+    let refresh = ui.get(b.tr.r.state).jobs.entries[0].refresh ?? panic("the restore reloads nothing")
+    t.is_true(core.paths_equal(refresh.path, core.Path.Database("sales")))
+}
+
+fn test_backup_dialog_the_server_menu_opens_the_dialog_that_dumps_the_roles_and_tablespaces(t: *testing.T) {
+    let id = "bk4"
+    defer tree_sql_forgotten(id)
+    let b = backup_rig(t, id, FakeProcess { hangs: true })
+    defer jobs_cancelled_all(b.tr.r.state)
+    pg_choose(engine_menu(b.tr.r, "connection:{id}"), "Backup globals…")
+    backup_probed(b, 1)
+    t.is_true(backup_dialog_open(b))
+    click_centre(b.tr.r, "dialog-save")
+    let started = backup_taken(b)
+    t.equal(started.program, "pg_dumpall")
+    t.is_true(slices.contains(started.arguments, "--globals-only"))
+}
+
+fn test_backup_dialog_a_database_menu_item_dumps_that_database(t: *testing.T) {
+    let id = "bk5"
+    defer tree_sql_forgotten(id)
+    let b = backup_rig(t, id, FakeProcess { hangs: true })
+    defer jobs_cancelled_all(b.tr.r.state)
+    pg_choose(pg_menu(b.tr, pg_db), "Backup…")
+    backup_probed(b, 1)
+    click_centre(b.tr.r, "dialog-save")
+    let started = backup_taken(b)
+    t.equal(started.program, "pg_dump")
+    t.is_true(text.contains(backup_argument(started, "--dbname="), "sales"))
+}
+
+fn test_backup_dialog_the_databases_folder_offers_restore(t: *testing.T) {
+    let id = "bk6"
+    defer tree_sql_forgotten(id)
+    let b = backup_rig(t, id, FakeProcess {})
+    t.equal_slice(engine_labels(pg_menu(b.tr, "Databases")), ["Create database…", "Restore…", "Refresh"])
+}
+
+fn test_backup_form_choosing_a_format_renames_the_file_and_sets_the_dump_format(t: *testing.T) {
+    let form = backup_form_of(false, backup.Target.Database)
+    t.is_true(text.ends_with(form.choices.file, ".backup"))
+    let tar = backup_form_format(form, backup.Format.Tar)
+    t.is_true(text.ends_with(tar.choices.file, ".tar"))
+    t.is_true(slices.contains(backup_arguments_of(t, tar), "--format=t"))
+    let plain = backup_form_format(tar, backup.Format.Plain)
+    t.is_true(text.ends_with(plain.choices.file, ".sql"))
+    t.is_true(slices.contains(backup_arguments_of(t, plain), "--format=p"))
+}
+
+fn test_backup_form_the_filter_narrows_none_shown_to_the_entries_it_shows(t: *testing.T) {
+    var form = backup_form_listed(backup_form_of(true, backup.Target.Database), backup.Archive.Custom)
+    t.equal(backup_entries_total(form), 3)
+    t.equal(backup_entries_chosen(form), 3)
+    form = backup_form_filter(form, "ORDERS")
+    t.equal_slice(backup_entries_shown(form), [0, 2])
+    form = backup_form_shown_chosen(form, false)
+    t.equal(backup_entries_chosen(form), 1)
+    form = backup_form_filter(form, "")
+    form = backup_form_shown_chosen(form, true)
+    t.equal(backup_entries_chosen(form), 3)
+    form = backup_form_entry(form, 1)
+    t.equal(backup_entries_chosen(form), 2)
+}
+
+fn test_backup_form_naming_the_new_database_of_a_server_restore_starts_from_the_archive_and_keeps_a_typed_name(t: *testing.T) {
+    let listed = backup_form_listed(backup_form_of(true, backup.Target.Server), backup.Archive.Custom)
+    let named = backup_form_creation(listed, backup.Creation.Named)
+    t.equal(named.choices.name, "sales")
+    let typed_name = backup_form_name(listed, "copy")
+    t.equal(backup_form_creation(typed_name, backup.Creation.Named).choices.name, "copy")
+}
+
+fn test_backup_form_only_a_server_restore_of_a_file_that_does_not_create_its_database_can_name_one(t: *testing.T) {
+    let server = backup_form_of(true, backup.Target.Server)
+    let each = [
+        backup.Archive.Unchosen,
+        backup.Archive.Custom,
+        backup.Archive.Directory,
+        backup.Archive.Tar,
+        backup.Archive.Script(false, false),
+        backup.Archive.Script(false, true),
+        backup.Archive.Script(true, false),
+    ]
+    var found: bool[] = []
+    for archive in each {
+        var form = server
+        form.choices.archive = archive
+        found.push(backup_creates_database(form))
+    }
+    t.equal_slice(found, [false, true, true, true, true, false, false])
+    var database = backup_form_of(true, backup.Target.Database)
+    database.choices.archive = backup.Archive.Custom
+    t.is_false(backup_creates_database(database))
+}

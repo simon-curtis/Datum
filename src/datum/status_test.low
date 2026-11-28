@@ -1,0 +1,113 @@
+import app
+import core
+import islands = std/ui/islands
+import profiles
+import std/testing
+import std/ui/geometry
+import std/ui/scene
+
+fn status_tab(body: str, target: Target?) -> Tab {
+    tab_new(1, app.untitled_document("q.sql", body).document, body, target)
+}
+
+fn postgres_target() -> Target {
+    target_of(profiles.Profile { id: "pg", name: "pg", kind: profiles.Kind.Postgres, server: "db", port: none, database: "", user: "me" })
+}
+
+fn status_glyphs(sc: scene.Scene) -> i64 {
+    var found = 0
+    for sprite in sc.sprites {
+        if sprite.bounds.y > f32(window_height) - 8.0 - islands.status_height {
+            found += 1
+        }
+    }
+    found
+}
+
+fn visible_chars(content: str) -> i64 {
+    var count = 0
+    for c in content {
+        if c != ' ' {
+            count += 1
+        }
+    }
+    count
+}
+
+fn status_dots(sc: scene.Scene, colour: geometry.Color) -> i64 {
+    var found = 0
+    for q in sc.quads {
+        if is_colour(q.background, colour) && near(q.bounds.width, 6.0) && near(q.bounds.height, 6.0) {
+            found += 1
+        }
+    }
+    found
+}
+
+fn test_the_details_count_lines_and_name_the_encoding_ending_and_dialect(t: *testing.T) {
+    let tab = status_tab("select 1\r\nselect 2", none)
+    t.equal_slice(status_details(tab), ["2 lines", "1 batch", "UTF-8", "CRLF", "T-SQL"])
+}
+
+fn test_a_byte_order_mark_and_bare_line_feeds_are_reported(t: *testing.T) {
+    var document = app.untitled_document("q.sql", "").document
+    document.bom = true
+    document.line_ending = "\n"
+    let tab = tab_new(1, document, "a\nb\nc", none)
+    t.equal_slice(status_details(tab), ["3 lines", "1 batch", "UTF-8 with BOM", "LF", "T-SQL"])
+}
+
+fn test_batches_are_counted_at_each_go(t: *testing.T) {
+    let tab = status_tab("select 1\r\ngo\r\nselect 2\r\ngo\r\nselect 3", none)
+    t.equal(batches_text(tab) ?? "", "3 batches")
+}
+
+fn test_a_postgres_tab_has_no_batches(t: *testing.T) {
+    let tab = status_tab("select 1\ngo\nselect 2", postgres_target())
+    t.is_none(batches_text(tab))
+    t.equal(status_details(tab)[status_details(tab).len - 1], "PostgreSQL")
+}
+
+fn test_the_connection_is_named_or_not_connected(t: *testing.T) {
+    t.equal(status_connection(status_tab("", none)), "Not connected")
+    t.equal(status_connection(status_tab("", postgres_target())), "me@db")
+}
+
+fn test_the_status_bar_keeps_its_place_at_the_foot_of_the_island(t: *testing.T) {
+    let sc = shot(rig(editing("select 1")))
+    let lines = lines_at(sc, islands.default_theme().border, f32(window_height) - 4.0 - 1.0 - islands.status_height)
+    t.is_true(lines.len >= 1)
+}
+
+fn test_the_dot_is_faint_until_the_tab_has_a_connection(t: *testing.T) {
+    let look = islands.default_theme()
+    let bare = shot(rig(editing("select 1")))
+    t.equal(status_dots(bare, look.faint), 1)
+    t.equal(status_dots(bare, look.ok), 0)
+    var s = editing("select 1")
+    s.tabs = tabs_targeted(s.tabs, postgres_target())
+    let linked = shot(rig(s))
+    t.equal(status_dots(linked, look.ok), 1)
+}
+
+fn test_a_run_adds_its_summary_to_the_bar(t: *testing.T) {
+    let before = editing("select 1")
+    var s = before
+    s.tabs = tabs_ran(s.tabs, 0, 1)
+    let output = s.tabs.items[0].output
+    core.record(output, core.Entry.Batch(1, 1)) or {}
+    core.record(output, core.Entry.Rows(1234)) or {}
+    core.record(output, core.Entry.Finished(core.Outcome.Completed)) or {}
+    s.tabs = tabs_observed(s.tabs, s.tabs.items[0].id, output, 1500000000)
+    let idle = status_glyphs(shot(rig(before)))
+    let ran = status_glyphs(shot(rig(s)))
+    t.equal(ran - idle, visible_chars("Completed · 1,234 rows · 1.5 s"))
+    core.release_output(output)
+}
+
+fn test_a_notice_is_shown_in_the_bar(t: *testing.T) {
+    let before = editing("select 1")
+    var s = before
+    s.tabs = tabs_noticed(s.tabs, "Careful now")
+    t.equal(status_glyphs(shot(rig(s))) - status_glyphs(shot(rig(before))), visible_chars("Careful now"))
+}

@@ -1,0 +1,242 @@
+import std/filepath
+import std/text
+
+const separator = "\\"
+const current = "."
+const parent_name = ".."
+
+struct PathParts {
+    prefix: str
+    rooted: bool
+    names: str[]
+}
+
+fn is_drive(prefix: str) -> bool {
+    (prefix.len == 2 || prefix.len == 6) && prefix[prefix.len - 1] == ':' && filepath.volume(prefix) == prefix
+}
+
+fn prefix_end(path: str) -> i64 {
+    var end = filepath.volume(path).len
+    let device = end == 4 && (path[2] == '?' || path[2] == '.') && filepath.is_separator(path[3])
+    if device {
+        for end < path.len && !filepath.is_separator(path[end]) {
+            end += 1
+        }
+    }
+    end
+}
+
+fn is_unc_prefix(prefix: str) -> bool {
+    prefix.len >= 2 && filepath.is_separator(prefix[0]) && filepath.is_separator(prefix[1]) && !(prefix.len >= 4 && prefix[2] == '?')
+}
+
+fn parse_path(path: str) -> PathParts {
+    let prefix_length = prefix_end(path)
+    let prefix = path[..prefix_length]
+    var at = prefix_length
+    var rooted = is_unc_prefix(prefix)
+    if at < path.len && filepath.is_separator(path[at]) {
+        rooted = true
+        for at < path.len && filepath.is_separator(path[at]) {
+            at += 1
+        }
+    }
+    var names: str[] = []
+    var first = true
+    for part in split_separators(path[at..]) {
+        if part.len == 0 {
+            continue
+        }
+        if part == current {
+            if first && !rooted {
+                names.push(current)
+            }
+            first = false
+            continue
+        }
+        first = false
+        names.push(part)
+    }
+    PathParts { prefix, rooted, names }
+}
+
+fn split_separators(path: str) -> str[] {
+    var parts: str[] = []
+    var start = 0
+    for at in 0..path.len {
+        if filepath.is_separator(path[at]) {
+            parts.push(path[start..at])
+            start = at + 1
+        }
+    }
+    parts.push(path[start..])
+    parts
+}
+
+fn path_text(parts: PathParts) -> str {
+    let root = if parts.rooted { separator } else { "" }
+    "{parts.prefix}{root}{text.join(parts.names, separator)}"
+}
+
+fn is_name(component: str) -> bool {
+    component != current && component != parent_name
+}
+
+fn file_name_of(parts: PathParts) -> str? {
+    if parts.names.len == 0 {
+        return none
+    }
+    let last = parts.names[parts.names.len - 1]
+    last when is_name(last)
+}
+
+fn file_name(path: str) -> str {
+    file_name_of(parse_path(path)) ?? path
+}
+
+fn file_stem(path: str) -> str {
+    let name = file_name_of(parse_path(path)) ?? path
+    if name == parent_name {
+        return name
+    }
+    let dot = text.last_index_byte(name, '.')
+    if dot <= 0 {
+        return name
+    }
+    name[..dot]
+}
+
+fn without_last(parts: PathParts) -> PathParts? {
+    if parts.names.len == 0 {
+        return none
+    }
+    PathParts { prefix: parts.prefix, rooted: parts.rooted, names: parts.names[..parts.names.len - 1] }
+}
+
+fn parent_path(path: str) -> str {
+    let parts = without_last(parse_path(path)) ?? return ""
+    path_text(parts)
+}
+
+fn with_extension(path: str, extension: str) -> str {
+    let parts = parse_path(path)
+    let name = file_name_of(parts) ?? return path
+    let dot = text.last_index_byte(name, '.')
+    let stem = if dot <= 0 { name } else { name[..dot] }
+    var names = parts.names[..parts.names.len - 1]
+    names.push("{stem}.{extension}")
+    path_text(PathParts { prefix: parts.prefix, rooted: parts.rooted, names })
+}
+
+fn join_path(base: str, path: str) -> str {
+    let added = parse_path(path)
+    if added.prefix.len > 0 {
+        return path_text(added)
+    }
+    let start = parse_path(base)
+    if added.rooted {
+        return path_text(PathParts { prefix: start.prefix, rooted: true, names: added.names })
+    }
+    var names: str[] = []
+    for name in start.names {
+        names.push(name)
+    }
+    for name in added.names {
+        names.push(name)
+    }
+    path_text(PathParts { prefix: start.prefix, rooted: start.rooted, names })
+}
+
+fn normalised(path: str) -> str {
+    let parts = parse_path(path)
+    var names: str[] = []
+    for name in parts.names {
+        if name == current {
+            continue
+        }
+        if name == parent_name && names.len > 0 && names[names.len - 1] != parent_name {
+            names.truncate(names.len - 1)
+            continue
+        }
+        names.push(name)
+    }
+    path_text(PathParts { prefix: parts.prefix, rooted: parts.rooted, names })
+}
+
+fn components_of(parts: PathParts) -> str[] {
+    var components: str[] = []
+    if parts.prefix.len > 0 {
+        components.push(parts.prefix)
+    }
+    if parts.rooted {
+        components.push(separator)
+    }
+    for name in parts.names {
+        components.push(name)
+    }
+    components
+}
+
+fn component_key(component: str, index: i64) -> str {
+    if index == 0 && is_drive(component) {
+        return text.upper(component)
+    }
+    component
+}
+
+fn same_path(left_path: str, right_path: str) -> bool {
+    let left = components_of(parse_path(left_path))
+    let right = components_of(parse_path(right_path))
+    if left.len != right.len {
+        return false
+    }
+    for at in 0..left.len {
+        if component_key(left[at], at) != component_key(right[at], at) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn path_starts_with(path: str, base: str) -> bool {
+    let left = components_of(parse_path(path))
+    let right = components_of(parse_path(base))
+    if right.len > left.len {
+        return false
+    }
+    for at in 0..right.len {
+        if component_key(left[at], at) != component_key(right[at], at) {
+            return false
+        }
+    }
+    true
+}
+
+fn component_count(path: str) -> i64 {
+    components_of(parse_path(path)).len
+}
+
+fn relative_path(path: str, base: str) -> str? {
+    let path_parts = components_of(parse_path(normalised(path)))
+    let base_parts = components_of(parse_path(normalised(base)))
+    let path_first = if path_parts.len > 0 { text.lower(path_parts[0]) } else { "" }
+    let base_first = if base_parts.len > 0 { text.lower(base_parts[0]) } else { "" }
+    if (path_parts.len == 0) != (base_parts.len == 0) || path_first != base_first {
+        return none
+    }
+    var shared = 0
+    for shared < path_parts.len && shared < base_parts.len && text.equal_fold(path_parts[shared], base_parts[shared]) {
+        shared += 1
+    }
+    var steps: str[] = []
+    for _ in shared..base_parts.len {
+        steps.push(parent_name)
+    }
+    for at in shared..path_parts.len {
+        steps.push(path_parts[at])
+    }
+    if steps.len == 0 {
+        return current
+    }
+    text.join(steps, separator)
+}

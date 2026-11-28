@@ -1,0 +1,229 @@
+import std/atomic
+import std/testing
+import std/time
+import std/time/duration
+
+struct Fake {
+    id: i64
+}
+
+struct Tally {
+    opened: atomic.Int
+    bound: atomic.Int
+    abandoned: atomic.Int
+    discarded: atomic.Int
+}
+
+fn tally_new() -> Tally {
+    Tally { opened: atomic.int(0), bound: atomic.int(0), abandoned: atomic.int(0), discarded: atomic.int(0) }
+}
+
+fn fake_lanes(tally: Tally) -> *Lanes[Fake] {
+    lanes_new(Hooks[Fake] {
+        open: fn() -> Answer[Fake] { answered(Fake { id: atomic.add_int(tally.opened, 1) }) }
+        bind: fn(c: Fake, lane: Lane) { atomic.add_int(tally.bound, 1) }
+        abandon: fn(c: Fake) { atomic.add_int(tally.abandoned, 1) }
+        discard: fn(c: Fake) { atomic.add_int(tally.discarded, 1) }
+    })
+}
+
+fn identified(c: Fake) -> Answer[i64] {
+    answered(c.id)
+}
+
+fn blocked_until(release: chan[bool]) -> fn(Fake) -> Answer[i64] {
+    fn(c: Fake) -> Answer[i64] {
+        <-release
+        answered(c.id)
+    }
+}
+
+fn eventually(check: fn() -> bool) -> bool {
+    for _ in 0..400 {
+        if check() {
+            return true
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    false
+}
+
+fn test_lanes_carry_the_limits_the_request_layer_promises(t: *testing.T) {
+    t.equal(lane_permits(Lane.Tree), 2)
+    t.equal(lane_permits(Lane.Tools), 3)
+    t.equal(lane_permits(Lane.Actions), 2)
+    t.equal(lane_permits(Lane.Polls), 1)
+    t.equal(lane_databases(Lane.Tree), 4)
+    t.equal(lane_databases(Lane.Tools), 2)
+    t.equal(lane_databases(Lane.Actions), 1)
+    t.equal(lane_databases(Lane.Polls), 2)
+    t.equal(lane_limit(Lane.Tree), some(duration.seconds(120)))
+    t.equal(lane_limit(Lane.Tools), some(duration.seconds(300)))
+    t.equal(lane_limit(Lane.Polls), some(duration.seconds(120)))
+    t.is_none(lane_limit(Lane.Actions))
+    t.equal(lane_statement_limit(Lane.Tree), some(duration.seconds(115)))
+    t.equal(lane_statement_limit(Lane.Tools), some(duration.seconds(295)))
+    t.is_none(lane_statement_limit(Lane.Actions))
+}
+
+fn test_a_stopped_request_names_its_limit_in_seconds(t: *testing.T) {
+    t.equal(stopped_text(duration.seconds(30)), "The request took longer than 30 seconds and was stopped.")
+}
+
+fn test_a_request_answers_and_its_catalog_serves_the_next_request_on_the_lane(t: *testing.T) {
+    let tally = tally_new()
+    let lanes = fake_lanes(tally)
+    let first = lanes_request(lanes, Lane.Tools, none, identified)
+    let second = lanes_request(lanes, Lane.Tools, none, identified)
+    t.equal(first.value, some(1))
+    t.equal(second.value, some(1))
+    t.equal(atomic.load_int(tally.opened), 1)
+    t.equal(atomic.load_int(tally.bound), 2)
+    t.equal(lanes_idle(lanes, Lane.Tools), 1)
+    t.equal(lanes_idle(lanes, Lane.Tree), 0)
+    let other = lanes_request(lanes, Lane.Tree, none, identified)
+    t.equal(other.value, some(2))
+}
+
+fn test_a_catalog_that_cannot_open_answers_why_and_holds_nothing(t: *testing.T) {
+    let lanes = lanes_new(Hooks[Fake] {
+        open: fn() -> Answer[Fake] { unanswered_by[Fake]("the server refused the connection") }
+        bind: fn(c: Fake, lane: Lane) {}
+        abandon: fn(c: Fake) {}
+        discard: fn(c: Fake) {}
+    })
+    let answer = lanes_request(lanes, Lane.Tools, none, identified)
+    t.is_none(answer.value)
+    t.equal(answer.failure, some("the server refused the connection"))
+    t.equal(lanes_idle(lanes, Lane.Tools), 0)
+}
+
+fn test_a_request_past_its_limit_is_stopped_and_empties_its_lane(t: *testing.T) {
+    let tally = tally_new()
+    let lanes = fake_lanes(tally)
+    lanes_request(lanes, Lane.Polls, none, identified)
+    lanes_request(lanes, Lane.Tools, none, identified)
+    let release = chan[bool](1)
+    let started = time.monotonic()
+    let answer = lanes_request(lanes, Lane.Polls, some(duration.milliseconds(40)), blocked_until(release))
+    t.is_none(answer.value)
+    t.equal(answer.failure, some("The server did not answer within 0 seconds"))
+    t.is_true(time.monotonic() - started < 2000000000)
+    t.equal(atomic.load_int(tally.abandoned), 1)
+    t.equal(lanes_idle(lanes, Lane.Polls), 0)
+    t.equal(lanes_idle(lanes, Lane.Tools), 1)
+    t.equal(lanes_generation(lanes), 0)
+    t.equal(atomic.load_int(tally.discarded), 0)
+    release <- true
+    t.is_true(eventually(fn() -> bool { atomic.load_int(tally.discarded) == 1 }))
+    t.equal(lanes_idle(lanes, Lane.Polls), 0)
+}
+
+fn test_a_request_with_no_limit_waits_as_long_as_it_takes(t: *testing.T) {
+    let tally = tally_new()
+    let lanes = fake_lanes(tally)
+    let release = chan[bool](1)
+    let waiting = chan[Answer[i64]](1)
+    spawn lane_waiting(lanes, release, waiting)
+    time.sleep_for(duration.milliseconds(60))
+    t.equal(atomic.load_int(tally.abandoned), 0)
+    release <- true
+    let answer = <-waiting ?? unanswered_by[i64]("no answer")
+    t.equal(answer.value, some(1))
+}
+
+fn lane_waiting(lanes: *Lanes[Fake], release: chan[bool], waiting: chan[Answer[i64]]) {
+    waiting <- lanes_request(lanes, Lane.Actions, none, blocked_until(release))
+}
+
+fn test_a_poll_waits_for_the_polls_permit_while_the_tree_stays_free(t: *testing.T) {
+    let tally = tally_new()
+    let lanes = fake_lanes(tally)
+    let release = chan[bool](2)
+    let first = chan[Answer[i64]](1)
+    let second = chan[Answer[i64]](1)
+    spawn lane_polling(lanes, release, first)
+    t.is_true(eventually(fn() -> bool { atomic.load_int(tally.bound) == 1 }))
+    spawn lane_polling(lanes, release, second)
+    time.sleep_for(duration.milliseconds(60))
+    t.equal(atomic.load_int(tally.bound), 1)
+    let tree = lanes_request(lanes, Lane.Tree, none, identified)
+    t.is_some(tree.value)
+    release <- true
+    <-first
+    release <- true
+    let later = <-second ?? unanswered_by[i64]("no answer")
+    t.is_some(later.value)
+    t.equal(atomic.load_int(tally.opened), 2)
+}
+
+fn lane_polling(lanes: *Lanes[Fake], release: chan[bool], done: chan[Answer[i64]]) {
+    done <- lanes_request(lanes, Lane.Polls, none, blocked_until(release))
+}
+
+fn test_closing_the_lanes_closes_idle_catalogs_and_drops_requests_in_flight(t: *testing.T) {
+    let tally = tally_new()
+    let lanes = fake_lanes(tally)
+    lanes_request(lanes, Lane.Tools, none, identified)
+    lanes_request(lanes, Lane.Tree, none, identified)
+    let release = chan[bool](1)
+    let running = chan[Answer[i64]](1)
+    spawn lane_running(lanes, release, running)
+    t.is_true(eventually(fn() -> bool { atomic.load_int(tally.bound) == 3 }))
+    lanes_close(lanes)
+    t.equal(lanes_generation(lanes), 1)
+    t.equal(atomic.load_int(tally.discarded), 2)
+    release <- true
+    let answer = <-running ?? unanswered_by[i64]("no answer")
+    t.equal(answer.value, some(3))
+    t.equal(atomic.load_int(tally.discarded), 3)
+    t.equal(lanes_idle(lanes, Lane.Tools), 0)
+    t.equal(lanes_idle(lanes, Lane.Tree), 0)
+}
+
+fn lane_running(lanes: *Lanes[Fake], release: chan[bool], running: chan[Answer[i64]]) {
+    running <- lanes_request(lanes, Lane.Actions, none, blocked_until(release))
+}
+
+fn test_a_request_waiting_for_a_permit_when_the_lanes_close_answers_that_the_connection_closed(t: *testing.T) {
+    let tally = tally_new()
+    let lanes = fake_lanes(tally)
+    let release = chan[bool](2)
+    let first = chan[Answer[i64]](1)
+    let second = chan[Answer[i64]](1)
+    spawn lane_polling(lanes, release, first)
+    t.is_true(eventually(fn() -> bool { atomic.load_int(tally.bound) == 1 }))
+    spawn lane_polling(lanes, release, second)
+    time.sleep_for(duration.milliseconds(60))
+    lanes_close(lanes)
+    release <- true
+    <-first
+    let late = <-second ?? unanswered_by[i64]("no answer")
+    t.is_none(late.value)
+    t.equal(late.failure, some(lane_closed_reason))
+    t.equal(atomic.load_int(tally.opened), 1)
+}
+
+fn test_a_limited_call_answers_within_its_limit_without_abandoning(t: *testing.T) {
+    let abandoned = atomic.int(0)
+    let ran = limited(some(duration.seconds(5)), fn() { atomic.add_int(abandoned, 1) }, fn() {}, fn() -> Answer[i64] { answered(7) })
+    t.is_false(ran.expired)
+    t.equal(ran.answer.value, some(7))
+    t.equal(atomic.load_int(abandoned), 0)
+}
+
+fn test_a_limited_call_past_its_limit_is_abandoned_and_told_when_it_ends(t: *testing.T) {
+    let abandoned = atomic.int(0)
+    let late = atomic.int(0)
+    let release = chan[bool](1)
+    let ran = limited(some(duration.milliseconds(30)), fn() { atomic.add_int(abandoned, 1) }, fn() { atomic.add_int(late, 1) }, fn() -> Answer[i64] {
+        <-release
+        answered(7)
+    })
+    t.is_true(ran.expired)
+    t.is_none(ran.answer.value)
+    t.equal(atomic.load_int(abandoned), 1)
+    t.equal(atomic.load_int(late), 0)
+    release <- true
+    t.is_true(eventually(fn() -> bool { atomic.load_int(late) == 1 }))
+}

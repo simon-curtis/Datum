@@ -1,0 +1,97 @@
+import islands = std/ui/islands
+import pg
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+const psql_row_height: f32 = 18.0
+
+pub const psql_body_id: str = "psql"
+pub const psql_log_id: str = "psql-log"
+pub const psql_lines_id: str = "psql-lines"
+pub const psql_entry_id: str = "psql-command"
+pub const psql_running_text: str = "psql is running; \\q ends it"
+pub const psql_stopped_text: str = "psql is not running"
+pub const psql_entry_hint: str = "SQL or a psql command such as \\dt; Enter sends"
+
+fn psql_colour(look: islands.Theme, kind: pg.PsqlKind) -> geometry.Color {
+    match kind {
+        Input => look.accent
+        Output => look.text
+        Error => look.danger
+    }
+}
+
+fn psql_row(look: islands.Theme, line: pg.PsqlLine) -> ui.Element {
+    let shown = if line.text == "" { " " } else { line.text }
+    ui.div().height(psql_row_height).shrink(0.0).text_color(psql_colour(look, line.kind)).child(ui.text(shown).nowrap())
+}
+
+fn psql_rows_between(look: islands.Theme, session: *PsqlSession) -> fn(i64, i64) -> ui.Element[] {
+    fn(start: i64, end: i64) -> ui.Element[] {
+        var rows: ui.Element[] = []
+        for line in pg.psql_log_range(session.log, start, end) {
+            rows.push(psql_row(look, line))
+        }
+        rows
+    }
+}
+
+fn psql_scroll_of(session: *PsqlSession, cx: ui.Context) -> ui.UniformListScrollHandle {
+    match session.scroll {
+        some(held) => held
+        none => {
+            let made = ui.uniform_list_scroll_handle(cx)
+            session.scroll = some(made)
+            made
+        }
+    }
+}
+
+fn psql_log(look: islands.Theme, session: *PsqlSession, cx: ui.Context) -> ui.Element {
+    let count = pg.psql_log_count(session.log)
+    let list = ui.uniform_list(psql_lines_id, count, psql_rows_between(look, session)).track_scroll(session.psql_scroll_of(cx)).grow(1.0).min_height(0.0).scrollbar(islands.scrollbars(look))
+    ui.column(ui.div()).id(psql_log_id).grow(1.0).min_height(0.0).padding(islands.step(2.0)).rounded(islands.radius).background(look.canvas).font_family(islands.code_font).text_size(islands.small_size).child(list)
+}
+
+fn psql_header(look: islands.Theme, session: *PsqlSession) -> ui.Element {
+    let status = if psql_session_running(session) { psql_running_text } else { psql_stopped_text }
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(2.0)).child(islands.small_icon_in("terminal", look.accent)).child(ui.div().grow(1.0)).child(ui.text(status).text_color(look.muted))
+}
+
+fn psql_entry(look: islands.Theme, session: *PsqlSession) -> ui.Element {
+    let prompt = ui.text(pg.psql_prompt(session.database)).font_family(islands.code_font).text_color(look.accent).shrink(0.0)
+    let typed = fn(value: str) { ui.set(session.input, value) }
+    let field = islands.form_input(look, psql_entry_id, ui.get(session.input), psql_entry_hint, typed).grow(1.0).font_family(islands.code_font)
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(2.0)).child(prompt).child(field)
+}
+
+fn psql_keys(closed: fn(), submit: fn()) -> fn(platform.KeyEvent) -> bool {
+    let escape = islands.escape_key(closed)
+    let enter = islands.enter_key(submit)
+    fn(event: platform.KeyEvent) -> bool {
+        if escape(event) {
+            return true
+        }
+        enter(event)
+    }
+}
+
+fn psql_body(look: islands.Theme, session: *PsqlSession, cx: ui.Context, closed: fn()) -> ui.Element {
+    let submit = fn() { session.psql_submitted() }
+    ui.column(ui.div()).id(psql_body_id).grow(1.0).min_width(0.0).padding(islands.step(4.0)).gap(islands.step(3.0)).overflow_hidden().on_key(psql_keys(closed, submit)).child(psql_header(look, session)).child(psql_log(look, session, cx)).child(psql_entry(look, session))
+}
+
+fn psql_window(state: ui.Signal[Shell], session: *PsqlSession, title: str, window: ui.Window) -> ui.Element {
+    let shell = ui.get(state)
+    let look = islands.theme(shell.scheme)
+    let cx = ui.window_context(window)
+    let closed = fn() { ui.close_window(window) }
+    let body = psql_body(look, session, cx, closed).focusable()
+    islands.tool_window(cx, look, shell.art, shell.scheme, title, brand(look, shell), body)
+}
+
+/// The view of a console window over `session`, titled `title`.
+pub fn psql_view(state: ui.Signal[Shell], session: *PsqlSession, title: str) -> fn(ui.Window) -> ui.Element {
+    fn(window: ui.Window) -> ui.Element { psql_window(state, session, title, window) }
+}

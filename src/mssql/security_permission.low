@@ -1,0 +1,203 @@
+import std/slices
+import std/text
+
+pub enum PermissionState {
+    Unset
+    Grant
+    WithGrant
+    Deny
+}
+
+pub enum SecurableKind {
+    Server
+    Database
+    Schema
+    Table
+    View
+    Procedure
+    Function
+    TableFunction
+    Sequence
+    Type
+}
+
+/// What permissions attach to: `database` for everything below the server, `schema` and `name` for the kinds that live in one.
+pub struct Securable {
+    pub kind: SecurableKind
+    pub database: str
+    pub schema: str
+    pub name: str
+}
+
+/// A permission held on a securable, or on one column of it when `column` is not blank.
+pub struct PermissionEntry {
+    pub permission: str
+    pub column: str
+    pub state: PermissionState
+}
+
+/// The permissions the securable `kind` accepts, the ones an administrator reaches for.
+pub fn security_permissions_of(kind: SecurableKind) -> str[] {
+    match kind {
+        Server => ["ADMINISTER BULK OPERATIONS", "ALTER ANY CREDENTIAL", "ALTER ANY DATABASE", "ALTER ANY EVENT SESSION", "ALTER ANY LINKED SERVER", "ALTER ANY LOGIN", "ALTER ANY SERVER ROLE", "ALTER SERVER STATE", "ALTER SETTINGS", "ALTER TRACE", "CONNECT ANY DATABASE", "CONNECT SQL", "CONTROL SERVER", "CREATE ANY DATABASE", "IMPERSONATE ANY LOGIN", "SELECT ALL USER SECURABLES", "SHUTDOWN", "VIEW ANY DATABASE", "VIEW ANY DEFINITION", "VIEW SERVER STATE"]
+        Database => ["ALTER", "ALTER ANY ROLE", "ALTER ANY SCHEMA", "ALTER ANY USER", "BACKUP DATABASE", "BACKUP LOG", "CHECKPOINT", "CONNECT", "CONTROL", "CREATE FUNCTION", "CREATE PROCEDURE", "CREATE ROLE", "CREATE SCHEMA", "CREATE TABLE", "CREATE TYPE", "CREATE VIEW", "DELETE", "EXECUTE", "INSERT", "REFERENCES", "SELECT", "SHOWPLAN", "TAKE OWNERSHIP", "UPDATE", "VIEW DATABASE STATE", "VIEW DEFINITION"]
+        Schema => ["ALTER", "CONTROL", "CREATE SEQUENCE", "DELETE", "EXECUTE", "INSERT", "REFERENCES", "SELECT", "TAKE OWNERSHIP", "UPDATE", "VIEW CHANGE TRACKING", "VIEW DEFINITION"]
+        Table => ["ALTER", "CONTROL", "DELETE", "INSERT", "REFERENCES", "SELECT", "TAKE OWNERSHIP", "UPDATE", "VIEW CHANGE TRACKING", "VIEW DEFINITION"]
+        View => ["ALTER", "CONTROL", "DELETE", "INSERT", "REFERENCES", "SELECT", "TAKE OWNERSHIP", "UPDATE", "VIEW CHANGE TRACKING", "VIEW DEFINITION"]
+        Procedure => ["ALTER", "CONTROL", "EXECUTE", "TAKE OWNERSHIP", "VIEW DEFINITION"]
+        Function => ["ALTER", "CONTROL", "EXECUTE", "REFERENCES", "TAKE OWNERSHIP", "VIEW DEFINITION"]
+        TableFunction => ["ALTER", "CONTROL", "DELETE", "INSERT", "REFERENCES", "SELECT", "TAKE OWNERSHIP", "UPDATE", "VIEW DEFINITION"]
+        Sequence => ["ALTER", "CONTROL", "REFERENCES", "TAKE OWNERSHIP", "UPDATE", "VIEW DEFINITION"]
+        Type => ["CONTROL", "EXECUTE", "REFERENCES", "TAKE OWNERSHIP", "VIEW DEFINITION"]
+    }
+}
+
+/// The permissions that can be held on single columns of a table or a view.
+pub fn security_column_permissions() -> str[] {
+    ["REFERENCES", "SELECT", "UPDATE"]
+}
+
+/// Whether `kind` holds columns that a permission can be limited to.
+pub fn security_has_columns(kind: SecurableKind) -> bool {
+    kind == SecurableKind.Table || kind == SecurableKind.View
+}
+
+fn security_securable_clause(securable: Securable) -> str {
+    match securable.kind {
+        Server => ""
+        Database => ""
+        Schema => " ON SCHEMA::{identifier(securable.name)}"
+        Type => " ON TYPE::{identifier(securable.schema)}.{identifier(securable.name)}"
+        _ => " ON OBJECT::{identifier(securable.schema)}.{identifier(securable.name)}"
+    }
+}
+
+fn security_scoped_permission(securable: Securable, step: SecurityStep) -> SecurityStep {
+    match securable.kind {
+        Server => security_in_master(step)
+        _ => security_in_database(securable.database, step)
+    }
+}
+
+fn security_columns_clause(columns: str[]) -> str {
+    var quoted: str[] = []
+    for column in columns {
+        quoted.push(identifier(column))
+    }
+    " ({text.join(quoted, ", ")})"
+}
+
+/// One GRANT, DENY or REVOKE for the securable: `columns` limits it to those columns and `cascade` carries the change through whoever the grantee passed the permission on to.
+pub fn security_permission_step(securable: Securable, verb: str, permission: str, columns: str[], grantee: str, option: str, cascade: bool) -> SecurityStep {
+    let preposition = if text.starts_with(verb, "REVOKE") { "FROM" } else { "TO" }
+    let limited = if columns.len > 0 { security_columns_clause(columns) } else { "" }
+    let tail = if cascade { " CASCADE" } else { "" }
+    let sql = "{verb} {permission}{limited}{security_securable_clause(securable)} {preposition} {identifier(grantee)}{option}{tail}"
+    security_scoped_permission(securable, security_step(sql))
+}
+
+fn security_held(entries: PermissionEntry[], permission: str, column: str) -> PermissionState {
+    for entry in entries {
+        if entry.permission == permission && entry.column == column {
+            return entry.state
+        }
+    }
+    PermissionState.Unset
+}
+
+fn security_change_steps(securable: Securable, grantee: str, permission: str, columns: str[], from: PermissionState, to: PermissionState) -> SecurityStep[] {
+    if from == to {
+        return []
+    }
+    let with_option = " WITH GRANT OPTION"
+    let cascade = from == PermissionState.WithGrant
+    match to {
+        Unset => [security_permission_step(securable, "REVOKE", permission, columns, grantee, "", cascade)]
+        Grant => {
+            if cascade {
+                return [security_permission_step(securable, "REVOKE GRANT OPTION FOR", permission, columns, grantee, "", true)]
+            }
+            [security_permission_step(securable, "GRANT", permission, columns, grantee, "", false)]
+        }
+        WithGrant => [security_permission_step(securable, "GRANT", permission, columns, grantee, with_option, false)]
+        Deny => [security_permission_step(securable, "DENY", permission, columns, grantee, "", cascade)]
+    }
+}
+
+fn security_changed_keys(before: PermissionEntry[], after: PermissionEntry[]) -> PermissionEntry[] {
+    var keys: PermissionEntry[] = []
+    for entry in after {
+        keys.push(entry)
+    }
+    for entry in before {
+        var present = false
+        for kept in keys {
+            if kept.permission == entry.permission && kept.column == entry.column {
+                present = true
+            }
+        }
+        if !present {
+            keys.push(PermissionEntry { permission: entry.permission, column: entry.column, state: PermissionState.Unset })
+        }
+    }
+    keys
+}
+
+/// The steps that bring the permissions `grantee` holds on `securable` from `before` to `after`, one step for each permission whose state differs, with columns that change the same way together. A permission missing from `after` is revoked.
+pub fn security_permission_steps(securable: Securable, grantee: str, before: PermissionEntry[], after: PermissionEntry[]) -> SecurityStep[] {
+    var steps: SecurityStep[] = []
+    var columned: PermissionEntry[] = []
+    for entry in security_changed_keys(before, after) {
+        let from = security_held(before, entry.permission, entry.column)
+        let to = security_held(after, entry.permission, entry.column)
+        if from == to {
+            continue
+        }
+        if entry.column != "" {
+            columned.push(PermissionEntry { permission: entry.permission, column: entry.column, state: to })
+            continue
+        }
+        for step in security_change_steps(securable, grantee, entry.permission, [], from, to) {
+            steps.push(step)
+        }
+    }
+    var grouped: str[] = []
+    for entry in columned {
+        let from = security_held(before, entry.permission, entry.column)
+        let key = "{entry.permission}|{security_state_key(from)}|{security_state_key(entry.state)}"
+        if slices.contains(grouped, key) {
+            continue
+        }
+        grouped.push(key)
+        var columns: str[] = []
+        for other in columned {
+            let other_from = security_held(before, other.permission, other.column)
+            if other.permission == entry.permission && other_from == from && other.state == entry.state {
+                columns.push(other.column)
+            }
+        }
+        for step in security_change_steps(securable, grantee, entry.permission, columns, from, entry.state) {
+            steps.push(step)
+        }
+    }
+    steps
+}
+
+fn security_state_key(state: PermissionState) -> str {
+    match state {
+        Unset => "-"
+        Grant => "G"
+        WithGrant => "W"
+        Deny => "D"
+    }
+}
+
+/// The state a `sys.server_permissions` or `sys.database_permissions` `state` letter stands for.
+pub fn security_state_of(letter: str) -> PermissionState {
+    match letter {
+        "G" => PermissionState.Grant
+        "W" => PermissionState.WithGrant
+        "D" => PermissionState.Deny
+        _ => PermissionState.Unset
+    }
+}

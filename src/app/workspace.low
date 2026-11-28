@@ -1,0 +1,229 @@
+import std/file
+import std/json
+import std/serde
+import std/slices
+import std/text
+
+pub const workspace_extension = "code-workspace"
+const last_file = "workspace.json"
+
+pub struct Root {
+    pub path: str
+    pub name: str
+}
+
+pub struct Workspace {
+    pub file: str? = none
+    pub roots: Root[] = []
+}
+
+struct LastWorkspace {
+    file: str?
+    folders: str[] = []
+}
+
+pub fn new_root(path: str) -> Root {
+    Root { path, name: file_name(path) }
+}
+
+pub fn folder_workspace(path: str) -> Workspace {
+    Workspace { file: none, roots: [new_root(path)] }
+}
+
+pub fn workspace_is_empty(workspace: Workspace) -> bool {
+    workspace.roots.len == 0
+}
+
+pub fn workspace_title(workspace: Workspace) -> str? {
+    match workspace.file {
+        some(file) => return file_stem(file)
+        none => {}
+    }
+    match workspace.roots.len {
+        0 => none
+        1 => workspace.roots[0].name
+        _ => "{workspace.roots.len} folders"
+    }
+}
+
+pub fn add_root(mut workspace: Workspace, path: str) -> bool {
+    for root in workspace.roots {
+        if same_path(root.path, path) {
+            return false
+        }
+    }
+    workspace.roots.push(new_root(path))
+    true
+}
+
+pub fn remove_root(mut workspace: Workspace, path: str) {
+    var kept: Root[] = []
+    for root in workspace.roots {
+        if !same_path(root.path, path) {
+            kept.push(root)
+        }
+    }
+    workspace.roots = kept
+}
+
+pub fn root_of(workspace: Workspace, path: str) -> Root? {
+    var best: Root? = none
+    var depth = -1
+    for root in workspace.roots {
+        if !path_starts_with(path, root.path) {
+            continue
+        }
+        let count = component_count(root.path)
+        if count >= depth {
+            best = root
+            depth = count
+        }
+    }
+    best
+}
+
+fn member_index(members: json.Member[], name: str) -> i64 {
+    for at, member in members {
+        if member.name == name {
+            return at
+        }
+    }
+    -1
+}
+
+fn sorted_members(members: json.Member[]) -> json.Member[] {
+    var unique: json.Member[] = []
+    for member in members {
+        let tidy = json.Member { name: member.name, value: canonical(member.value) }
+        let at = member_index(unique, member.name)
+        if at >= 0 {
+            unique[at] = tidy
+        } else {
+            unique.push(tidy)
+        }
+    }
+    slices.sort_by(mut unique, fn(left, right) left.name < right.name)
+    unique
+}
+
+fn canonical(value: json.Value) -> json.Value {
+    match value {
+        Object(members) => json.Value.Object(sorted_members(members))
+        Array(items) => {
+            var tidy: json.Value[] = []
+            for item in items {
+                tidy.push(canonical(item))
+            }
+            json.Value.Array(tidy)
+        }
+        _ => value
+    }
+}
+
+fn parse_settings(content: str) -> json.Value ! serde.Error {
+    let value = json.parse(bytes(without_comments(content)))?
+    canonical(value)
+}
+
+pub fn load_workspace(location: str) -> Workspace ! SettingsError {
+    let content = file.read_text(location) catch {
+        error => fail SettingsError.Message("{location} cannot be read: {describe_io(error)}")
+    }
+    let value = parse_settings(content) catch {
+        error => fail SettingsError.Message("{location} is not a valid workspace: {describe_serde(error)}")
+    }
+    let base = parent_path(location)
+    var roots: Root[] = []
+    match json.field(value, "folders") {
+        Array(folders) => {
+            for folder in folders {
+                let entry = json.field_text(folder, "path") ?? continue
+                let path = normalised(join_path(base, entry))
+                let name = json.field_text(folder, "name") ?? file_name(path)
+                roots.push(Root { path, name })
+            }
+        }
+        _ => {}
+    }
+    Workspace { file: location, roots }
+}
+
+fn existing_document(location: str) -> json.Member[] {
+    let content = file.read_text(location) or return default_document()
+    let value = parse_settings(content) or return default_document()
+    match value {
+        Object(members) => members
+        _ => default_document()
+    }
+}
+
+fn default_document() -> json.Member[] {
+    [json.Member { name: "settings", value: json.Value.Object([]) }]
+}
+
+fn folder_entry(root: Root, base: str) -> json.Value {
+    let path = replace_separators(relative_path(root.path, base) ?? root.path)
+    var members = [json.Member { name: "path", value: json.Value.Str(path) }]
+    if root.name != file_name(root.path) {
+        members.push(json.Member { name: "name", value: json.Value.Str(root.name) })
+    }
+    json.Value.Object(members)
+}
+
+fn replace_separators(path: str) -> str {
+    text.replace(path, "\\", "/")
+}
+
+pub fn save_workspace(mut workspace: Workspace, location: str) ! SettingsError {
+    var document = existing_document(location)
+    let base = parent_path(location)
+    var folders: json.Value[] = []
+    for root in workspace.roots {
+        folders.push(folder_entry(root, base))
+    }
+    let at = member_index(document, "folders")
+    let member = json.Member { name: "folders", value: json.Value.Array(folders) }
+    if at >= 0 {
+        document[at] = member
+    } else {
+        document.push(member)
+    }
+    let content = json.stringify(canonical(json.Value.Object(document)), 2)
+    file.write_text(location, content) catch {
+        error => fail SettingsError.Message("{location} cannot be written: {describe_io(error)}")
+    }
+    workspace.file = location
+}
+
+pub fn last_workspace(directory: str) -> Workspace ! SettingsError {
+    let location = file.child_path(directory, last_file)
+    let content = read_if_present(location) catch {
+        error => fail SettingsError.Message("{location} cannot be read: {describe_io(error)}")
+    }
+    let data = content ?? return Workspace {}
+    let last = json.deserialize[LastWorkspace](bytes(data)) catch {
+        error => fail SettingsError.Message("{location} is not a valid workspace record: {describe_serde(error)}")
+    }
+    match last.file {
+        some(recorded) => load_workspace(recorded)?
+        none => {
+            var roots: Root[] = []
+            for folder in last.folders {
+                roots.push(new_root(folder))
+            }
+            Workspace { file: none, roots }
+        }
+    }
+}
+
+pub fn remember_workspace(workspace: Workspace, directory: str) ! SettingsError {
+    var folders: str[] = []
+    if workspace.file == none {
+        for root in workspace.roots {
+            folders.push(root.path)
+        }
+    }
+    let last = LastWorkspace { file: workspace.file, folders }
+    let content = json.serialize_with(last, json.Options { indent: 2, omit_none: true })
+    write_json_file(file.child_path(directory, last_file), content)?
+}

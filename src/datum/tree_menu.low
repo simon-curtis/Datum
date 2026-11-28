@@ -1,0 +1,412 @@
+import core
+import islands = std/ui/islands
+import profiles
+import std/slices
+import std/text
+import std/ui
+
+const tree_new_query_label: str = "New query"
+const tree_select_top_label: str = "Select top 1000"
+const tree_refresh_label: str = "Refresh"
+const tree_create_script_label: str = "CREATE script"
+const tree_usage_label: str = "Usage statistics"
+
+/// What choosing an item of an object's menu does.
+pub enum TreeMenuAction {
+    Open
+    Script(script: core.Script?, run: bool)
+    Statement(command: TreeCommand)
+    Drop(cascade: bool)
+    Template(kind: core.Kind)
+    Filter(table: str)
+    Search(database: str)
+    Tool(open: fn(ui.Signal[Shell], TreeSubject, core.Path))
+}
+
+pub struct TreeMenuEntry {
+    pub label: str
+    pub icon: str
+    pub action: TreeMenuAction
+}
+
+fn tree_entry_open(label: str, icon: str) -> TreeMenuEntry {
+    TreeMenuEntry { label, icon, action: TreeMenuAction.Open }
+}
+
+fn tree_entry_script(label: str, script: core.Script?) -> TreeMenuEntry {
+    TreeMenuEntry { label, icon: "file-code", action: TreeMenuAction.Script(script, false) }
+}
+
+fn tree_entry_run(label: str, icon: str, script: core.Script) -> TreeMenuEntry {
+    TreeMenuEntry { label, icon, action: TreeMenuAction.Script(some(script), true) }
+}
+
+/// An item that opens a form, dialog or tool window on the object it was chosen on.
+pub fn tree_entry_tool(label: str, icon: str, open: fn(ui.Signal[Shell], TreeSubject, core.Path)) -> TreeMenuEntry {
+    TreeMenuEntry { label, icon, action: TreeMenuAction.Tool(open) }
+}
+
+fn tree_entry_statement(command: TreeCommand) -> TreeMenuEntry {
+    TreeMenuEntry { label: command.label, icon: command.icon, action: TreeMenuAction.Statement(command) }
+}
+
+fn tree_entries_drop() -> TreeMenuEntry[] {
+    [
+        TreeMenuEntry { label: "Drop…", icon: "trash", action: TreeMenuAction.Drop(false) },
+        TreeMenuEntry { label: "Drop cascade…", icon: "trash", action: TreeMenuAction.Drop(true) },
+    ]
+}
+
+fn tree_entries_statements(commands: TreeCommand[]) -> TreeMenuEntry[] {
+    var entries: TreeMenuEntry[] = []
+    for command in commands {
+        entries.push(tree_entry_statement(command))
+    }
+    entries
+}
+
+fn tree_is_table(kind: core.Kind) -> bool {
+    kind == core.Kind.Table || kind == core.Kind.PartitionedTable
+}
+
+fn tree_entry_rows(kind: core.Kind, path: core.Path) -> TreeMenuEntry[] {
+    var entries: TreeMenuEntry[] = []
+    if tree_is_table(kind) {
+        entries.push(tree_entry_run("View/Edit all rows", "table-properties", core.Script.Rows(none, false)))
+        entries.push(tree_entry_run("View/Edit first 100 rows", "table-properties", core.Script.Rows(some(100), false)))
+        entries.push(tree_entry_run("View/Edit last 100 rows", "table-properties", core.Script.Rows(some(100), true)))
+        entries.push(TreeMenuEntry { label: "View/Edit filtered rows…", icon: "funnel", action: TreeMenuAction.Filter(tree_qualified(path)) })
+    }
+    if core.kind_holds_rows(kind) {
+        entries.push(tree_entry_open(tree_select_top_label, "table"))
+        entries.push(tree_entry_statement(tree_count_statement(path)))
+    }
+    entries
+}
+
+fn tree_entry_scripts(kind: core.Kind) -> TreeMenuEntry[] {
+    var entries: TreeMenuEntry[] = [tree_entry_script(tree_create_script_label, none)]
+    if core.kind_holds_rows(kind) {
+        entries.push(tree_entry_script("SELECT script", some(core.Script.Select)))
+    }
+    if tree_is_table(kind) || kind == core.Kind.ForeignTable {
+        entries.push(tree_entry_script("INSERT script", some(core.Script.Insert)))
+        entries.push(tree_entry_script("UPDATE script", some(core.Script.Update)))
+        entries.push(tree_entry_script("DELETE script", some(core.Script.Delete)))
+    }
+    entries
+}
+
+fn tree_entry_maintain(path: core.Path) -> TreeMenuEntry[] {
+    if !tree_maintain_offered(path) {
+        return []
+    }
+    [tree_entry_tool("Maintenance…", "wrench", tree_maintain_opened)]
+}
+
+fn tree_entry_grant() -> TreeMenuEntry {
+    tree_entry_tool("Grant…", "shield-check", tree_grant_opened)
+}
+
+fn tree_is_grantable(kind: core.Kind) -> bool {
+    match kind {
+        Table => true
+        PartitionedTable => true
+        ForeignTable => true
+        View => true
+        MaterializedView => true
+        Sequence => true
+        Function => true
+        Procedure => true
+        Schema => true
+        _ => false
+    }
+}
+
+fn tree_entry_grants(kind: core.Kind) -> TreeMenuEntry[] {
+    if !tree_is_grantable(kind) {
+        return []
+    }
+    var entries = [tree_entry_grant()]
+    if kind == core.Kind.Schema {
+        entries.push(tree_entry_tool("Grant wizard…", "shield-check", tree_grant_wizard_opened))
+        entries.push(tree_entry_tool("Default privileges…", "shield-check", tree_grant_defaults_opened))
+    }
+    entries
+}
+
+fn tree_entry_properties() -> TreeMenuEntry {
+    tree_entry_tool("Properties…", "pencil", tree_properties_opened)
+}
+
+fn tree_entry_label() -> TreeMenuEntry {
+    tree_entry_tool("Security label…", "tag", tree_label_opened)
+}
+
+fn tree_is_labelled(kind: core.Kind) -> bool {
+    match kind {
+        Table => true
+        PartitionedTable => true
+        ForeignTable => true
+        View => true
+        MaterializedView => true
+        Sequence => true
+        Function => true
+        Procedure => true
+        Aggregate => true
+        Schema => true
+        Role => true
+        Tablespace => true
+        Column => true
+        Domain => true
+        Type => true
+        EventTrigger => true
+        Language => true
+        Publication => true
+        Subscription => true
+        _ => false
+    }
+}
+
+fn tree_entry_alterations(kind: core.Kind) -> TreeMenuEntry[] {
+    var entries = [tree_entry_properties()]
+    if tree_is_labelled(kind) {
+        entries.push(tree_entry_label())
+    }
+    entries
+}
+
+fn tree_entry_plan(kind: core.Kind, path: core.Path) -> TreeMenuEntry[] {
+    var entries = tree_entry_rows(kind, path)
+    if kind == core.Kind.Index {
+        entries.push(tree_entry_run(tree_usage_label, "chart-column", core.Script.Usage))
+    }
+    entries = slices.concat(entries, tree_edit_entries(kind))
+    entries = slices.concat(entries, tree_entry_scripts(kind))
+    entries = slices.concat(entries, tree_entries_statements(tree_maintenance(kind, path)))
+    entries = slices.concat(entries, tree_entry_maintain(path))
+    entries = slices.concat(entries, tree_backup_entries(path))
+    entries = slices.concat(entries, tree_entry_grants(kind))
+    entries = slices.concat(entries, tree_admin_entries(kind))
+    entries = slices.concat(entries, tree_entries_statements(tree_detachments(path)))
+    entries = slices.concat(entries, tree_inherit_entries(kind, path))
+    entries = slices.concat(entries, tree_copy_entries(kind))
+    entries = slices.concat(entries, tree_entry_alterations(kind))
+    slices.concat(entries, tree_entries_drop())
+}
+
+fn tree_group_plan(path: core.Path, kind: core.Kind) -> TreeMenuEntry[] {
+    let label = "New {text.lower(core.kind_singular(kind))} script"
+    let script = TreeMenuEntry { label, icon: "file-plus", action: TreeMenuAction.Template(kind) }
+    slices.concat(tree_create_entries(path, kind), [script])
+}
+
+fn tree_entry_dashboard(label: str, icon: str, page: DashboardPage) -> TreeMenuEntry {
+    tree_entry_tool(label, icon, dashboard_entry(page))
+}
+
+fn tree_postgres_plan(path: core.Path) -> TreeMenuEntry[] {
+    match path {
+        Database(name) => {
+            var entries = [tree_entry_open(tree_new_query_label, "file-plus"), tree_entry_script(tree_create_script_label, none)]
+            entries = slices.concat(entries, tree_entry_maintain(path))
+            entries.push(tree_entry_tool("PSQL tool", "terminal", psql_opened))
+            entries.push(tree_entry_dashboard("Dashboard", "gauge", DashboardPage.Activity))
+            entries.push(TreeMenuEntry { label: "Search objects…", icon: "search", action: TreeMenuAction.Search(name) })
+            match tree_backup_place(path) {
+                some(place) => {
+                    entries.push(tree_backup_entry(false, place))
+                    entries.push(tree_entry_grant())
+                    entries.push(tree_backup_entry(true, place))
+                }
+                none => entries.push(tree_entry_grant())
+            }
+            entries.push(tree_entry_properties())
+            entries.push(tree_entry_tool("Settings…", "settings", tree_settings_opened))
+            entries.push(tree_entry_label())
+            slices.concat(entries, tree_entries_drop())
+        }
+        Group(_, kind) => tree_group_plan(path, kind)
+        Entry(_, kind, _, _, _) => tree_entry_plan(kind, path)
+        _ => []
+    }
+}
+
+fn tree_object_plan(folder: core.Folder) -> TreeMenuEntry[] {
+    let rows = folder == core.Folder.Tables || folder == core.Folder.Views
+    var entries: TreeMenuEntry[] = []
+    if rows {
+        entries.push(tree_entry_open(tree_select_top_label, "table"))
+    }
+    entries.push(tree_entry_script(tree_create_script_label, some(core.Script.Create)))
+    if folder != core.Folder.Tables {
+        entries.push(tree_entry_script("ALTER script", some(core.Script.Alter)))
+    }
+    entries.push(tree_entry_script("DROP script", some(core.Script.Drop(false))))
+    if rows {
+        entries.push(tree_entry_script("SELECT script", some(core.Script.Select)))
+    }
+    if folder == core.Folder.Tables {
+        entries.push(tree_entry_script("INSERT script", some(core.Script.Insert)))
+        entries.push(tree_entry_script("UPDATE script", some(core.Script.Update)))
+        entries.push(tree_entry_script("DELETE script", some(core.Script.Delete)))
+    }
+    if folder == core.Folder.Procedures {
+        entries.push(tree_entry_script("EXECUTE script", some(core.Script.Execute)))
+    }
+    entries
+}
+
+fn tree_holds_indexes(parent: core.Path) -> bool {
+    match parent {
+        Part(_, part) => part == core.Part.Indexes
+        _ => false
+    }
+}
+
+fn tree_sql_server_plan(path: core.Path) -> TreeMenuEntry[] {
+    match path {
+        Database(_) => slices.concat([tree_entry_open(tree_new_query_label, "file-plus"), tree_entry_script("Generate scripts", some(core.Script.Generate)), tree_entry_dashboard("Dashboard", "gauge", DashboardPage.Activity), tree_entry_dashboard("Index review", "hash", DashboardPage.Indexes)], tree_mssql_database_entries(path))
+        Object(_, folder, _, _) => slices.concat(tree_object_plan(folder), tree_mssql_maintain_entries(path))
+        Part(_, part) => {
+            if part == core.Part.Indexes {
+                return [tree_entry_script("New index script", some(core.Script.Create))]
+            }
+            []
+        }
+        Item(parent, _) => {
+            if tree_holds_indexes(*parent) {
+                return slices.concat([
+                    tree_entry_run(tree_usage_label, "chart-column", core.Script.Usage),
+                    tree_entry_script(tree_create_script_label, some(core.Script.Create)),
+                    tree_entry_script("DROP script", some(core.Script.Drop(false))),
+                ], tree_mssql_maintain_entries(path))
+            }
+            []
+        }
+        _ => []
+    }
+}
+
+/// The items a right-click on an object of the tree lists for the engine that holds it, in the order they appear, not counting Refresh.
+pub fn tree_menu_plan(kind: profiles.Kind, path: core.Path) -> TreeMenuEntry[] {
+    match kind {
+        Postgres => tree_postgres_plan(path)
+        SqlServer => slices.concat(slices.concat(tree_sql_server_plan(path), tree_security_entries(path)), tree_agent_entries(path))
+    }
+}
+
+fn tree_menu_opens(state: ui.Signal[Shell], subject: TreeSubject) -> fn() {
+    let entry = ServerRow { kind: subject.kind, depth: 0, key: subject.key, label: "", detail: "", expanded: false, id: subject.server, path: subject.path }
+    fn() { tree_activated(state, entry) }
+}
+
+fn tree_menu_runs(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path, action: TreeMenuAction) -> fn() {
+    match action {
+        Open => tree_menu_opens(state, subject)
+        Script(script, run) => {
+            let request = TreeScript { server: subject.server, path, script, run }
+            fn() { tree_script_requested(state, request) }
+        }
+        Statement(command) => {
+            let statement = TreeStatement { server: subject.server, path, sql: command.sql, after: TreeAfter.Changed }
+            fn() { tree_statement_offered(state, statement, command.verb) }
+        }
+        Drop(cascade) => fn() { tree_drop_requested(state, subject.server, path, cascade) }
+        Template(kind) => fn() { tree_template_opened(state, subject.server, path, kind) }
+        Filter(table) => fn() { tree_filter_opened(state, subject.server, path, table) }
+        Search(database) => fn() { search_objects_opened(state, subject.server, database) }
+        Tool(open) => fn() { open(state, subject, path) }
+    }
+}
+
+fn tree_menu_item(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path, entry: TreeMenuEntry) -> islands.MenuItem {
+    islands.plain(entry.label, entry.icon, tree_menu_runs(state, subject, path, entry.action))
+}
+
+fn tree_menu_refresh(state: ui.Signal[Shell]) -> islands.MenuItem {
+    islands.plain(tree_refresh_label, "refresh-cw", fn() { tree_refreshed(state) })
+}
+
+fn tree_folder_plan(kind: profiles.Kind, subject: TreeSubject) -> TreeMenuEntry[] {
+    let databases = subject.kind == RowKind.Folder && subject.key == tree_key_databases(subject.server)
+    if kind == profiles.Kind.Postgres && databases {
+        return slices.concat([tree_entry_tool("Create database…", "database-zap", tree_database_opened)], tree_backup_folder_entries())
+    }
+    if kind == profiles.Kind.SqlServer && databases {
+        return tree_mssql_server_entries()
+    }
+    []
+}
+
+fn tree_menu_leads(state: ui.Signal[Shell], subject: TreeSubject) -> islands.MenuItem[] {
+    let source = tree_source(ui.get(state).servers, subject.server) ?? return []
+    var path = core.Path.Server
+    var entries = tree_folder_plan(source.kind, subject)
+    match subject.path {
+        some(at) => {
+            path = at
+            entries = tree_menu_plan(source.kind, at)
+            if source.kind == profiles.Kind.SqlServer {
+                entries = slices.concat(entries, tree_mssql_entries(ui.get(state), subject.server, at))
+                entries = tree_mssql_offline_filtered(state, subject.server, at, entries)
+            }
+        }
+        none => {}
+    }
+    var items: islands.MenuItem[] = []
+    for entry in entries {
+        items.push(tree_menu_item(state, subject, path, entry))
+    }
+    slices.concat(items, tree_mssql_state_items(state, source.kind, subject, path))
+}
+
+/// What a right-click on a row of the tree offers: opening and scripting the object, running statements on it, and refreshing whatever has children.
+pub fn tree_menu_items(state: ui.Signal[Shell], list: ServerList) -> islands.MenuItem[] {
+    let subject = list.tree.menu ?? return []
+    if subject.key != list.menu_key {
+        return []
+    }
+    var items = tree_menu_leads(state, subject)
+    if subject.refresh != none {
+        items.push(tree_menu_refresh(state))
+    }
+    items
+}
+
+/// The items a right-click on an open connection adds for its engine, in the order they appear.
+pub fn tree_server_plan(kind: profiles.Kind) -> TreeMenuEntry[] {
+    match kind {
+        Postgres => {
+            let leads = [tree_entry_dashboard("Dashboard", "gauge", DashboardPage.Activity), tree_entry_tool("pgAgent jobs", "calendar-clock", pgagent_opened), tree_entry_statement(tree_reload_command()), tree_entry_tool("Add named restore point…", "map-pin", tree_restore_point_opened)]
+            let replays = slices.concat(leads, tree_entries_statements(tree_replay_commands()))
+            slices.concat(replays, tree_backup_server_entries())
+        }
+        SqlServer => {
+            let leads = [tree_entry_dashboard("Dashboard", "gauge", DashboardPage.Activity), tree_entry_dashboard("Health check", "shield-check", DashboardPage.Health)]
+            let agent = slices.concat(leads, tree_agent_server_entries())
+            slices.concat(agent, tree_mssql_server_entries())
+        }
+    }
+}
+
+/// What a right-click on a connection adds once it is open: the server-wide items of its engine.
+pub fn tree_server_items(state: ui.Signal[Shell], profile: profiles.Profile) -> islands.MenuItem[] {
+    var items: islands.MenuItem[] = []
+    if !engine_connected(ui.get(state), profile.id) {
+        return items
+    }
+    let subject = TreeSubject { key: connection_key(profile.id), server: profile.id, kind: RowKind.Connection }
+    for entry in tree_server_plan(profile.kind) {
+        items.push(tree_menu_item(state, subject, core.Path.Server, entry))
+    }
+    items
+}
+
+/// Whether the row's menu has anything to show, so an empty one is never drawn.
+pub fn tree_row_has_menu(state: ui.Signal[Shell], entry: ServerRow) -> bool {
+    if !row_is_tree(entry) {
+        return true
+    }
+    tree_menu_items(state, ui.get(state).servers).len > 0
+}

@@ -1,0 +1,188 @@
+import std/json
+import std/testing
+import std/text
+
+fn text_at(value: json.Value, name: str) -> str {
+    json.text_of(value, name)
+}
+
+fn error_code(reply: json.Value) -> i64 {
+    json.int_of(json.field(reply, "error"), "code")
+}
+
+fn call_line(id: i64, name: str, arguments: str) -> str {
+    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"{name}\",\"arguments\":{arguments}}}}}"
+}
+
+fn call_text(reply: json.Value) -> str {
+    let content = json.at(json.field(json.field(reply, "result"), "content"), 0) ?? json.Value.Null
+    json.text_of(content, "text")
+}
+
+fn call_failed(reply: json.Value) -> bool {
+    match json.field(json.field(reply, "result"), "isError") {
+        Bool(failed) => failed
+        _ => false
+    }
+}
+
+fn negotiated_with(t: *testing.T, params: str) -> str {
+    let reply = reply_of(t, echo_server(), "{{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{params}}}")
+    text_at(json.field(reply, "result"), "protocolVersion")
+}
+
+fn test_initialize_answers_with_the_version_the_client_asked_for_when_it_is_supported(t: *testing.T) {
+    t.equal(negotiated_with(t, "{{\"protocolVersion\":\"2025-06-18\"}}"), "2025-06-18")
+    t.equal(negotiated_with(t, "{{\"protocolVersion\":\"2025-03-26\"}}"), "2025-03-26")
+    t.equal(negotiated_with(t, "{{\"protocolVersion\":\"2024-11-05\"}}"), "2024-11-05")
+}
+
+fn test_initialize_falls_back_to_the_newest_version_for_one_it_does_not_know_or_none(t: *testing.T) {
+    t.equal(negotiated_with(t, "{{\"protocolVersion\":\"1999-01-01\"}}"), "2025-06-18")
+    t.equal(negotiated_with(t, "{{}}"), "2025-06-18")
+    let bare = reply_of(t, echo_server(), "{{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\"}}")
+    t.equal(text_at(json.field(bare, "result"), "protocolVersion"), "2025-06-18")
+}
+
+fn test_initialize_describes_the_server_and_offers_tools_only(t: *testing.T) {
+    let reply = reply_of(t, echo_server(), "{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"initialize\",\"params\":{{}}}}")
+    let result = json.field(reply, "result")
+    let info = json.field(result, "serverInfo")
+    t.equal(text_at(reply, "jsonrpc"), "2.0")
+    t.equal(json.int_of(reply, "id"), 7)
+    t.equal(text_at(info, "name"), "datum")
+    t.equal(text_at(info, "version"), "9.9.9")
+    t.equal(text_at(result, "instructions"), "Read only.")
+    match json.field(result, "capabilities") {
+        Object(members) => {
+            t.equal(members.len, 1)
+            t.equal(members[0].name, "tools")
+        }
+        _ => t.fatal("the capabilities are an object")
+    }
+}
+
+fn test_ping_answers_with_an_empty_result(t: *testing.T) {
+    let reply = reply_of(t, echo_server(), "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}}")
+    t.equal(json.int_of(reply, "id"), 3)
+    t.equal(json.stringify(json.field(reply, "result"), 0), "{{}}")
+}
+
+fn test_a_string_id_is_echoed_as_it_came(t: *testing.T) {
+    let reply = reply_of(t, echo_server(), "{{\"jsonrpc\":\"2.0\",\"id\":\"abc-1\",\"method\":\"ping\"}}")
+    t.equal(text_at(reply, "id"), "abc-1")
+    let null_id = reply_of(t, echo_server(), "{{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}}")
+    t.equal(json.stringify(json.field(null_id, "id"), 0), "null")
+}
+
+fn test_tools_list_gives_each_tool_its_name_description_and_schema_in_order(t: *testing.T) {
+    let reply = reply_of(t, echo_server(), "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}}")
+    let tools = json.field(json.field(reply, "result"), "tools")
+    let first = json.at(tools, 0) ?? json.Value.Null
+    let second = json.at(tools, 1) ?? json.Value.Null
+    t.equal(text_at(first, "name"), "echo")
+    t.equal(text_at(first, "description"), "Gives back its text.")
+    t.equal(text_at(json.field(first, "inputSchema"), "type"), "object")
+    t.equal(text_at(second, "name"), "refuse")
+    let third = json.at(tools, 2) ?? json.Value.Null
+    t.equal(text_at(third, "name"), "kind")
+    t.is_true(json.at(tools, 3) == none)
+}
+
+fn test_a_server_without_tools_lists_none(t: *testing.T) {
+    let reply = reply_of(t, server_of([]), "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}}")
+    t.equal(json.stringify(json.field(json.field(reply, "result"), "tools"), 0), "[]")
+}
+
+fn test_a_notification_gets_no_reply(t: *testing.T) {
+    t.is_true(server_handle(echo_server(), "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}") == none)
+    t.is_true(server_handle(echo_server(), "{{\"jsonrpc\":\"2.0\",\"method\":\"unheard/of\"}}") == none)
+    t.is_true(server_handle(echo_server(), "{{\"jsonrpc\":\"2.0\"}}") == none)
+}
+
+fn test_a_request_without_a_method_is_invalid(t: *testing.T) {
+    let reply = reply_of(t, echo_server(), "{{\"jsonrpc\":\"2.0\",\"id\":4}}")
+    t.equal(error_code(reply), -32600)
+    t.equal(json.int_of(reply, "id"), 4)
+    t.equal(text_at(json.field(reply, "error"), "message"), "The message has no method.")
+}
+
+fn test_a_message_that_is_not_json_is_a_parse_error_with_a_null_id(t: *testing.T) {
+    let reply = reply_of(t, echo_server(), "{{not json")
+    t.equal(error_code(reply), -32700)
+    t.equal(json.stringify(json.field(reply, "id"), 0), "null")
+    t.is_true(text_at(json.field(reply, "error"), "message") != "")
+}
+
+fn test_an_unknown_method_is_named_in_the_error(t: *testing.T) {
+    let reply = reply_of(t, echo_server(), "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/list\"}}")
+    t.equal(error_code(reply), -32601)
+    t.equal(text_at(json.field(reply, "error"), "message"), "resources/list is not supported.")
+}
+
+fn test_a_call_returns_the_tools_text(t: *testing.T) {
+    let reply = reply_of(t, echo_server(), call_line(8, "echo", "{{\"text\":\"hello\\tthere\"}}"))
+    t.equal(json.int_of(reply, "id"), 8)
+    t.equal(call_text(reply), "hello\tthere")
+    t.is_true(!call_failed(reply))
+    let block = json.at(json.field(json.field(reply, "result"), "content"), 0) ?? json.Value.Null
+    t.equal(text_at(block, "type"), "text")
+}
+
+fn test_a_refusal_is_a_result_flagged_as_an_error(t: *testing.T) {
+    let reply = reply_of(t, echo_server(), call_line(9, "refuse", "{{}}"))
+    t.equal(call_text(reply), "not today")
+    t.is_true(call_failed(reply))
+    t.equal(json.stringify(json.field(reply, "error"), 0), "null")
+}
+
+fn test_a_tool_that_is_not_registered_is_a_flagged_result_not_a_protocol_error(t: *testing.T) {
+    let reply = reply_of(t, echo_server(), call_line(10, "run_query", "{{}}"))
+    t.equal(call_text(reply), "run_query is not a Datum tool.")
+    t.is_true(call_failed(reply))
+    t.equal(json.stringify(json.field(reply, "error"), 0), "null")
+}
+
+fn test_a_call_without_a_name_is_invalid_params(t: *testing.T) {
+    let reply = reply_of(t, echo_server(), "{{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{{}}}}")
+    t.equal(error_code(reply), -32602)
+    t.equal(text_at(json.field(reply, "error"), "message"), "tools/call needs a tool name.")
+    let bare = reply_of(t, echo_server(), "{{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\"}}")
+    t.equal(error_code(bare), -32602)
+}
+
+fn test_a_call_without_arguments_reaches_the_tool_with_an_empty_object(t: *testing.T) {
+    let reply = reply_of(t, echo_server(), "{{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{{\"name\":\"kind\"}}}}")
+    t.equal(call_text(reply), "object")
+    t.is_true(!call_failed(reply))
+}
+
+fn test_arguments_that_are_given_reach_the_tool_as_they_are(t: *testing.T) {
+    t.equal(call_text(reply_of(t, echo_server(), call_line(15, "kind", "{{\"a\":1}}"))), "object")
+    t.equal(call_text(reply_of(t, echo_server(), call_line(16, "kind", "[1]"))), "array")
+}
+
+fn test_a_message_that_is_not_an_object_is_an_invalid_request_with_a_null_id(t: *testing.T) {
+    let messages: str[] = ["[{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}}]", "[]", "42", "\"x\"", "null", "true"]
+    for message in messages {
+        let reply = reply_of(t, echo_server(), message)
+        t.equal(error_code(reply), -32600)
+        t.equal(json.stringify(json.field(reply, "id"), 0), "null")
+        t.equal(text_at(json.field(reply, "error"), "message"), "The message is not a JSON object.")
+    }
+}
+
+fn test_a_name_that_repeats_keeps_its_last_value(t: *testing.T) {
+    let ping = reply_of(t, echo_server(), "{{\"jsonrpc\":\"2.0\",\"id\":1,\"id\":2,\"method\":\"ping\"}}")
+    t.equal(json.int_of(ping, "id"), 2)
+    let method = reply_of(t, echo_server(), "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"nope\",\"method\":\"ping\"}}")
+    t.equal(json.stringify(json.field(method, "result"), 0), "{{}}")
+    let nested = reply_of(t, echo_server(), call_line(4, "echo", "{{\"text\":\"first\",\"text\":\"last\"}}"))
+    t.equal(call_text(nested), "last")
+}
+
+fn test_a_reply_is_one_line_however_many_lines_the_text_has(t: *testing.T) {
+    let line = server_handle(echo_server(), call_line(14, "echo", "{{\"text\":\"a\\nb\\r\\nc\"}}")) ?? t.unexpected("no reply", "")
+    t.is_true(!text.contains(line, "\n") && !text.contains(line, "\r"))
+    t.equal(call_text(parsed(t, line)), "a\nb\r\nc")
+}

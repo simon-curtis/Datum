@@ -1,0 +1,387 @@
+import islands = std/ui/islands
+import mssql
+import profiles
+import std/slices
+import std/text
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+const dashboard_sheet_floor: f32 = 160.0
+const dashboard_system_table: f32 = 300.0
+const dashboard_system_padding: f32 = 72.0
+const dashboard_filter_width: f32 = 320.0
+const dashboard_findings_shown: i64 = 5
+const dashboard_dot: f32 = 6.0
+
+pub const dashboard_body_id: str = "dashboard-body"
+pub const dashboard_filter_id: str = "dashboard-filter"
+pub const dashboard_pressure_id: str = "dashboard-pressure"
+pub const dashboard_live_id: str = "dashboard-live"
+pub const dashboard_table_prefix: str = "dashboard-table-"
+
+fn dashboard_table_id(index: i64) -> str {
+    "{dashboard_table_prefix}{index}"
+}
+
+fn dashboard_tab_of(state: ui.Signal[Shell], dash: ui.Signal[Dashboard], look: islands.Theme, dashboard: Dashboard, page: DashboardPage) -> ui.Element {
+    islands.tab(look, dashboard_page_id(page), dashboard_page_label(page), dashboard.page == page, fn() { dashboard_page_chosen(state, dash, page) })
+}
+
+fn dashboard_tabs(state: ui.Signal[Shell], dash: ui.Signal[Dashboard], look: islands.Theme, dashboard: Dashboard) -> ui.Element {
+    var items: ui.Element[] = []
+    for page in dashboard_pages(dashboard.kind, dashboard.database) {
+        items.push(dashboard_tab_of(state, dash, look, dashboard, page))
+    }
+    let bar = ui.row(ui.div()).shrink(0.0).items_center().height(islands.title_height).padding_xy(islands.step(3.0), 0.0).child(islands.tabs(items))
+    bar.border_bottom(1.0).border_color(look.border)
+}
+
+fn dashboard_filter_changed(dash: ui.Signal[Dashboard]) -> fn(str) {
+    fn(value: str) { ui.update(dash, fn(dashboard: Dashboard) -> Dashboard { dashboard_filtered(dashboard, value) }) }
+}
+
+fn dashboard_filter_box(look: islands.Theme, dash: ui.Signal[Dashboard], dashboard: Dashboard) -> ui.Element {
+    let input = islands.form_input(look, dashboard_filter_id, dashboard.filter, "Filter rows", dashboard_filter_changed(dash))
+    ui.row(ui.div()).width(dashboard_filter_width).shrink(0.0).child(input)
+}
+
+fn dashboard_order_button(state: ui.Signal[Shell], dash: ui.Signal[Dashboard], look: islands.Theme, dashboard: Dashboard, order: DashboardOrder) -> ui.Element {
+    var kind = islands.ButtonKind.Secondary
+    if dashboard.order == order {
+        kind = islands.ButtonKind.Primary
+    }
+    islands.button(look, dashboard_order_id(order), dashboard_order_label(order), kind, fn() { dashboard_order_chosen(state, dash, order) })
+}
+
+fn dashboard_order_bar(state: ui.Signal[Shell], dash: ui.Signal[Dashboard], look: islands.Theme, dashboard: Dashboard) -> ui.Element {
+    var items: ui.Element[] = [ui.text("Heaviest by").text_color(look.muted)]
+    for order in dashboard_orders() {
+        items.push(dashboard_order_button(state, dash, look, dashboard, order))
+    }
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(1.0)).children(items)
+}
+
+fn dashboard_controls(state: ui.Signal[Shell], dash: ui.Signal[Dashboard], look: islands.Theme, dashboard: Dashboard) -> ui.Element {
+    var items: ui.Element[] = [dashboard_filter_box(look, dash, dashboard)]
+    if dashboard.page == DashboardPage.Queries && dashboard.kind == profiles.Kind.SqlServer {
+        items.push(dashboard_order_bar(state, dash, look, dashboard))
+    }
+    let file = dashboard.log_file ?? ""
+    if file != "" {
+        items.push(ui.row(ui.div()).min_width(0.0).overflow_hidden().text_color(look.faint).child(ui.text(file).nowrap().ellipsis()))
+    }
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(3.0)).children(items)
+}
+
+fn dashboard_tint(look: islands.Theme, level: u8) -> geometry.Color {
+    match level {
+        1 => look.danger
+        2 => look.warn
+        _ => look.muted
+    }
+}
+
+fn dashboard_dot_of(colour: geometry.Color) -> ui.Element {
+    ui.div().size(dashboard_dot, dashboard_dot).shrink(0.0).rounded(dashboard_dot / 2.0).background(colour)
+}
+
+fn dashboard_finding_line(look: islands.Theme, found: mssql.Finding) -> ui.Element {
+    var parts: ui.Element[] = [dashboard_dot_of(dashboard_tint(look, found.priority)), ui.text(found.finding).shrink(0.0).font_weight(islands.semibold).text_color(look.text)]
+    if found.object != "" {
+        parts.push(ui.text(found.object).shrink(0.0).text_color(look.faint))
+    }
+    parts.push(ui.div().min_width(0.0).text_color(look.muted).child(ui.text(found.detail).wrapping()))
+    ui.row(ui.div()).items_center().gap(islands.step(2.0)).children(parts)
+}
+
+fn dashboard_pressure_body(look: islands.Theme, dashboard: Dashboard) -> ui.Element {
+    let found = dashboard_pressure(dashboard) ?? {
+        return ui.text("Sampling what the server is doing…").text_color(look.muted)
+    }
+    if found.len == 0 {
+        let none_found = ui.text("Nothing is slowing the server right now").text_color(look.muted)
+        return ui.row(ui.div()).items_center().gap(islands.step(1.5)).child(dashboard_dot_of(look.ok)).child(none_found)
+    }
+    var lines: ui.Element[] = []
+    for shown in slices.take(found, dashboard_findings_shown) {
+        lines.push(dashboard_finding_line(look, shown))
+    }
+    ui.column(ui.div()).gap(islands.step(1.0)).children(lines)
+}
+
+fn dashboard_pressure_strip(look: islands.Theme, dashboard: Dashboard) -> ui.Element {
+    let title = ui.text("Performance check").text_size(islands.caption_size).font_weight(islands.semibold).text_color(look.text)
+    ui.column(ui.div()).id(dashboard_pressure_id).shrink(0.0).gap(islands.step(2.0)).padding(islands.step(3.0)).rounded(islands.radius).background(look.surface).border(1.0, look.border).child(title).child(dashboard_pressure_body(look, dashboard))
+}
+
+fn dashboard_activity(look: islands.Theme, dashboard: Dashboard) -> ui.Element {
+    if dashboard.kind != profiles.Kind.SqlServer {
+        return islands.empty(look, "Nothing to chart")
+    }
+    var parts: ui.Element[] = [dashboard_pressure_strip(look, dashboard)]
+    if dashboard.sections.len > 0 {
+        let reason = dashboard.sections[0].failure ?? ""
+        if reason != "" {
+            parts.push(ui.text(reason).text_color(look.danger).wrapping())
+        }
+    }
+    ui.column(ui.div()).shrink(0.0).gap(islands.step(3.0)).children(parts)
+}
+
+fn dashboard_row_items(state: ui.Signal[Shell], dash: ui.Signal[Dashboard], cx: ui.Context, index: i64) -> fn(i64) -> islands.MenuItem[] {
+    fn(shown: i64) -> islands.MenuItem[] {
+        let dashboard = ui.get(dash)
+        if index >= dashboard.sections.len {
+            return []
+        }
+        let section = dashboard.sections[index]
+        let table = section.table ?? return []
+        let stored = dashboard_stored_row(section.rows, section.sheet.sort, shown) ?? return []
+        var items: islands.MenuItem[] = []
+        for action in dashboard_actions(dashboard, table, section.fixes, stored) {
+            var item = islands.plain(action.label, action.icon, fn() { dashboard_effect_run(state, dash, cx, action.effect) })
+            match action.key {
+                some(key) => {
+                    item = islands.hint(item, dashboard_key_label(key))
+                }
+                none => {}
+            }
+            items.push(islands.danger(item, action.danger))
+        }
+        items
+    }
+}
+
+fn dashboard_key_label(key: DashboardKey) -> str {
+    match key {
+        Open => "Ctrl+Enter"
+        Delete => "Delete"
+    }
+}
+
+fn dashboard_sheet_state(dash: ui.Signal[Dashboard], index: i64) -> islands.SheetState {
+    let dashboard = ui.get(dash)
+    if index >= dashboard.sections.len {
+        return islands.sheet_state()
+    }
+    dashboard.sections[index].sheet
+}
+
+fn dashboard_sheet_editor(dash: ui.Signal[Dashboard], index: i64) -> fn(fn(islands.SheetState) -> islands.SheetState) {
+    fn(change: fn(islands.SheetState) -> islands.SheetState) {
+        ui.update(dash, fn(dashboard: Dashboard) -> Dashboard { dashboard_sheet_edited(dashboard, index, change) })
+    }
+}
+
+fn dashboard_noticed_by(dash: ui.Signal[Dashboard]) -> fn(str) {
+    fn(message: str) { ui.update(dash, fn(dashboard: Dashboard) -> Dashboard { dashboard_noticed(dashboard, message, false) }) }
+}
+
+fn dashboard_sheet_host(state: ui.Signal[Shell], dash: ui.Signal[Dashboard], cx: ui.Context, dashboard: Dashboard, index: i64) -> islands.SheetHost {
+    islands.SheetHost {
+        id: dashboard_table_id(index)
+        cx
+        menu: dashboard.menus[index]
+        mode: islands.SheetMode.Table
+        read: fn() -> islands.SheetState { dashboard_sheet_state(dash, index) }
+        edit: dashboard_sheet_editor(dash, index)
+        notice: dashboard_noticed_by(dash)
+        row_items: dashboard_row_items(state, dash, cx, index)
+    }
+}
+
+fn dashboard_sheet(state: ui.Signal[Shell], dash: ui.Signal[Dashboard], look: islands.Theme, cx: ui.Context, dashboard: Dashboard, index: i64) -> ui.Element {
+    let section = dashboard.sections[index]
+    let table = section.rows.table
+    let order = islands.sheet_table_order(table, section.sheet.sort)
+    let source = islands.sheet_table_source(table, order)
+    let host = dashboard_sheet_host(state, dash, cx, dashboard, index)
+    let sheet = islands.sheet_view(look, islands.ruler(), host, source, section.sheet)
+    if dashboard.page == DashboardPage.System {
+        let rows = f32(table.rows.len + 1)
+        var height = rows * islands.sheet_row_height + dashboard_system_padding
+        if height > dashboard_system_table {
+            height = dashboard_system_table
+        }
+        return ui.column(ui.div()).shrink(0.0).height(height).child(sheet)
+    }
+    ui.column(ui.div()).grow(1.0).min_height(dashboard_sheet_floor).child(sheet)
+}
+
+fn dashboard_failure(look: islands.Theme, dashboard: Dashboard, reason: str) -> ui.Element {
+    if dashboard.page == DashboardPage.Log {
+        return ui.text("The log could not be read: {reason}").text_color(look.danger).wrapping()
+    }
+    ui.text(reason).text_color(look.danger).wrapping()
+}
+
+fn dashboard_section_view(state: ui.Signal[Shell], dash: ui.Signal[Dashboard], look: islands.Theme, cx: ui.Context, dashboard: Dashboard, index: i64) -> ui.Element {
+    let section = dashboard.sections[index]
+    let reason = section.failure
+    match reason {
+        some(failure) => return dashboard_failure(look, dashboard, failure)
+        none => {}
+    }
+    let table = section.table ?? return islands.empty(look, "Loading…")
+    if table.rows.len == 0 {
+        return islands.empty(look, dashboard_empty_text(dashboard.page, index))
+    }
+    if section.rows.table.rows.len == 0 {
+        return islands.empty(look, "No row matches the filter")
+    }
+    dashboard_sheet(state, dash, look, cx, dashboard, index)
+}
+
+fn dashboard_system_missing(dashboard: Dashboard) -> bool {
+    if dashboard.page != DashboardPage.System || dashboard.sections.len == 0 {
+        return false
+    }
+    let reason = dashboard.sections[0].failure ?? return false
+    text.contains(reason, "pg_sys_")
+}
+
+fn dashboard_tables(state: ui.Signal[Shell], dash: ui.Signal[Dashboard], look: islands.Theme, cx: ui.Context, dashboard: Dashboard) -> ui.Element {
+    var parts: ui.Element[] = [dashboard_controls(state, dash, look, dashboard)]
+    if dashboard.sections.len == 0 {
+        parts.push(islands.empty(look, "Loading…"))
+    } else if dashboard_system_missing(dashboard) {
+        parts.push(islands.empty(look, "The system_stats extension is not installed in this database; CREATE EXTENSION system_stats adds it."))
+    } else {
+        for index in 0..dashboard.sections.len {
+            if index < dashboard.menus.len {
+                parts.push(dashboard_section_view(state, dash, look, cx, dashboard, index))
+            }
+        }
+    }
+    let column = ui.column(ui.div()).id("dashboard-tables").grow(1.0).min_height(0.0).gap(islands.step(3.0)).children(parts)
+    if dashboard.page == DashboardPage.System {
+        return column.overflow_y_scroll().scrollbar(islands.scrollbars(look))
+    }
+    column
+}
+
+fn dashboard_body(state: ui.Signal[Shell], dash: ui.Signal[Dashboard], look: islands.Theme, cx: ui.Context, dashboard: Dashboard) -> ui.Element {
+    var content = dashboard_tables(state, dash, look, cx, dashboard)
+    if dashboard.page == DashboardPage.Activity {
+        content = dashboard_activity(look, dashboard)
+    }
+    ui.column(ui.div()).grow(1.0).min_height(0.0).padding(islands.step(4.0)).child(content)
+}
+
+fn dashboard_status_strip(look: islands.Theme, dashboard: Dashboard) -> ui.Element {
+    let live = ui.row(ui.div()).id(dashboard_live_id).items_center().gap(islands.step(1.5)).child(dashboard_dot_of(look.ok)).child(ui.text("Live · every {dashboard_tick_ms / 1000} s"))
+    var items: ui.Element[] = [live]
+    let message = dashboard.status ?? ""
+    if message != "" {
+        var colour = look.muted
+        if dashboard.failed {
+            colour = look.danger
+        }
+        items.push(ui.text(message).id("dashboard-status").text_color(colour).nowrap().ellipsis())
+    }
+    islands.status_strip(look, items)
+}
+
+fn dashboard_dismissed(dash: ui.Signal[Dashboard], cx: ui.Context) -> bool {
+    if ui.overlay_open(cx, dashboard_confirm_id) {
+        ui.close_overlay(cx, dashboard_confirm_id)
+        return true
+    }
+    let current = ui.get(dash)
+    for menu in current.menus {
+        if islands.menu_is_open(menu) {
+            islands.dismiss_menu(menu)
+            return true
+        }
+    }
+    for index, section in current.sections {
+        if section.sheet.value != none {
+            ui.update(dash, fn(dashboard: Dashboard) -> Dashboard {
+                dashboard_sheet_edited(dashboard, index, fn(sheet: islands.SheetState) -> islands.SheetState {
+                    var next = sheet
+                    next.value = none
+                    return next
+                })
+            })
+            return true
+        }
+    }
+    false
+}
+
+fn dashboard_focused_section(dash: ui.Signal[Dashboard], cx: ui.Context) -> i64? {
+    let focus = ui.focused(cx)
+    let dashboard = ui.get(dash)
+    for index in 0..dashboard.sections.len {
+        if focus == dashboard_table_id(index) {
+            return some(index)
+        }
+    }
+    none
+}
+
+fn dashboard_key_effect(dashboard: Dashboard, index: i64, key: DashboardKey) -> DashboardEffect? {
+    if index < 0 || index >= dashboard.sections.len {
+        return none
+    }
+    let section = dashboard.sections[index]
+    let table = section.table ?? return none
+    let row = dashboard_selected(section.rows, section.sheet) ?? return none
+    let action = dashboard_action_for(dashboard_actions(dashboard, table, section.fixes, row), key) ?? return none
+    some(action.effect)
+}
+
+fn dashboard_keyed(state: ui.Signal[Shell], dash: ui.Signal[Dashboard], cx: ui.Context, key: DashboardKey) {
+    let index = dashboard_focused_section(dash, cx) ?? return
+    let effect = dashboard_key_effect(ui.get(dash), index, key) ?? return
+    dashboard_effect_run(state, dash, cx, effect)
+}
+
+/// The key handler of a dashboard window: Escape dismisses the open dialog, menu or value view and then closes the window; Ctrl+Enter and Delete run the open and end actions of the one row selected in the focused table.
+pub fn dashboard_keys(state: ui.Signal[Shell], dash: ui.Signal[Dashboard], window: ui.Window) -> fn(platform.KeyEvent) -> bool {
+    let cx = ui.window_context(window)
+    fn(event: platform.KeyEvent) -> bool {
+        if !event.pressed {
+            return false
+        }
+        match event.key {
+            Named(named) => {
+                match named {
+                    Escape => {
+                        if !dashboard_dismissed(dash, cx) {
+                            ui.close_window(window)
+                        }
+                        true
+                    }
+                    Enter => {
+                        if !event.modifiers.control {
+                            return false
+                        }
+                        dashboard_keyed(state, dash, cx, DashboardKey.Open)
+                        true
+                    }
+                    Delete => {
+                        dashboard_keyed(state, dash, cx, DashboardKey.Delete)
+                        true
+                    }
+                    _ => false
+                }
+            }
+            Character(typed) => false
+        }
+    }
+}
+
+/// The content of the dashboard window `w`: its tabs, the page, and the status strip.
+pub fn dashboard_window(state: ui.Signal[Shell], dash: ui.Signal[Dashboard], window: ui.Window) -> ui.Element {
+    let shell = ui.get(state)
+    let look = islands.theme(shell.scheme)
+    let cx = ui.window_context(window)
+    let dashboard = ui.get(dash)
+    let tabs = dashboard_tabs(state, dash, look, dashboard)
+    let body = dashboard_body(state, dash, look, cx, dashboard)
+    let strip = dashboard_status_strip(look, dashboard)
+    let page = ui.column(ui.div()).id(dashboard_body_id).grow(1.0).min_width(0.0).min_height(0.0).focusable().on_key(dashboard_keys(state, dash, window)).child(tabs).child(body).child(strip)
+    islands.tool_window(cx, look, shell.art, shell.scheme, "Dashboard - {dashboard.title}", brand(look, shell), page)
+}

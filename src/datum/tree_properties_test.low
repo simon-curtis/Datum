@@ -1,0 +1,105 @@
+import core
+import std/testing
+import std/ui
+
+fn properties_table() -> core.Identity {
+    core.Identity { word: "TABLE", target: "\"public\".\"orders\"", name: "orders", schema: some("public"), owner: some("app"), comment: none }
+}
+
+fn properties_same() -> TreePropertiesValues {
+    TreePropertiesValues { name: "orders", owner: "app", schema: "public", comment: "" }
+}
+
+fn test_properties_left_as_they_were_make_no_statement_and_a_blank_name_makes_none_at_all(t: *testing.T) {
+    t.equal_slice(tree_properties_statements(properties_table(), properties_same()), [])
+    var blank = properties_same()
+    blank.name = "  "
+    blank.owner = "someone"
+    t.equal_slice(tree_properties_statements(properties_table(), blank), [])
+}
+
+fn test_a_comment_an_owner_a_schema_and_a_name_change_in_the_order_postgres_needs(t: *testing.T) {
+    let v = TreePropertiesValues { name: "invoices", owner: "billing", schema: "sales", comment: " the 'main' one " }
+    t.equal_slice(tree_properties_statements(properties_table(), v), [
+        "COMMENT ON TABLE \"public\".\"orders\" IS 'the ''main'' one';",
+        "ALTER TABLE \"public\".\"orders\" OWNER TO \"billing\";",
+        "ALTER TABLE \"public\".\"orders\" SET SCHEMA \"sales\";",
+        "ALTER TABLE \"sales\".\"orders\" RENAME TO \"invoices\";",
+    ])
+}
+
+fn test_a_blank_owner_or_schema_keeps_it_and_a_blank_comment_clears_the_comment(t: *testing.T) {
+    var identity = properties_table()
+    identity.comment = some("old")
+    let v = TreePropertiesValues { name: "orders", owner: " ", schema: "", comment: "" }
+    t.equal_slice(tree_properties_statements(identity, v), ["COMMENT ON TABLE \"public\".\"orders\" IS NULL;"])
+}
+
+fn test_a_column_is_renamed_through_its_table_and_never_moved_to_another_schema(t: *testing.T) {
+    let column = core.Identity { word: "TABLE COLUMN", target: "\"public\".\"orders\".\"amount\"", name: "amount", schema: some("public"), owner: none, comment: none }
+    let v = TreePropertiesValues { name: "total", schema: "sales", comment: "" }
+    t.equal_slice(tree_properties_statements(column, v), ["ALTER TABLE \"public\".\"orders\" RENAME COLUMN \"amount\" TO \"total\";"])
+}
+
+fn test_the_schema_field_is_offered_only_for_objects_that_live_in_one_and_move(t: *testing.T) {
+    t.is_true(tree_properties_has_schema(properties_table()))
+    for word in ["TABLE COLUMN", "TABLE CONSTRAINT", "INDEX", "TRIGGER", "POLICY", "RULE", "SCHEMA"] {
+        t.is_false(tree_properties_has_schema(core.Identity { word, schema: some("public") }))
+    }
+    t.is_false(tree_properties_has_schema(core.Identity { word: "ROLE" }))
+}
+
+fn test_the_properties_title_is_the_lowercase_word_then_the_name(t: *testing.T) {
+    t.equal(tree_properties_title(properties_table()), "table orders")
+    t.equal(tree_properties_title(core.Identity { word: "MATERIALIZED VIEW", name: "totals" }), "materialized view totals")
+}
+
+fn test_the_properties_item_reads_the_object_before_it_opens_and_reports_a_read_that_fails(t: *testing.T) {
+    let id = "ap1"
+    defer tree_sql_forgotten(id)
+    let tr = grant_revealed(id)
+    pg_choose(pg_menu(tr, "orders"), "Properties…")
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_reported(tr.r) }))
+    t.is_true(pg_status(tr.r).failed)
+    t.is_false(ui.overlay_open(tr.r.cx, tree_properties_dialog_id))
+}
+
+fn test_the_database_properties_item_reads_the_database_and_reports_a_read_that_fails(t: *testing.T) {
+    let id = "ap2"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    pg_choose(pg_menu(tr, pg_db), "Properties…")
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_reported(tr.r) }))
+    t.is_true(pg_status(tr.r).failed)
+}
+
+fn test_the_properties_form_is_prefilled_waits_for_a_change_then_saves_on_enter_and_reports(t: *testing.T) {
+    let id = "ap3"
+    defer tree_sql_forgotten(id)
+    let tr = grant_revealed(id)
+    tree_properties_shown(tr.r.state, admin_subject(id), pg_orders(), properties_table())
+    shot(tr.r)
+    t.is_true(ui.overlay_open(tr.r.cx, tree_properties_dialog_id))
+    t.equal(ui.focused(tr.r.cx), "{tree_properties_name_id}-entry")
+    t.is_true(admin_drawn(tr.r, "tree-properties-schema-entry"))
+    admin_enter(tr.r)
+    click_centre(tr.r, "dialog-save")
+    t.is_true(ui.overlay_open(tr.r.cx, tree_properties_dialog_id))
+    t.is_false(pg_reported(tr.r))
+    typed(tr.r, "2")
+    admin_enter(tr.r)
+    t.is_false(ui.overlay_open(tr.r.cx, tree_properties_dialog_id))
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_reported(tr.r) }))
+}
+
+fn test_a_column_form_has_no_schema_field(t: *testing.T) {
+    let id = "ap4"
+    defer tree_sql_forgotten(id)
+    let tr = grant_revealed(id)
+    let column = core.Identity { word: "TABLE COLUMN", target: "\"public\".\"orders\".\"amount\"", name: "amount", schema: some("public") }
+    tree_properties_shown(tr.r.state, admin_subject(id), pg_orders(), column)
+    shot(tr.r)
+    t.is_true(ui.overlay_open(tr.r.cx, tree_properties_dialog_id))
+    t.is_false(admin_drawn(tr.r, "tree-properties-schema-entry"))
+}

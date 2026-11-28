@@ -1,0 +1,562 @@
+import app
+import std/file
+import std/filepath
+import std/image
+import std/testing
+import std/time
+import std/time/duration
+import std/ui
+import std/ui/platform
+
+struct Scripted {
+    requests: chan[PathsRequest]
+    saves: chan[NewPathRequest]
+    answers: chan[Prompted]
+}
+
+fn dialogs_scripted(answers: Prompted[]) -> Scripted {
+    let script = Scripted { requests: chan[PathsRequest](8), saves: chan[NewPathRequest](8), answers: chan[Prompted](8) }
+    for answer in answers {
+        script.answers <- answer
+    }
+    script
+}
+
+fn dialogs_choosing(paths: str[]) -> Scripted {
+    dialogs_scripted([Prompted { paths }])
+}
+
+fn dialogs_next(answers: chan[Prompted]) -> Prompted {
+    let found: Prompted? = select {
+        v = <-answers => v
+        else => none
+    }
+    found ?? Prompted {}
+}
+
+fn dialogs_of(script: Scripted) -> Prompts {
+    Prompts {
+        paths: fn(request: PathsRequest) -> Prompted {
+            script.requests <- request
+            dialogs_next(script.answers)
+        },
+        new_path: fn(request: NewPathRequest) -> Prompted {
+            script.saves <- request
+            dialogs_next(script.answers)
+        },
+    }
+}
+
+fn dialogs_attached(cx: ui.Context, state: ui.Signal[Shell], script: Scripted, threaded: bool) {
+    ui.update(state, fn(s: Shell) -> Shell {
+        var host = s.host
+        host.prompts = some(dialogs_of(script))
+        if threaded {
+            host.post = some(ui.handle(cx))
+        }
+        with_host(s, host)
+    })
+}
+
+fn dialogs_asked(script: Scripted) -> PathsRequest[] {
+    var found: PathsRequest[] = []
+    for {
+        let next: PathsRequest? = select {
+            v = <-script.requests => v
+            else => none
+        }
+        match next {
+            some(request) => found.push(request)
+            none => return found
+        }
+    }
+    found
+}
+
+fn dialogs_asked_to_save(script: Scripted) -> NewPathRequest[] {
+    var found: NewPathRequest[] = []
+    for {
+        let next: NewPathRequest? = select {
+            v = <-script.saves => v
+            else => none
+        }
+        match next {
+            some(request) => found.push(request)
+            none => return found
+        }
+    }
+    found
+}
+
+fn dialogs_files_rig(script: Scripted, threaded: bool, initial_state: Shell, arguments: str[]) -> FilesRig {
+    let r = files_rig(initial_state, arguments)
+    keys_install(r.cx)
+    dialogs_attached(r.cx, r.state, script, threaded)
+    r
+}
+
+fn dialogs_empty_rig(script: Scripted) -> FilesRig {
+    dialogs_files_rig(script, false, files_shown(initial()), ["datum"])
+}
+
+fn dialogs_click(t: *testing.T, r: FilesRig, id: str) {
+    files_frame(r)
+    match ui.bounds_of(r.cx, id) {
+        some(place) => files_click(r, place.x + place.width / 2.0, place.y + place.height / 2.0)
+        none => t.fatal("{id} is not drawn")
+    }
+}
+
+fn dialogs_chord(r: FilesRig, letter: str) {
+    files_frame(r)
+    let modifiers = platform.Modifiers { control: true }
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Character(letter), modifiers: modifiers }))
+    files_frame(r)
+}
+
+fn dialogs_awaited(t: *testing.T, r: FilesRig, reached: fn(Shell) -> bool) {
+    for _ in 0..400 {
+        files_frame(r)
+        if reached(ui.get(r.state)) {
+            return
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    t.fatal("the dialog's answer did not arrive")
+}
+
+fn dialogs_status(r: FilesRig) -> str {
+    ui.get(r.state).files.tree.status ?? ""
+}
+
+fn dialogs_roots(r: FilesRig) -> i64 {
+    ui.get(r.state).files.tree.workspace.roots.len
+}
+
+fn test_the_empty_panel_open_folder_button_asks_for_one_folder_and_opens_it(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let script = dialogs_choosing([top])
+    let r = dialogs_empty_rig(script)
+    dialogs_click(t, r, "files-open-folder")
+    files_settle(t, r)
+    let asked = dialogs_asked(script)
+    t.equal(asked.len, 1)
+    t.equal(asked[0].label, "Open folder")
+    t.is_true(asked[0].folders)
+    t.is_false(asked[0].multiple)
+    t.equal(ui.get(r.state).folder ?? "", top)
+    t.equal_slice(files_texts_of(r), ["0 Apple/", "0 zeta/", "0 Alpha.SQL", "0 beta.txt", "0 readme.md"])
+}
+
+fn test_the_empty_panel_open_workspace_button_asks_for_a_file_and_opens_its_folders(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    let location = files_workspace_pair(t, top)
+    let script = dialogs_choosing([location])
+    let r = dialogs_empty_rig(script)
+    dialogs_click(t, r, "files-open-workspace")
+    files_settle(t, r)
+    let asked = dialogs_asked(script)
+    t.equal(asked.len, 1)
+    t.equal(asked[0].label, "Open workspace")
+    t.is_false(asked[0].folders)
+    t.is_false(asked[0].multiple)
+    t.equal(ui.get(r.state).workspace ?? "", "Harness")
+    t.equal_slice(files_texts_of(r), ["0 root Orders*", "1 a.sql", "0 root Security*", "1 note Empty"])
+}
+
+fn test_the_header_add_folder_button_asks_for_several_folders_and_adds_each(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let more = files_scratch(t)
+    defer file.remove_all(more) or {}
+    let first = files_at(more, "one")
+    let second = files_at(more, "two")
+    files_folder(t, first)
+    files_folder(t, second)
+    let script = dialogs_choosing([first, second])
+    let r = dialogs_files_rig(script, false, initial(), ["datum", top])
+    files_settle(t, r)
+    t.equal(dialogs_roots(r), 1)
+    dialogs_click(t, r, "files-add-folder")
+    files_settle(t, r)
+    let asked = dialogs_asked(script)
+    t.equal(asked.len, 1)
+    t.equal(asked[0].label, "Add to workspace")
+    t.is_true(asked[0].folders)
+    t.is_true(asked[0].multiple)
+    t.equal(dialogs_roots(r), 3)
+    t.equal(ui.get(r.state).folder ?? "", filepath.clean(top))
+}
+
+fn test_a_cancelled_dialog_changes_nothing(t: *testing.T) {
+    let script = dialogs_choosing([])
+    let r = dialogs_empty_rig(script)
+    dialogs_click(t, r, "files-open-folder")
+    files_frame(r)
+    t.equal(dialogs_asked(script).len, 1)
+    t.is_false(files_has_folders(ui.get(r.state).files.tree))
+    t.is_none(ui.get(r.state).folder)
+    t.equal(dialogs_status(r), "")
+}
+
+fn test_a_dialog_that_cannot_open_reports_its_reason_in_the_panel(t: *testing.T) {
+    let script = dialogs_scripted([Prompted { failure: some("CoCreateInstance failed with Windows error 5") }])
+    let r = dialogs_empty_rig(script)
+    dialogs_click(t, r, "files-open-folder")
+    files_frame(r)
+    t.equal(dialogs_status(r), "CoCreateInstance failed with Windows error 5")
+    t.is_false(files_has_folders(ui.get(r.state).files.tree))
+}
+
+fn test_a_build_without_a_dialog_says_so_in_the_panel(t: *testing.T) {
+    let r = files_rig(files_shown(initial()), ["datum"])
+    dialogs_click(t, r, "files-open-folder")
+    files_frame(r)
+    t.equal(dialogs_status(r), prompts_missing_notice)
+}
+
+fn test_the_panel_menu_offers_the_three_prompts_and_adds_save_and_close_once_a_workspace_is_open(t: *testing.T) {
+    let r = dialogs_empty_rig(dialogs_choosing([]))
+    files_right_click(r, 150.0, 600.0)
+    t.is_true(files_menu_shown(r))
+    t.equal_slice(files_menu_labels(r), ["Open folder…", "Open workspace…", "Add folder to workspace…"])
+    t.equal_slice(files_menu_icons(r), ["folder-open", "folder-tree", "folder-plus"])
+    t.is_true(files_menu_plain(r))
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let opened = dialogs_files_rig(dialogs_choosing([]), false, initial(), ["datum", top])
+    files_settle(t, opened)
+    files_right_click(opened, 150.0, 600.0)
+    t.equal_slice(files_menu_labels(opened), ["New file…", "New folder…", "Open folder…", "Open workspace…", "Add folder to workspace…", "Save workspace as…", "Close workspace"])
+    t.equal_slice(files_menu_icons(opened), ["file-plus", "folder-plus", "folder-open", "folder-tree", "folder-plus", "save", "x"])
+}
+
+fn test_the_panel_menu_open_folder_and_open_workspace_items_ask_and_open(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    let location = files_workspace_pair(t, top)
+    let script = dialogs_scripted([Prompted { paths: [files_at(top, "Orders")] }, Prompted { paths: [location] }])
+    let r = dialogs_empty_rig(script)
+    files_right_click(r, 150.0, 600.0)
+    files_pick(t, r, 0)
+    files_settle(t, r)
+    t.equal(ui.get(r.state).folder ?? "", filepath.clean(files_at(top, "Orders")))
+    files_right_click(r, 150.0, 600.0)
+    files_pick(t, r, 3)
+    files_settle(t, r)
+    t.equal(ui.get(r.state).workspace ?? "", "Harness")
+    let asked = dialogs_asked(script)
+    t.equal(asked.len, 2)
+    t.equal(asked[0].label, "Open folder")
+    t.equal(asked[1].label, "Open workspace")
+}
+
+fn test_the_panel_menu_add_folder_item_adds_the_chosen_folder_to_the_workspace(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    let location = files_workspace_pair(t, top)
+    let extra = files_at(top, "EXTRA")
+    files_folder(t, extra)
+    let script = dialogs_choosing([extra])
+    let r = dialogs_files_rig(script, false, initial(), ["datum", location])
+    files_settle(t, r)
+    files_right_click(r, 150.0, 600.0)
+    files_pick(t, r, 2)
+    files_settle(t, r)
+    t.equal(dialogs_roots(r), 3)
+    let saved = app.load_workspace(location) catch { e => t.unexpected(e, app.Workspace {}) }
+    t.equal(saved.roots.len, 3)
+}
+
+fn test_save_workspace_as_suggests_the_title_in_the_workspace_folder_and_writes_the_chosen_file(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    let location = files_workspace_pair(t, top)
+    let target = files_at(top, "Copy.code-workspace")
+    let script = dialogs_choosing([target])
+    let r = dialogs_files_rig(script, false, initial(), ["datum", location])
+    files_settle(t, r)
+    files_right_click(r, 150.0, 600.0)
+    files_pick(t, r, 3)
+    files_frame(r)
+    let asked = dialogs_asked_to_save(script)
+    t.equal(asked.len, 1)
+    t.equal(asked[0].name, "Harness.code-workspace")
+    t.equal(asked[0].directory, filepath.dir(filepath.clean(location)))
+    let saved = app.load_workspace(target) catch { e => t.unexpected(e, app.Workspace {}) }
+    t.equal(saved.roots.len, 2)
+    t.equal(ui.get(r.state).workspace ?? "", "Copy")
+    t.equal(dialogs_status(r), "")
+}
+
+fn test_save_workspace_as_gives_a_chosen_name_the_workspace_extension(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    let location = files_workspace_pair(t, top)
+    let script = dialogs_choosing([files_at(top, "Renamed.txt")])
+    let r = dialogs_files_rig(script, false, initial(), ["datum", location])
+    files_settle(t, r)
+    files_right_click(r, 150.0, 600.0)
+    files_pick(t, r, 3)
+    files_frame(r)
+    t.is_true(file.is_file(files_at(top, "Renamed.code-workspace")))
+    t.is_false(file.exists(files_at(top, "Renamed.txt")))
+    t.equal(ui.get(r.state).workspace ?? "", "Renamed")
+}
+
+fn test_save_workspace_as_for_a_folder_suggests_a_name_beside_it(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let script = dialogs_choosing([])
+    let r = dialogs_files_rig(script, false, initial(), ["datum", top])
+    files_settle(t, r)
+    files_right_click(r, 150.0, 600.0)
+    files_pick(t, r, 5)
+    files_frame(r)
+    let asked = dialogs_asked_to_save(script)
+    t.equal(asked.len, 1)
+    t.equal(asked[0].directory, filepath.dir(ui.get(r.state).files.tree.workspace.roots[0].path))
+    t.equal(asked[0].name, "{filepath.base(top)}.code-workspace")
+}
+
+fn test_save_workspace_as_reports_a_file_that_cannot_be_written(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    let location = files_workspace_pair(t, top)
+    files_put(t, files_at(top, "blocker"), "")
+    let script = dialogs_choosing([filepath.join([top, "blocker", "x.code-workspace"])])
+    let r = dialogs_files_rig(script, false, initial(), ["datum", location])
+    files_settle(t, r)
+    files_right_click(r, 150.0, 600.0)
+    files_pick(t, r, 3)
+    files_frame(r)
+    t.is_true(dialogs_status(r).len > 0)
+    t.equal(ui.get(r.state).workspace ?? "", "Harness")
+}
+
+fn test_a_workspace_path_keeps_the_extension_or_replaces_another(t: *testing.T) {
+    t.equal(files_workspace_path("C:\\w\\team.code-workspace"), "C:\\w\\team.code-workspace")
+    t.equal(files_workspace_path("C:\\w\\team"), "C:\\w\\team.code-workspace")
+    t.equal(files_workspace_path("C:\\w\\team.txt"), "C:\\w\\team.code-workspace")
+}
+
+fn test_the_answer_of_a_dialog_on_its_own_thread_reaches_the_window_thread(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let script = dialogs_choosing([top])
+    let r = dialogs_files_rig(script, true, files_shown(initial()), ["datum"])
+    dialogs_click(t, r, "files-open-folder")
+    dialogs_awaited(t, r, fn(s: Shell) -> bool { files_has_folders(s.files.tree) })
+    files_settle(t, r)
+    t.equal(ui.get(r.state).folder ?? "", top)
+    t.equal(dialogs_asked(script).len, 1)
+}
+
+fn test_ctrl_o_asks_for_files_and_opens_each_file_in_a_tab_and_each_folder_in_the_panel(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let sheet = files_at(top, "Alpha.SQL")
+    let script = dialogs_choosing([sheet, files_at(top, "zeta")])
+    let r = dialogs_files_rig(script, true, initial(), ["datum"])
+    dialogs_chord(r, "o")
+    files_await_tabs(t, r, 1)
+    dialogs_awaited(t, r, fn(s: Shell) -> bool { files_has_folders(s.files.tree) })
+    let asked = dialogs_asked(script)
+    t.equal(asked.len, 1)
+    t.equal(asked[0].label, "Open")
+    t.is_false(asked[0].folders)
+    t.is_true(asked[0].multiple)
+    t.equal_slice(files_tab_paths(r), [sheet])
+    t.equal(ui.get(r.state).folder ?? "", filepath.clean(files_at(top, "zeta")))
+}
+
+fn test_ctrl_k_ctrl_o_shows_the_files_panel_and_asks_for_one_folder(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let script = dialogs_choosing([top])
+    let r = dialogs_files_rig(script, false, initial(), ["datum"])
+    dialogs_chord(r, "k")
+    t.equal(dialogs_asked(script).len, 0)
+    dialogs_chord(r, "o")
+    files_settle(t, r)
+    let asked = dialogs_asked(script)
+    t.equal(asked.len, 1)
+    t.equal(asked[0].label, "Open folder")
+    t.is_true(asked[0].folders)
+    t.is_false(asked[0].multiple)
+    t.equal(ui.get(r.state).panel, Panel.Files)
+    t.is_true(ui.get(r.state).panel_open)
+    t.equal(ui.get(r.state).folder ?? "", top)
+}
+
+fn test_the_chords_are_bound_and_the_palette_runs_the_same_prompts(t: *testing.T) {
+    let script = dialogs_scripted([Prompted {}, Prompted {}])
+    let r = rig(initial())
+    dialogs_attached(r.cx, r.state, script, false)
+    t.equal(ui.bindings_for_action(r.cx, open_file_action).len, 1)
+    t.equal(ui.bindings_for_action(r.cx, open_folder_action).len, 1)
+    let opening = commands_command(r, "File: Open file…")
+    let run_file = opening.run
+    run_file()
+    let folder = commands_command(r, "File: Open folder…")
+    let run_folder = folder.run
+    run_folder()
+    let asked = dialogs_asked(script)
+    t.equal(asked.len, 2)
+    t.equal(asked[0].label, "Open")
+    t.equal(asked[1].label, "Open folder")
+}
+
+fn test_each_browse_button_of_the_connection_dialog_fills_its_own_file_field(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    defer profile_form_forget(directory)
+    var answers: Prompted[] = []
+    let names = ["root.pem", "crl.pem", "client.pem", "client.key", "id_ed25519", "pgpass.conf"]
+    for name in names {
+        answers.push(Prompted { paths: [filepath.join([directory, name])] })
+    }
+    let script = dialogs_scripted(answers)
+    let r = rig(shell_with(profile_form_stored(t, directory, [])))
+    dialogs_attached(r.cx, r.state, script, false)
+    profile_form_open_from_panel(r)
+    click_centre(r, "engine-postgres")
+    profile_form_fill(r, profile_form_server_id, "pg01")
+    profile_form_fill(r, profile_form_user_id, "reader")
+    profile_form_fill_secret(r, profile_form_password_id, profile_form_test_password)
+    click_centre(r, "page-tls")
+    click_centre(r, "tls-verify")
+    for id in ["browse-root", "browse-revocation", "browse-certificate", "browse-key"] {
+        click_centre(r, id)
+    }
+    click_centre(r, "page-ssh")
+    click_centre(r, "ssh-on")
+    click_centre(r, "ssh-key")
+    profile_form_fill(r, profile_form_ssh_host_id, "jump")
+    profile_form_fill(r, profile_form_ssh_user_id, "tunnel")
+    click_centre(r, "browse-ssh-key")
+    click_centre(r, "page-advanced")
+    click_centre(r, "browse-passfile")
+    click_centre(r, "dialog-save")
+    t.is_false(profile_form_open(r))
+    let asked = dialogs_asked(script)
+    t.equal(asked.len, 6)
+    for request in asked {
+        t.equal(request.label, "Choose")
+        t.is_false(request.folders)
+        t.is_false(request.multiple)
+    }
+    let saved = profile_form_saved_named(directory, "reader@pg01") ?? panic("the connection was not written")
+    t.equal(saved.options.root_certificate, filepath.join([directory, "root.pem"]))
+    t.equal(saved.options.revocation_list, filepath.join([directory, "crl.pem"]))
+    t.equal(saved.options.client_certificate, filepath.join([directory, "client.pem"]))
+    t.equal(saved.options.client_key, filepath.join([directory, "client.key"]))
+    t.equal(saved.options.passfile, filepath.join([directory, "pgpass.conf"]))
+    let tunnel = saved.options.ssh ?? panic("the tunnel was not written")
+    t.equal(tunnel.key, filepath.join([directory, "id_ed25519"]))
+}
+
+fn test_a_cancelled_browse_leaves_the_field_empty(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    defer profile_form_forget(directory)
+    let script = dialogs_choosing([])
+    let r = rig(shell_with(profile_form_stored(t, directory, [])))
+    dialogs_attached(r.cx, r.state, script, false)
+    profile_form_open_from_panel(r)
+    click_centre(r, "engine-postgres")
+    profile_form_fill(r, profile_form_server_id, "pg01")
+    profile_form_fill(r, profile_form_user_id, "reader")
+    profile_form_fill_secret(r, profile_form_password_id, profile_form_test_password)
+    click_centre(r, "page-tls")
+    click_centre(r, "browse-root")
+    click_centre(r, "dialog-save")
+    t.equal(dialogs_asked(script).len, 1)
+    let saved = profile_form_saved_named(directory, "reader@pg01") ?? panic("the connection was not written")
+    t.equal(saved.options.root_certificate, "")
+}
+
+fn test_a_browse_that_cannot_open_the_dialog_leaves_the_form_open(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    defer profile_form_forget(directory)
+    let script = dialogs_scripted([Prompted { failure: some("the dialog is unavailable") }])
+    let r = rig(shell_with(profile_form_stored(t, directory, [])))
+    dialogs_attached(r.cx, r.state, script, false)
+    profile_form_open_from_panel(r)
+    click_centre(r, "engine-postgres")
+    click_centre(r, "page-tls")
+    click_centre(r, "browse-root")
+    t.is_true(profile_form_open(r))
+    t.equal(dialogs_asked(script).len, 1)
+}
+
+fn dialogs_square_png(t: *testing.T, location: str) {
+    let square = image.create(8, 8, image.Format.Rgba8)
+    image.fill_rect(square, 0, 0, 8, 8, image.Rgba { r: 20, g: 120, b: 220, a: 255 })
+    file.write_file(location, image.encode_png(square)) catch { e => t.fatal("{location} was not written") }
+}
+
+fn dialogs_profile_rig(folder: str, script: Scripted, identity: app.Identity) -> Rig {
+    let r = settings_pages_profile_rig(folder, identity)
+    dialogs_attached(r.cx, r.state, script, false)
+    r
+}
+
+fn test_choose_picture_asks_for_one_file_and_saves_it_as_the_picture(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    let identity = settings_pages_identity(t, folder)
+    let source = file.child_path(folder, "me.png")
+    dialogs_square_png(t, source)
+    let script = dialogs_choosing([source])
+    let r = dialogs_profile_rig(folder, script, identity)
+    press(r, "profile-choose-picture")
+    let asked = dialogs_asked(script)
+    t.equal(asked.len, 1)
+    t.equal(asked[0].label, "Choose a picture")
+    t.is_false(asked[0].folders)
+    t.is_false(asked[0].multiple)
+    t.equal(settings_pages_status(r), "Saved your picture.")
+    t.is_true((ui.get(r.state).face ?? identity).picture.len > 0)
+    t.is_true(settings_pages_stored_identity(t, folder).picture.len > 0)
+    t.is_true(settings_pages_shown(r, "profile-remove-picture"))
+}
+
+fn test_choose_picture_refuses_a_file_that_is_not_a_picture_and_keeps_the_old_one(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    let identity = settings_pages_identity(t, folder)
+    let source = file.child_path(folder, "notes.txt")
+    settings_pages_write(t, source, "not a picture")
+    let script = dialogs_choosing([source])
+    let r = dialogs_profile_rig(folder, script, identity)
+    press(r, "profile-choose-picture")
+    t.is_true(settings_pages_status(r).len > 0)
+    t.equal((ui.get(r.state).face ?? identity).picture.len, 0)
+    t.equal(settings_pages_stored_identity(t, folder).picture.len, 0)
+}
+
+fn test_a_cancelled_choose_picture_changes_nothing(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    let identity = settings_pages_identity(t, folder)
+    let script = dialogs_choosing([])
+    let r = dialogs_profile_rig(folder, script, identity)
+    press(r, "profile-choose-picture")
+    t.equal(dialogs_asked(script).len, 1)
+    t.equal(settings_pages_status(r), "")
+    t.equal((ui.get(r.state).face ?? identity).picture.len, 0)
+}
+
+fn test_choose_picture_reports_a_dialog_that_cannot_open(t: *testing.T) {
+    let folder = working_folder(t)
+    defer file.remove_all(folder) or {}
+    let identity = settings_pages_identity(t, folder)
+    let script = dialogs_scripted([Prompted { failure: some("the dialog is unavailable") }])
+    let r = dialogs_profile_rig(folder, script, identity)
+    press(r, "profile-choose-picture")
+    t.equal(settings_pages_status(r), "the dialog is unavailable")
+}

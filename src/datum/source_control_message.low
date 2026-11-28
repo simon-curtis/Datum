@@ -1,0 +1,181 @@
+import git
+import std/text
+import std/ui
+
+pub const scm_message_lines_most: i64 = 8
+pub const scm_commit_dialog_id: str = "git-commit-all"
+
+pub struct ScmCommitPlan {
+    pub repository: git.Repository? = none
+    pub message: str = ""
+    pub failure: str? = none
+    pub confirmation: ScmConfirmation? = none
+}
+
+pub fn scm_message_text(scm: ScmState) -> str {
+    text.join(scm.message, "\n")
+}
+
+pub fn scm_message_empty(scm: ScmState) -> bool {
+    scm.message.len == 1 && scm.message[0].len == 0
+}
+
+pub fn scm_message_shown(scm: ScmState) -> i64 {
+    if scm.message.len > scm_message_lines_most { scm_message_lines_most } else { scm.message.len }
+}
+
+pub fn scm_message_edited(scm: ScmState, edit: ui.TextEdit) -> ScmState {
+    let head = scm.message[edit.start.line][..edit.start.column]
+    let tail = scm.message[edit.end.line][edit.end.column..]
+    var lines: str[] = []
+    for at in 0..edit.start.line {
+        lines.push(scm.message[at])
+    }
+    for part in text.split_str("{head}{edit.text}{tail}", "\n") {
+        lines.push(part)
+    }
+    let resume = edit.end.line + 1
+    for at in resume..scm.message.len {
+        lines.push(scm.message[at])
+    }
+    var next = scm
+    next.message = lines
+    next
+}
+
+pub fn scm_message_cleared(scm: ScmState) -> ScmState {
+    var next = scm
+    next.message = [""]
+    next.message_epoch += 1
+    next
+}
+
+fn scm_commit_refused(reason: str) -> ScmCommitPlan {
+    ScmCommitPlan { failure: some(reason) }
+}
+
+pub fn scm_commit_plan(scm: ScmState) -> ScmCommitPlan {
+    let index = scm_target(scm) ?? {
+        return scm_commit_refused("There is no repository to commit to.")
+    }
+    let snapshot = scm_snapshot(scm, index) ?? {
+        return scm_commit_refused("The repository's status is still being read.")
+    }
+    let message = text.trim(scm_message_text(scm))
+    if snapshot.changes.len == 0 {
+        return scm_commit_refused("There is nothing to commit.")
+    }
+    if message.len == 0 {
+        return scm_commit_refused("Type a message to commit with.")
+    }
+    var staged = false
+    var merging = false
+    for change in snapshot.changes {
+        match change.area {
+            Staged => {
+                staged = true
+            }
+            Merge => {
+                merging = true
+            }
+            Changes => {}
+        }
+    }
+    let tracked = scm_tracked_at(scm, index) ?? {
+        return scm_commit_refused("There is no repository to commit to.")
+    }
+    let repository: git.Repository? = tracked.repository
+    if staged {
+        return ScmCommitPlan { repository, message }
+    }
+    if merging {
+        return scm_commit_refused("Resolve the merge changes and stage them before committing.")
+    }
+    ScmCommitPlan { repository, message, confirmation: scm_staging_all(scm_repository_name(scm, index), snapshot.changes.len) }
+}
+
+pub fn scm_staging_all(name: str, count: i64) -> ScmConfirmation {
+    let noun = if count == 1 { "change" } else { "changes" }
+    ScmConfirmation { title: "Stage every change and commit?", detail: "Nothing is staged in {name}. Stage all {count} {noun} and commit them?", verb: "Stage and commit" }
+}
+
+pub fn scm_commit_ready(scm: ScmState) -> bool {
+    if scm.busy {
+        return false
+    }
+    let index = scm_target(scm) ?? return false
+    let snapshot = scm_snapshot(scm, index) ?? return false
+    snapshot.changes.len > 0
+}
+
+pub fn scm_commit_label(scm: ScmState) -> str {
+    if scm.tracked.len > 1 {
+        let index = scm_target(scm) ?? return "Commit"
+        return "Commit to {scm_repository_name(scm, index)}"
+    }
+    "Commit"
+}
+
+pub fn scm_committed(scm: ScmState, failure: str?) -> ScmState {
+    let next = scm_ran(scm, failure)
+    if failure == none {
+        return scm_message_cleared(next)
+    }
+    next
+}
+
+fn scm_commit_perform(repository: git.Repository, message: str, everything: bool) -> str? {
+    git.commit(repository, message, everything) catch {
+        error => return some(git.describe(error))
+    }
+    none
+}
+
+fn scm_commit_job(handle: ui.Handle, state: ui.Signal[Shell], repository: git.Repository, message: str, everything: bool) {
+    let failure = scm_commit_perform(repository, message, everything)
+    ui.post(handle, fn() {
+        scm_update(state, fn(scm: ScmState) -> ScmState { scm_committed(scm, failure) })
+        scm_refresh(state)
+    })
+}
+
+fn scm_commit_start(state: ui.Signal[Shell], repository: git.Repository, message: str, everything: bool) {
+    let current = ui.get(state).source_control
+    let handle = current.handle ?? return
+    if current.busy {
+        return
+    }
+    let index = scm_index_of(current, repository) ?? {
+        scm_update(state, fn(scm: ScmState) -> ScmState { scm_ran(scm, some(scm_repository_gone_text)) })
+        return
+    }
+    scm_update(state, fn(scm: ScmState) -> ScmState { scm_running(scm, index) })
+    spawn scm_commit_job(handle, state, repository, message, everything)
+}
+
+pub fn scm_commit(state: ui.Signal[Shell]) {
+    let current = ui.get(state).source_control
+    if current.busy {
+        return
+    }
+    let plan = scm_commit_plan(current)
+    match plan.failure {
+        some(reason) => {
+            scm_update(state, fn(scm: ScmState) -> ScmState { scm_ran(scm, some(reason)) })
+            return
+        }
+        none => {}
+    }
+    let repository = plan.repository ?? return
+    match plan.confirmation {
+        some(confirmation) => {
+            let confirmed = fn() { scm_commit_start(state, repository, plan.message, true) }
+            scm_ask(state, repository, scm_commit_dialog_id, confirmation, confirmed)
+        }
+        none => scm_commit_start(state, repository, plan.message, false)
+    }
+}
+
+pub fn scm_message_applied(state: ui.Signal[Shell], edit: ui.TextEdit) {
+    scm_update(state, fn(scm: ScmState) -> ScmState { scm_message_edited(scm, edit) })
+}

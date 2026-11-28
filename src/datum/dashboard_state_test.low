@@ -1,0 +1,286 @@
+import core
+import islands = std/ui/islands
+import profiles
+import std/testing
+import std/text
+import std/time/duration
+
+fn dashboard_cells(values: str[]) -> core.Cell[] {
+    var cells: core.Cell[] = []
+    for value in values {
+        cells.push(core.Cell { value: some(value) })
+    }
+    cells
+}
+
+fn dashboard_canned(columns: str[], rows: str[][]) -> core.Table {
+    var cells: core.Cell[][] = []
+    for row in rows {
+        cells.push(dashboard_cells(row))
+    }
+    core.Table { columns, rows: cells, truncated: false }
+}
+
+fn dashboard_answer(d: Dashboard, table: core.Table) -> Dashboard {
+    let result = DashboardResult { table: some(table) }
+    dashboard_applied(d, DashboardPolled { page: d.page, chosen: d.chosen, results: [result], sample: none })
+}
+
+fn dashboard_sessions_table(rows: str[][]) -> core.Table {
+    dashboard_canned(["pid", "user", "_hidden"], rows)
+}
+
+fn dashboard_of(kind: profiles.Kind, database: str?, page: DashboardPage) -> Dashboard {
+    dashboard_new("c1", "Server", kind, database, page)
+}
+
+fn test_each_engine_and_scope_has_its_own_pages_in_tab_order(t: *testing.T) {
+    let postgres = dashboard_pages(profiles.Kind.Postgres, none)
+    t.equal(postgres.len, 8)
+    t.equal(postgres[0], DashboardPage.Activity)
+    t.equal(postgres[7], DashboardPage.Log)
+    t.equal(dashboard_pages(profiles.Kind.Postgres, some("sales")).len, 8)
+    let server = dashboard_pages(profiles.Kind.SqlServer, none)
+    t.equal(server.len, 10)
+    t.equal(server[6], DashboardPage.Deadlocks)
+    t.equal(server[7], DashboardPage.Health)
+    let database = dashboard_pages(profiles.Kind.SqlServer, some("sales"))
+    t.equal(database.len, 7)
+    t.equal(database[6], DashboardPage.Indexes)
+}
+
+fn test_a_page_reads_the_statements_of_its_engine_and_the_findings_pages_read_a_job(t: *testing.T) {
+    let sessions = dashboard_of(profiles.Kind.Postgres, some("sales"), DashboardPage.Sessions)
+    t.equal(dashboard_statements(sessions).len, 1)
+    let replication = dashboard_of(profiles.Kind.Postgres, none, DashboardPage.Replication)
+    t.equal(dashboard_statements(replication).len, 2)
+    let waits = dashboard_of(profiles.Kind.SqlServer, none, DashboardPage.Waits)
+    t.equal(dashboard_statements(waits).len, 2)
+    let activity = dashboard_of(profiles.Kind.SqlServer, none, DashboardPage.Activity)
+    t.equal(dashboard_statements(activity).len, 0)
+    let health = dashboard_ticked(dashboard_of(profiles.Kind.SqlServer, none, DashboardPage.Health))
+    let plan = match health.plan {
+        some(found) => found
+        none => {
+            t.fatal("health plans a poll")
+            return
+        }
+    }
+    t.is_true(plan.job != none)
+}
+
+fn test_a_second_tick_asks_nothing_while_a_poll_is_out_and_the_poll_after_it_answers_asks_again(t: *testing.T) {
+    let first = dashboard_ticked(dashboard_of(profiles.Kind.Postgres, none, DashboardPage.Sessions))
+    t.is_true(first.plan != none)
+    t.is_true(first.next.waiting)
+    let second = dashboard_ticked(first.next)
+    t.is_none(second.plan)
+    t.equal(second.next.ticks, first.next.ticks)
+    let answered = dashboard_answer(first.next, dashboard_sessions_table([["1", "a", "x"]]))
+    t.is_false(answered.waiting)
+    let third = dashboard_ticked(answered)
+    t.is_true(third.plan != none)
+    t.equal(third.next.ticks, first.next.ticks + 1)
+}
+
+fn test_a_findings_read_does_not_hold_the_page_so_the_next_page_is_asked_at_once(t: *testing.T) {
+    let reads = [
+        dashboard_of(profiles.Kind.SqlServer, none, DashboardPage.Health)
+        dashboard_of(profiles.Kind.SqlServer, some("Shop"), DashboardPage.Indexes)
+        dashboard_of(profiles.Kind.SqlServer, none, DashboardPage.Deadlocks)
+    ]
+    for read in reads {
+        let first = dashboard_ticked(read)
+        t.is_true(first.plan != none)
+        t.is_false(first.next.waiting)
+        t.is_none(dashboard_ticked(first.next).plan)
+        let moved = dashboard_chosen(first.next, DashboardPage.Waits)
+        t.is_true(dashboard_ticked(moved).plan != none)
+    }
+}
+
+fn test_the_late_answer_of_a_findings_read_is_dropped_and_leaves_the_poll_now_out_waiting(t: *testing.T) {
+    let health = dashboard_ticked(dashboard_of(profiles.Kind.SqlServer, none, DashboardPage.Health))
+    let plan = match health.plan {
+        some(found) => found
+        none => {
+            t.fatal("a read")
+            return
+        }
+    }
+    let late = DashboardPolled { page: plan.page, chosen: plan.chosen, results: [DashboardResult { table: some(dashboard_canned(["area"], [["Backups"]])) }], sample: none }
+    let again = dashboard_applied(dashboard_chosen(health.next, DashboardPage.Health), late)
+    t.equal(again.sections.len, 0)
+    let polling = dashboard_ticked(dashboard_chosen(health.next, DashboardPage.Sessions))
+    t.is_true(polling.next.waiting)
+    let applied = dashboard_applied(polling.next, late)
+    t.equal(applied.sections.len, 0)
+    t.is_true(applied.waiting)
+}
+
+fn test_the_pages_that_read_once_are_asked_again_only_when_chosen(t: *testing.T) {
+    let first = dashboard_ticked(dashboard_of(profiles.Kind.Postgres, none, DashboardPage.Configuration))
+    t.is_true(first.plan != none)
+    let answered = dashboard_answer(first.next, dashboard_canned(["name"], [["a"]]))
+    let second = dashboard_ticked(answered)
+    t.is_none(second.plan)
+    let chosen = dashboard_chosen(second.next, DashboardPage.Configuration)
+    let third = dashboard_ticked(chosen)
+    t.is_true(third.plan != none)
+}
+
+fn test_the_data_file_page_is_read_on_every_third_tick(t: *testing.T) {
+    var d = dashboard_of(profiles.Kind.SqlServer, none, DashboardPage.Files)
+    var asked: i64 = 0
+    for tick in 0..7 {
+        let ticked = dashboard_ticked(d)
+        if ticked.plan != none {
+            asked += 1
+        }
+        d = ticked.next
+        d.waiting = false
+    }
+    t.equal(asked, 3)
+}
+
+fn test_an_answer_for_a_page_that_was_left_is_dropped_and_the_new_page_is_read_at_once(t: *testing.T) {
+    let first = dashboard_ticked(dashboard_of(profiles.Kind.Postgres, none, DashboardPage.Sessions))
+    let plan = match first.plan {
+        some(found) => found
+        none => {
+            t.fatal("a poll")
+            return
+        }
+    }
+    let moved = dashboard_chosen(first.next, DashboardPage.Locks)
+    let late = DashboardPolled { page: plan.page, chosen: plan.chosen, results: [DashboardResult { table: some(dashboard_sessions_table([["1", "a", "x"]])) }], sample: none }
+    let applied = dashboard_applied(moved, late)
+    t.equal(applied.sections.len, 0)
+    t.is_false(applied.waiting)
+    t.is_true(dashboard_ticked(applied).plan != none)
+}
+
+fn test_a_page_hides_the_underscore_columns_and_the_filter_keeps_the_rows_holding_every_word(t: *testing.T) {
+    let d = dashboard_answer(dashboard_of(profiles.Kind.Postgres, none, DashboardPage.Sessions), dashboard_sessions_table([["10", "Ann", "zz"], ["11", "Bob", "zz"], ["12", "Ann Lee", "qq"]]))
+    t.equal_slice(d.sections[0].rows.table.columns, ["pid", "user"])
+    t.equal(d.sections[0].rows.table.rows.len, 3)
+    let narrowed = dashboard_filtered(d, "ann LEE")
+    t.equal(narrowed.sections[0].rows.table.rows.len, 1)
+    t.equal_slice(narrowed.sections[0].rows.kept, [2])
+    t.equal(dashboard_filtered(d, "qq").sections[0].rows.table.rows.len, 0)
+}
+
+fn test_a_selected_row_stays_selected_when_the_table_refreshes_and_is_dropped_when_it_is_gone(t: *testing.T) {
+    var d = dashboard_answer(dashboard_of(profiles.Kind.Postgres, none, DashboardPage.Sessions), dashboard_sessions_table([["10", "Ann", "x"], ["11", "Bob", "x"]]))
+    d = dashboard_sheet_edited(d, 0, fn(s: islands.SheetState) -> islands.SheetState {
+        var next = s
+        next.cell = some(islands.SheetAt { row: 1, column: 0 })
+        next.anchor = next.cell
+        return next
+    })
+    d.waiting = true
+    let moved = dashboard_answer(d, dashboard_sessions_table([["9", "Cy", "x"], ["10", "Ann", "x"], ["11", "Bob", "x"]]))
+    let cell = match moved.sections[0].sheet.cell {
+        some(found) => found
+        none => {
+            t.fatal("still selected")
+            return
+        }
+    }
+    t.equal(cell.row, 2)
+    var again = moved
+    again.waiting = true
+    let gone = dashboard_answer(again, dashboard_sessions_table([["9", "Cy", "x"]]))
+    t.is_none(gone.sections[0].sheet.cell)
+}
+
+fn test_a_row_menu_follows_the_row_it_was_opened_on_through_a_refresh_that_sorts_it_elsewhere(t: *testing.T) {
+    let columns = ["pid", "backend_type"]
+    let before = dashboard_canned(columns, [["10", "client backend"], ["11", "client backend"]])
+    var d = dashboard_answer(dashboard_of(profiles.Kind.Postgres, none, DashboardPage.Sessions), before)
+    d = dashboard_sheet_edited(d, 0, fn(s: islands.SheetState) -> islands.SheetState {
+        var next = s
+        next.sort = some(islands.SheetSort { column: 0, descending: true })
+        next.menu = some(islands.SheetMenu { kind: islands.SheetMenuKind.Cell, row: 0 })
+        return next
+    })
+    d.waiting = true
+    let after = dashboard_canned(columns, [["12", "client backend"], ["10", "client backend"], ["11", "client backend"]])
+    let moved = dashboard_answer(d, after)
+    let section = moved.sections[0]
+    let menu = section.sheet.menu ?? {
+        t.fatal("the menu closed")
+        return
+    }
+    let stored = dashboard_stored_row(section.rows, section.sheet.sort, menu.row) ?? -1
+    let actions = dashboard_actions(moved, after, [], stored)
+    t.equal(actions[0].label, "Cancel query 11")
+}
+
+fn test_a_row_menu_is_dropped_when_the_row_it_was_opened_on_is_gone(t: *testing.T) {
+    let columns = ["pid", "backend_type"]
+    var d = dashboard_answer(dashboard_of(profiles.Kind.Postgres, none, DashboardPage.Sessions), dashboard_canned(columns, [["10", "client backend"], ["11", "client backend"]]))
+    d = dashboard_sheet_edited(d, 0, fn(s: islands.SheetState) -> islands.SheetState {
+        var next = s
+        next.menu = some(islands.SheetMenu { kind: islands.SheetMenuKind.Cell, row: 1 })
+        return next
+    })
+    d.waiting = true
+    let gone = dashboard_answer(d, dashboard_canned(columns, [["10", "client backend"]]))
+    t.is_none(gone.sections[0].sheet.menu)
+}
+
+fn test_the_server_log_shows_the_newest_line_first_and_remembers_the_file(t: *testing.T) {
+    let table = dashboard_canned(["file", "text"], [["log/a.log", "one\ntwo\n\nthree\n"]])
+    let d = dashboard_answer(dashboard_of(profiles.Kind.Postgres, none, DashboardPage.Log), table)
+    t.equal(d.log_file ?? "", "log/a.log")
+    let rows = d.sections[0].rows.table.rows
+    t.equal(rows.len, 3)
+    t.equal(rows[0][0] ?? "", "three")
+    t.equal(rows[2][0] ?? "", "one")
+}
+
+fn test_the_system_page_asks_for_the_process_views_only_once_the_first_table_says_unix(t: *testing.T) {
+    let first = dashboard_ticked(dashboard_of(profiles.Kind.Postgres, none, DashboardPage.System))
+    let plan = match first.plan {
+        some(found) => found
+        none => {
+            t.fatal("a poll")
+            return
+        }
+    }
+    let job = match plan.job {
+        some(found) => found
+        none => {
+            t.fatal("a job")
+            return
+        }
+    }
+    match job {
+        Statements(sql) => t.equal(sql.len, 2)
+        _ => t.fatal("statements")
+    }
+    let answered = dashboard_answer(first.next, dashboard_canned(["name", "version"], [["Linux", "6.1"]]))
+    t.is_true(answered.unix)
+    let again = dashboard_chosen(answered, DashboardPage.System)
+    t.equal(dashboard_statements(again).len, 4)
+}
+
+fn test_a_server_that_stops_answering_stops_the_refresh_until_a_page_is_chosen(t: *testing.T) {
+    let first = dashboard_ticked(dashboard_of(profiles.Kind.Postgres, none, DashboardPage.Sessions))
+    let silent = core.unanswered(duration.seconds(5))
+    let polled = DashboardPolled { page: DashboardPage.Sessions, chosen: 0, results: [DashboardResult { failure: some(silent) }], sample: none }
+    let applied = dashboard_applied(first.next, polled)
+    t.is_true(applied.stalled)
+    t.is_true(applied.failed)
+    t.is_none(dashboard_ticked(applied).plan)
+    t.is_true(dashboard_ticked(dashboard_chosen(applied, DashboardPage.Sessions)).plan != none)
+}
+
+fn test_the_order_bar_changes_the_order_and_reads_the_expensive_queries_again(t: *testing.T) {
+    var d = dashboard_of(profiles.Kind.SqlServer, none, DashboardPage.Queries)
+    let cpu = dashboard_statements(d)
+    let reads = dashboard_statements(dashboard_ordered(d, DashboardOrder.Reads))
+    t.is_true(cpu[0] != reads[0])
+    t.is_true(text.contains(reads[0], "q.total_logical_reads"))
+}

@@ -1,0 +1,70 @@
+import core
+import std/testing
+import std/text
+
+const deadlock_event = "<event name=\"xml_deadlock_report\" package=\"sqlserver\" timestamp=\"2026-11-04T19:52:01.123Z\"><data name=\"xml_report\"><value><deadlock><victim-list><victimProcess id=\"p2\"/></victim-list><process-list><process id=\"p1\" spid=\"56\" loginname=\"shop\" currentdbname=\"Harbour\"><executionStack><frame procname=\"adhoc\">UPDATE shop.products\n    SET price = price WHERE id = 2</frame></executionStack><inputbuf>BEGIN TRAN</inputbuf></process><process id=\"p2\" spid=\"57\" loginname=\"shop\" currentdbname=\"Harbour\"><executionStack><frame procname=\"adhoc\">unknown</frame></executionStack><inputbuf>UPDATE shop.products SET price = price WHERE id = 1</inputbuf></process></process-list><resource-list><keylock objectname=\"Harbour.shop.products\" indexname=\"PK\"><owner-list><owner id=\"p1\" mode=\"X\"/></owner-list><waiter-list><waiter id=\"p2\" mode=\"U\" requestType=\"wait\"/></waiter-list></keylock><keylock objectname=\"Harbour.shop.products\" indexname=\"PK\"><owner-list><owner id=\"p2\" mode=\"X\"/></owner-list><waiter-list><waiter id=\"p1\" mode=\"U\" requestType=\"wait\"/></waiter-list></keylock></resource-list></deadlock></value></data></event>"
+
+fn text_at(rows: core.Cell[][], row: i64, column: i64) -> str {
+    rows[row][column].value ?? ""
+}
+
+fn sample_row(kind: str, name: str, value: str) -> core.Cell[] {
+    row_of([kind, name, value])
+}
+
+fn names_of(findings: Finding[]) -> str[] {
+    var names: str[] = []
+    for found in findings {
+        names.push(found.finding)
+    }
+    names
+}
+
+fn has_waiting(findings: Finding[]) -> bool {
+    for found in findings {
+        if found.finding == "Waiting" {
+            return true
+        }
+    }
+    false
+}
+
+fn test_deadlocks_list_each_session_with_its_locks_and_statement(t: *testing.T) {
+    let rows = deadlock_rows([deadlock_event])
+    t.equal(rows.len, 2)
+    t.equal(text_at(rows, 0, 0), "2026-11-04 19:52:01")
+    t.equal(text_at(rows, 0, 1), "56")
+    t.equal(text_at(rows, 0, 2), "no")
+    t.equal(text_at(rows, 0, 5), "X on Harbour.shop.products")
+    t.equal(text_at(rows, 0, 6), "U on Harbour.shop.products")
+    t.equal(text_at(rows, 0, 7), "UPDATE shop.products\n    SET price = price WHERE id = 2")
+    t.equal(text_at(rows, 1, 2), "yes")
+    t.equal(text_at(rows, 1, 7), "UPDATE shop.products SET price = price WHERE id = 1")
+    t.is_true(text.starts_with(text_at(rows, 1, 8), "<deadlock><victim-list>") && text.ends_with(text_at(rows, 1, 8), "</resource-list></deadlock>"))
+}
+
+fn test_samples_compare_into_findings_about_what_is_slow_now(t: *testing.T) {
+    let earlier = sample_from_rows([sample_row("wait", "PAGEIOLATCH_SH", "1000"), sample_row("wait", "WRITELOG", "500"), sample_row("counter", "Batch Requests/sec", "100"), sample_row("counter", "SQL Compilations/sec", "10")])
+    let later = sample_from_rows([
+        sample_row("wait", "PAGEIOLATCH_SH", "21000"),
+        sample_row("wait", "WRITELOG", "600"),
+        sample_row("blocked", "57", "4000"),
+        sample_row("counter", "Batch Requests/sec", "300"),
+        sample_row("counter", "SQL Compilations/sec", "110"),
+        sample_row("cpu", "", "91"),
+        sample_row("maintenance", "BACKUP DATABASE of Harbour", "40")
+    ])
+    let findings = sample_findings(later, earlier, 10.0)
+    t.equal_slice(names_of(findings), ["Blocking", "High CPU", "Waiting", "Many compilations", "Maintenance running"])
+    t.is_true(text.starts_with(findings[2].detail, "2000 ms of waiting each second. Reading data pages from disk"))
+    t.equal(findings[3].detail, "50% of batches compile a plan, from ad hoc SQL that is not parameterized or from recompiles.")
+    t.is_false(has_waiting(sample_findings(later, later, 10.0)))
+}
+
+fn test_the_report_column_keeps_the_deadlock_element_text_and_unparsable_events_are_skipped(t: *testing.T) {
+    let rows = deadlock_rows(["not xml", "<event><deadlock/></event>", "<event>\r\n  <deadlock><process id=\"a\"/></deadlock></event>"])
+    t.equal(rows.len, 1)
+    t.equal(text_at(rows, 0, 8), "<deadlock><process id=\"a\"/></deadlock>")
+    t.equal(deadlock_table([]).columns.len, 9)
+    t.is_true(text.contains(sample_query(), "w.wait_type NOT LIKE N'%SLEEP%'"))
+}

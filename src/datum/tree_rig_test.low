@@ -1,0 +1,350 @@
+import core
+import profiles
+import std/atomic
+import std/testing
+import std/text
+import std/ui
+import win32
+
+struct TreeSeed {
+    path: core.Path
+    nodes: core.Node[]
+}
+
+struct TreeRig {
+    r: Rig
+    gate: chan[bool]
+    starts: chan[bool]
+    id: str
+}
+
+fn tree_test_seeds() -> TreeSeed[] {
+    let sales = core.Path.Database("Sales")
+    let tables = core.Path.Folder("Sales", core.Folder.Tables)
+    [
+        TreeSeed { path: core.Path.Server, nodes: [tree_test_database("Sales"), tree_test_database("master")] }
+        TreeSeed { path: sales, nodes: core.path_fixed(sales) ?? [] }
+        TreeSeed { path: tables, nodes: [tree_test_table("dbo", "Orders"), tree_test_table("dbo", "Customers")] }
+    ]
+}
+
+fn tree_seeded(s: Shell, id: str, seeds: TreeSeed[]) -> Shell {
+    var next = s
+    for seed in seeds {
+        let link = tree_link(next, id)
+        let asked = tree_requested(next.servers.tree, id, seed.path, link, core.paths_equal(seed.path, core.Path.Server))
+        let request = asked.queued[asked.queued.len - 1]
+        next = tree_answered_in(tree_with(next, tree_drained(asked)), request, TreeLoad.Loaded(seed.nodes))
+    }
+    next
+}
+
+fn tree_gated_serve(gate: chan[bool], starts: chan[bool]) -> fn(profiles.Endpoint, *EngineLink) {
+    fn(endpoint: profiles.Endpoint, link: *EngineLink) {
+        starts <- true
+        <-gate
+        engine_link_routed(link, endpoint)
+        engine_link_opened(link)
+        for job in engine_link_jobs(link) {
+            engine_lost(job.output, engine_closed_reason)
+        }
+    }
+}
+
+fn tree_profile_of(id: str) -> profiles.Profile {
+    var profile = engine_profile_of(id, profiles.Kind.SqlServer)
+    profile.server = "127.0.0.1"
+    profile.port = some(1)
+    profile
+}
+
+fn tree_rig_serving(shell: Shell, serve: fn(profiles.Endpoint, *EngineLink)) -> Rig {
+    let r = rig(shell)
+    let post = ui.handle(r.cx)
+    ui.update(r.state, fn(s: Shell) -> Shell { with_host(s, Host { post: some(post), context: some(r.cx) }) })
+    engine_attach_serving(r.state, post, serve)
+    r
+}
+
+fn tree_sql_rig(id: str) -> TreeRig {
+    win32.write_credential(engine_test_service(), id, "secret") or {}
+    let gate = chan[bool](8)
+    let starts = chan[bool](8)
+    let r = tree_rig_serving(engine_listing_shell([tree_profile_of(id)]), tree_gated_serve(gate, starts))
+    TreeRig { r, gate, starts, id }
+}
+
+fn tree_sql_forgotten(id: str) {
+    win32.delete_credential(engine_test_service(), id) or {}
+}
+
+fn tree_released(tr: TreeRig, seeds: TreeSeed[]) {
+    ui.update(tr.r.state, fn(s: Shell) -> Shell { tree_seeded(s, tr.id, seeds) })
+    tr.gate <- true
+}
+
+fn tree_shown(r: Rig) -> ServerRow[] {
+    let s = ui.get(r.state)
+    engine_rows(s, list_rows(s.servers))
+}
+
+fn tree_labels(r: Rig) -> str[] {
+    var labels: str[] = []
+    for row in tree_shown(r) {
+        labels.push(row.label)
+    }
+    labels
+}
+
+fn tree_index(r: Rig, label: str) -> i64 {
+    for at, row in tree_shown(r) {
+        if row.label == label {
+            return at
+        }
+    }
+    -1
+}
+
+fn tree_has(r: Rig, label: str) -> bool {
+    tree_index(r, label) >= 0
+}
+
+fn t_wait_for_databases(r: Rig) -> bool {
+    engine_eventually(r, fn() -> bool { tree_has(r, "Sales") })
+}
+
+fn tree_seeded_database(seeds: TreeSeed[]) -> str {
+    for seed in seeds {
+        for node in seed.nodes {
+            match node.path {
+                Database(name) => return name
+                _ => {}
+            }
+        }
+    }
+    panic("the seeds name no database")
+}
+
+fn tree_connect_with(tr: TreeRig, seeds: TreeSeed[]) {
+    engine_chosen(tr.r, "connection:{tr.id}", "Connect")
+    tree_released(tr, seeds)
+    let database = tree_seeded_database(seeds)
+    if !engine_eventually(tr.r, fn() -> bool { tree_has(tr.r, database) }) {
+        panic("{database} did not show in the tree")
+    }
+}
+
+fn tree_connected(tr: TreeRig) {
+    tree_connect_with(tr, tree_test_seeds())
+}
+
+fn tree_chevron(r: Rig, label: str) {
+    shot(r)
+    click_centre(r, "tree-{tree_index(r, label)}-toggle")
+}
+
+fn tree_tab_text(r: Rig) -> str {
+    let tab = tabs_active(ui.get(r.state).tabs) ?? return "no tab"
+    tab_body(tab)
+}
+
+fn tree_tab_database(r: Rig) -> str {
+    let tab = tabs_active(ui.get(r.state).tabs) ?? return "no tab"
+    let target = tab.target ?? return "no target"
+    target.database ?? "no database"
+}
+
+fn tree_server_link(r: Rig, id: str) -> *EngineLink {
+    let engine = ui.get(r.state).host.engine ?? panic("no engine")
+    engine_link_find(engine, "server:{id}") ?? panic("no link")
+}
+
+fn test_connecting_from_the_menu_lists_the_databases_and_server_sections_under_the_connection(t: *testing.T) {
+    let id = "tw1"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    engine_chosen(tr.r, "connection:{id}", "Connect")
+    tree_released(tr, tree_test_seeds())
+    t.is_true(t_wait_for_databases(tr.r))
+    t.equal_slice(tree_labels(tr.r), ["Profile {id}", "Databases", "System Databases", "Sales", "Security", "SQL Server Agent"])
+}
+
+fn test_the_chevron_of_a_connection_that_is_not_open_connects_and_a_second_press_collapses_it(t: *testing.T) {
+    let id = "tw2"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    shot(tr.r)
+    click_centre(tr.r, "tree-0-toggle")
+    tree_released(tr, tree_test_seeds())
+    t.is_true(t_wait_for_databases(tr.r))
+    tree_chevron(tr.r, "Profile {id}")
+    t.equal_slice(tree_labels(tr.r), ["Profile {id}"])
+    tree_chevron(tr.r, "Profile {id}")
+    t.is_true(tree_has(tr.r, "Sales"))
+}
+
+fn test_double_clicking_a_connection_connects_and_expands_it(t: *testing.T) {
+    let id = "tw3"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    press_row_times(tr.r, 0, 2)
+    tree_released(tr, tree_test_seeds())
+    t.is_true(t_wait_for_databases(tr.r))
+}
+
+fn tree_failure_shown(r: Rig) -> bool {
+    let notes = engine_notes(r)
+    notes.len == 1 && notes[0].failed && text.contains(notes[0].label, "could not be reached")
+}
+
+fn tree_started(tr: TreeRig) -> bool {
+    select {
+        _ = <-tr.starts => true
+        after(5000) => false
+    }
+}
+
+fn test_a_connection_whose_database_list_fails_is_closed_and_a_second_press_connects_again(t: *testing.T) {
+    let id = "tw4"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    engine_chosen(tr.r, "connection:{id}", "Connect")
+    tr.gate <- true
+    t.is_true(engine_eventually(tr.r, fn() -> bool { tree_failure_shown(tr.r) }))
+    let first = tree_server_link(tr.r, id)
+    t.is_true(engine_link_closed(first))
+    t.equal(engine_link_status(first).phase, EnginePhase.Failed)
+    t.is_false(tree_verified(ui.get(tr.r.state).servers.tree, id))
+    t.equal(engine_connected_count(tr.r), 0)
+    t.equal_slice(engine_labels(engine_menu(tr.r, "connection:{id}")), ["Connect", "Edit", "Remove"])
+    t.is_true(tree_started(tr))
+    engine_chosen(tr.r, "connection:{id}", "Connect")
+    tr.gate <- true
+    t.is_true(engine_eventually(tr.r, fn() -> bool { tree_server_link(tr.r, id) != first }))
+    t.is_true(tree_started(tr))
+    t.is_true(engine_eventually(tr.r, fn() -> bool { tree_failure_shown(tr.r) }))
+    t.is_true(engine_link_closed(tree_server_link(tr.r, id)))
+}
+
+fn test_selecting_a_database_shows_it_in_the_details_pane_and_a_folder_clears_it(t: *testing.T) {
+    let id = "tw6"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    tree_connected(tr)
+    press_row_times(tr.r, tree_index(tr.r, "Sales"), 1)
+    let shown = ui.get(tr.r.state).details.subject ?? panic("the details pane has no subject")
+    t.equal(core.path_name(shown.path), "Sales")
+    t.is_true(ui.get(tr.r.state).has_subject)
+    press_row_times(tr.r, tree_index(tr.r, "Databases"), 1)
+    t.is_true(ui.get(tr.r.state).details.subject == none)
+    t.is_false(ui.get(tr.r.state).has_subject)
+}
+
+fn test_double_clicking_a_database_opens_a_query_on_it_and_a_table_opens_its_first_thousand_rows(t: *testing.T) {
+    let id = "tw7"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    tree_connected(tr)
+    press_row_times(tr.r, tree_index(tr.r, "Sales"), 2)
+    t.equal(tree_tab_database(tr.r), "Sales")
+    t.equal(tree_tab_text(tr.r), "")
+    tree_chevron(tr.r, "Sales")
+    t.is_true(engine_eventually(tr.r, fn() -> bool { tree_has(tr.r, "Tables") }))
+    tree_chevron(tr.r, "Tables")
+    t.is_true(engine_eventually(tr.r, fn() -> bool { tree_has(tr.r, "dbo") }))
+    tree_chevron(tr.r, "dbo")
+    t.is_true(engine_eventually(tr.r, fn() -> bool { tree_has(tr.r, "Orders") }))
+    press_row_times(tr.r, tree_index(tr.r, "Orders"), 2)
+    t.equal(tree_tab_text(tr.r), "SELECT TOP (1000) *\r\nFROM [dbo].[Orders]\r\nORDER BY 1 DESC;\r\n")
+    t.equal(tree_tab_database(tr.r), "Sales")
+}
+
+fn test_double_clicking_a_folder_opens_it_in_place_of_a_query(t: *testing.T) {
+    let id = "tw8"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    tree_connected(tr)
+    let before = ui.get(tr.r.state).tabs.items.len
+    press_row_times(tr.r, tree_index(tr.r, "System Databases"), 2)
+    t.is_true(engine_eventually(tr.r, fn() -> bool { tree_has(tr.r, "master") }))
+    t.equal(ui.get(tr.r.state).tabs.items.len, before)
+}
+
+fn test_clicking_the_server_row_makes_refresh_reload_the_server_and_a_group_row_makes_it_reload_nothing(t: *testing.T) {
+    let id = "tw9"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    tree_connected(tr)
+    press_row_times(tr.r, tree_index(tr.r, "Sales"), 1)
+    let old = ui.get(tr.r.state).servers.tree.selected ?? panic("nothing is selected")
+    t.equal(core.path_name(old.refresh ?? core.Path.Server), "Sales")
+    press_row_times(tr.r, 0, 1)
+    let server = ui.get(tr.r.state).servers.tree.selected ?? panic("the server row did not select a subject")
+    t.equal(server.kind, RowKind.Connection)
+    t.is_true(core.paths_equal(server.refresh ?? core.Path.Database("x"), core.Path.Server))
+    let before = ui.get(tr.r.state).servers.tree.tickets
+    shot(tr.r)
+    click_centre(tr.r, "refresh-objects")
+    t.is_true(ui.get(tr.r.state).servers.tree.tickets > before)
+}
+
+fn test_the_system_button_flips_the_link_setting_reloads_without_blanking_the_server_and_reports_until_dismissed(t: *testing.T) {
+    let id = "tw10"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    tree_connected(tr)
+    let link = tree_server_link(tr.r, id)
+    t.is_false(atomic.load_bool(link.system))
+    let before = ui.get(tr.r.state).servers.tree.tickets
+    shot(tr.r)
+    click_centre(tr.r, "toggle-system")
+    t.is_true(atomic.load_bool(link.system))
+    t.is_true(ui.get(tr.r.state).servers.tree.tickets > before)
+    t.is_true(tree_verified(ui.get(tr.r.state).servers.tree, id))
+    t.is_true(tree_has(tr.r, "Databases"))
+    t.is_false(tree_has(tr.r, "Connecting…"))
+    let status = ui.get(tr.r.state).servers.tree.status ?? panic("nothing was reported")
+    t.equal(status.text, "Showing system objects")
+    shot(tr.r)
+    click_centre(tr.r, "explorer-status-close")
+    t.is_true(ui.get(tr.r.state).servers.tree.status == none)
+}
+
+fn tree_crowded_seeds(tables: i64) -> TreeSeed[] {
+    var seeds = tree_test_seeds()
+    var objects: core.Node[] = []
+    for at in 0..tables {
+        objects.push(tree_test_table("dbo", "Table{at}"))
+    }
+    seeds[2] = TreeSeed { path: core.Path.Folder("Sales", core.Folder.Tables), nodes: objects }
+    seeds
+}
+
+fn tree_primitives(r: Rig) -> i64 {
+    let sc = shot(r)
+    sc.quads.len + sc.sprites.len
+}
+
+fn tree_opened_tables(id: str, seeds: TreeSeed[]) -> Rig {
+    let tr = tree_sql_rig(id)
+    tree_connect_with(tr, seeds)
+    let r = tr.r
+    tree_chevron(r, "Sales")
+    engine_eventually(r, fn() -> bool { tree_has(r, "Tables") })
+    tree_chevron(r, "Tables")
+    engine_eventually(r, fn() -> bool { tree_has(r, "dbo") })
+    tree_chevron(r, "dbo")
+    engine_eventually(r, fn() -> bool { tree_has(r, "Table0") })
+    r
+}
+
+fn test_a_schema_of_thousands_of_tables_draws_no_more_than_a_short_one(t: *testing.T) {
+    defer tree_sql_forgotten("tw12a")
+    defer tree_sql_forgotten("tw12b")
+    let short = tree_opened_tables("tw12a", tree_crowded_seeds(30))
+    let long = tree_opened_tables("tw12b", tree_crowded_seeds(5000))
+    t.is_true(tree_shown(long).len > 5000)
+    let few = tree_primitives(short)
+    let many = tree_primitives(long)
+    t.is_true(many <= few + few / 10)
+}

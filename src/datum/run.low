@@ -1,0 +1,216 @@
+import core
+import islands = std/ui/islands
+import plan
+import sql
+import std/text
+
+pub const output_row: f32 = 22.0
+
+pub enum OutputView {
+    Results
+    Messages
+    Plan
+}
+
+pub enum PlanPane {
+    Graphical
+    Analysis
+    Statistics
+}
+
+pub enum RunPhase {
+    Preparing
+    Running
+    Finished
+}
+
+pub struct Run {
+    pub started: i64
+    pub elapsed: i64? = none
+    pub batches: i64 = 1
+    pub view: OutputView = OutputView.Results
+    pub set: i64 = 0
+    pub grid: islands.SheetState = islands.SheetState {}
+    pub messages_top: f32 = 0.0
+    pub cancel: *core.Cancel? = none
+    pub cancelling: bool = false
+    pub open_transactions: i64 = 0
+    pub counting: bool = false
+    pub explained: bool = false
+    pub report: *plan.Report? = none
+    pub plan_failure: str? = none
+    pub plan_pane: PlanPane = PlanPane.Graphical
+    pub plan_zoom: f32? = none
+    pub plan_width: f32 = 0.0
+    pub text: str? = none
+    pub read_only: bool = false
+    pub target: Target? = none
+    pub dialect: sql.Dialect = sql.Dialect.TSql
+    pub editing: Editing? = none
+    pub edits: Edits = Edits {}
+    pub saving: bool = false
+    pub batch_lines: i64[] = []
+    pub revision: u64 = 0
+}
+
+pub fn grouped(value: u64) -> str {
+    let digits = "{value}"
+    var out = ""
+    for index, digit in digits {
+        if index > 0 && (digits.len - index) % 3 == 0 {
+            out = "{out},"
+        }
+        out = "{out}{text.from_char(digit)}"
+    }
+    out
+}
+
+pub fn rows_text(count: u64) -> str {
+    if count == 1 {
+        return "1 row"
+    }
+    "{grouped(count)} rows"
+}
+
+pub fn duration_text(nanos: i64) -> str {
+    let seconds = f64(nanos) / 1000000000.0
+    if seconds < 1.0 {
+        let milliseconds = seconds * 1000.0
+        return "{milliseconds:f0} ms"
+    }
+    "{seconds:f1} s"
+}
+
+pub fn run_phase(summary: core.Summary) -> RunPhase {
+    match summary.outcome {
+        some(_) => RunPhase.Finished
+        none => {
+            if summary.batch == 0 {
+                return RunPhase.Preparing
+            }
+            RunPhase.Running
+        }
+    }
+}
+
+pub fn run_elapsed(run: Run, now: i64) -> i64 {
+    run.elapsed ?? (now - run.started)
+}
+
+fn state_text(run: Run, summary: core.Summary) -> str {
+    let phase = run_phase(summary)
+    if run.cancelling && phase != RunPhase.Finished {
+        return "Cancelling"
+    }
+    match phase {
+        Preparing => "Preparing"
+        Running => "Running batch {grouped(u64(summary.batch))} of {grouped(u64(run.batches))}"
+        Finished => {
+            match summary.outcome {
+                some(outcome) => {
+                    match outcome {
+                        Completed => "Completed"
+                        Cancelled(_) => "Cancelled"
+                        Lost(_) => "Stopped"
+                    }
+                }
+                none => "Stopped"
+            }
+        }
+    }
+}
+
+pub fn run_summary(run: Run, summary: core.Summary, now: i64) -> str {
+    var parts: str[] = [state_text(run, summary)]
+    if summary.database.len > 0 {
+        parts.push(summary.database)
+    }
+    if !run.explained {
+        parts.push(rows_text(summary.rows))
+    }
+    if summary.errors == 1 {
+        parts.push("1 error")
+    } else if summary.errors > 1 {
+        parts.push("{grouped(summary.errors)} errors")
+    }
+    parts.push(duration_text(run_elapsed(run, now)))
+    text.join(parts, " · ")
+}
+
+pub fn flattened(content: str) -> str {
+    text.replace(text.replace(content, "\r", " "), "\n", " ")
+}
+
+fn error_place(procedure: str?, line: i64?) -> str {
+    match procedure {
+        some(name) => {
+            if name.len > 0 {
+                return ", Procedure {name}"
+            }
+        }
+        none => {}
+    }
+    match line {
+        some(at) => ", Line {at}"
+        none => ""
+    }
+}
+
+pub fn entry_text(entry: core.Entry, postgres: bool, elapsed: i64) -> str {
+    match entry {
+        Batch(number, line) => "Batch {number} at line {line}"
+        Message(line, procedure, code, class, body) => {
+            let plain = flattened(body)
+            if !core.entry_is_error(entry) {
+                return plain
+            }
+            let place = error_place(procedure, line)
+            if postgres {
+                return "ERROR {code}{place}: {plain}"
+            }
+            "Msg {code}, Level {class}{place}: {plain}"
+        }
+        Rows(count) => "{rows_text(count)} returned"
+        Affected(count) => "{rows_text(count)} affected"
+        Finished(outcome) => {
+            match outcome {
+                Completed => "Completed in {duration_text(elapsed)}"
+                Cancelled(line) => "Cancelled at the batch starting on line {line}"
+                Lost(reason) => "Stopped: {reason}"
+            }
+        }
+    }
+}
+
+pub fn entry_line(entry: core.Entry) -> i64? {
+    match entry {
+        Batch(_, line) => line
+        Message(line, _, _, _, _) => line
+        Finished(outcome) => {
+            match outcome {
+                Cancelled(line) => line
+                _ => none
+            }
+        }
+        _ => none
+    }
+}
+
+/// The flash a click on `entry`, which points at line `line` counted from one, starts at `now` in the text of `tab`: the whole batch for a Batch entry while the text is the one the run ran, and otherwise the line alone.
+pub fn run_flash(run: Run, entry: core.Entry, line: i64, tab: Tab, now: i64) -> LineFlash? {
+    let total = tab_line_count(tab)
+    if line < 1 || line > total {
+        return none
+    }
+    let first = line - 1
+    var last = first
+    match entry {
+        Batch(number, _) => {
+            if run.revision == tab.revision && number >= 1 && number <= run.batch_lines.len {
+                last = first + run.batch_lines[number - 1] - 1
+            }
+        }
+        _ => {}
+    }
+    some(LineFlash { first, last: if last >= total { total - 1 } else { last }, started: now })
+}

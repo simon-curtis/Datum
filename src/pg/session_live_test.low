@@ -1,0 +1,167 @@
+import core
+import std/os
+import std/testing
+import std/text
+import std/time
+import std/time/duration
+
+const live_variable = "DATUM_TEST_POSTGRES"
+
+fn live_conninfo(t: *testing.T) -> str {
+    let connection = os.env(live_variable) ?? ""
+    if connection == "" {
+        t.skip("needs {live_variable}, a connection string such as postgres://user:secret@host/postgres")
+    }
+    connection
+}
+
+fn read_only_conninfo(t: *testing.T) -> str {
+    let connection = live_conninfo(t)
+    var parsed = conninfo_parse(connection) catch {
+        e => {
+            t.fatal("{live_variable} does not parse")
+            return connection
+        }
+    }
+    conninfo_set(mut parsed, "options", read_only_option)
+    conninfo_text(parsed)
+}
+
+fn cancel_after(cancel: *core.Cancel, milliseconds: i64) {
+    time.sleep_for(duration.milliseconds(milliseconds))
+    core.cancel_request(cancel)
+}
+
+fn test_notices_rows_and_positioned_errors(t: *testing.T) {
+    let conninfo = live_conninfo(t)
+    using session = session_open(target_new(conninfo)) catch {
+        e => {
+            t.fatal(describe_endpoint_error(e))
+            return
+        }
+    }
+    let output = core.new_output()
+    defer core.release_output(output)
+    let script = "DO $$ BEGIN RAISE NOTICE 'one'; END $$;\nSELECT 1 AS a UNION ALL SELECT 2;\n\nSELECT no_such_column;"
+    let outcome = session_run(session, script, 10, output, core.new_cancel())
+    let summary = summary_of(output)
+    t.equal(outcome, core.Outcome.Completed)
+    t.equal(summary.messages, u64(1))
+    t.equal(summary.rows, u64(2))
+    t.equal_slice(error_codes(output), ["42703@13"])
+}
+
+fn test_cancel_stops_a_sleep_within_a_second(t: *testing.T) {
+    let conninfo = live_conninfo(t)
+    using session = session_open(target_new(conninfo)) catch {
+        e => {
+            t.fatal(describe_endpoint_error(e))
+            return
+        }
+    }
+    let output = core.new_output()
+    defer core.release_output(output)
+    let cancel = core.new_cancel()
+    spawn cancel_after(cancel, 500)
+    let started = time.now_millis()
+    let outcome = session_run(session, "SELECT pg_sleep(600);\nSELECT 'after';", 1, output, cancel)
+    let waited = time.now_millis() - started
+    t.equal(outcome, core.Outcome.Cancelled(1))
+    t.is_true(waited < 1500)
+    t.equal(summary_of(output).rows, u64(0))
+    t.equal(summary_of(output).errors, u64(0))
+}
+
+fn test_a_failed_transaction_is_counted_and_rolled_back(t: *testing.T) {
+    let conninfo = live_conninfo(t)
+    using session = session_open(target_new(conninfo)) catch {
+        e => {
+            t.fatal(describe_endpoint_error(e))
+            return
+        }
+    }
+    let output = core.new_output()
+    defer core.release_output(output)
+    session_run(session, "BEGIN;\nSELECT 1/0;", 1, output, core.new_cancel())
+    let open = session_transaction_count(session) catch { e => t.must(e, i64(-1)) }
+    let committed = session_end_transaction(session, false) catch { e => t.must(e, true) }
+    let closed = session_transaction_count(session) catch { e => t.must(e, i64(-1)) }
+    t.equal(open, 1)
+    t.equal(closed, 0)
+    t.is_false(committed)
+}
+
+fn test_read_only_sessions_are_held_read_only_by_the_server_and_refuse_the_way_back(t: *testing.T) {
+    let conninfo = read_only_conninfo(t)
+    using session = session_open(target_new(conninfo)) catch {
+        e => {
+            t.fatal(describe_endpoint_error(e))
+            return
+        }
+    }
+    let server = core.new_output()
+    defer core.release_output(server)
+    session_run(session, "SELECT 1;\nCREATE TEMP TABLE datum_read_only_probe (a int);", 1, server, core.new_cancel())
+    t.equal_slice(error_codes(server), ["25006@-"])
+    let refused_output = core.new_output()
+    defer core.release_output(refused_output)
+    session_run(session, "SELECT 1;\n\nSET default_transaction_read_only = off;", 1, refused_output, core.new_cancel())
+    t.equal_slice(error_codes(refused_output), ["25006@3"])
+    t.equal(summary_of(refused_output).rows, u64(0))
+}
+
+fn test_a_session_begins_and_commits_and_hears_its_own_notifications(t: *testing.T) {
+    let conninfo = live_conninfo(t)
+    using session = session_open(target_new(conninfo)) catch {
+        e => {
+            t.fatal(describe_endpoint_error(e))
+            return
+        }
+    }
+    session_begin(session) catch { e => t.fatal(describe_session_error(e)) }
+    let open = session_transaction_count(session) catch { e => t.must(e, i64(-1)) }
+    let committed = session_end_transaction(session, true) catch { e => t.must(e, false) }
+    t.equal(open, 1)
+    t.is_true(committed)
+    let output = core.new_output()
+    defer core.release_output(output)
+    let outcome = session_run(session, "LISTEN datum_probe;\nNOTIFY datum_probe, 'hello';", 1, output, core.new_cancel())
+    t.equal(outcome, core.Outcome.Completed)
+    var heard = false
+    for entry in entries_of(output) {
+        match entry {
+            Message(_, _, _, _, shown) => if text.contains(shown, "\"datum_probe\" with payload \"hello\"") {
+                heard = true
+            }
+            _ => {}
+        }
+    }
+    t.is_true(heard)
+}
+
+fn test_an_unreachable_host_falls_through_to_the_next(t: *testing.T) {
+    let conninfo = live_conninfo(t)
+    var parsed = conninfo_parse(conninfo) catch {
+        e => {
+            t.fatal("{live_variable} does not parse")
+            return
+        }
+    }
+    let host = conninfo_host(parsed)
+    let port = conninfo_port(parsed)
+    conninfo_set(mut parsed, "host", "{host},{host}")
+    conninfo_set(mut parsed, "port", "1,{port}")
+    let joined = conninfo_text(parsed)
+    let target = target_new(joined)
+    using session = session_open(target) catch {
+        e => {
+            t.fatal(describe_endpoint_error(e))
+            return
+        }
+    }
+    let output = core.new_output()
+    defer core.release_output(output)
+    let outcome = session_run(session, "SELECT 1", 1, output, core.new_cancel())
+    t.equal(outcome, core.Outcome.Completed)
+    t.equal(summary_of(output).rows, u64(1))
+}

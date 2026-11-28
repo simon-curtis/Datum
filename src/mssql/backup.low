@@ -1,0 +1,1366 @@
+import core
+import std/big
+import std/slices
+import std/text
+import std/unicode
+
+const stats = 10
+
+pub enum BackupKind {
+    Full
+    Differential
+    Log
+}
+
+pub enum Medium {
+    Disk(path: str)
+    Url(url: str)
+    Device(name: str)
+}
+
+pub enum Piece {
+    File(name: str)
+    Filegroup(name: str)
+}
+
+pub enum MediaSet {
+    Append
+    Overwrite
+    Format(name: str, description: str)
+}
+
+pub enum Expiry {
+    Never
+    Days(days: u32)
+    Date(date: str)
+}
+
+pub enum Compression {
+    Default
+    Off
+    On
+    Algorithm(algorithm: str)
+}
+
+pub enum Encryptor {
+    Certificate(name: str)
+    AsymmetricKey(name: str)
+}
+
+pub struct Encryption {
+    pub algorithm: str
+    pub encryptor: Encryptor
+}
+
+pub enum LogEnd {
+    Truncate
+    Tail
+    NoTruncate
+}
+
+pub struct Backup {
+    pub database: str
+    pub kind: BackupKind
+    pub copy_only: bool
+    pub pieces: Piece[]
+    pub media: Medium[]
+    pub media_set: MediaSet
+    pub check_media: str?
+    pub name: str
+    pub description: str
+    pub expiry: Expiry
+    pub compression: Compression
+    pub encryption: Encryption?
+    pub checksum: bool
+    pub continue_after_error: bool
+    pub log_end: LogEnd
+    pub credential: str?
+    pub verify: bool
+}
+
+pub enum SetKind {
+    Database
+    Log
+    File
+    Differential
+    FileDifferential
+    Partial
+    PartialDifferential
+}
+
+pub struct BackupSet {
+    pub name: str
+    pub description: str
+    pub kind: SetKind
+    pub position: u32
+    pub database: str
+    pub server: str
+    pub user: str
+    pub size: u64
+    pub first_lsn: big.Int
+    pub last_lsn: big.Int
+    pub checkpoint_lsn: big.Int
+    pub database_backup_lsn: big.Int
+    pub start: str
+    pub finish: str
+    pub expires: str
+    pub copy_only: bool
+    pub snapshot: bool
+    pub recovery_model: str
+    pub media: Medium[]
+    pub unusable: str?
+}
+
+pub enum Stop {
+    Latest
+    At(time: str)
+    Mark(lsn: big.Int, inclusive: bool)
+}
+
+pub enum PlanError {
+    Unreachable(reason: str)
+}
+
+pub struct FinishRange {
+    pub earliest: str
+    pub latest: str
+}
+
+pub enum FileKind {
+    Data
+    Log
+    Filestream
+    FullText
+}
+
+pub struct DataFile {
+    pub logical: str
+    pub physical: str
+    pub kind: FileKind
+    pub filegroup: str
+    pub size: u64
+}
+
+pub struct Placement {
+    pub source: str
+    pub target: str
+    pub data_folder: str?
+    pub log_folder: str?
+    pub existing: DataFile[]
+}
+
+pub struct FileMove {
+    pub logical: str
+    pub physical: str
+}
+
+pub enum Recovery {
+    Recover
+    NoRecovery
+    Standby(file: str)
+}
+
+pub enum Scope {
+    Database
+    Files(pieces: Piece[])
+    Log
+}
+
+pub struct Tail {
+    pub medium: Medium
+    pub stamp: str
+}
+
+pub struct Restore {
+    pub database: str
+    pub scope: Scope
+    pub sets: BackupSet[]
+    pub moves: FileMove[]
+    pub replace: bool
+    pub keep_replication: bool
+    pub keep_cdc: bool
+    pub restricted: bool
+    pub recovery: Recovery
+    pub stop: Stop
+    pub checksum: bool
+    pub continue_after_error: bool
+    pub tail: Tail?
+    pub close_connections: bool
+    pub credential: str?
+}
+
+pub struct MediaLabel {
+    pub media_set: str
+    pub families: u32
+    pub sequence: u32
+}
+
+pub struct BackupServer {
+    pub data_path: str
+    pub log_path: str
+    pub backup_path: str
+    pub major: u32
+    pub compressed: bool
+    pub name: str
+}
+
+pub struct BackupDatabase {
+    pub name: str
+    pub recovery_model: str
+    pub state: str
+    pub access: str
+    pub last_full: str
+    pub last_file: str
+    pub last_log_file: str
+}
+
+struct Fields {
+    index: [str: i64]
+    row: core.Cell[]
+}
+
+/// A path cut at its last separator: the folder before it and the name after it.
+pub struct PathParts {
+    pub folder: str
+    pub name: str
+}
+
+struct Logs {
+    chosen: i64[]
+    reached: bool
+}
+
+pub fn algorithms() -> str[] {
+    ["AES_128", "AES_192", "AES_256", "TRIPLE_DES_3KEY"]
+}
+
+pub fn backup_kind_label(kind: BackupKind) -> str {
+    match kind {
+        Full => "Full"
+        Differential => "Differential"
+        Log => "Transaction log"
+    }
+}
+
+fn is_log(kind: BackupKind) -> bool {
+    match kind {
+        Log => true
+        _ => false
+    }
+}
+
+fn is_differential(kind: BackupKind) -> bool {
+    match kind {
+        Differential => true
+        _ => false
+    }
+}
+
+fn medium_clause(medium: Medium) -> str {
+    match medium {
+        Disk(path) => "DISK = {literal(path)}"
+        Url(url) => "URL = {literal(url)}"
+        Device(name) => identifier(name)
+    }
+}
+
+pub fn medium_shown(medium: Medium) -> str {
+    match medium {
+        Disk(value) => value
+        Url(value) => value
+        Device(value) => value
+    }
+}
+
+fn medium_decode(encoded: str) -> Medium? {
+    let parts = text.cut(encoded, ":")
+    if !parts.found {
+        return none
+    }
+    match parts.before {
+        "disk" => Medium.Disk(parts.after)
+        "url" => Medium.Url(parts.after)
+        "device" => Medium.Device(parts.after)
+        _ => none
+    }
+}
+
+fn media_list(list: Medium[]) -> str {
+    var clauses: str[] = []
+    for medium in list {
+        clauses.push(medium_clause(medium))
+    }
+    text.join(clauses, ", ")
+}
+
+fn piece_clause(piece: Piece) -> str {
+    match piece {
+        File(name) => "FILE = {literal(name)}"
+        Filegroup(name) => "FILEGROUP = {literal(name)}"
+    }
+}
+
+fn piece_list(list: Piece[]) -> str {
+    if list.len == 0 {
+        return ""
+    }
+    var clauses: str[] = []
+    for piece in list {
+        clauses.push(piece_clause(piece))
+    }
+    let joined_clauses = text.join(clauses, ", ")
+    " {joined_clauses}"
+}
+
+fn type_code(kind: BackupKind, has_pieces: bool) -> str {
+    if is_log(kind) {
+        return "L"
+    }
+    if is_differential(kind) {
+        if has_pieces {
+            return "G"
+        }
+        return "I"
+    }
+    if has_pieces {
+        return "F"
+    }
+    "D"
+}
+
+pub fn backup_new(database: str, kind: BackupKind, media: Medium[]) -> Backup {
+    Backup {
+        database,
+        kind,
+        copy_only: false,
+        pieces: [],
+        media,
+        media_set: MediaSet.Append,
+        check_media: none,
+        name: default_name(database, kind),
+        description: "",
+        expiry: Expiry.Never,
+        compression: Compression.Default,
+        encryption: none,
+        checksum: false,
+        continue_after_error: false,
+        log_end: LogEnd.Truncate,
+        credential: none,
+        verify: false
+    }
+}
+
+fn is_format(media_set: MediaSet) -> bool {
+    match media_set {
+        Format(_, _) => true
+        _ => false
+    }
+}
+
+fn media_set_initialiser(media_set: MediaSet) -> str {
+    match media_set {
+        Overwrite => "INIT"
+        _ => "NOINIT"
+    }
+}
+
+fn expiry_clause(expiry: Expiry) -> str {
+    match expiry {
+        Never => ""
+        Days(days) => "RETAINDAYS = {days}"
+        Date(date) => "EXPIREDATE = {literal(date)}"
+    }
+}
+
+fn compression_clause(compression: Compression) -> str {
+    match compression {
+        Default => ""
+        Off => "NO_COMPRESSION"
+        On => "COMPRESSION"
+        Algorithm(algorithm) => "COMPRESSION (ALGORITHM = {algorithm})"
+    }
+}
+
+fn encryption_clause(encryption: Encryption) -> str {
+    let encryptor = match encryption.encryptor {
+        Certificate(name) => "SERVER CERTIFICATE = {identifier(name)}"
+        AsymmetricKey(name) => "SERVER ASYMMETRIC KEY = {identifier(name)}"
+    }
+    "ENCRYPTION (ALGORITHM = {encryption.algorithm}, {encryptor})"
+}
+
+fn log_end_clause(log_end: LogEnd) -> str {
+    match log_end {
+        Truncate => ""
+        Tail => "NORECOVERY"
+        NoTruncate => "NO_TRUNCATE"
+    }
+}
+
+fn backup_options(backup: Backup) -> str[] {
+    var options: str[] = []
+    if is_differential(backup.kind) {
+        options.push("DIFFERENTIAL")
+    }
+    if backup.copy_only {
+        options.push("COPY_ONLY")
+    }
+    match backup.media_set {
+        Format(name, description) => {
+            options.push("FORMAT")
+            options.push("INIT")
+            if name != "" {
+                options.push("MEDIANAME = {literal(name)}")
+            }
+            if description != "" {
+                options.push("MEDIADESCRIPTION = {literal(description)}")
+            }
+        }
+        _ => {
+            options.push("NOFORMAT")
+            options.push(media_set_initialiser(backup.media_set))
+            let checked = backup.check_media ?? ""
+            if checked != "" {
+                options.push("MEDIANAME = {literal(checked)}")
+            }
+        }
+    }
+    options.push("NAME = {literal(backup.name)}")
+    if backup.description != "" {
+        options.push("DESCRIPTION = {literal(backup.description)}")
+    }
+    if !is_format(backup.media_set) {
+        if backup.check_media != none {
+            options.push("NOSKIP")
+        } else {
+            options.push("SKIP")
+        }
+    }
+    let expiry = expiry_clause(backup.expiry)
+    if expiry != "" {
+        options.push(expiry)
+    }
+    let compression = compression_clause(backup.compression)
+    if compression != "" {
+        options.push(compression)
+    }
+    match backup.encryption {
+        some(encryption) => options.push(encryption_clause(encryption))
+        none => {}
+    }
+    if backup.checksum {
+        options.push("CHECKSUM")
+    }
+    if backup.continue_after_error {
+        options.push("CONTINUE_AFTER_ERROR")
+    }
+    if is_log(backup.kind) {
+        let ending = log_end_clause(backup.log_end)
+        if ending != "" {
+            options.push(ending)
+        }
+    }
+    match backup.credential {
+        some(credential) => options.push("CREDENTIAL = {literal(credential)}")
+        none => {}
+    }
+    options.push("STATS = {stats}")
+    options
+}
+
+pub fn backup_statements(backup: Backup) -> str[] {
+    let log = is_log(backup.kind)
+    let verb = if log { "LOG" } else { "DATABASE" }
+    let target = if log { "" } else { piece_list(backup.pieces) }
+    let name = identifier(backup.database)
+    let targets = media_list(backup.media)
+    let options = text.join(backup_options(backup), ", ")
+    var statements: str[] = ["BACKUP {verb} {name}{target} TO {targets} WITH {options}"]
+    if backup.verify {
+        statements.push(backup_verification(backup))
+    }
+    statements
+}
+
+fn backup_verification(backup: Backup) -> str {
+    let scoped = !is_log(backup.kind) && backup.pieces.len > 0
+    let code = type_code(backup.kind, scoped)
+    var options: str[] = ["FILE = @position"]
+    if backup.checksum {
+        options.push("CHECKSUM")
+    }
+    match backup.credential {
+        some(credential) => options.push("CREDENTIAL = {literal(credential)}")
+        none => {}
+    }
+    let quoted = literal(backup.database)
+    let targets = media_list(backup.media)
+    let joined_options = text.join(options, ", ")
+    "DECLARE @position int = (SELECT position FROM msdb.dbo.backupset WHERE backup_set_id = (SELECT MAX(backup_set_id) FROM msdb.dbo.backupset WHERE database_name = {quoted} AND type = '{code}'));\nIF @position IS NULL RAISERROR(N'The backup of %s was not found in the backup history, so it could not be verified.', 16, 1, {quoted});\nELSE RESTORE VERIFYONLY FROM {targets} WITH {joined_options}"
+}
+
+pub fn default_name(database: str, kind: BackupKind) -> str {
+    let suffix = match kind {
+        Full => "Full Database Backup"
+        Differential => "Differential Database Backup"
+        Log => "Transaction Log Backup"
+    }
+    "{database}-{suffix}"
+}
+
+pub fn default_file(folder: str, database: str, kind: BackupKind) -> str {
+    let extension = if is_log(kind) { "trn" } else { "bak" }
+    let bare = folder == "" || text.ends_with(folder, "\\") || text.ends_with(folder, "/")
+    let separator = if bare { "" } else { "\\" }
+    "{folder}{separator}{database}.{extension}"
+}
+
+fn set_kind_from_code(code: u32) -> SetKind? {
+    match code {
+        1 => SetKind.Database
+        2 => SetKind.Log
+        4 => SetKind.File
+        5 => SetKind.Differential
+        6 => SetKind.FileDifferential
+        7 => SetKind.Partial
+        8 => SetKind.PartialDifferential
+        _ => none
+    }
+}
+
+pub fn set_kind_label(kind: SetKind) -> str {
+    match kind {
+        Database => "Full"
+        Log => "Transaction log"
+        File => "File or filegroup"
+        Differential => "Differential"
+        FileDifferential => "File differential"
+        Partial => "Partial"
+        PartialDifferential => "Partial differential"
+    }
+}
+
+fn restores_files(kind: SetKind) -> bool {
+    match kind {
+        File => true
+        FileDifferential => true
+        _ => false
+    }
+}
+
+fn is_database_set(kind: SetKind) -> bool {
+    match kind {
+        Database => true
+        _ => false
+    }
+}
+
+fn is_log_set(kind: SetKind) -> bool {
+    match kind {
+        Log => true
+        _ => false
+    }
+}
+
+fn is_differential_set(kind: SetKind) -> bool {
+    match kind {
+        Differential => true
+        _ => false
+    }
+}
+
+fn is_partial_set(kind: SetKind) -> bool {
+    match kind {
+        Partial => true
+        _ => false
+    }
+}
+
+fn indexed(table: core.Table) -> [str: i64] {
+    let index: [str: i64] = [:]
+    for at in 0..table.columns.len {
+        index[text.lower(table.columns[at])] = at
+    }
+    index
+}
+
+fn field_text(fields: Fields, name: str) -> str {
+    let at = fields.index[text.lower(name)] ?? return ""
+    if at >= fields.row.len {
+        return ""
+    }
+    fields.row[at].value ?? ""
+}
+
+fn is_digits(value: str) -> bool {
+    if value.len == 0 {
+        return false
+    }
+    for at in 0..value.len {
+        if value[at] < '0' || value[at] > '9' {
+            return false
+        }
+    }
+    true
+}
+
+fn unsigned_whole(value: str) -> big.Int {
+    let digits = text.trim_prefix(value, "+")
+    if !is_digits(digits) {
+        return big.zero()
+    }
+    let parsed = big.parse(digits, 10) catch {
+        _ => return big.zero()
+    }
+    if big.bit_len(parsed) > 128 {
+        return big.zero()
+    }
+    parsed
+}
+
+fn field_whole(fields: Fields, name: str) -> big.Int {
+    let cut = text.cut(field_text(fields, name), ".")
+    unsigned_whole(trim_white_space(cut.before))
+}
+
+fn field_u64(fields: Fields, name: str) -> u64? {
+    big.to_u64(field_whole(fields, name)) catch {
+        _ => return none
+    }
+}
+
+fn field_u32(fields: Fields, name: str) -> u32? {
+    let wide = field_u64(fields, name) ?? return none
+    if wide > 4294967295 {
+        return none
+    }
+    u32(wide)
+}
+
+fn field_flag(fields: Fields, name: str) -> bool {
+    let value = field_text(fields, name)
+    value == "1" || value == "true" || value == "True"
+}
+
+pub fn read_sets(table: core.Table, media: Medium[]) -> BackupSet[] {
+    let index = indexed(table)
+    var sets: BackupSet[] = []
+    for row in table.rows {
+        let fields = Fields { index, row }
+        let code = field_u32(fields, "BackupType") ?? continue
+        let kind = set_kind_from_code(code) ?? continue
+        let encoded = field_text(fields, "Media")
+        var listed: Medium[] = []
+        var recorded = 0
+        var unsupported: str[] = []
+        if encoded == "" {
+            listed = media
+            recorded = media.len
+        } else {
+            for part in text.split_str(encoded, "|") {
+                recorded += 1
+                match medium_decode(part) {
+                    some(medium) => listed.push(medium)
+                    none => unsupported.push(part)
+                }
+            }
+        }
+        let snapshot = field_flag(fields, "IsSnapshot")
+        var unusable: str? = none
+        if snapshot {
+            unusable = "a snapshot backup, restored only by the tool that took it"
+        } else if unsupported.len > 0 {
+            let names = text.join(unsupported, ", ")
+            unusable = "kept on media Datum cannot read: {names}"
+        } else if recorded == 0 {
+            unusable = "its media are not recorded"
+        }
+        let position = field_u32(fields, "Position") ?? 1
+        let size = field_u64(fields, "BackupSize") ?? 0
+        sets.push(BackupSet {
+            name: field_text(fields, "BackupName"),
+            description: field_text(fields, "BackupDescription"),
+            kind,
+            position,
+            database: field_text(fields, "DatabaseName"),
+            server: field_text(fields, "ServerName"),
+            user: field_text(fields, "UserName"),
+            size,
+            first_lsn: field_whole(fields, "FirstLSN"),
+            last_lsn: field_whole(fields, "LastLSN"),
+            checkpoint_lsn: field_whole(fields, "CheckpointLSN"),
+            database_backup_lsn: field_whole(fields, "DatabaseBackupLSN"),
+            start: field_text(fields, "BackupStartDate"),
+            finish: field_text(fields, "BackupFinishDate"),
+            expires: field_text(fields, "ExpirationDate"),
+            copy_only: field_flag(fields, "IsCopyOnly"),
+            snapshot,
+            recovery_model: field_text(fields, "RecoveryModel"),
+            media: listed,
+            unusable
+        })
+    }
+    sets
+}
+
+pub fn set_usable(set: BackupSet) -> bool {
+    set.unusable == none
+}
+
+fn stop_reached_by(stop: Stop, set: BackupSet) -> bool {
+    match stop {
+        Latest => false
+        At(time) => set.finish >= time
+        Mark(lsn, _) => big.cmp(set.last_lsn, lsn) > 0
+    }
+}
+
+fn stop_allows_base(stop: Stop, set: BackupSet) -> bool {
+    match stop {
+        Latest => true
+        At(time) => set.finish <= time
+        Mark(lsn, _) => big.cmp(set.last_lsn, lsn) <= 0
+    }
+}
+
+fn is_latest(stop: Stop) -> bool {
+    match stop {
+        Latest => true
+        _ => false
+    }
+}
+
+fn stop_clause(stop: Stop) -> str? {
+    match stop {
+        Latest => none
+        At(time) => {
+            let parts = text.cut(time, " ")
+            let stamp = if parts.found { "{parts.before}T{parts.after}" } else { time }
+            "STOPAT = {literal(stamp)}"
+        }
+        Mark(lsn, inclusive) => {
+            let number = big.to_str(lsn, 10)
+            if inclusive {
+                return "STOPATMARK = N'lsn:{number}'"
+            }
+            "STOPBEFOREMARK = N'lsn:{number}'"
+        }
+    }
+}
+
+fn set_newer(left: BackupSet, right: BackupSet) -> i64 {
+    let by_lsn = big.cmp(left.last_lsn, right.last_lsn)
+    if by_lsn != 0 {
+        return by_lsn
+    }
+    match left.finish {
+        < right.finish => -1
+        > right.finish => 1
+        _ => 0
+    }
+}
+
+fn latest_of(sets: BackupSet[], candidates: i64[]) -> i64? {
+    var best: i64? = none
+    for index in candidates {
+        let held = best ?? -1
+        if held < 0 || set_newer(sets[index], sets[held]) >= 0 {
+            best = index
+        }
+    }
+    best
+}
+
+fn base_candidates(sets: BackupSet[], stop: Stop) -> i64[] {
+    var found: i64[] = []
+    for index in 0..sets.len {
+        let set = sets[index]
+        if set_usable(set) && is_database_set(set.kind) && stop_allows_base(stop, set) {
+            found.push(index)
+        }
+    }
+    found
+}
+
+fn differential_candidates(sets: BackupSet[], base: BackupSet, stop: Stop) -> i64[] {
+    var found: i64[] = []
+    for index in 0..sets.len {
+        let set = sets[index]
+        let continues = big.cmp(set.database_backup_lsn, base.checkpoint_lsn) == 0 && big.cmp(set.last_lsn, base.last_lsn) > 0
+        if set_usable(set) && is_differential_set(set.kind) && continues && stop_allows_base(stop, set) {
+            found.push(index)
+        }
+    }
+    found
+}
+
+fn no_full_backup(stop: Stop) -> str {
+    if is_latest(stop) {
+        return "No full backup of the database can be restored from these backups"
+    }
+    "No full backup was taken before that point"
+}
+
+pub fn plan(sets: BackupSet[], stop: Stop) -> i64[] ! PlanError {
+    let candidates = base_candidates(sets, stop)
+    let missing = no_full_backup(stop)
+    let full = latest_of(sets, candidates) ?? fail PlanError.Unreachable(missing)
+    let base = sets[full]
+    let differential = latest_of(sets, differential_candidates(sets, base, stop))
+    var chosen: i64[] = [full]
+    var reached = base.last_lsn
+    match differential {
+        some(index) => {
+            chosen.push(index)
+            reached = sets[index].last_lsn
+        }
+        none => {}
+    }
+    let logs = logs_from(sets, reached, stop)
+    for index in logs.chosen {
+        chosen.push(index)
+    }
+    if is_latest(stop) || logs.reached {
+        return chosen
+    }
+    let last = sets[chosen[chosen.len - 1]].finish
+    fail PlanError.Unreachable("The log backups reach only to {last}, so that point cannot be restored")
+}
+
+fn next_log(sets: BackupSet[], lsn: big.Int, chosen: i64[]) -> i64? {
+    var best: i64? = none
+    for index in 0..sets.len {
+        let set = sets[index]
+        let covers = big.cmp(set.first_lsn, lsn) <= 0 && big.cmp(set.last_lsn, lsn) > 0
+        if !(set_usable(set) && is_log_set(set.kind) && covers) {
+            continue
+        }
+        if slices.contains(chosen, index) {
+            continue
+        }
+        let held = best ?? -1
+        if held < 0 || big.cmp(set.first_lsn, sets[held].first_lsn) < 0 {
+            best = index
+        }
+    }
+    best
+}
+
+fn logs_from(sets: BackupSet[], from: big.Int, stop: Stop) -> Logs {
+    var chosen: i64[] = []
+    var lsn = from
+    for {
+        let next = next_log(sets, lsn, chosen)
+        let index = next ?? return Logs { chosen, reached: false }
+        chosen.push(index)
+        lsn = sets[index].last_lsn
+        if stop_reached_by(stop, sets[index]) {
+            return Logs { chosen, reached: true }
+        }
+    }
+}
+
+pub fn plan_logs(sets: BackupSet[], from: big.Int, stop: Stop) -> i64[] ! PlanError {
+    let logs = logs_from(sets, from, stop)
+    if logs.chosen.len == 0 {
+        let number = big.to_str(from, 10)
+        fail PlanError.Unreachable("No log backup continues from LSN {number}, where the database stopped")
+    }
+    if !logs.reached && !is_latest(stop) {
+        fail PlanError.Unreachable("The log backups end before that point")
+    }
+    logs.chosen
+}
+
+pub fn plan_files(sets: BackupSet[]) -> i64[] {
+    var candidates: i64[] = []
+    for index in 0..sets.len {
+        if set_usable(sets[index]) && restores_files(sets[index].kind) {
+            candidates.push(index)
+        }
+    }
+    let index = latest_of(sets, candidates) ?? return []
+    var chosen: i64[] = [index]
+    let logs = logs_from(sets, sets[index].last_lsn, Stop.Latest)
+    for log in logs.chosen {
+        chosen.push(log)
+    }
+    chosen
+}
+
+pub fn earliest_and_latest(sets: BackupSet[], chosen: i64[]) -> FinishRange? {
+    if chosen.len == 0 {
+        return none
+    }
+    FinishRange { earliest: sets[chosen[0]].finish, latest: sets[chosen[chosen.len - 1]].finish }
+}
+
+fn file_kind_from_code(code: str) -> FileKind {
+    if code == "L" || code == "1" || code == "LOG" {
+        return FileKind.Log
+    }
+    if code == "S" || code == "2" || code == "FILESTREAM" {
+        return FileKind.Filestream
+    }
+    if code == "F" || code == "4" || code == "FULLTEXT" {
+        return FileKind.FullText
+    }
+    FileKind.Data
+}
+
+pub fn file_kind_label(kind: FileKind) -> str {
+    match kind {
+        Data => "Rows data"
+        Log => "Log"
+        Filestream => "FILESTREAM"
+        FullText => "Full text"
+    }
+}
+
+fn file_kind_slot(kind: FileKind) -> i64 {
+    match kind {
+        Data => 0
+        Log => 1
+        Filestream => 2
+        FullText => 3
+    }
+}
+
+pub fn read_data_files(table: core.Table) -> DataFile[] {
+    let index = indexed(table)
+    var files: DataFile[] = []
+    for row in table.rows {
+        let fields = Fields { index, row }
+        let size = field_u64(fields, "Size") ?? 0
+        files.push(DataFile {
+            logical: field_text(fields, "LogicalName"),
+            physical: field_text(fields, "PhysicalName"),
+            kind: file_kind_from_code(field_text(fields, "Type")),
+            filegroup: field_text(fields, "FileGroupName"),
+            size
+        })
+    }
+    files
+}
+
+/// Cuts a path at its last `\` or `/`, giving the whole path as the name when it has neither.
+pub fn split_path(path: str) -> PathParts {
+    let at = i64_max(text.last_index_byte(path, '\\'), text.last_index_byte(path, '/'))
+    if at < 0 {
+        return PathParts { folder: "", name: path }
+    }
+    PathParts { folder: path[..at], name: path[at + 1..] }
+}
+
+fn i64_max(left: i64, right: i64) -> i64 {
+    if left > right {
+        return left
+    }
+    right
+}
+
+fn trim_separators(value: str) -> str {
+    var end = value.len
+    for end > 0 && (value[end - 1] == '\\' || value[end - 1] == '/') {
+        end -= 1
+    }
+    value[..end]
+}
+
+/// The path of `name` in `folder`, with one `\` between them.
+pub fn join_path(folder: str, name: str) -> str {
+    if folder == "" {
+        return name
+    }
+    let trimmed = trim_separators(folder)
+    "{trimmed}\\{name}"
+}
+
+/// The folder above `folder`, the drive's root for a folder on a drive, and nothing above a drive root.
+pub fn parent_path(folder: str) -> str {
+    let trimmed = trim_separators(folder)
+    let at = i64_max(text.last_index_byte(trimmed, '\\'),text.last_index_byte(trimmed, '/'))
+    if at < 0 {
+        return ""
+    }
+    let above = trimmed[..at]
+    if text.ends_with(above, ":") {
+        return "{above}\\"
+    }
+    above
+}
+
+fn renamed(name: str, source: str, target: str) -> str {
+    if text.equal_fold(source, target) || source == "" {
+        return name
+    }
+    let lower = unicode.lower(name)
+    let at = text.index(lower, unicode.lower(source))
+    if at >= 0 && lower.len == name.len && at + source.len <= name.len {
+        let head = name[..at]
+        let tail = name[at + source.len..]
+        return "{head}{target}{tail}"
+    }
+    "{target}_{name}"
+}
+
+fn matching_file(existing: DataFile[], file: DataFile, order: i64) -> DataFile? {
+    for candidate in existing {
+        if text.equal_fold(candidate.logical, file.logical) {
+            return candidate
+        }
+    }
+    var seen = 0
+    for candidate in existing {
+        if file_kind_slot(candidate.kind) != file_kind_slot(file.kind) {
+            continue
+        }
+        if seen == order {
+            return candidate
+        }
+        seen += 1
+    }
+    none
+}
+
+fn placed(file: DataFile, placement: Placement) -> str {
+    let parts = split_path(file.physical)
+    let chosen = match file.kind {
+        Log => placement.log_folder
+        _ => placement.data_folder
+    }
+    let folder = chosen ?? parts.folder
+    join_path(folder, renamed(parts.name, placement.source, placement.target))
+}
+
+fn relocated(file: DataFile, placement: Placement, order: i64) -> str {
+    let found = matching_file(placement.existing, file, order)
+    match found {
+        some(existing) => existing.physical
+        none => placed(file, placement)
+    }
+}
+
+pub fn relocate(files: DataFile[], placement: Placement) -> FileMove[] {
+    let counts: i64[] = [0, 0, 0, 0]
+    var moves: FileMove[] = []
+    for file in files {
+        let slot = file_kind_slot(file.kind)
+        let order = counts[slot]
+        counts[slot] = order + 1
+        moves.push(FileMove { logical: file.logical, physical: relocated(file, placement, order) })
+    }
+    moves
+}
+
+pub fn restore_new(database: str, scope: Scope) -> Restore {
+    Restore {
+        database,
+        scope,
+        sets: [],
+        moves: [],
+        replace: false,
+        keep_replication: false,
+        keep_cdc: false,
+        restricted: false,
+        recovery: Recovery.Recover,
+        stop: Stop.Latest,
+        checksum: false,
+        continue_after_error: false,
+        tail: none,
+        close_connections: false,
+        credential: none
+    }
+}
+
+fn scope_pieces(scope: Scope) -> str {
+    match scope {
+        Files(chosen) => piece_list(chosen)
+        _ => ""
+    }
+}
+
+fn recovery_clause(recovery: Recovery) -> str {
+    match recovery {
+        Recover => "RECOVERY"
+        NoRecovery => "NORECOVERY"
+        Standby(file) => "STANDBY = {literal(file)}"
+    }
+}
+
+fn is_recover(recovery: Recovery) -> bool {
+    match recovery {
+        Recover => true
+        _ => false
+    }
+}
+
+fn restore_final_options(restore: Restore, log: bool) -> str[] {
+    var options: str[] = []
+    if restore.keep_replication {
+        options.push("KEEP_REPLICATION")
+    }
+    if restore.keep_cdc {
+        options.push("KEEP_CDC")
+    }
+    if restore.restricted {
+        options.push("RESTRICTED_USER")
+    }
+    options.push(recovery_clause(restore.recovery))
+    if log {
+        match stop_clause(restore.stop) {
+            some(clause) => options.push(clause)
+            none => {}
+        }
+    }
+    options
+}
+
+fn restore_set_statement(restore: Restore, index: i64, set: BackupSet) -> str {
+    let first = index == 0
+    let last = index + 1 == restore.sets.len
+    let log = is_log_set(set.kind)
+    let verb = if log { "LOG" } else { "DATABASE" }
+    let target = if log { "" } else { scope_pieces(restore.scope) }
+    var options: str[] = ["FILE = {set.position}"]
+    if first && is_partial_set(set.kind) {
+        options.push("PARTIAL")
+    }
+    if first && !log {
+        for move in restore.moves {
+            options.push("MOVE {literal(move.logical)} TO {literal(move.physical)}")
+        }
+        if restore.replace {
+            options.push("REPLACE")
+        }
+    }
+    if restore.checksum {
+        options.push("CHECKSUM")
+    }
+    if restore.continue_after_error {
+        options.push("CONTINUE_AFTER_ERROR")
+    }
+    match restore.credential {
+        some(credential) => options.push("CREDENTIAL = {literal(credential)}")
+        none => {}
+    }
+    if last {
+        for option in restore_final_options(restore, log) {
+            options.push(option)
+        }
+    } else {
+        options.push("NORECOVERY")
+    }
+    options.push("STATS = {stats}")
+    let name = identifier(restore.database)
+    let sources = media_list(set.media)
+    let joined_options = text.join(options, ", ")
+    "RESTORE {verb} {name}{target} FROM {sources} WITH {joined_options}"
+}
+
+pub fn restore_statements(restore: Restore) -> str[] {
+    let name = identifier(restore.database)
+    let quoted = literal(restore.database)
+    var statements: str[] = []
+    if restore.close_connections {
+        statements.push("IF DATABASEPROPERTYEX({quoted}, 'Status') = N'ONLINE' ALTER DATABASE {name} SET SINGLE_USER WITH ROLLBACK IMMEDIATE")
+    }
+    match restore.tail {
+        some(tail) => {
+            let backup_name = literal("{restore.database}_LogBackup_{tail.stamp}")
+            let clause = medium_clause(tail.medium)
+            statements.push("BACKUP LOG {name} TO {clause} WITH NOFORMAT, NOINIT, NAME = {backup_name}, NOSKIP, NORECOVERY, STATS = {stats}")
+        }
+        none => {}
+    }
+    for index in 0..restore.sets.len {
+        statements.push(restore_set_statement(restore, index, restore.sets[index]))
+    }
+    if restore.close_connections && is_recover(restore.recovery) {
+        statements.push("IF DATABASEPROPERTYEX({quoted}, 'Status') = N'ONLINE' ALTER DATABASE {name} SET MULTI_USER")
+    }
+    statements
+}
+
+pub fn recover(database: str) -> str {
+    "RESTORE DATABASE {identifier(database)} WITH RECOVERY"
+}
+
+pub fn verify(set: BackupSet, checksum: bool, credential: str?) -> str {
+    var options: str[] = ["FILE = {set.position}"]
+    if checksum {
+        options.push("CHECKSUM")
+    }
+    match credential {
+        some(name) => options.push("CREDENTIAL = {literal(name)}")
+        none => {}
+    }
+    let sources = media_list(set.media)
+    let joined_options = text.join(options, ", ")
+    "RESTORE VERIFYONLY FROM {sources} WITH {joined_options}"
+}
+
+const media_column = "STUFF((SELECT N'|' + CASE WHEN f.logical_device_name IS NOT NULL THEN N'device:' + f.logical_device_name WHEN f.device_type = 9 THEN N'url:' + f.physical_device_name WHEN f.device_type = 2 THEN N'disk:' + f.physical_device_name ELSE N'other:' + ISNULL(f.physical_device_name, N'') END FROM msdb.dbo.backupmediafamily f WHERE f.media_set_id = b.media_set_id AND f.mirror = 0 ORDER BY f.family_sequence_number FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 1, N'')"
+
+pub fn history(database: str) -> str {
+    let quoted = literal(database)
+    "SELECT * FROM (SELECT TOP (2000) b.backup_set_id, b.name AS BackupName, b.description AS BackupDescription, CASE b.type WHEN 'D' THEN 1 WHEN 'L' THEN 2 WHEN 'F' THEN 4 WHEN 'I' THEN 5 WHEN 'G' THEN 6 WHEN 'P' THEN 7 WHEN 'Q' THEN 8 END AS BackupType, CONVERT(nvarchar(23), b.expiration_date, 121) AS ExpirationDate, b.position AS Position, b.user_name AS UserName, b.server_name AS ServerName, b.database_name AS DatabaseName, CAST(b.backup_size AS bigint) AS BackupSize, CAST(b.first_lsn AS nvarchar(30)) AS FirstLSN, CAST(b.last_lsn AS nvarchar(30)) AS LastLSN, CAST(b.checkpoint_lsn AS nvarchar(30)) AS CheckpointLSN, CAST(b.database_backup_lsn AS nvarchar(30)) AS DatabaseBackupLSN, CONVERT(nvarchar(23), b.backup_start_date, 121) AS BackupStartDate, CONVERT(nvarchar(23), b.backup_finish_date, 121) AS BackupFinishDate, b.is_copy_only AS IsCopyOnly, b.is_snapshot AS IsSnapshot, b.recovery_model AS RecoveryModel, {media_column} AS Media FROM msdb.dbo.backupset b WHERE b.database_name = {quoted} ORDER BY b.backup_set_id DESC) h ORDER BY h.backup_set_id"
+}
+
+fn credential_suffix(credential: str?) -> str {
+    match credential {
+        some(name) => " WITH CREDENTIAL = {literal(name)}"
+        none => ""
+    }
+}
+
+pub fn headers(media: Medium[], credential: str?) -> str {
+    let sources = media_list(media)
+    let with = credential_suffix(credential)
+    "RESTORE HEADERONLY FROM {sources}{with}"
+}
+
+pub fn label(medium: Medium, credential: str?) -> str {
+    let source = medium_clause(medium)
+    let with = credential_suffix(credential)
+    "RESTORE LABELONLY FROM {source}{with}"
+}
+
+pub fn read_label(table: core.Table) -> MediaLabel? {
+    if table.rows.len == 0 {
+        return none
+    }
+    let fields = Fields { index: indexed(table), row: table.rows[0] }
+    let families = field_u32(fields, "FamilyCount") ?? 1
+    let sequence = field_u32(fields, "FamilySequenceNumber") ?? 1
+    MediaLabel { media_set: field_text(fields, "MediaSetId"), families, sequence }
+}
+
+pub fn file_list(set: BackupSet, credential: str?) -> str {
+    var suffix = ""
+    match credential {
+        some(name) => {
+            suffix = ", CREDENTIAL = {literal(name)}"
+        }
+        none => {}
+    }
+    let sources = media_list(set.media)
+    "RESTORE FILELISTONLY FROM {sources} WITH FILE = {set.position}{suffix}"
+}
+
+pub fn database_files(database: str) -> str {
+    let scope = identifier(database)
+    "SELECT f.name AS LogicalName, f.physical_name AS PhysicalName, f.type_desc AS Type, ISNULL(g.name, N'') AS FileGroupName, CAST(f.size AS bigint) * 8192 AS Size FROM {scope}.sys.database_files f LEFT JOIN {scope}.sys.filegroups g ON g.data_space_id = f.data_space_id ORDER BY f.type, f.file_id"
+}
+
+pub fn master_files(database: str) -> str {
+    let quoted = literal(database)
+    "SELECT f.name AS LogicalName, f.physical_name AS PhysicalName, f.type_desc AS Type, N'' AS FileGroupName, CAST(f.size AS bigint) * 8192 AS Size, CAST(f.redo_start_lsn AS nvarchar(30)) AS RedoStart FROM sys.master_files f WHERE f.database_id = DB_ID({quoted}) ORDER BY f.type, f.file_id"
+}
+
+pub fn redo_start(table: core.Table) -> big.Int? {
+    let index = indexed(table)
+    var earliest: big.Int? = none
+    for row in table.rows {
+        let fields = Fields { index, row }
+        let cut = text.cut(field_text(fields, "RedoStart"), ".")
+        let digits = text.trim_prefix(cut.before, "+")
+        if !is_digits(digits) {
+            continue
+        }
+        let parsed = big.parse(digits, 10) catch {
+            _ => continue
+        }
+        if big.bit_len(parsed) > 128 || big.is_zero(parsed) {
+            continue
+        }
+        let held = earliest ?? big.zero()
+        if earliest == none || big.cmp(parsed, held) < 0 {
+            earliest = parsed
+        }
+    }
+    earliest
+}
+
+pub const server_query = "DECLARE @backup nvarchar(4000) = CAST(SERVERPROPERTY('InstanceDefaultBackupPath') AS nvarchar(4000)); IF @backup IS NULL BEGIN TRY EXEC master.dbo.xp_instance_regread N'HKEY_LOCAL_MACHINE', N'Software\\Microsoft\\MSSQLServer\\MSSQLServer', N'BackupDirectory', @backup OUTPUT END TRY BEGIN CATCH END CATCH; SELECT ISNULL(CAST(SERVERPROPERTY('InstanceDefaultDataPath') AS nvarchar(4000)), N'') AS DataPath, ISNULL(CAST(SERVERPROPERTY('InstanceDefaultLogPath') AS nvarchar(4000)), N'') AS LogPath, ISNULL(@backup, N'') AS BackupPath, CAST(SERVERPROPERTY('ProductMajorVersion') AS int) AS Major, ISNULL((SELECT CAST(value_in_use AS int) FROM sys.configurations WHERE name = N'backup compression default'), 0) AS Compressed, CAST(SERVERPROPERTY('EngineEdition') AS int) AS Edition, @@SERVERNAME AS ServerName"
+
+pub fn read_server(table: core.Table) -> BackupServer {
+    if table.rows.len == 0 {
+        return BackupServer { data_path: "", log_path: "", backup_path: "", major: 0, compressed: false, name: "" }
+    }
+    let fields = Fields { index: indexed(table), row: table.rows[0] }
+    let major = field_u32(fields, "Major") ?? 0
+    BackupServer {
+        data_path: trim_separators(field_text(fields, "DataPath")),
+        log_path: trim_separators(field_text(fields, "LogPath")),
+        backup_path: trim_separators(field_text(fields, "BackupPath")),
+        major,
+        compressed: field_flag(fields, "Compressed"),
+        name: field_text(fields, "ServerName")
+    }
+}
+
+pub fn database_summary_query(database: str) -> str {
+    let name = literal(database)
+    "SELECT d.name, d.recovery_model_desc, d.state_desc, d.user_access_desc, (SELECT TOP 1 CONVERT(nvarchar(23), b.backup_finish_date, 121) FROM msdb.dbo.backupset b WHERE b.database_name = d.name AND b.type = 'D' ORDER BY b.backup_finish_date DESC), (SELECT TOP 1 f.physical_device_name FROM msdb.dbo.backupset b JOIN msdb.dbo.backupmediafamily f ON f.media_set_id = b.media_set_id WHERE b.database_name = d.name AND f.device_type = 2 AND b.type IN ('D', 'I') ORDER BY b.backup_finish_date DESC), (SELECT TOP 1 f.physical_device_name FROM msdb.dbo.backupset b JOIN msdb.dbo.backupmediafamily f ON f.media_set_id = b.media_set_id WHERE b.database_name = d.name AND f.device_type = 2 AND b.type = 'L' ORDER BY b.backup_finish_date DESC) FROM sys.databases d WHERE d.name = {name}"
+}
+
+fn cell_text(row: core.Cell[], at: i64) -> str {
+    if at >= row.len {
+        return ""
+    }
+    row[at].value ?? ""
+}
+
+pub fn read_database(table: core.Table) -> BackupDatabase? {
+    if table.rows.len == 0 {
+        return none
+    }
+    let row = table.rows[0]
+    BackupDatabase {
+        name: cell_text(row, 0),
+        recovery_model: cell_text(row, 1),
+        state: cell_text(row, 2),
+        access: cell_text(row, 3),
+        last_full: cell_text(row, 4),
+        last_file: cell_text(row, 5),
+        last_log_file: cell_text(row, 6)
+    }
+}
+
+pub fn database_simple(database: BackupDatabase) -> bool {
+    text.equal_fold(database.recovery_model, "SIMPLE")
+}
+
+pub fn files_and_filegroups(database: str) -> str {
+    let scope = identifier(database)
+    "SELECT N'G', g.name, g.type_desc FROM {scope}.sys.filegroups g UNION ALL SELECT N'F', f.name, ISNULL(g.name, N'') FROM {scope}.sys.database_files f LEFT JOIN {scope}.sys.filegroups g ON g.data_space_id = f.data_space_id WHERE f.type <> 1"
+}
+
+pub const credentials_query = "SELECT name, credential_identity FROM sys.credentials ORDER BY name"
+pub const encryptors_query = "SELECT N'certificate', name, CONVERT(nvarchar(23), expiry_date, 121) FROM master.sys.certificates WHERE name NOT LIKE N'##%' UNION ALL SELECT N'asymmetric key', name, N'' FROM master.sys.asymmetric_keys WHERE name NOT LIKE N'##%' ORDER BY 1, 2"
+pub const devices_query = "SELECT name, type_desc, physical_name FROM sys.backup_devices ORDER BY name"
+pub const drives_query = "EXEC master.sys.xp_fixeddrives"
+pub const databases_query = "SELECT name, state_desc FROM sys.databases WHERE name <> N'tempdb' ORDER BY name"
+pub const sources_query = "SELECT DISTINCT database_name FROM msdb.dbo.backupset ORDER BY database_name"
+
+pub fn listing(folder: str) -> str {
+    let root = if text.ends_with(folder, ":") { "{folder}\\" } else { folder }
+    "EXEC master.sys.xp_dirtree {literal(root)}, 1, 1"
+}
+
+pub fn marks(database: str) -> str {
+    let quoted = literal(database)
+    "SELECT mark_name, ISNULL(description, N''), CONVERT(nvarchar(23), mark_time, 121), CAST(lsn AS nvarchar(30)) FROM msdb.dbo.logmarkhistory WHERE database_name = {quoted} ORDER BY mark_time DESC"
+}
+
+pub fn add_device(name: str, physical: str, url: bool) -> str {
+    let kind = if url { "url" } else { "disk" }
+    let logical = literal(name)
+    let path = literal(physical)
+    "EXEC master.dbo.sp_addumpdevice @devtype = N'{kind}', @logicalname = {logical}, @physicalname = {path}"
+}
+
+pub fn progress(session: i32) -> str {
+    "SELECT CAST(percent_complete AS float), CAST(estimated_completion_time AS bigint), command FROM sys.dm_exec_requests WHERE session_id = {session}"
+}

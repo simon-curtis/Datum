@@ -1,0 +1,56 @@
+import std/testing
+import std/text
+
+struct Case {
+    sql: str
+    word: str
+}
+
+fn test_reads_and_scratch_writes_pass(t: *testing.T) {
+    let passing = [
+        "SELECT * FROM dbo.T WHERE [Update] = 'DELETE FROM t' -- drop table t",
+        "SET NOCOUNT ON; DECLARE @n int = 1; SET @n = 2; USE Warehouse; SELECT @n",
+        "SET SHOWPLAN_XML ON",
+        "SET STATISTICS XML OFF",
+        "SELECT a INTO #copy FROM dbo.T; INSERT INTO #copy (a) SELECT 1; UPDATE #copy SET a = 2; DELETE FROM #copy; TRUNCATE TABLE #copy",
+        "CREATE TABLE #t (a int); ALTER TABLE #t ADD b int; DROP TABLE IF EXISTS #t",
+        "DECLARE @t TABLE (a int); INSERT @t SELECT 1; DELETE @t",
+        "DECLARE c CURSOR FAST_FORWARD FOR SELECT name FROM sys.tables; OPEN c; FETCH NEXT FROM c INTO @name; CLOSE c; DEALLOCATE c",
+        "BEGIN TRANSACTION; SELECT 1; COMMIT; BEGIN TRY SELECT 1 END TRY BEGIN CATCH SELECT ERROR_MESSAGE() END CATCH"
+    ]
+    for sql in passing {
+        t.is_none(refusal(sql))
+    }
+}
+
+fn test_writes_to_real_objects_are_refused_with_their_line(t: *testing.T) {
+    let refused = [
+        Case { sql: "UPDATE dbo.T SET a = 1", word: "UPDATE" },
+        Case { sql: "SELECT 1\nDELETE FROM T", word: "DELETE" },
+        Case { sql: "INSERT INTO [dbo].[T] SELECT * FROM #t", word: "INSERT" },
+        Case { sql: "DELETE [T] FROM #t JOIN dbo.T ON 1 = 1", word: "DELETE" },
+        Case { sql: "SELECT * INTO dbo.Copy FROM dbo.T", word: "INTO" },
+        Case { sql: "MERGE dbo.T USING #s ON 1 = 1 WHEN MATCHED THEN DELETE;", word: "MERGE" },
+        Case { sql: "CREATE INDEX ix ON #t (a)", word: "CREATE" },
+        Case { sql: "TRUNCATE TABLE dbo.T", word: "TRUNCATE" },
+        Case { sql: "EXEC sp_executesql N'SELECT 1'", word: "EXEC" },
+        Case { sql: "SELECT NEXT VALUE FOR dbo.Sequence", word: "NEXT" },
+        Case { sql: "SELECT * FROM OPENQUERY(remote, 'SELECT 1')", word: "OPENQUERY" },
+        Case { sql: "GRANT SELECT ON dbo.T TO reader", word: "GRANT" }
+    ]
+    for entry in refused {
+        t.is_true(text.starts_with(reason_of(entry.sql), "{entry.word} is refused"))
+    }
+    match refusal("SELECT 1\n\nDROP TABLE dbo.T") {
+        some(dropped) => t.equal(dropped.line_offset, 2)
+        none => t.fatal("expected a refusal")
+    }
+    t.is_some(refusal("SELECT 'open"))
+}
+
+fn reason_of(sql: str) -> str {
+    match refusal(sql) {
+        some(found) => found.reason
+        none => ""
+    }
+}

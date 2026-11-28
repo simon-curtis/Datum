@@ -1,0 +1,460 @@
+import core
+import forms
+import islands = std/ui/islands
+import mssql
+import std/slices
+import std/text
+import std/ui
+
+pub const tree_mssql_properties_dialog_id: str = "tree-mssql-properties-dialog"
+pub const tree_mssql_properties_label: str = "Properties…"
+
+fn tree_mssql_properties_pages() -> str[] {
+    ["General", "Options", "Files"]
+}
+
+fn tree_mssql_properties_automatic() -> str[] {
+    ["Auto close", "Auto shrink", "Auto create statistics", "Auto update statistics", "Auto update statistics asynchronously"]
+}
+
+fn tree_mssql_properties_concurrency() -> str[] {
+    ["Read only", "Allow snapshot isolation", "Read committed snapshot"]
+}
+
+fn tree_mssql_properties_ansi() -> str[] {
+    ["ANSI NULL default", "ANSI NULLS", "ANSI padding", "ANSI warnings", "Arithmetic abort", "Concatenate NULL yields NULL", "Numeric round abort", "Quoted identifiers"]
+}
+
+const tree_mssql_properties_warning: str = "Every other session on this database is disconnected and its open transaction is rolled back."
+const tree_mssql_properties_waiting: str = "A change that needs the database to itself fails at once while another session is using it."
+const tree_mssql_properties_snapshot_waiting: str = "Allow snapshot isolation waits until every open transaction on the database ends, however long that takes, and cannot be stopped once saved."
+
+struct TreeMssqlFileFields {
+    size: ui.Signal[str]
+    growth: ui.Signal[str]
+    percent: ui.Signal[bool]
+    max_size: ui.Signal[str]
+}
+
+struct TreeMssqlAddedFields {
+    log: ui.Signal[bool]
+    name: ui.Signal[str]
+    path: ui.Signal[str]
+    filegroup: ui.Signal[str]
+    size: ui.Signal[str]
+    growth: ui.Signal[str]
+    percent: ui.Signal[bool]
+    max_size: ui.Signal[str]
+}
+
+struct TreeMssqlPropertiesFields {
+    facts: mssql.PropertiesFacts
+    allowed: mssql.PropertiesAllowed
+    page: ui.Signal[i64]
+    owner: ui.Signal[str]
+    recovery: ui.Signal[str]
+    compatibility: ui.Signal[str]
+    containment: ui.Signal[str]
+    access: ui.Signal[str]
+    page_verify: ui.Signal[str]
+    target: ui.Signal[str]
+    concurrency: ui.Signal[bool[]]
+    automatic: ui.Signal[bool[]]
+    ansi: ui.Signal[bool[]]
+    query_store: ui.Signal[bool]
+    files: TreeMssqlFileFields[]
+    added: TreeMssqlAddedFields
+    rollback: ui.Signal[bool]
+}
+
+/// The two reads of a database's properties: its row of `sys.databases` and its files.
+pub struct TreeMssqlPropertiesReply {
+    pub general: core.Answer[core.Table]
+    pub files: core.Answer[core.Table]
+}
+
+/// The Maintenance and Properties items of the SQL Server database at `path`, or nothing for any other object.
+pub fn tree_mssql_database_entries(path: core.Path) -> TreeMenuEntry[] {
+    match path {
+        Database(_) => slices.concat(tree_mssql_maintain_entries(path), [tree_entry_tool(tree_mssql_properties_label, "settings", tree_mssql_properties_opened)])
+        _ => []
+    }
+}
+
+fn tree_mssql_flag_at(flags: bool[], at: i64) -> bool {
+    at < flags.len && flags[at]
+}
+
+fn tree_mssql_options_now(fields: TreeMssqlPropertiesFields) -> mssql.PropertiesOptions {
+    var options = fields.facts.values.options
+    let concurrency = ui.get(fields.concurrency)
+    let automatic = ui.get(fields.automatic)
+    let ansi = ui.get(fields.ansi)
+    options.owner = ui.get(fields.owner)
+    options.recovery = ui.get(fields.recovery)
+    options.compatibility = ui.get(fields.compatibility)
+    options.containment = ui.get(fields.containment)
+    options.access = ui.get(fields.access)
+    options.page_verify = ui.get(fields.page_verify)
+    options.target_recovery_time = ui.get(fields.target)
+    options.read_only = tree_mssql_flag_at(concurrency, 0)
+    options.snapshot_isolation = tree_mssql_flag_at(concurrency, 1)
+    options.read_committed_snapshot = tree_mssql_flag_at(concurrency, 2)
+    options.auto_close = tree_mssql_flag_at(automatic, 0)
+    options.auto_shrink = tree_mssql_flag_at(automatic, 1)
+    options.auto_create_statistics = tree_mssql_flag_at(automatic, 2)
+    options.auto_update_statistics = tree_mssql_flag_at(automatic, 3)
+    options.auto_update_statistics_async = tree_mssql_flag_at(automatic, 4)
+    options.ansi_null_default = tree_mssql_flag_at(ansi, 0)
+    options.ansi_nulls = tree_mssql_flag_at(ansi, 1)
+    options.ansi_padding = tree_mssql_flag_at(ansi, 2)
+    options.ansi_warnings = tree_mssql_flag_at(ansi, 3)
+    options.arith_abort = tree_mssql_flag_at(ansi, 4)
+    options.concat_null_yields_null = tree_mssql_flag_at(ansi, 5)
+    options.numeric_round_abort = tree_mssql_flag_at(ansi, 6)
+    options.quoted_identifier = tree_mssql_flag_at(ansi, 7)
+    options.query_store = ui.get(fields.query_store)
+    options
+}
+
+fn tree_mssql_files_now(tree_mssql_properties_fields: TreeMssqlPropertiesFields) -> mssql.PropertiesFile[] {
+    var files: mssql.PropertiesFile[] = []
+    for at, file in tree_mssql_properties_fields.facts.values.files {
+        let fields = tree_mssql_properties_fields.files[at]
+        files.push(mssql.PropertiesFile { name: file.name, kind: file.kind, filegroup: file.filegroup, size: ui.get(fields.size), growth: ui.get(fields.growth), percent: ui.get(fields.percent), max_size: ui.get(fields.max_size) })
+    }
+    files
+}
+
+fn tree_mssql_added_now(fields: TreeMssqlAddedFields) -> mssql.PropertiesAdded {
+    mssql.PropertiesAdded { log: ui.get(fields.log), name: ui.get(fields.name), path: ui.get(fields.path), filegroup: ui.get(fields.filegroup), size: ui.get(fields.size), growth: ui.get(fields.growth), percent: ui.get(fields.percent), max_size: ui.get(fields.max_size) }
+}
+
+fn tree_mssql_properties_now(fields: TreeMssqlPropertiesFields) -> mssql.PropertiesValues {
+    mssql.PropertiesValues { options: tree_mssql_options_now(fields), files: tree_mssql_files_now(fields), added: tree_mssql_added_now(fields.added) }
+}
+
+/// The ALTER DATABASE statements that change a database from the values it was read with to `now`, or why `now` cannot be saved.
+pub fn tree_mssql_properties_plan(facts: mssql.PropertiesFacts, now: mssql.PropertiesValues, rollback: bool) -> TreeMssqlPropertiesPlan {
+    let statements = mssql.properties_statements(facts.name, facts.values, now, facts.levels, rollback) catch {
+        Message(reason) => return TreeMssqlPropertiesPlan { problem: reason }
+    }
+    TreeMssqlPropertiesPlan { statements }
+}
+
+/// The statements a database properties form makes, or the reason its fields cannot make any.
+pub struct TreeMssqlPropertiesPlan {
+    pub statements: str[] = []
+    pub problem: str = ""
+}
+
+fn tree_mssql_properties_planned(fields: TreeMssqlPropertiesFields) -> TreeMssqlPropertiesPlan {
+    tree_mssql_properties_plan(fields.facts, tree_mssql_properties_now(fields), ui.get(fields.rollback))
+}
+
+fn tree_mssql_statements_job(post: ui.Handle, state: ui.Signal[Shell], link: *EngineLink, statement: TreeStatement) {
+    var batches: forms.Batch[] = []
+    for sql in statement.parts {
+        batches.push(forms.Batch { sql, count: 1 })
+    }
+    let execute = fn(sql: str) -> core.Answer[EngineScalar] { engine_execute(link, "", sql) }
+    let answer = tree_batches_executed(batches, execute)
+    ui.post(post, fn() {
+        ui.update(state, fn(shell: Shell) -> Shell { tree_statement_settled(shell, statement, answer) })
+        tree_pump(state)
+        details_refresh(state)
+    })
+}
+
+/// Runs the texts of `statement.parts` on its SQL Server connection one at a time, because SQL Server refuses most of ALTER DATABASE inside a transaction, and stops at the first that fails. A failure after the first says how many were applied. Then reloads what the statement changed and reports the outcome in the Servers status strip.
+pub fn tree_mssql_statements_run(state: ui.Signal[Shell], statement: TreeStatement) {
+    let shell = ui.get(state)
+    let link = tree_link(shell, statement.server) ?? return tree_connection_lost(state)
+    let post = shell.host.post ?? return
+    spawn tree_mssql_statements_job(post, state, link, statement)
+}
+
+fn tree_mssql_properties_saved(state: ui.Signal[Shell], server: str, path: core.Path, fields: TreeMssqlPropertiesFields) -> fn() {
+    fn() {
+        let cx = ui.get(state).host.context ?? return
+        let plan = tree_mssql_properties_planned(fields)
+        if plan.statements.len == 0 {
+            return
+        }
+        let shown = "{fields.facts.name}: {plan.statements.len} statements applied"
+        let statement = TreeStatement { server, path, sql: text.join(plan.statements, "\n"), after: TreeAfter.Changed, shown: some(shown), parts: plan.statements }
+        ui.close_overlay(cx, tree_mssql_properties_dialog_id)
+        tree_mssql_statements_run(state, statement)
+    }
+}
+
+fn tree_mssql_fact(look: islands.Theme, label: str, value: str) -> ui.Element {
+    let caption = ui.column(ui.div()).width(150.0).child(islands.form_caption(look, label))
+    ui.row(ui.div()).gap(islands.step(3.0)).child(caption).child(ui.text(value).wrapping())
+}
+
+fn tree_mssql_choice(look: islands.Theme, id: str, caption: str, choices: str[], current: ui.Signal[str]) -> ui.Element {
+    var segments: ui.Element[] = []
+    for each in choices {
+        let chosen = fn() { ui.set(current, each) }
+        segments.push(islands.segment(look, "{id}-{text.lower(each)}", each, ui.get(current) == each, chosen))
+    }
+    ui.column(ui.div()).gap(islands.step(1.0)).child(islands.form_caption(look, caption)).child(islands.segmented(look, segments))
+}
+
+fn tree_mssql_levels(fields: TreeMssqlPropertiesFields) -> str[] {
+    var levels: str[] = []
+    for level in fields.facts.levels {
+        levels.push("{level}")
+    }
+    levels
+}
+
+fn tree_mssql_general(look: islands.Theme, tree_mssql_properties_fields: TreeMssqlPropertiesFields) -> ui.Element[] {
+    var fields: ui.Element[] = []
+    if tree_mssql_properties_fields.allowed.owner {
+        fields.push(tree_admin_input(look, "mssql-properties-owner", "Owner", "login name", tree_mssql_properties_fields.owner))
+    }
+    fields.push(tree_mssql_fact(look, "Collation", tree_mssql_properties_fields.facts.collation))
+    fields.push(tree_mssql_fact(look, "Created", tree_mssql_properties_fields.facts.created))
+    fields.push(tree_mssql_fact(look, "Size", tree_mssql_properties_fields.facts.size))
+    fields.push(tree_mssql_fact(look, "Space available", tree_mssql_properties_fields.facts.free))
+    fields.push(tree_mssql_fact(look, "State", tree_mssql_properties_fields.facts.state))
+    fields
+}
+
+fn tree_mssql_checks(look: islands.Theme, id: str, labels: str[], shown: bool[], flags: ui.Signal[bool[]]) -> ui.Element {
+    let on = ui.get(flags)
+    var boxes: ui.Element[] = []
+    for position, label in labels {
+        let at = position
+        if shown[position] {
+            let flipped = fn() { ui.update(flags, fn(held: bool[]) -> bool[] { tree_admin_flipped(held, at) }) }
+            boxes.push(islands.checkbox(look, "{id}-{position}", label, tree_mssql_flag_at(on, position), flipped))
+        }
+    }
+    ui.row(ui.div()).flex_wrap().gap(islands.step(3.0)).children(boxes)
+}
+
+fn tree_mssql_options(look: islands.Theme, tree_mssql_properties_fields: TreeMssqlPropertiesFields) -> ui.Element[] {
+    var fields: ui.Element[] = []
+    if tree_mssql_properties_fields.allowed.recovery {
+        fields.push(tree_mssql_choice(look, "mssql-properties-recovery", "Recovery model", mssql.properties_recoveries(), tree_mssql_properties_fields.recovery))
+    }
+    fields.push(tree_mssql_choice(look, "mssql-properties-compat", "Compatibility level", tree_mssql_levels(tree_mssql_properties_fields), tree_mssql_properties_fields.compatibility))
+    if tree_mssql_properties_fields.facts.contained && tree_mssql_properties_fields.allowed.containment {
+        fields.push(tree_mssql_choice(look, "mssql-properties-containment", "Containment type", mssql.properties_containments(), tree_mssql_properties_fields.containment))
+    }
+    if tree_mssql_properties_fields.allowed.access {
+        fields.push(tree_mssql_choice(look, "mssql-properties-access", "Restrict access", mssql.properties_accesses(), tree_mssql_properties_fields.access))
+    }
+    fields.push(tree_mssql_choice(look, "mssql-properties-verify", "Page verify", mssql.properties_verifications(), tree_mssql_properties_fields.page_verify))
+    fields.push(tree_admin_input(look, "mssql-properties-target", "Target recovery time (seconds)", "60", tree_mssql_properties_fields.target))
+    fields.push(tree_mssql_checks(look, "mssql-properties-automatic", tree_mssql_properties_automatic(), [tree_mssql_properties_fields.allowed.auto_close, tree_mssql_properties_fields.allowed.auto_shrink, true, true, true], tree_mssql_properties_fields.automatic))
+    fields.push(tree_mssql_checks(look, "mssql-properties-concurrency", tree_mssql_properties_concurrency(), [tree_mssql_properties_fields.allowed.read_only, true, tree_mssql_properties_fields.allowed.read_committed_snapshot], tree_mssql_properties_fields.concurrency))
+    if tree_mssql_properties_fields.facts.query_store && tree_mssql_properties_fields.allowed.query_store {
+        fields.push(tree_admin_toggle(look, "mssql-properties-query-store", "Query Store", tree_mssql_properties_fields.query_store))
+    }
+    fields.push(tree_admin_toggles(look, "mssql-properties-ansi", tree_mssql_properties_ansi(), tree_mssql_properties_fields.ansi))
+    fields
+}
+
+fn tree_mssql_kind_label(kind: str) -> str {
+    if kind == "LOG" { "Log" } else { "Data" }
+}
+
+fn tree_mssql_file_block(look: islands.Theme, at: i64, file: mssql.PropertiesFile, fields: TreeMssqlFileFields) -> ui.Element {
+    let group = if file.filegroup == "" { "" } else { "  {file.filegroup}" }
+    let title = islands.form_caption(look, "{file.name}  {tree_mssql_kind_label(file.kind)}{group}")
+    let sizes = tree_admin_row([
+        tree_admin_input(look, "mssql-properties-file-{at}-size", "Size (MB)", "", fields.size),
+        tree_admin_input(look, "mssql-properties-file-{at}-growth", "Growth", "", fields.growth),
+        tree_admin_input(look, "mssql-properties-file-{at}-max", "Maximum (MB)", "UNLIMITED", fields.max_size),
+    ])
+    let percent = tree_admin_toggle(look, "mssql-properties-file-{at}-percent", "Grow by percent", fields.percent)
+    ui.column(ui.div()).gap(islands.step(2.0)).child(title).child(sizes).child(percent)
+}
+
+fn tree_mssql_added_kind(look: islands.Theme, fields: TreeMssqlAddedFields) -> ui.Element {
+    let data = islands.segment(look, "mssql-properties-added-data", "Data file", !ui.get(fields.log), fn() { ui.set(fields.log, false) })
+    let log = islands.segment(look, "mssql-properties-added-log", "Log file", ui.get(fields.log), fn() { ui.set(fields.log, true) })
+    ui.row(ui.div()).items_center().gap(islands.step(2.0)).child(islands.form_caption(look, "Add")).child(islands.segmented(look, [data, log]))
+}
+
+fn tree_mssql_added(look: islands.Theme, tree_mssql_properties_fields: TreeMssqlPropertiesFields) -> ui.Element[] {
+    let added = tree_mssql_properties_fields.added
+    let folder = if ui.get(added.log) { tree_mssql_properties_fields.facts.log_folder } else { tree_mssql_properties_fields.facts.data_folder }
+    var fields = [
+        tree_mssql_added_kind(look, added),
+        tree_admin_input(look, "mssql-properties-added-name", "Logical name (leave blank to add no file)", "", added.name),
+        tree_admin_input(look, "mssql-properties-added-path", "Full path", folder, added.path),
+    ]
+    if !ui.get(added.log) {
+        fields.push(tree_admin_input(look, "mssql-properties-added-group", "Filegroup", "PRIMARY", added.filegroup))
+    }
+    fields.push(tree_admin_row([
+        tree_admin_input(look, "mssql-properties-added-size", "Size (MB)", "", added.size),
+        tree_admin_input(look, "mssql-properties-added-growth", "Growth", "", added.growth),
+        tree_admin_input(look, "mssql-properties-added-max", "Maximum (MB)", "UNLIMITED", added.max_size),
+    ]))
+    fields.push(tree_admin_toggle(look, "mssql-properties-added-percent", "Grow by percent", added.percent))
+    fields
+}
+
+fn tree_mssql_files(look: islands.Theme, tree_mssql_properties_fields: TreeMssqlPropertiesFields) -> ui.Element[] {
+    var fields: ui.Element[] = []
+    for at, file in tree_mssql_properties_fields.facts.values.files {
+        fields.push(tree_mssql_file_block(look, at, file, tree_mssql_properties_fields.files[at]))
+    }
+    if tree_mssql_properties_fields.allowed.add_file {
+        for each in tree_mssql_added(look, tree_mssql_properties_fields) {
+            fields.push(each)
+        }
+    }
+    fields
+}
+
+fn tree_mssql_properties_segments(look: islands.Theme, page: ui.Signal[i64]) -> ui.Element {
+    var segments: ui.Element[] = []
+    for at, label in tree_mssql_properties_pages() {
+        let chosen = fn() { ui.set(page, at) }
+        segments.push(islands.segment(look, "mssql-properties-page-{text.lower(label)}", label, ui.get(page) == at, chosen))
+    }
+    islands.segmented(look, segments)
+}
+
+fn tree_mssql_properties_body(look: islands.Theme, fields: TreeMssqlPropertiesFields) -> ui.Element[] {
+    match ui.get(fields.page) {
+        0 => tree_mssql_general(look, fields)
+        1 => tree_mssql_options(look, fields)
+        _ => tree_mssql_files(look, fields)
+    }
+}
+
+fn tree_mssql_properties_rollback(look: islands.Theme, tree_mssql_properties_fields: TreeMssqlPropertiesFields) -> ui.Element[] {
+    let now = tree_mssql_options_now(tree_mssql_properties_fields)
+    var fields: ui.Element[] = []
+    if mssql.properties_exclusive(tree_mssql_properties_fields.facts.values.options, now) {
+        fields.push(tree_admin_toggle(look, "mssql-properties-rollback", "Roll back open transactions and disconnect other sessions", tree_mssql_properties_fields.rollback))
+        if ui.get(tree_mssql_properties_fields.rollback) {
+            fields.push(islands.form_failure(look, tree_mssql_properties_warning))
+        } else {
+            fields.push(islands.form_note(look, tree_mssql_properties_waiting))
+        }
+    }
+    if mssql.properties_waits(tree_mssql_properties_fields.facts.values.options, now) {
+        fields.push(ui.column(ui.div()).id("mssql-properties-snapshot-waits").child(islands.form_note(look, tree_mssql_properties_snapshot_waiting)))
+    }
+    fields
+}
+
+fn tree_mssql_properties_card(cx: ui.Context, look: islands.Theme, tree_mssql_properties_fields: TreeMssqlPropertiesFields, save: fn()) -> ui.Element {
+    let plan = tree_mssql_properties_planned(tree_mssql_properties_fields)
+    let empty = if plan.problem == "" { tree_form_nothing } else { "-- {plan.problem}" }
+    var fields = [tree_mssql_properties_segments(look, tree_mssql_properties_fields.page)]
+    for each in tree_mssql_properties_body(look, tree_mssql_properties_fields) {
+        fields.push(each)
+    }
+    for each in tree_mssql_properties_rollback(look, tree_mssql_properties_fields) {
+        fields.push(each)
+    }
+    tree_admin_card(cx, look, tree_mssql_properties_dialog_id, "Properties of {tree_mssql_properties_fields.facts.name}", plan.statements, empty, fields, save)
+}
+
+fn tree_mssql_file_fields(file: mssql.PropertiesFile, cx: ui.Context) -> TreeMssqlFileFields {
+    TreeMssqlFileFields { size: ui.signal(cx, file.size), growth: ui.signal(cx, file.growth), percent: ui.signal(cx, file.percent), max_size: ui.signal(cx, file.max_size) }
+}
+
+fn tree_mssql_added_fields(cx: ui.Context, added: mssql.PropertiesAdded) -> TreeMssqlAddedFields {
+    TreeMssqlAddedFields {
+        log: ui.signal(cx, added.log)
+        name: ui.signal(cx, added.name)
+        path: ui.signal(cx, added.path)
+        filegroup: ui.signal(cx, added.filegroup)
+        size: ui.signal(cx, added.size)
+        growth: ui.signal(cx, added.growth)
+        percent: ui.signal(cx, added.percent)
+        max_size: ui.signal(cx, added.max_size)
+    }
+}
+
+fn tree_mssql_properties_fields(cx: ui.Context, facts: mssql.PropertiesFacts) -> TreeMssqlPropertiesFields {
+    let options = facts.values.options
+    var files: TreeMssqlFileFields[] = []
+    for file in facts.values.files {
+        files.push(tree_mssql_file_fields(file, cx))
+    }
+    TreeMssqlPropertiesFields {
+        facts
+        allowed: mssql.properties_allowed(facts.name)
+        page: ui.signal(cx, 0)
+        owner: ui.signal(cx, options.owner)
+        recovery: ui.signal(cx, options.recovery)
+        compatibility: ui.signal(cx, options.compatibility)
+        containment: ui.signal(cx, options.containment)
+        access: ui.signal(cx, options.access)
+        page_verify: ui.signal(cx, options.page_verify)
+        target: ui.signal(cx, options.target_recovery_time)
+        concurrency: ui.signal(cx, [options.read_only, options.snapshot_isolation, options.read_committed_snapshot])
+        automatic: ui.signal(cx, [options.auto_close, options.auto_shrink, options.auto_create_statistics, options.auto_update_statistics, options.auto_update_statistics_async])
+        ansi: ui.signal(cx, [options.ansi_null_default, options.ansi_nulls, options.ansi_padding, options.ansi_warnings, options.arith_abort, options.concat_null_yields_null, options.numeric_round_abort, options.quoted_identifier])
+        query_store: ui.signal(cx, options.query_store)
+        files
+        added: tree_mssql_added_fields(cx, facts.values.added)
+        rollback: ui.signal(cx, false)
+    }
+}
+
+/// Opens the form that edits the options and files of the database at `path` from what was read in `facts`, and runs only the changed ALTER DATABASE statements, one at a time, when saved.
+pub fn tree_mssql_properties_shown(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path, facts: mssql.PropertiesFacts) {
+    let cx = ui.get(state).host.context ?? return
+    let _ = tree_form_asked(state)
+    let fields = tree_mssql_properties_fields(cx, facts)
+    let save = tree_mssql_properties_saved(state, subject.server, path, fields)
+    tree_admin_shown(state, tree_mssql_properties_dialog_id, "", fn(host: ui.Context, look: islands.Theme) -> ui.Element { tree_mssql_properties_card(host, look, fields, save) })
+}
+
+fn tree_mssql_properties_failed(state: ui.Signal[Shell], reason: str) {
+    ui.update(state, fn(shell: Shell) -> Shell { tree_failure_reported(shell, reason) })
+}
+
+fn tree_mssql_properties_failure(reply: TreeMssqlPropertiesReply) -> str? {
+    match reply.general.failure {
+        some(reason) => return some(reason)
+        none => {}
+    }
+    reply.files.failure
+}
+
+/// Opens the properties form from what the server answered, or reports why it cannot: a failed read or a database that is gone. An answer is dropped when another form was asked for or opened since `ticket` was given.
+pub fn tree_mssql_properties_loaded(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path, name: str, ticket: i64, reply: TreeMssqlPropertiesReply) {
+    if !tree_form_awaited(state, ticket) {
+        return
+    }
+    match tree_mssql_properties_failure(reply) {
+        some(reason) => return tree_mssql_properties_failed(state, reason)
+        none => {}
+    }
+    let general = reply.general.value ?? return
+    let files = reply.files.value ?? core.Table { columns: [], rows: [], truncated: false }
+    let facts = mssql.properties_read(name, general, files) ?? return tree_mssql_properties_failed(state, "{name} no longer exists")
+    tree_mssql_properties_shown(state, subject, path, facts)
+}
+
+fn tree_mssql_properties_read(link: *EngineLink, name: str) -> TreeMssqlPropertiesReply {
+    let general = engine_table(link, "", mssql.properties_query(name))
+    if general.failure != none {
+        return TreeMssqlPropertiesReply { general, files: general }
+    }
+    let files = engine_table(link, "", mssql.properties_files_query(name))
+    TreeMssqlPropertiesReply { general, files }
+}
+
+/// Reads the options and files of the database at `path` off the window thread, then opens its properties form.
+pub fn tree_mssql_properties_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let name = core.path_name(path)
+    let ticket = tree_form_asked(state)
+    let work = fn(link: *EngineLink) -> TreeMssqlPropertiesReply { tree_mssql_properties_read(link, name) }
+    let done = fn(reply: TreeMssqlPropertiesReply) { tree_mssql_properties_loaded(state, subject, path, name, ticket, reply) }
+    tree_sql(state, subject.server, work, done)
+}

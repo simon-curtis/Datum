@@ -1,0 +1,191 @@
+import app
+import profiles
+import std/file
+import std/testing
+import std/text
+import std/ui
+
+const startup_environment_text: str = "postgres://reader:x@db.example:5433/sales"
+
+fn startup_scratch(t: *testing.T) -> str {
+    file.temp_dir("datum-startup-") catch { e => t.unexpected(e, "") }
+}
+
+fn startup_put(t: *testing.T, path: str, content: str) {
+    file.write_text(path, content) catch { e => t.fatal("{path} was not written: {app.describe_io(e)}") }
+}
+
+fn startup_rig(directory: str) -> Rig {
+    let r = rig(initial())
+    ui.update(r.state, fn(s: Shell) -> Shell { with_host(s, Host { post: some(ui.handle(r.cx)), context: some(r.cx), directory }) })
+    files_attach(r.state, ui.handle(r.cx))
+    r
+}
+
+fn startup_ran(r: Rig, keeper: *Keeper, directory: str, launched: str?) {
+    let done = chan[bool](1)
+    spawn startup_signalled(ui.handle(r.cx), r.state, keeper, directory, launched, done)
+    <-done
+    shot(r)
+}
+
+fn startup_signalled(post: ui.Handle, state: ui.Signal[Shell], keeper: *Keeper, directory: str, launched: str?, done: chan[bool]) {
+    startup_run(post, state, keeper, directory, launched)
+    done <- true
+}
+
+fn startup_session(t: *testing.T, directory: str, body: str) {
+    let s = with_tabs(initial(), tabs_untitled(Tabs {}, body, none))
+    let keeper = keeper_new(directory)
+    app.session_resume(mut keeper.session, [])
+    let job = keeper_job(keeper, s) ?? panic("nothing to write")
+    app.write_job(job) catch { e => t.fatal(failure_message(e)) }
+}
+
+fn startup_history(t: *testing.T, directory: str, connection: str) {
+    let record = app.HistoryRecord { at: app.now_seconds(), connection, database: some("sales"), text: "select 1", millis: 5, rows: 1, errors: 0, outcome: "ok" }
+    app.append_history(directory, record) catch { e => t.fatal(failure_message(e)) }
+}
+
+fn test_the_notice_shows_the_first_problem_in_the_order_connection_servers_appearance_workspace(t: *testing.T) {
+    var s = initial()
+    var found = Found {}
+    found.workspace_failure = some("workspace")
+    t.equal(startup_notice(s, found) ?? "", "workspace")
+    s.settings_failure = some("appearance")
+    t.equal(startup_notice(s, found) ?? "", "appearance")
+    s.servers.failure = some("servers")
+    t.equal(startup_notice(s, found) ?? "", "servers")
+    s.notice = some("connection")
+    t.equal(startup_notice(s, found) ?? "", "connection")
+    t.is_none(startup_notice(initial(), Found {}))
+}
+
+fn test_startup_restores_the_session_the_last_workspace_and_the_recents_before_opening_the_launch_path(t: *testing.T) {
+    let directory = startup_scratch(t)
+    defer file.remove_all(directory) or {}
+    let project = file.child_path(directory, "project")
+    file.mkdir_all(project) catch { e => t.fatal(app.describe_io(e)) }
+    let script = file.child_path(project, "launched.sql")
+    startup_put(t, script, "select 3")
+    app.remember_workspace(app.folder_workspace(project), directory) catch { e => t.fatal(failure_message(e)) }
+    startup_session(t, directory, "select 1")
+    startup_history(t, directory, "u@db01")
+    let r = startup_rig(directory)
+    let keeper = keeper_new(directory)
+    startup_ran(r, keeper, directory, some(script))
+    for _ in 0..200 {
+        let s = ui.get(r.state)
+        if s.tabs.items.len >= 2 {
+            break
+        }
+        shot(r)
+        sleep(10)
+    }
+    let s = ui.get(r.state)
+    t.equal(s.tabs.items.len, 2)
+    t.equal(tab_body(s.tabs.items[0]), "select 1")
+    t.equal(s.tabs.items[1].document.title, "launched.sql")
+    t.equal(s.tabs.active, 1)
+    t.is_true(keeper.ready)
+    t.equal(s.recents.len, 1)
+    t.equal(s.recents[0].connection, "u@db01")
+    t.equal(s.files.tree.workspace.roots.len, 1)
+    t.is_none(s.notice)
+}
+
+fn test_paths_forwarded_before_the_session_is_restored_wait_for_it(t: *testing.T) {
+    let directory = startup_scratch(t)
+    defer file.remove_all(directory) or {}
+    let script = file.child_path(directory, "later.sql")
+    startup_put(t, script, "select 4")
+    let r = startup_rig(directory)
+    let keeper = keeper_new(directory)
+    keeper_visited(r.state, keeper, script)
+    t.equal(ui.get(r.state).tabs.items.len, 0)
+    t.equal(keeper.pending.len, 1)
+    keeper_settled(r.state, keeper, none)
+    t.equal(keeper.pending.len, 0)
+    for _ in 0..200 {
+        shot(r)
+        if ui.get(r.state).tabs.items.len == 1 {
+            break
+        }
+        sleep(10)
+    }
+    t.equal(ui.get(r.state).tabs.items.len, 1)
+    keeper_visited(r.state, keeper, script)
+    t.equal(keeper.pending.len, 0)
+}
+
+fn test_a_damaged_last_workspace_is_reported_and_leaves_the_files_panel_empty(t: *testing.T) {
+    let directory = startup_scratch(t)
+    defer file.remove_all(directory) or {}
+    startup_put(t, file.child_path(directory, "workspace.json"), "not json")
+    let r = startup_rig(directory)
+    startup_ran(r, keeper_new(directory), directory, none)
+    let s = ui.get(r.state)
+    t.is_true(text.contains(s.notice ?? "", "workspace"))
+    t.equal(s.files.tree.workspace.roots.len, 0)
+}
+
+fn test_a_damaged_session_is_reported_and_the_launch_path_still_opens(t: *testing.T) {
+    let directory = startup_scratch(t)
+    defer file.remove_all(directory) or {}
+    let folder = file.child_path(directory, "session")
+    file.mkdir_all(folder) catch { e => t.fatal(app.describe_io(e)) }
+    startup_put(t, file.child_path(folder, "session.json"), "not json")
+    let script = file.child_path(directory, "launched.sql")
+    startup_put(t, script, "select 5")
+    let r = startup_rig(directory)
+    let keeper = keeper_new(directory)
+    startup_ran(r, keeper, directory, some(script))
+    for _ in 0..200 {
+        if ui.get(r.state).tabs.items.len == 1 {
+            break
+        }
+        shot(r)
+        sleep(10)
+    }
+    let s = ui.get(r.state)
+    t.equal(s.tabs.items.len, 1)
+    t.is_true(text.ends_with(s.notice ?? "", "Open tabs are not kept until it is repaired or removed."))
+    t.is_none(keeper_job(keeper, s))
+}
+
+fn test_the_recent_card_opens_a_query_on_the_saved_connection_or_says_there_is_none(t: *testing.T) {
+    let profile = profiles.Profile { id: "recent-1", name: "Reports", kind: profiles.Kind.Postgres, server: "db01", port: none, database: "d", user: "u" }
+    var s = initial()
+    s.servers.items = [profile]
+    let known = app.HistoryRecord { at: 0, connection: profiles.profile_label(profile), database: some("sales"), text: "", millis: 0, rows: 0, errors: 0, outcome: "ok" }
+    let unknown = app.HistoryRecord { at: 0, connection: "x@nowhere", database: none, text: "", millis: 0, rows: 0, errors: 0, outcome: "ok" }
+    let r = rig(s)
+    recent_opened(r.state, known)()
+    let opened = ui.get(r.state)
+    t.equal(opened.tabs.items.len, 1)
+    let target = opened.tabs.items[0].target ?? panic("the tab has no connection")
+    t.equal(target.id, "recent-1")
+    t.equal(target.database ?? "", "sales")
+    recent_opened(r.state, unknown)()
+    t.equal(ui.get(r.state).notice ?? "", "No saved connection is x@nowhere")
+    t.equal(ui.get(r.state).tabs.items.len, 1)
+}
+
+fn test_the_empty_state_lists_the_recent_connections_when_there_are_some(t: *testing.T) {
+    let r = rig(initial())
+    let bare = shot(r)
+    ui.update(r.state, fn(s: Shell) -> Shell { with_recents(s, [app.HistoryRecord { at: app.now_seconds(), connection: "u@db01", database: some("sales"), text: "", millis: 0, rows: 0, errors: 0, outcome: "ok" }]) })
+    let listed = shot(r)
+    t.is_true(listed.quads.len > bare.quads.len)
+}
+
+fn test_the_shell_starts_with_the_environment_connection_or_the_notice_about_it(t: *testing.T) {
+    let directory = file.temp_dir("datum-environment-") catch { e => t.unexpected(e, "") }
+    defer file.remove_all(directory) or {}
+    let started = shell_started(directory, environment_read(startup_environment_text))
+    t.is_some(started.servers.environment)
+    t.is_none(started.notice)
+    let refused = shell_started(directory, environment_read("nope"))
+    t.is_none(refused.servers.environment)
+    t.is_some(refused.notice)
+}

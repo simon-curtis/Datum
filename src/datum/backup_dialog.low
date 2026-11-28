@@ -1,0 +1,500 @@
+import backup
+import islands = std/ui/islands
+import std/text
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+import win32
+
+const backup_width: f32 = 640.0
+const backup_page_height: f32 = 330.0
+const backup_command_height: f32 = 96.0
+const backup_entries_height: f32 = 190.0
+const backup_entry_row: f32 = 24.0
+const backup_switch_width: f32 = 190.0
+const backup_field_width: f32 = 290.0
+const backup_level_width: f32 = 130.0
+const backup_jobs_width: f32 = 90.0
+const backup_note_text: str = "The connection and password are passed separately. Progress shows in Jobs."
+const backup_entries_hint: str = "Choose an archive on General to pick the entries it restores."
+
+fn backup_update(form: ui.Signal[BackupForm], change: fn(BackupForm) -> BackupForm) {
+    ui.set(form, change(ui.get(form)))
+}
+
+fn backup_slug(label: str) -> str {
+    text.replace(text.lower(label), " ", "-")
+}
+
+fn backup_segments(look: islands.Theme, id: str, labels: str[], selected: bool[], picked: fn(i64)) -> ui.Element {
+    var items: ui.Element[] = []
+    for index, label in labels {
+        let choose = fn() { picked(index) }
+        items.push(islands.segment(look, "{id}-{backup_slug(label)}", label, selected[index], choose))
+    }
+    islands.segmented(look, items)
+}
+
+fn backup_labelled(look: islands.Theme, label: str, element: ui.Element) -> ui.Element {
+    ui.column(ui.div()).gap(6.0).child(islands.field_label(look, label)).child(ui.row(ui.div()).child(element))
+}
+
+fn backup_hint(look: islands.Theme, content: str, colour: geometry.Color) -> ui.Element {
+    ui.div().text_size(islands.small_size).text_color(colour).child(ui.text(content).wrapping())
+}
+
+fn backup_format_row(look: islands.Theme, form: ui.Signal[BackupForm], held: BackupForm) -> ui.Element {
+    let formats = backup.all_formats()
+    var labels: str[] = []
+    var selected: bool[] = []
+    for format in formats {
+        labels.push(backup.format_label(format))
+        selected.push(format == held.choices.format)
+    }
+    let picked = fn(index: i64) { backup_update(form, fn(backup_form: BackupForm) -> BackupForm { backup_form_format(backup_form, formats[index]) }) }
+    backup_labelled(look, "Format", backup_segments(look, "backup-format", labels, selected, picked))
+}
+
+fn backup_cluster_row(look: islands.Theme, form: ui.Signal[BackupForm], held: BackupForm) -> ui.Element {
+    let clusters = backup.all_clusters()
+    var labels: str[] = []
+    var selected: bool[] = []
+    for cluster in clusters {
+        labels.push(backup.cluster_label(cluster))
+        selected.push(cluster == held.choices.cluster)
+    }
+    let picked = fn(index: i64) { backup_update(form, fn(backup_form: BackupForm) -> BackupForm { backup_form_cluster(backup_form, clusters[index]) }) }
+    backup_labelled(look, "Dump", backup_segments(look, "backup-cluster", labels, selected, picked))
+}
+
+fn backup_compression_row(look: islands.Theme, form: ui.Signal[BackupForm], held: BackupForm) -> ui.Element {
+    let methods = backup.all_compressions()
+    var labels: str[] = []
+    var selected: bool[] = []
+    for method in methods {
+        labels.push(backup.compression_label(method))
+        selected.push(method == held.choices.compression)
+    }
+    let picked = fn(index: i64) { backup_update(form, fn(backup_form: BackupForm) -> BackupForm { backup_form_compression(backup_form, methods[index]) }) }
+    backup_labelled(look, "Compression", backup_segments(look, "backup-compression", labels, selected, picked))
+}
+
+fn backup_creation_row(look: islands.Theme, form: ui.Signal[BackupForm], held: BackupForm) -> ui.Element {
+    let creations = [backup.Creation.Named, backup.Creation.AsBackedUp]
+    let labels = ["New database", "As backed up"]
+    let selected = [held.choices.creation == backup.Creation.Named, held.choices.creation == backup.Creation.AsBackedUp]
+    let picked = fn(index: i64) { backup_update(form, fn(backup_form: BackupForm) -> BackupForm { backup_form_creation(backup_form, creations[index]) }) }
+    backup_labelled(look, "Create", backup_segments(look, "backup-creation", labels, selected, picked))
+}
+
+fn backup_content_row(look: islands.Theme, form: ui.Signal[BackupForm], held: BackupForm) -> ui.Element {
+    let offered = backup.contents_offered(held.choices)
+    var labels: str[] = []
+    var selected: bool[] = []
+    for content in offered {
+        labels.push(backup.content_label(content))
+        selected.push(content == held.choices.content)
+    }
+    let picked = fn(index: i64) { backup_update(form, fn(backup_form: BackupForm) -> BackupForm { backup_form_content(backup_form, offered[index]) }) }
+    backup_labelled(look, "Content", backup_segments(look, "backup-content", labels, selected, picked))
+}
+
+fn backup_toggle_row(look: islands.Theme, id: str, label: str, chosen: backup.Toggle, picked: fn(backup.Toggle)) -> ui.Element {
+    let toggles = backup.all_toggles()
+    var labels: str[] = []
+    var selected: bool[] = []
+    for toggle in toggles {
+        labels.push(backup.toggle_label(toggle))
+        selected.push(toggle == chosen)
+    }
+    let pick = fn(index: i64) { picked(toggles[index]) }
+    backup_labelled(look, label, backup_segments(look, id, labels, selected, pick))
+}
+
+fn backup_sections_row(look: islands.Theme, form: ui.Signal[BackupForm], held: BackupForm) -> ui.Element {
+    let names = ["Pre-data", "Data", "Post-data"]
+    var boxes: ui.Element[] = []
+    for index, name in names {
+        let toggled = fn() { backup_update(form, fn(backup_form: BackupForm) -> BackupForm { backup_form_section(backup_form, index) }) }
+        boxes.push(islands.checkbox(look, "backup-section-{index}", name, held.choices.sections[index], toggled))
+    }
+    ui.column(ui.div()).gap(4.0).child(islands.field_label(look, "Sections")).child(ui.row(ui.div()).gap(islands.step(4.0)).children(boxes))
+}
+
+fn backup_setting_field(look: islands.Theme, form: ui.Signal[BackupForm], held: BackupForm, index: i64, width: f32) -> ui.Element {
+    let setting = backup.setting_table()[index]
+    let edited = fn(value: str) { backup_update(form, fn(backup_form: BackupForm) -> BackupForm { backup_form_value(backup_form, index, value) }) }
+    ui.div().width(width).child(islands.form_field(look, "backup-value-{index}", setting.label, held.choices.values[index], setting.placeholder, edited))
+}
+
+fn backup_settings(look: islands.Theme, form: ui.Signal[BackupForm], held: BackupForm, page: backup.Page) -> ui.Element[] {
+    var fields: ui.Element[] = []
+    for index, setting in backup.setting_table() {
+        if setting.page == page && setting.flag != backup.level_flag && setting.flag != backup.jobs_flag && backup.shows_setting(held.choices, index) {
+            fields.push(backup_setting_field(look, form, held, index, backup_field_width))
+        }
+    }
+    if fields.len == 0 {
+        return []
+    }
+    [ui.row(ui.div()).flex_wrap().gap(islands.step(3.0)).children(fields)]
+}
+
+fn backup_small_field(look: islands.Theme, form: ui.Signal[BackupForm], held: BackupForm, flag: str, width: f32) -> ui.Element[] {
+    for index, setting in backup.setting_table() {
+        if setting.flag == flag && backup.shows_setting(held.choices, index) {
+            return [backup_setting_field(look, form, held, index, width)]
+        }
+    }
+    []
+}
+
+fn backup_switches(look: islands.Theme, form: ui.Signal[BackupForm], held: BackupForm, page: backup.Page) -> ui.Element[] {
+    var headings: str[] = []
+    var groups: ui.Element[][] = []
+    for index, entry in backup.switch_table() {
+        if backup.switch_page(entry) != page || !backup.shows_switch(held.choices, index) {
+            continue
+        }
+        let toggled = fn() { backup_update(form, fn(backup_form: BackupForm) -> BackupForm { backup_form_switch(backup_form, index) }) }
+        let box = ui.div().width(backup_switch_width).child(islands.checkbox(look, "backup-switch-{index}", entry.label, held.choices.switches[index], toggled))
+        var at = -1
+        for position, heading in headings {
+            if heading == entry.heading {
+                at = position
+            }
+        }
+        if at < 0 {
+            headings.push(entry.heading)
+            groups.push([box])
+        } else {
+            var grown: ui.Element[] = []
+            for existing in groups[at] {
+                grown.push(existing)
+            }
+            grown.push(box)
+            var rebuilt: ui.Element[][] = []
+            for position, group in groups {
+                rebuilt.push(if position == at { grown } else { group })
+            }
+            groups = rebuilt
+        }
+    }
+    var parts: ui.Element[] = []
+    for position, heading in headings {
+        parts.push(ui.column(ui.div()).gap(4.0).child(islands.field_label(look, heading)).child(ui.row(ui.div()).flex_wrap().gap(islands.step(2.0)).children(groups[position])))
+    }
+    parts
+}
+
+fn backup_browsed(state: ui.Signal[Shell], form: ui.Signal[BackupForm], folders: bool) {
+    let held = ui.get(form)
+    let failed = fn(message: str) { backup_reported(state, message) }
+    if held.choices.request.restoring {
+        let request = PathsRequest { label: "Restore", folders, multiple: false }
+        prompts_ask_paths(state, request, fn(paths: str[]) { backup_file_edited(state, form, paths[0]) }, failed)
+        return
+    }
+    let current = held.choices.file
+    let at = text.last_index_byte(current, '\\')
+    let documents = win32.documents_folder() ?? ""
+    let directory = if at > 0 { current[..at] } else { documents }
+    let name = if at >= 0 { current[at + 1..] } else { current }
+    prompts_ask_new_path(state, NewPathRequest { directory, name }, fn(path: str) { backup_file_edited(state, form, path) }, failed)
+}
+
+fn backup_archive_status(look: islands.Theme, held: BackupForm) -> ui.Element {
+    var glyph = "file-check"
+    var colour = look.ok
+    match held.choices.archive {
+        Unchosen => {
+            glyph = "info"
+            colour = look.muted
+        }
+        Missing => {
+            glyph = "circle-exclamation-point"
+            colour = look.danger
+        }
+        Unknown(_) => {
+            glyph = "circle-exclamation-point"
+            colour = look.danger
+        }
+        _ => {}
+    }
+    let words = if backup_form_reading(held) { "Reading the backup…" } else { backup.archive_describe(held.choices.archive) }
+    ui.row(ui.div()).id("backup-archive").items_center().gap(6.0).text_size(islands.small_size).text_color(colour).child(islands.small_icon_in(glyph, colour)).child(ui.text(words))
+}
+
+fn backup_contents_summary(look: islands.Theme, held: BackupForm) -> ui.Element[] {
+    match backup_form_failed(held) {
+        some(reason) => return [backup_hint(look, "The contents could not be read: {reason}", look.danger).id("backup-summary")]
+        none => {}
+    }
+    let contents = held.choices.contents ?? return []
+    [backup_hint(look, contents.summary, look.muted).id("backup-summary")]
+}
+
+fn backup_file_row(look: islands.Theme, state: ui.Signal[Shell], form: ui.Signal[BackupForm], held: BackupForm) -> ui.Element {
+    let edited = fn(value: str) { backup_file_edited(state, form, value) }
+    let field = ui.div().grow(1.0).min_width(0.0).child(islands.form_field(look, "backup-file", "File", held.choices.file, if held.choices.request.restoring { "Backup file or directory" } else { "File" }, edited))
+    let browse = islands.tooltip(look, islands.icon_button(look, "backup-browse", "folder-open", fn() { backup_browsed(state, form, false) }), "Choose the file")
+    var parts: ui.Element[] = [field, browse]
+    if held.choices.request.restoring {
+        parts.push(islands.tooltip(look, islands.icon_button(look, "backup-browse-folder", "folder-search", fn() { backup_browsed(state, form, true) }), "Choose a backup folder"))
+    }
+    ui.row(ui.div()).items_end().gap(4.0).children(parts)
+}
+
+fn backup_name_row(look: islands.Theme, form: ui.Signal[BackupForm], held: BackupForm) -> ui.Element[] {
+    if !backup_creates_database(held) {
+        return []
+    }
+    let tool = backup.tool_of(held.choices)
+    var parts: ui.Element[] = []
+    if tool == backup.Tool.Restore {
+        parts.push(backup_creation_row(look, form, held))
+    }
+    if backup_asks_name(held) {
+        let edited = fn(value: str) { backup_update(form, fn(backup_form: BackupForm) -> BackupForm { backup_form_name(backup_form, value) }) }
+        parts.push(ui.div().grow(1.0).min_width(0.0).child(islands.form_field(look, "backup-name", "Database", held.choices.name, "Name of the new database", edited)))
+    }
+    [ui.row(ui.div()).items_end().gap(islands.step(3.0)).children(parts)]
+}
+
+fn backup_general(look: islands.Theme, state: ui.Signal[Shell], form: ui.Signal[BackupForm], held: BackupForm) -> ui.Element[] {
+    let tool = backup.tool_of(held.choices)
+    var items: ui.Element[] = [backup_file_row(look, state, form, held)]
+    if held.choices.request.restoring {
+        items.push(backup_archive_status(look, held))
+        for summary in backup_contents_summary(look, held) {
+            items.push(summary)
+        }
+        for row in backup_name_row(look, form, held) {
+            items.push(row)
+        }
+    }
+    if tool == backup.Tool.Dump {
+        items.push(backup_format_row(look, form, held))
+    }
+    if tool == backup.Tool.DumpAll {
+        items.push(backup_cluster_row(look, form, held))
+    }
+    var line: ui.Element[] = []
+    if backup.shows_compression_method(held.choices) {
+        line.push(backup_compression_row(look, form, held))
+    }
+    for field in backup_small_field(look, form, held, backup.level_flag, backup_level_width) {
+        line.push(field)
+    }
+    for field in backup_small_field(look, form, held, backup.jobs_flag, backup_jobs_width) {
+        line.push(field)
+    }
+    if line.len > 0 {
+        items.push(ui.row(ui.div()).items_end().gap(islands.step(3.0)).children(line))
+    }
+    for field in backup_settings(look, form, held, backup.Page.General) {
+        items.push(field)
+    }
+    items
+}
+
+fn backup_content(look: islands.Theme, form: ui.Signal[BackupForm], held: BackupForm) -> ui.Element[] {
+    var items: ui.Element[] = []
+    if backup.shows_content(held.choices) {
+        items.push(backup_content_row(look, form, held))
+    }
+    if backup.shows_sections(held.choices) {
+        items.push(backup_sections_row(look, form, held))
+    }
+    var row: ui.Element[] = []
+    if backup.shows_large_objects(held.choices) {
+        let picked = fn(toggle: backup.Toggle) { backup_update(form, fn(backup_form: BackupForm) -> BackupForm { backup_form_large_objects(backup_form, toggle) }) }
+        row.push(backup_toggle_row(look, "backup-large-objects", "Large objects", held.choices.large_objects, picked))
+    }
+    if backup.shows_statistics(held.choices) {
+        let picked = fn(toggle: backup.Toggle) { backup_update(form, fn(backup_form: BackupForm) -> BackupForm { backup_form_statistics(backup_form, toggle) }) }
+        row.push(backup_toggle_row(look, "backup-statistics", "Statistics", held.choices.statistics, picked))
+    }
+    if row.len > 0 {
+        items.push(ui.row(ui.div()).gap(islands.step(4.0)).children(row))
+    }
+    for group in backup_switches(look, form, held, backup.Page.Content) {
+        items.push(group)
+    }
+    items
+}
+
+fn backup_options(look: islands.Theme, form: ui.Signal[BackupForm], held: BackupForm) -> ui.Element[] {
+    var items = backup_switches(look, form, held, backup.Page.Options)
+    for field in backup_settings(look, form, held, backup.Page.Options) {
+        items.push(field)
+    }
+    items
+}
+
+fn backup_entry_rows(look: islands.Theme, form: ui.Signal[BackupForm], held: BackupForm, shown: i64[]) -> fn(i64, i64) -> ui.Element[] {
+    let contents = held.choices.contents ?? backup.Contents {}
+    fn(start: i64, end: i64) -> ui.Element[] {
+        var rows: ui.Element[] = []
+        for at in start..end {
+            let index = shown[at]
+            let entry = contents.entries[index]
+            let toggled = fn() { backup_update(form, fn(backup_form: BackupForm) -> BackupForm { backup_form_entry(backup_form, index) }) }
+            rows.push(ui.div().height(backup_entry_row).shrink(0.0).overflow_hidden().child(islands.checkbox(look, "backup-entry-{index}", entry.shown, entry.on, toggled)))
+        }
+        rows
+    }
+}
+
+fn backup_entries(look: islands.Theme, form: ui.Signal[BackupForm], held: BackupForm) -> ui.Element {
+    if held.choices.contents == none {
+        return ui.column(ui.div()).gap(4.0).child(islands.field_label(look, "Entries")).child(backup_hint(look, backup_entries_hint, look.faint))
+    }
+    let shown = backup_entries_shown(held)
+    let count = "{backup_entries_chosen(held)} of {backup_entries_total(held)} chosen"
+    let filter = islands.form_input(look, "backup-filter", held.filter, "Filter entries", fn(value: str) { backup_update(form, fn(backup_form: BackupForm) -> BackupForm { backup_form_filter(backup_form, value) }) })
+    let everything = islands.button(look, "backup-entries-all", "All shown", islands.ButtonKind.Secondary, fn() { backup_update(form, fn(backup_form: BackupForm) -> BackupForm { backup_form_shown_chosen(backup_form, true) }) })
+    let nothing = islands.button(look, "backup-entries-none", "None shown", islands.ButtonKind.Secondary, fn() { backup_update(form, fn(backup_form: BackupForm) -> BackupForm { backup_form_shown_chosen(backup_form, false) }) })
+    let header = ui.row(ui.div()).items_end().gap(islands.step(2.0)).child(ui.div().grow(1.0).min_width(0.0).child(filter)).child(everything).child(nothing)
+    let list = ui.uniform_list("backup-entries", shown.len, backup_entry_rows(look, form, held, shown)).height(backup_entries_height).font_family(islands.code_font).text_size(islands.small_size).scrollbar(islands.scrollbars(look))
+    let boxed = ui.column(ui.div()).rounded(islands.radius).border(1.0, look.border).padding_xy(4.0, 0.0).child(list)
+    let title = ui.row(ui.div()).justify_between().child(islands.field_label(look, "Entries")).child(ui.text(count).text_size(islands.caption_size).text_color(look.faint))
+    ui.column(ui.div()).gap(6.0).child(title).child(header).child(boxed)
+}
+
+fn backup_objects(look: islands.Theme, form: ui.Signal[BackupForm], held: BackupForm) -> ui.Element[] {
+    var items: ui.Element[] = []
+    if backup.tool_of(held.choices) == backup.Tool.Restore {
+        items.push(backup_entries(look, form, held))
+    }
+    for field in backup_settings(look, form, held, backup.Page.Objects) {
+        items.push(field)
+    }
+    if backup.shows_children(held.choices) {
+        let toggled = fn() { backup_update(form, backup_form_children) }
+        items.push(islands.checkbox(look, "backup-children", "Tables include their partitions and child tables", held.choices.children, toggled))
+    }
+    items
+}
+
+fn backup_page_items(look: islands.Theme, state: ui.Signal[Shell], form: ui.Signal[BackupForm], held: BackupForm) -> ui.Element[] {
+    var items = match held.page {
+        General => backup_general(look, state, form, held)
+        Content => backup_content(look, form, held)
+        Options => backup_options(look, form, held)
+        Objects => backup_objects(look, form, held)
+    }
+    if items.len == 0 {
+        items.push(backup_hint(look, "{backup.tool_program(backup.tool_of(held.choices))} takes no choices here.", look.faint))
+    }
+    items
+}
+
+fn backup_page_focus(cx: ui.Context, held: BackupForm, page: backup.Page) {
+    if page == backup.Page.General {
+        ui.set_focus(cx, "backup-file-entry")
+        return
+    }
+    if page == backup.Page.Objects && held.choices.contents != none && backup.tool_of(held.choices) == backup.Tool.Restore {
+        ui.set_focus(cx, "backup-filter-entry")
+    }
+}
+
+fn backup_tabs(look: islands.Theme, cx: ui.Context, form: ui.Signal[BackupForm], held: BackupForm) -> ui.Element {
+    var tabs: ui.Element[] = []
+    for page in backup.all_pages() {
+        let picked = fn() {
+            backup_update(form, fn(backup_form: BackupForm) -> BackupForm { backup_form_page(backup_form, page) })
+            backup_page_focus(cx, ui.get(form), page)
+        }
+        tabs.push(islands.tab(look, "backup-page-{backup_slug(backup.page_label(page))}", backup.page_label(page), held.page == page, picked))
+    }
+    ui.column(ui.div()).shrink(0.0).child(islands.tabs(tabs)).child(islands.line(look))
+}
+
+fn backup_command(look: islands.Theme, held: BackupForm) -> ui.Element {
+    let box = ui.column(ui.div()).id("backup-command").max_height(backup_command_height).overflow_y_scroll().padding(islands.step(2.0)).rounded(islands.radius).background(look.control).font_family(islands.code_font).text_size(islands.small_size).child(ui.text(backup_command_shown(held)).wrapping()).scrollbar(islands.scrollbars(look))
+    ui.column(ui.div()).gap(6.0).child(islands.field_label(look, "Command")).child(box)
+}
+
+fn backup_footer(look: islands.Theme, cx: ui.Context, state: ui.Signal[Shell], form: ui.Signal[BackupForm], held: BackupForm) -> ui.Element {
+    let note = backup_note(held)
+    let colour = if note.problem { look.danger } else { look.faint }
+    var words: ui.Element[] = []
+    if note.problem {
+        words.push(islands.small_icon_in("circle-exclamation-point", colour))
+    }
+    words.push(ui.div().min_width(0.0).overflow_hidden().child(ui.text(note.text).nowrap().ellipsis()))
+    let message = ui.row(ui.div()).id("backup-note").grow(1.0).min_width(0.0).items_center().gap(6.0).text_size(islands.small_size).text_color(colour).children(words)
+    let action = if held.choices.request.restoring { "Restore" } else { "Back up" }
+    let kind = if note.problem { islands.ButtonKind.Unavailable } else { islands.ButtonKind.Primary }
+    let cancel = islands.button(look, "dialog-cancel", "Cancel", islands.ButtonKind.Secondary, fn() { ui.close_overlay(cx, backup_dialog_id) })
+    let run = islands.button(look, "dialog-save", action, kind, fn() { backup_run(state, form) })
+    ui.row(ui.div()).items_center().gap(islands.step(2.0)).padding_top(12.0).border_top(1.0).border_color(look.border).child(message).child(cancel).child(run)
+}
+
+fn backup_keys(cx: ui.Context, state: ui.Signal[Shell], form: ui.Signal[BackupForm]) -> fn(platform.KeyEvent) -> bool {
+    let escape = islands.escape_key(fn() { ui.close_overlay(cx, backup_dialog_id) })
+    fn(event: platform.KeyEvent) -> bool {
+        if escape(event) {
+            return true
+        }
+        if event.pressed && event.modifiers.control {
+            match event.key {
+                Named(named) => {
+                    match named {
+                        Enter => {
+                            backup_run(state, form)
+                            return true
+                        }
+                        _ => {}
+                    }
+                }
+                Character(_) => {}
+            }
+        }
+        false
+    }
+}
+
+fn backup_card(look: islands.Theme, cx: ui.Context, state: ui.Signal[Shell], form: ui.Signal[BackupForm]) -> ui.Element {
+    let held = ui.get(form)
+    let close = islands.tooltip(look, islands.icon_button(look, "backup-close", "x", fn() { ui.close_overlay(cx, backup_dialog_id) }), "Close (Escape)")
+    let heading = ui.row(ui.div()).items_center().justify_between().child(ui.text(backup.request_title(held.choices.request)).text_size(islands.heading_size).font_weight(islands.semibold)).child(close)
+    let page = ui.column(ui.div()).id("backup-page").height(backup_page_height).overflow_y_scroll().gap(islands.step(3.0)).children(backup_page_items(look, state, form, held)).scrollbar(islands.scrollbars(look))
+    ui.column(islands.popover(look)).id("{backup_dialog_id}-card").width(backup_width).shrink(1.0).padding(islands.step(5.0)).gap(islands.step(3.0)).text_color(look.text).text_size(islands.body_size).font_family(islands.ui_font).on_key(backup_keys(cx, state, form)).child(heading).child(backup_tabs(look, cx, form, held)).child(page).child(backup_command(look, held)).child(backup_hint(look, backup_note_text, look.faint)).child(backup_footer(look, cx, state, form, held))
+}
+
+/// Reports a failure to start in the Servers status strip.
+pub fn backup_reported(state: ui.Signal[Shell], reason: str) {
+    ui.update(state, fn(shell: Shell) -> Shell { tree_with(shell, tree_reported(shell.servers.tree, reason, true)) })
+}
+
+/// Starts what the dialog's choices plan as a job and closes the dialog. A choice that makes no plan, or a program that is missing, starts nothing.
+pub fn backup_run(state: ui.Signal[Shell], form: ui.Signal[BackupForm]) {
+    let held = ui.get(form)
+    if backup_missing_tool(held) != none {
+        return
+    }
+    let plan = backup_planned(held).plan ?? return
+    let shell = ui.get(state)
+    let cx = shell.host.context ?? return
+    ui.close_overlay(cx, backup_dialog_id)
+    let failure = jobs_plan_started(state, held.server, plan)
+    match failure {
+        some(reason) => backup_reported(state, reason)
+        none => {}
+    }
+}
+
+/// Opens the backup or restore dialog for the PostgreSQL server `server`, with the choices a request starts from.
+pub fn backup_opened(state: ui.Signal[Shell], server: str, request: backup.Request) {
+    let shell = ui.get(state)
+    let cx = shell.host.context ?? return
+    let look = islands.theme(shell.scheme)
+    let documents = win32.documents_folder() ?? ""
+    let form = ui.signal(cx, backup_form_new(server, request, documents))
+    ui.open_dialog(cx, backup_dialog_id, fn() -> ui.Element { backup_card(look, cx, state, form) })
+    ui.set_focus(cx, "backup-file-entry")
+    backup_probe_started(state, form)
+}

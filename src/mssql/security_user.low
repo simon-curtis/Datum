@@ -1,0 +1,162 @@
+import std/text
+
+pub enum UserKind {
+    ForLogin
+    WithoutLogin
+    WithPassword
+    Windows
+}
+
+pub struct UserSpec {
+    pub database: str
+    pub name: str
+    pub kind: UserKind
+    pub login: str
+    pub password: str
+    pub default_schema: str
+    pub owned_schemas: str[]
+    pub roles: str[]
+}
+
+/// A new user of `kind` in `database`, with nothing chosen yet.
+pub fn security_user_new(database: str, kind: UserKind) -> UserSpec {
+    UserSpec { database, name: "", kind, login: "", password: "", default_schema: "", owned_schemas: [], roles: [] }
+}
+
+/// Why the user cannot be saved as it stands, or none. `creating` is true for a user that does not exist yet.
+pub fn security_user_error(spec: UserSpec, creating: bool) -> str? {
+    match security_name_error(spec.name, "user") {
+        some(reason) => return some(reason)
+        none => {}
+    }
+    if !creating {
+        return none
+    }
+    if spec.kind == UserKind.ForLogin && text.trim(spec.login) == "" {
+        return some("Choose the login the user is for")
+    }
+    if spec.kind == UserKind.WithPassword && spec.password == "" {
+        return some("A user with a password needs one")
+    }
+    none
+}
+
+fn security_schema_option(schema: str) -> str {
+    if schema == "" {
+        return ""
+    }
+    "DEFAULT_SCHEMA = {identifier(schema)}"
+}
+
+fn security_user_create_step(spec: UserSpec) -> SecurityStep {
+    let name = identifier(spec.name)
+    let schema = security_schema_option(spec.default_schema)
+    match spec.kind {
+        ForLogin => {
+            let tail = if schema == "" { "" } else { " WITH {schema}" }
+            security_step("CREATE USER {name} FOR LOGIN {identifier(spec.login)}{tail}")
+        }
+        WithoutLogin => {
+            let tail = if schema == "" { "" } else { " WITH {schema}" }
+            security_step("CREATE USER {name} WITHOUT LOGIN{tail}")
+        }
+        Windows => {
+            let tail = if schema == "" { "" } else { " WITH {schema}" }
+            security_step("CREATE USER {name}{tail}")
+        }
+        WithPassword => {
+            let rest = if schema == "" { "" } else { ", {schema}" }
+            security_secret_step("CREATE USER {name} WITH PASSWORD = {literal(spec.password)}{rest}", "CREATE USER {name} WITH PASSWORD = {literal(security_mask)}{rest}")
+        }
+    }
+}
+
+fn security_schema_owner_step(schema: str, owner: str) -> SecurityStep {
+    security_step("ALTER AUTHORIZATION ON SCHEMA::{identifier(schema)} TO {identifier(owner)}")
+}
+
+fn security_scoped_all(database: str, steps: SecurityStep[]) -> SecurityStep[] {
+    var scoped: SecurityStep[] = []
+    for step in steps {
+        scoped.push(security_in_database(database, step))
+    }
+    scoped
+}
+
+/// The steps that create the user, give it the schemas it owns and add it to its database roles.
+pub fn security_user_create(spec: UserSpec) -> SecurityStep[] {
+    var steps: SecurityStep[] = [security_user_create_step(spec)]
+    for schema in spec.owned_schemas {
+        steps.push(security_schema_owner_step(schema, spec.name))
+    }
+    for step in security_roles_of("ROLE", spec.name, [], spec.roles) {
+        steps.push(step)
+    }
+    security_scoped_all(spec.database, steps)
+}
+
+/// The steps that bring a user from `before` to `after`: a new default schema, a new password for a user that has one, schemas taken over or handed back to `dbo`, then roles dropped and added.
+pub fn security_user_alter(before: UserSpec, after: UserSpec) -> SecurityStep[] {
+    var steps: SecurityStep[] = []
+    if after.default_schema != "" && after.default_schema != before.default_schema {
+        steps.push(security_step("ALTER USER {identifier(after.name)} WITH {security_schema_option(after.default_schema)}"))
+    }
+    if after.kind == UserKind.WithPassword && after.password != "" {
+        let name = identifier(after.name)
+        steps.push(security_secret_step("ALTER USER {name} WITH PASSWORD = {literal(after.password)}", "ALTER USER {name} WITH PASSWORD = {literal(security_mask)}"))
+    }
+    for schema in security_removed(before.owned_schemas, after.owned_schemas) {
+        steps.push(security_schema_owner_step(schema, "dbo"))
+    }
+    for schema in security_added(before.owned_schemas, after.owned_schemas) {
+        steps.push(security_schema_owner_step(schema, after.name))
+    }
+    for step in security_roles_of("ROLE", after.name, before.roles, after.roles) {
+        steps.push(step)
+    }
+    security_scoped_all(after.database, steps)
+}
+
+/// The statement that drops the user `name` from `database`.
+pub fn security_user_drop(database: str, name: str) -> SecurityStep {
+    security_in_database(database, security_step("DROP USER {identifier(name)}"))
+}
+
+/// The statement that maps the user `name` of `database` to `login`.
+pub fn security_user_map(database: str, name: str, login: str) -> SecurityStep {
+    security_in_database(database, security_step("ALTER USER {identifier(name)} WITH LOGIN = {identifier(login)}"))
+}
+
+pub struct DatabaseRoleSpec {
+    pub database: str
+    pub name: str
+    pub owner: str
+    pub members: str[]
+}
+
+/// The steps that create a database role with its owner and members.
+pub fn security_role_create(spec: DatabaseRoleSpec) -> SecurityStep[] {
+    let owner = if spec.owner == "" { "" } else { " AUTHORIZATION {identifier(spec.owner)}" }
+    var steps: SecurityStep[] = [security_step("CREATE ROLE {identifier(spec.name)}{owner}")]
+    for step in security_member_steps("ROLE", spec.name, [], spec.members) {
+        steps.push(step)
+    }
+    security_scoped_all(spec.database, steps)
+}
+
+/// The steps that bring a database role from `before` to `after`: a new owner when one is named and differs, then the members dropped and added.
+pub fn security_role_alter(before: DatabaseRoleSpec, after: DatabaseRoleSpec) -> SecurityStep[] {
+    var steps: SecurityStep[] = []
+    if after.owner != "" && after.owner != before.owner {
+        steps.push(security_step("ALTER AUTHORIZATION ON ROLE::{identifier(after.name)} TO {identifier(after.owner)}"))
+    }
+    for step in security_member_steps("ROLE", after.name, before.members, after.members) {
+        steps.push(step)
+    }
+    security_scoped_all(after.database, steps)
+}
+
+/// The statement that drops the user-defined database role `name` from `database`.
+pub fn security_role_drop(database: str, name: str) -> SecurityStep {
+    security_in_database(database, security_step("DROP ROLE {identifier(name)}"))
+}

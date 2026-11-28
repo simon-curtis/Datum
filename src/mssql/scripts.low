@@ -1,0 +1,249 @@
+import core
+import std/slices
+import std/text
+
+pub struct Edge {
+    pub from: i64
+    pub to: i64
+}
+
+pub fn altered(definition: str) -> str {
+    let found = tokenize(definition) catch {
+        _ => return definition
+    }
+    for token in found {
+        match token {
+            Word(word, offset) => {
+                if word != "CREATE" {
+                    return definition
+                }
+                let head = definition[..offset]
+                let tail = definition[offset + 6..]
+                return "{head}ALTER{tail}"
+            }
+            _ => continue
+        }
+    }
+    definition
+}
+
+pub fn module_header(ansi_nulls: bool, quoted_identifier: bool) -> str {
+    let nulls = if ansi_nulls { "ON" } else { "OFF" }
+    let quoted = if quoted_identifier { "ON" } else { "OFF" }
+    "SET ANSI_NULLS {nulls}\nGO\nSET QUOTED_IDENTIFIER {quoted}\nGO\n"
+}
+
+fn keyword(folder: core.Folder) -> str {
+    match folder {
+        Tables => "TABLE"
+        Views => "VIEW"
+        Functions => "FUNCTION"
+        Procedures => "PROCEDURE"
+    }
+}
+
+fn satisfied(wanted: i64[], done: bool[]) -> bool {
+    for index in wanted {
+        if !done[index] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn order(names: i64[], edges: Edge[]) -> i64[] {
+    let position: [str: i64] = [:]
+    var needs: i64[][] = []
+    var done: bool[] = []
+    for index in 0..names.len {
+        position["{names[index]}"] = index
+        needs.push([])
+        done.push(false)
+    }
+    for edge in edges {
+        if edge.from == edge.to {
+            continue
+        }
+        let from = position["{edge.from}"] ?? continue
+        let to = position["{edge.to}"] ?? continue
+        needs[from].push(to)
+    }
+    var placed: i64[] = []
+    for placed.len < names.len {
+        var ready: i64[] = []
+        for index in 0..names.len {
+            if !done[index] && satisfied(needs[index], done) {
+                ready.push(index)
+            }
+        }
+        if ready.len == 0 {
+            for index in 0..names.len {
+                if !done[index] {
+                    ready.push(index)
+                }
+            }
+        }
+        for index in ready {
+            done[index] = true
+            placed.push(names[index])
+        }
+    }
+    placed
+}
+
+pub fn user_tables(scope: str) -> str {
+    "IN (SELECT o.object_id FROM {scope}.sys.tables o WHERE o.is_ms_shipped = 0)"
+}
+
+pub fn drop_script(folder: core.Folder, qualified: str) -> str {
+    "DROP {keyword(folder)} {qualified};"
+}
+
+pub fn module_query(scope: str, id: str) -> str {
+    "SELECT m.definition, m.uses_ansi_nulls, m.uses_quoted_identifier FROM {scope}.sys.sql_modules m WHERE m.object_id = {id}"
+}
+
+pub fn module_script(row: core.Cell[], alter: bool) -> str {
+    let definition = trim_white_space(cell(row, 0))
+    var body = definition
+    if alter {
+        body = altered(definition)
+    }
+    let header = module_header(flag(row, 1), flag(row, 2))
+    "{header}{body}\nGO"
+}
+
+pub fn parameters_query(scope: str, id: str) -> str {
+    let type_of_parameter = text.replace(type_expression, "c.", "p.")
+    "SELECT p.name, {type_of_parameter} FROM {scope}.sys.parameters p JOIN {scope}.sys.types t ON t.user_type_id = p.user_type_id WHERE p.object_id = {id} AND p.parameter_id > 0 ORDER BY p.parameter_id"
+}
+
+pub fn execute_script(qualified: str, parameters: core.Cell[][]) -> str {
+    var lines: str[] = []
+    for row in parameters {
+        let name = cell(row, 0)
+        lines.push("    {name} = <{name}, {cell(row, 1)},>")
+    }
+    if lines.len == 0 {
+        return "EXECUTE {qualified};"
+    }
+    let arguments = text.join(lines, ",\n")
+    "EXECUTE {qualified}\n{arguments};"
+}
+
+fn column_list(columns: Column[]) -> str {
+    var names: str[] = []
+    for column in columns {
+        names.push(identifier(column.name))
+    }
+    text.join(names, ", ")
+}
+
+fn writable_columns(columns: Column[]) -> Column[] {
+    var writable: Column[] = []
+    for column in columns {
+        if column_writable(column) {
+            writable.push(column)
+        }
+    }
+    writable
+}
+
+pub fn rows_script(script: core.Script, qualified: str, columns: Column[]) -> str {
+    let writable = writable_columns(columns)
+    match script {
+        Rows(limit, newest) => {
+            var top = ""
+            match limit {
+                some(count) => {
+                    top = "TOP ({count}) "
+                }
+                none => {}
+            }
+            let direction = if newest { " DESC" } else { "" }
+            "SELECT {top}{column_list(columns)}\nFROM {qualified}\nORDER BY 1{direction};"
+        }
+        Select => "SELECT TOP (1000) {column_list(columns)}\nFROM {qualified};"
+        Insert => {
+            var placeholders: str[] = []
+            for column in writable {
+                placeholders.push(column_placeholder(column))
+            }
+            "INSERT INTO {qualified} ({column_list(writable)})\nVALUES ({text.join(placeholders, ", ")});"
+        }
+        Update => {
+            var assignments: str[] = []
+            for column in writable {
+                assignments.push("{identifier(column.name)} = {column_placeholder(column)}")
+            }
+            "UPDATE {qualified}\nSET {text.join(assignments, ",\n    ")}\nWHERE <search condition,,>;"
+        }
+        _ => "DELETE FROM {qualified}\nWHERE <search condition,,>;"
+    }
+}
+
+pub fn schemas_query(scope: str) -> str {
+    "SELECT s.name FROM {scope}.sys.schemas s WHERE s.schema_id BETWEEN 5 AND 16383 ORDER BY s.name"
+}
+
+pub fn modules_query(scope: str) -> str {
+    "SELECT o.object_id, m.definition, m.uses_ansi_nulls, m.uses_quoted_identifier FROM {scope}.sys.objects o JOIN {scope}.sys.sql_modules m ON m.object_id = o.object_id WHERE o.is_ms_shipped = 0 AND o.type IN ('V', 'FN', 'IF', 'TF', 'P', 'TR') ORDER BY o.object_id"
+}
+
+pub fn dependencies_query(scope: str) -> str {
+    "SELECT d.referencing_id, d.referenced_id FROM {scope}.sys.sql_expression_dependencies d WHERE d.referenced_id IS NOT NULL"
+}
+
+fn edges_of(rows: core.Cell[][]) -> Edge[] {
+    var edges: Edge[] = []
+    for row in rows {
+        let from = text.parse_int(cell(row, 0)) catch {
+            _ => continue
+        }
+        let to = text.parse_int(cell(row, 1)) catch {
+            _ => continue
+        }
+        edges.push(Edge { from, to })
+    }
+    edges
+}
+
+pub fn generate_script(database: str, schemas: core.Cell[][], tables: Table[], modules: core.Cell[][], dependencies: core.Cell[][]) -> str {
+    let scope = identifier(database)
+    var parts = ["-- Script of {database}: schemas, tables, keys, indexes, views, functions, procedures and triggers\nUSE {scope};\nGO"]
+    for row in schemas {
+        parts.push("CREATE SCHEMA {identifier(cell(row, 0))};\nGO")
+    }
+    var foreign_keys: str[] = []
+    for table in tables {
+        var statements = [table_create(table)]
+        for statement in table_index_statements(table) {
+            statements.push(statement)
+        }
+        parts.push("{text.join(statements, "\n")}\nGO")
+        for statement in table_foreign_key_statements(table) {
+            foreign_keys.push(statement)
+        }
+    }
+    if foreign_keys.len > 0 {
+        parts.push("{text.join(foreign_keys, "\n")}\nGO")
+    }
+    let by_id: [str: core.Cell[]] = [:]
+    var ids: i64[] = []
+    for row in modules {
+        let id = text.parse_int(cell(row, 0)) catch {
+            _ => continue
+        }
+        if by_id["{id}"] == none {
+            ids.push(id)
+        }
+        by_id["{id}"] = row
+    }
+    slices.sort(mut ids)
+    for id in order(ids, edges_of(dependencies)) {
+        let row = by_id["{id}"] ?? continue
+        let header = module_header(flag(row, 2), flag(row, 3))
+        parts.push("{header}{trim_white_space(cell(row, 1))}\nGO")
+    }
+    text.join(parts, "\n\n")
+}

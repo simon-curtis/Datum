@@ -1,0 +1,356 @@
+import core
+import mssql
+import plan
+import profiles
+import sql
+import std/slices
+import std/text
+import std/ui
+
+pub const engine_missing_reason: str = "The connection is not in Servers"
+
+pub struct EngineSelected {
+    pub text: str
+    pub line: i64
+}
+
+fn engine_before(text_position: ui.TextPosition, position: ui.TextPosition) -> bool {
+    text_position.line < position.line || (text_position.line == position.line && text_position.column <= position.column)
+}
+
+fn engine_clamped(column: i64, size: i64) -> i64 {
+    match column {
+        < 0 => 0
+        > size => size
+        _ => column
+    }
+}
+
+fn engine_selected_lines(tab: Tab, from: ui.TextPosition, to: ui.TextPosition) -> str {
+    var parts: str[] = []
+    for line in from.line..to.line + 1 {
+        let content = tab_line_text(tab, line)
+        var begin = 0
+        var end = content.len
+        if line == from.line {
+            begin = engine_clamped(from.column, content.len)
+        }
+        if line == to.line {
+            end = engine_clamped(to.column, content.len)
+        }
+        if begin < end {
+            parts.push(content[begin..end])
+        } else {
+            parts.push("")
+        }
+    }
+    text.join(parts, "\n")
+}
+
+pub fn engine_selected(shell: Shell, tab: Tab) -> EngineSelected? {
+    let cx = shell.host.context ?? return none
+    let selection = ui.text_area_selection(cx, editor_key(tab.id))
+    if selection.anchor.line == selection.caret.line && selection.anchor.column == selection.caret.column {
+        return none
+    }
+    var from = selection.anchor
+    var to = selection.caret
+    if !engine_before(from, to) {
+        from = selection.caret
+        to = selection.anchor
+    }
+    let selected = engine_selected_lines(tab, from, to)
+    let chosen = EngineSelected { text: selected, line: from.line + 1 }
+    some(chosen)
+}
+
+fn engine_batches(script: str, line: i64) -> mssql.Batch[] {
+    var batches: mssql.Batch[] = []
+    let source = sql.source_of(script)
+    for found in sql.batches(source, line) {
+        let batch = mssql.Batch { text: found.body, line: found.line, repeat: found.repeat }
+        batches.push(batch)
+    }
+    batches
+}
+
+pub fn engine_work(dialect: sql.Dialect, script: str, line: i64) -> EngineWork {
+    if dialect == sql.Dialect.Postgres {
+        return EngineWork.Script(script, line)
+    }
+    let batches = engine_batches(script, line)
+    EngineWork.Batches(batches)
+}
+
+fn text_lines(body: str) -> i64 {
+    text.count(text.trim_end(body), "\n") + 1
+}
+
+/// The lines each batch of `work` spans, in the order they run.
+pub fn engine_work_lines(work: EngineWork) -> i64[] {
+    var lines: i64[] = []
+    match work {
+        Batches(batches) => {
+            for batch in batches {
+                lines.push(text_lines(batch.text))
+            }
+        }
+        Script(script, _) => lines.push(text_lines(script))
+        Ending(_) => {}
+    }
+    lines
+}
+
+pub fn engine_work_batches(work: EngineWork) -> i64 {
+    match work {
+        Batches(batches) => {
+            if batches.len == 0 {
+                return 1
+            }
+            batches.len
+        }
+        Script(_, _) => 1
+        Ending(_) => 1
+    }
+}
+
+fn engine_profile(list: ServerList, id: str) -> profiles.Profile? {
+    for profile in list.items {
+        if profile.id == id {
+            return profile
+        }
+    }
+    none
+}
+
+pub fn engine_statement(shell: Shell, tab: Tab) -> EngineSelected? {
+    let cx = shell.host.context ?? return none
+    let caret = ui.text_area_selection(cx, editor_key(tab.id)).caret
+    let body = tab_body(tab)
+    let source = sql.source_of(body)
+    let syntax = sql.pending(tab_dialect(tab))
+    let _ = sql.install(syntax, sql.version(syntax), tab.lines)
+    let found = sql.around(source, syntax, sql.line_start(source, caret.line) + caret.column)
+    if found.end <= found.start {
+        return none
+    }
+    some(EngineSelected { text: body[found.start..found.end], line: sql.line_at(source, found.start) + 1 })
+}
+
+fn engine_profile_on(list: ServerList, target: Target) -> profiles.Profile? {
+    var profile = engine_profile(list, target.id) ?? return none
+    profile.database = target.database ?? profile.database
+    some(profile)
+}
+
+fn engine_environment_endpoint(shell: Shell, target: Target) -> profiles.Endpoint? {
+    if target.id != environment_id {
+        return none
+    }
+    let environment = shell.servers.environment ?? return none
+    some(environment_endpoint(environment, target.database))
+}
+
+pub fn engine_tab_key(tab: i64) -> str {
+    "{engine_tab_prefix}{tab}"
+}
+
+/// The session a tab runs on, opened when it has none yet. A link that is open or opening is kept whatever database the tab has since chosen.
+pub fn engine_tab_link(shell: Shell, tab: i64, target: Target) -> *EngineLink? {
+    let engine = shell.host.engine ?? return none
+    let key = engine_tab_key(tab)
+    let held = engine_link_find(engine, key)
+    match held {
+        some(link) => {
+            if !engine_link_closed(link) {
+                return some(link)
+            }
+        }
+        none => {}
+    }
+    let endpoint = engine_environment_endpoint(shell, target)
+    match endpoint {
+        some(found) => return some(engine.engine_link_for_endpoint(key, engine_link_source(environment_id, target.kind, target.database ?? ""), found))
+        none => {}
+    }
+    let profile = engine_profile_on(shell.servers, target) ?? return none
+    let store = shell.servers.store ?? return none
+    some(engine.engine_link_for(key, store, profile))
+}
+
+fn engine_request_for(shell: Shell, tab: Tab, target: Target, script: str, work: EngineWork, plan_option: str?, explained: bool) -> RunRequest {
+    let cancel = core.new_cancel()
+    let profile = engine_profile_on(shell.servers, target)
+    let endpoint = engine_environment_endpoint(shell, target)
+    RunRequest { script, work, target, dialect: tab_dialect(tab), cancel, profile, store: shell.servers.store, endpoint, tab: tab.id, autocommit: tab.transactions.autocommit, transactions: some(chan[i64](1)), plan_option, explained }
+}
+
+pub fn engine_request(shell: Shell, tab: Tab, target: Target, part: EngineSelected?) -> RunRequest {
+    var script = tab_body(tab)
+    var line = 1
+    match part {
+        some(chosen) => {
+            script = chosen.text
+            line = chosen.line
+        }
+        none => {}
+    }
+    let work = engine_work(tab_dialect(tab), script, line)
+    engine_request_for(shell, tab, target, script, work, none, false)
+}
+
+/// The request that runs the saved changes and the query after them as one batch, so no line of either can split the transaction the changes run in.
+pub fn engine_saving_request(shell: Shell, tab: Tab, target: Target, script: str) -> RunRequest {
+    var work = EngineWork.Script(script, 1)
+    if tab_dialect(tab) != sql.Dialect.Postgres {
+        work = EngineWork.Batches([mssql.Batch { text: script, line: 1, repeat: 1 }])
+    }
+    engine_request_for(shell, tab, target, script, work, none, false)
+}
+
+/// The request that explains `part`. Postgres is sent an EXPLAIN statement carrying the tab's options. SQL Server is sent the batches between the settings that make it return its showplan.
+pub fn engine_explain_request(shell: Shell, tab: Tab, target: Target, part: EngineSelected, analyze: bool) -> RunRequest {
+    if tab_dialect(tab) == sql.Dialect.Postgres {
+        let statement = plan.options_statement(tab.plan_options, analyze, part.text)
+        let script = EngineWork.Script(statement, part.line)
+        return engine_request_for(shell, tab, target, statement, script, none, true)
+    }
+    let found = engine_batches(part.text, part.line)
+    let wrapped = plan.showplan_wrap(found, some(analyze), part.line)
+    let work = EngineWork.Batches(wrapped)
+    let option = plan.showplan_option(analyze)
+    engine_request_for(shell, tab, target, part.text, work, some(option), true)
+}
+
+fn engine_tab_replaced(tabs: Tabs, index: i64, tab: Tab) -> Tabs {
+    var next = tabs
+    var items: Tab[] = []
+    for at, existing in tabs.items {
+        items.push(if at == index { tab } else { existing })
+    }
+    next.items = items
+    next
+}
+
+pub fn engine_tabs_started(tabs: Tabs, now: i64, batches: i64, batch_lines: i64[], cancel: *core.Cancel, text: str, read_only: bool, target: Target, dialect: sql.Dialect) -> Tabs {
+    let ran = tabs_ran(tabs, now, batches)
+    var tab = tabs_active(ran) ?? return ran
+    var run = tab.run ?? return ran
+    run.cancel = some(cancel)
+    run.counting = true
+    run.text = some(text)
+    run.batch_lines = batch_lines
+    run.revision = tab.revision
+    run.read_only = read_only
+    run.target = some(target)
+    run.dialect = dialect
+    tab.run = run
+    tab.results_hidden = false
+    engine_tab_replaced(ran, ran.active, tab)
+}
+
+fn engine_tabs_cancelling(tabs: Tabs, id: i64, output: *core.Output) -> Tabs {
+    for index, tab in tabs.items {
+        if tab.id != id || tab.output != output {
+            continue
+        }
+        var run = tab.run ?? continue
+        run.cancelling = true
+        var changed = tab
+        changed.run = some(run)
+        return engine_tab_replaced(tabs, index, changed)
+    }
+    tabs
+}
+
+pub fn engine_run_waiting(run: Run) -> bool {
+    run.elapsed == none && !run.cancelling
+}
+
+pub fn engine_cancel_active(state: ui.Signal[Shell]) {
+    let before = ui.get(state)
+    let tab = tabs_active(before.tabs) ?? return
+    let run = tab.run ?? return
+    let cancel = run.cancel ?? return
+    if !engine_run_waiting(run) || !tab.tab_running() {
+        return
+    }
+    spawn core.cancel_request(cancel)
+    let id = tab.id
+    let output = tab.output
+    ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, engine_tabs_cancelling(shell.tabs, id, output)) })
+}
+
+pub fn engine_tabs_pruned(shell: Shell) {
+    let engine = shell.host.engine ?? return
+    var keys: str[] = []
+    for tab in shell.tabs.items {
+        keys.push(engine_tab_key(tab.id))
+    }
+    engine.engine_links_keeping(engine_tab_prefix, fn(key: str) -> bool { slices.contains(keys, key) })
+}
+
+/// Closes the session a tab runs on, so the server rolls back what it holds open.
+pub fn engine_tab_released(shell: Shell, tab: i64) {
+    let engine = shell.host.engine ?? return
+    engine.engine_link_release(engine_tab_key(tab))
+}
+
+fn engine_refused(job: EngineJob, reason: str) {
+    job.engine_job_lost(reason)
+    engine_job_ended(job, 0)
+}
+
+fn engine_sent(link: *EngineLink, job: EngineJob) {
+    match engine_submit(link, job) {
+        some(reason) => engine_refused(job, reason)
+        none => {}
+    }
+}
+
+fn engine_dispatch_environment(engine: *Engine, request: RunRequest, endpoint: profiles.Endpoint, job: EngineJob) {
+    let key = engine_tab_key(request.tab)
+    let link = engine.engine_link_for_endpoint(key, engine_link_source(environment_id, request.target.kind, request.target.database ?? ""), endpoint)
+    engine_sent(link, job)
+}
+
+fn engine_dispatch(engine: *Engine, request: RunRequest, output: *core.Output) {
+    let job = EngineJob { work: request.work, output, cancel: request.cancel, transactions: request.transactions, autocommit: some(request.autocommit), plan_option: request.plan_option }
+    match request.endpoint {
+        some(endpoint) => {
+            engine.engine_dispatch_environment(request, endpoint, job)
+            return
+        }
+        none => {}
+    }
+    let profile = request.profile ?? {
+        engine_refused(job, engine_missing_reason)
+        return
+    }
+    let store = request.store ?? {
+        engine_refused(job, engine_missing_reason)
+        return
+    }
+    let key = engine_tab_key(request.tab)
+    let link = engine.engine_link_for(key, store, profile)
+    engine_sent(link, job)
+}
+
+/// Commits or rolls back what the tab's session holds open, answering on `done` with why the session refused, or none once it took, and whether it committed. The job queues behind whatever the session already has waiting.
+pub fn engine_end_transaction(engine: *Engine, tab: i64, output: *core.Output, commit: bool, done: chan[EngineSettled]) {
+    let job = EngineJob { work: EngineWork.Ending(commit), output, cancel: core.new_cancel(), ended: some(done) }
+    let link = engine_link_find(engine, engine_tab_key(tab))
+    match link {
+        some(found) => {
+            match engine_submit(found, job) {
+                some(reason) => engine_job_settled(job, some(reason), false)
+                none => {}
+            }
+        }
+        none => engine_job_settled(job, some(engine_ending_closed_reason), false)
+    }
+}
+
+pub fn engine_runner(engine: *Engine) -> Runner {
+    Runner { start: fn(request: RunRequest, output: *core.Output) { engine.engine_dispatch(request, output) } }
+}

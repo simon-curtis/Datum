@@ -1,0 +1,455 @@
+import islands = std/ui/islands
+import pg
+import profiles
+import std/builder
+import std/io
+import std/sync
+import std/testing
+import std/text
+import std/ui
+import std/ui/platform
+
+const psql_test_database: str = "sales"
+
+struct PsqlFake {
+    lock: sync.Mutex
+    out: chan[str]
+    err: chan[str]
+    sent: str
+    kills: i64
+    ended: bool
+    blocks: bool
+    gate: chan[bool]
+    command: pg.PsqlCommand
+}
+
+struct PsqlFakes {
+    lock: sync.Mutex
+    made: *PsqlFake[]
+    blocking: bool
+}
+
+struct PsqlWindow {
+    main: Rig
+    r: Rig
+    fakes: *PsqlFakes
+    registry: *PsqlRegistry
+}
+
+fn psql_fakes_new() -> *PsqlFakes {
+    new(PsqlFakes { lock: sync.mutex(), made: [], blocking: false })
+}
+
+fn psql_fake_count(fakes: *PsqlFakes) -> i64 {
+    sync.lock(fakes.lock)
+    defer sync.unlock(fakes.lock)
+    fakes.made.len
+}
+
+fn psql_fake_at(fakes: *PsqlFakes, index: i64) -> *PsqlFake {
+    sync.lock(fakes.lock)
+    defer sync.unlock(fakes.lock)
+    fakes.made[index]
+}
+
+fn psql_fake_sent(fake: *PsqlFake) -> str {
+    sync.lock(fake.lock)
+    defer sync.unlock(fake.lock)
+    fake.sent
+}
+
+fn psql_fake_kills(fake: *PsqlFake) -> i64 {
+    sync.lock(fake.lock)
+    defer sync.unlock(fake.lock)
+    fake.kills
+}
+
+fn psql_fake_ends(fake: *PsqlFake) {
+    sync.lock(fake.lock)
+    let already = fake.ended
+    fake.ended = true
+    sync.unlock(fake.lock)
+    if already {
+        return
+    }
+    close(fake.out)
+    close(fake.err)
+    close(fake.gate)
+}
+
+fn psql_fake_killed(fake: *PsqlFake) {
+    sync.lock(fake.lock)
+    fake.kills += 1
+    sync.unlock(fake.lock)
+    psql_fake_ends(fake)
+}
+
+fn psql_fake_reader(feed: chan[str]) -> io.Stream {
+    let read = fn(into: u8[]) -> i64 ! io.Error {
+        let printed = select {
+            v = <-feed => v ?? return 0
+        }
+        io.copy(into, bytes(printed))
+        printed.len
+    }
+    let write = fn(data: u8[]) -> i64 ! io.Error {
+        0
+    }
+    io.Stream { read, write, close: fn() {} }
+}
+
+fn psql_fake_writer(fake: *PsqlFake) -> io.Stream {
+    let read = fn(into: u8[]) -> i64 ! io.Error {
+        0
+    }
+    let write = fn(data: u8[]) -> i64 ! io.Error {
+        if fake.blocks {
+            <-fake.gate
+        }
+        sync.lock(fake.lock)
+        fake.sent = "{fake.sent}{str(data)}"
+        sync.unlock(fake.lock)
+        data.len
+    }
+    io.Stream { read, write, close: fn() {} }
+}
+
+fn psql_fakes_starter(fakes: *PsqlFakes) -> fn(pg.PsqlCommand) -> PsqlStarted {
+    fn(command: pg.PsqlCommand) -> PsqlStarted {
+        let fake = new(PsqlFake { lock: sync.mutex(), out: chan[str](64), err: chan[str](64), sent: "", kills: 0, ended: false, blocks: fakes.blocking, gate: chan[bool](1), command })
+        sync.lock(fakes.lock)
+        fakes.made.push(fake)
+        sync.unlock(fakes.lock)
+        let process = PsqlProcess { stdin: psql_fake_writer(fake), stdout: psql_fake_reader(fake.out), stderr: psql_fake_reader(fake.err), kill: fn() { psql_fake_killed(fake) }, reap: fn() {} }
+        PsqlStarted { process: some(process), failure: none }
+    }
+}
+
+fn psql_registry_put(r: Rig, registry: *PsqlRegistry) {
+    ui.update(r.state, fn(s: Shell) -> Shell {
+        var host = s.host
+        host.psql = some(registry)
+        with_host(s, host)
+    })
+}
+
+fn psql_lines(session: *PsqlSession) -> pg.PsqlLine[] {
+    pg.psql_log_range(session.log, 0, pg.psql_log_count(session.log))
+}
+
+fn psql_has_line(session: *PsqlSession, text: str, kind: pg.PsqlKind) -> bool {
+    for line in psql_lines(session) {
+        if line.text == text && line.kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+fn psql_last_text(session: *PsqlSession) -> str {
+    let count = pg.psql_log_count(session.log)
+    if count == 0 {
+        return ""
+    }
+    let last = pg.psql_log_range(session.log, count - 1, count)
+    last[0].text
+}
+
+fn psql_window_rig() -> PsqlWindow {
+    let main = rig(settings_shell(""))
+    shot(main)
+    let post = ui.handle(main.cx)
+    let fakes = psql_fakes_new()
+    let registry = psql_registry_new(psql_fakes_starter(fakes))
+    ui.update(main.state, fn(s: Shell) -> Shell { with_host(s, Host { post: some(post), context: some(main.cx), psql: some(registry) }) })
+    let key = psql_window_key(psql_console_title("local"), psql_test_database)
+    let session = psql_session_opened(registry, main.cx, psql_test_database, false, some(pg.PsqlCommand { args: ["postgres://u@h/sales"], password: some("secret") }), "", none)
+    let title = psql_window_title(psql_console_title("local"))
+    let opening = islands.ToolWindow { title, width: 1100, height: 760 }
+    let closing = fn() { psql_registry_closed(registry, session) }
+    let w = tool_opened_closing(main.state, key, opening, psql_view(main.state, session, title), closing) ?? panic("the console window did not open")
+    let painter = tool_painter(main.state, key, psql_view(main.state, session, title))
+    let r = Rig { cx: ui.window_context(w), state: main.state, paint: painter }
+    shot(r)
+    PsqlWindow { main, r, fakes, registry }
+}
+
+fn psql_session_of(g: PsqlWindow) -> *PsqlSession {
+    sync.lock(g.registry.lock)
+    defer sync.unlock(g.registry.lock)
+    g.registry.sessions[0]
+}
+
+fn psql_waits(g: PsqlWindow, check: fn() -> bool) -> bool {
+    engine_eventually(g.r, check)
+}
+
+fn psql_enter(r: Rig) {
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(platform.NamedKey.Enter) }))
+    shot(r)
+}
+
+fn psql_escape(r: Rig) {
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(platform.NamedKey.Escape) }))
+    shot(r)
+}
+
+fn psql_typed_into_entry(r: Rig, value: str) {
+    shot(r)
+    ui.set_focus(r.cx, "{psql_entry_id}-entry")
+    typed(r, value)
+}
+
+fn psql_numbered_lines(from: i64, to: i64) -> str {
+    var out = builder.builder()
+    for n in from..to {
+        out.write("line {n}\n")
+    }
+    out.to_str()
+}
+
+fn test_choosing_psql_tool_opens_one_console_window_that_starts_psql_without_the_password_in_its_arguments(t: *testing.T) {
+    let id = "psql1"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    let fakes = psql_fakes_new()
+    let registry = psql_registry_new(psql_fakes_starter(fakes))
+    psql_registry_put(tr.r, registry)
+    let key = psql_window_key(psql_console_title(profiles_label_of(id)), pg_db)
+    pg_choose(pg_menu(tr, pg_db), "PSQL tool")
+    let first = tool_shown(ui.get(tr.r.state), key) ?? panic("the console did not open")
+    t.equal(psql_fake_count(fakes), 1)
+    let command = psql_fake_at(fakes, 0).command
+    t.is_true(command.args.len > 0)
+    for arg in command.args {
+        t.is_false(text.contains(arg, "secret"))
+    }
+    t.is_true(text.contains(command.args[0], "dbname='{pg_db}'"))
+    t.equal(command.password ?? "", "secret")
+    pg_choose(pg_menu(tr, pg_db), "PSQL tool")
+    let second = tool_shown(ui.get(tr.r.state), key) ?? panic("the console closed")
+    t.is_true(first == second)
+    t.equal(psql_fake_count(fakes), 1)
+    psql_registry_quit(registry)
+}
+
+fn profiles_label_of(id: str) -> str {
+    profiles.profile_label(pg_profile_of(id))
+}
+
+fn test_psql_lines_arrive_marked_as_output_or_error_and_a_blank_line_is_kept(t: *testing.T) {
+    let g = psql_window_rig()
+    let session = psql_session_of(g)
+    let fake = psql_fake_at(g.fakes, 0)
+    fake.out <- "one\n\ntwo\n"
+    fake.err <- "ERROR:  boom\n"
+    t.is_true(psql_waits(g, fn() -> bool { pg.psql_log_count(session.log) >= 4 }))
+    t.is_true(psql_has_line(session, "one", pg.PsqlKind.Output))
+    t.is_true(psql_has_line(session, "", pg.PsqlKind.Output))
+    t.is_true(psql_has_line(session, "two", pg.PsqlKind.Output))
+    t.is_true(psql_has_line(session, "ERROR:  boom", pg.PsqlKind.Error))
+    psql_registry_quit(g.registry)
+}
+
+fn test_psql_enter_echoes_the_text_behind_the_prompt_sends_it_to_the_process_and_empties_the_entry(t: *testing.T) {
+    let g = psql_window_rig()
+    let session = psql_session_of(g)
+    let fake = psql_fake_at(g.fakes, 0)
+    psql_typed_into_entry(g.r, "select 1")
+    t.equal(ui.get(session.input), "select 1")
+    psql_enter(g.r)
+    t.equal(ui.get(session.input), "")
+    t.is_true(psql_has_line(session, "{psql_test_database}=> select 1", pg.PsqlKind.Input))
+    t.is_true(psql_waits(g, fn() -> bool { psql_fake_sent(fake) == "select 1\n" }))
+    psql_registry_quit(g.registry)
+}
+
+fn test_psql_a_read_only_connection_refuses_a_write_shows_why_and_sends_nothing(t: *testing.T) {
+    let main = rig(settings_shell(""))
+    let fakes = psql_fakes_new()
+    let registry = psql_registry_new(psql_fakes_starter(fakes))
+    let session = psql_session_opened(registry, main.cx, psql_test_database, true, some(pg.PsqlCommand { args: ["postgres://u@h/sales"], password: none }), "", none)
+    let fake = psql_fake_at(fakes, 0)
+    ui.set(session.input, "BEGIN READ WRITE;")
+    psql_submitted(session)
+    t.is_true(psql_has_line(session, "{psql_test_database}=> BEGIN READ WRITE;", pg.PsqlKind.Input))
+    let count = pg.psql_log_count(session.log)
+    let last = pg.psql_log_range(session.log, count - 1, count)
+    t.is_true(last[0].kind == pg.PsqlKind.Error)
+    t.equal(psql_fake_sent(fake), "")
+    ui.set(session.input, "SELECT 1;")
+    psql_submitted(session)
+    t.is_true(engine_eventually(main, fn() -> bool { psql_fake_sent(fake) == "SELECT 1;\n" }))
+    psql_registry_quit(registry)
+}
+
+fn test_psql_a_full_queue_refuses_the_line_as_busy_instead_of_freezing_the_window(t: *testing.T) {
+    let main = rig(settings_shell(""))
+    let fakes = psql_fakes_new()
+    fakes.blocking = true
+    let registry = psql_registry_new(psql_fakes_starter(fakes))
+    let session = psql_session_opened(registry, main.cx, psql_test_database, false, some(pg.PsqlCommand { args: ["postgres://u@h/sales"], password: none }), "", none)
+    for n in 0..psql_commands_capacity + 8 {
+        ui.set(session.input, "select {n}")
+        psql_submitted(session)
+    }
+    t.is_true(psql_has_line(session, pg.psql_busy_text, pg.PsqlKind.Error))
+    t.is_true(psql_session_running(session))
+    psql_registry_quit(registry)
+}
+
+fn test_psql_the_scrollback_keeps_the_last_10000_lines_and_cuts_a_line_at_4000_characters(t: *testing.T) {
+    let g = psql_window_rig()
+    let session = psql_session_of(g)
+    let fake = psql_fake_at(g.fakes, 0)
+    var start = 0
+    for start < 10500 {
+        fake.out <- psql_numbered_lines(start, start + 500)
+        start += 500
+    }
+    fake.out <- "{text.repeat("x", 6000)}\n"
+    t.is_true(psql_waits(g, fn() -> bool { pg.psql_log_total(session.log) >= 10501 }))
+    t.equal(pg.psql_log_count(session.log), pg.psql_scrollback)
+    let kept = psql_lines(session)
+    t.is_true(kept[kept.len - 1].text.len < 4100)
+    t.is_true(text.starts_with(kept[kept.len - 1].text, text.repeat("x", pg.psql_line_characters)))
+    psql_registry_quit(g.registry)
+}
+
+fn test_psql_closing_the_window_kills_the_process_once_and_forgets_the_console(t: *testing.T) {
+    let g = psql_window_rig()
+    let session = psql_session_of(g)
+    let fake = psql_fake_at(g.fakes, 0)
+    t.is_true(psql_session_running(session))
+    ui.set_focus(g.r.cx, "{psql_entry_id}-entry")
+    psql_escape(g.r)
+    t.equal(psql_fake_kills(fake), 1)
+    t.is_false(psql_session_running(session))
+    t.equal(g.registry.sessions.len, 0)
+    t.is_none(tool_shown(ui.get(g.main.state), psql_window_key(psql_console_title("local"), psql_test_database)))
+    psql_session_killed(session)
+    t.equal(psql_fake_kills(fake), 1)
+}
+
+fn test_psql_quitting_the_application_kills_every_console(t: *testing.T) {
+    let g = psql_window_rig()
+    let second = psql_session_opened(g.registry, g.main.cx, "other", false, some(pg.PsqlCommand { args: ["postgres://u@h/other"], password: none }), "", none)
+    t.equal(psql_fake_count(g.fakes), 2)
+    let state = g.main.state
+    psql_quit(state)
+    t.equal(psql_fake_kills(psql_fake_at(g.fakes, 0)), 1)
+    t.equal(psql_fake_kills(psql_fake_at(g.fakes, 1)), 1)
+    t.is_false(psql_session_running(second))
+    t.equal(g.registry.sessions.len, 0)
+}
+
+fn test_psql_when_the_process_ends_by_itself_the_console_says_so_and_sends_nothing_more(t: *testing.T) {
+    let g = psql_window_rig()
+    let session = psql_session_of(g)
+    let fake = psql_fake_at(g.fakes, 0)
+    psql_fake_ends(fake)
+    t.is_true(psql_waits(g, fn() -> bool { !psql_session_running(session) && psql_last_text(session) == pg.psql_ended_text }))
+    ui.set(session.input, "select 2")
+    psql_submitted(session)
+    t.equal(psql_fake_sent(fake), "")
+    t.equal(psql_last_text(session), pg.psql_ended_text)
+    t.equal(psql_fake_kills(fake), 0)
+}
+
+fn test_psql_a_console_without_a_command_shows_why_instead_of_starting(t: *testing.T) {
+    let main = rig(settings_shell(""))
+    let fakes = psql_fakes_new()
+    let registry = psql_registry_new(psql_fakes_starter(fakes))
+    let none_command: pg.PsqlCommand? = none
+    let session = psql_session_opened(registry, main.cx, psql_test_database, false, none_command, pg.psql_postgres_only, none)
+    t.is_true(psql_has_line(session, pg.psql_postgres_only, pg.PsqlKind.Error))
+    t.is_false(psql_session_running(session))
+    t.equal(psql_fake_count(fakes), 0)
+}
+
+fn test_psql_a_start_that_fails_reports_its_reason_in_the_console(t: *testing.T) {
+    let main = rig(settings_shell(""))
+    let failing = fn(command: pg.PsqlCommand) -> PsqlStarted {
+        PsqlStarted { process: none, failure: some("psql could not be started: not found") }
+    }
+    let registry = psql_registry_new(failing)
+    let session = psql_session_opened(registry, main.cx, psql_test_database, false, some(pg.PsqlCommand { args: [], password: none }), "", none)
+    t.is_true(psql_has_line(session, "psql could not be started: not found", pg.PsqlKind.Error))
+    t.is_false(psql_session_running(session))
+}
+
+fn test_psql_killing_a_real_process_ends_the_programs_it_started_and_its_readers(t: *testing.T) {
+    let main = rig(settings_shell(""))
+    let command = pg.PsqlCommand { args: ["/c", "ping", "-n", "60", "127.0.0.1"], password: some("secret") }
+    let starter = fn(ignored: pg.PsqlCommand) -> PsqlStarted { psql_spawned("cmd.exe", command) }
+    let registry = psql_registry_new(starter)
+    let session = psql_session_opened(registry, main.cx, psql_test_database, false, some(command), "", none)
+    t.is_true(psql_session_running(session))
+    t.is_true(engine_eventually(main, fn() -> bool { pg.psql_log_count(session.log) > 0 }))
+    psql_registry_closed(registry, session)
+    t.is_false(psql_session_running(session))
+    t.is_true(engine_eventually(main, fn() -> bool { psql_has_line(session, pg.psql_ended_text, pg.PsqlKind.Input) }))
+}
+
+fn psql_hold_rig(id: str, fakes: *PsqlFakes) -> HeldRig {
+    let h = held_rig(id)
+    tree_connect_with(h.tr, pg_seeds())
+    psql_registry_put(h.tr.r, psql_registry_new(psql_fakes_starter(fakes)))
+    h
+}
+
+fn psql_hold_opened(h: HeldRig) -> *PsqlRegistry {
+    let registry = ui.get(h.tr.r.state).host.psql ?? panic("no registry")
+    pg_choose(pg_menu(h.tr, pg_db), "PSQL tool")
+    registry
+}
+
+fn test_psql_a_console_keeps_the_server_serving_after_disconnect_and_closing_it_gives_back_its_hold(t: *testing.T) {
+    let id = "psh1"
+    defer tree_sql_forgotten(id)
+    let h = psql_hold_rig(id, psql_fakes_new())
+    let registry = psql_hold_opened(h)
+    engine_disconnect(h.tr.r.state, id)
+    t.is_false(engine_connected(ui.get(h.tr.r.state), id))
+    t.is_true(held_serving(h.ended))
+    psql_registry_closed(registry, registry.sessions[0])
+    t.is_true(held_ended(h.ended))
+}
+
+fn test_psql_quitting_the_application_gives_back_the_hold_of_a_console(t: *testing.T) {
+    let id = "psh2"
+    defer tree_sql_forgotten(id)
+    let h = psql_hold_rig(id, psql_fakes_new())
+    psql_hold_opened(h)
+    engine_disconnect(h.tr.r.state, id)
+    t.is_true(held_serving(h.ended))
+    psql_quit(h.tr.r.state)
+    t.is_true(held_ended(h.ended))
+}
+
+fn test_psql_a_console_whose_process_ends_by_itself_gives_back_its_hold(t: *testing.T) {
+    let id = "psh3"
+    defer tree_sql_forgotten(id)
+    let fakes = psql_fakes_new()
+    let h = psql_hold_rig(id, fakes)
+    psql_hold_opened(h)
+    engine_disconnect(h.tr.r.state, id)
+    t.is_true(held_serving(h.ended))
+    psql_fake_ends(psql_fake_at(fakes, 0))
+    t.is_true(held_ended(h.ended))
+}
+
+fn test_psql_a_console_that_cannot_start_psql_gives_back_its_hold(t: *testing.T) {
+    let id = "psh4"
+    defer tree_sql_forgotten(id)
+    let h = held_rig(id)
+    tree_connect_with(h.tr, pg_seeds())
+    let refusing = fn(command: pg.PsqlCommand) -> PsqlStarted {
+        PsqlStarted { process: none, failure: some("psql could not be started") }
+    }
+    psql_registry_put(h.tr.r, psql_registry_new(refusing))
+    psql_hold_opened(h)
+    engine_disconnect(h.tr.r.state, id)
+    t.is_true(held_ended(h.ended))
+}

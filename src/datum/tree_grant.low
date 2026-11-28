@@ -1,0 +1,247 @@
+import core
+import islands = std/ui/islands
+import std/text
+import std/ui
+
+pub const tree_grant_dialog_id: str = "tree-grant-dialog"
+pub const tree_grant_grantee_id: str = "tree-grant-grantee"
+const tree_grant_empty: str = "-- Choose a role and at least one privilege"
+
+/// What a grant form gives or takes away privileges on: every object of a kind in a schema, the default privileges of a schema, or one object.
+pub enum TreeGrantTarget {
+    Schema(name: str)
+    Defaults(name: str)
+    Object(word: str, target: str)
+}
+
+/// What the form that grants or revokes privileges holds in its fields. `privileges` and `kinds` tick the entries of `tree_grant_privileges` and `tree_grant_kinds` for the target, in their order.
+pub struct TreeGrantValues {
+    pub target: TreeGrantTarget
+    pub grantee: str = ""
+    pub privileges: bool[] = []
+    pub kinds: bool[] = []
+    pub grant_option: bool = false
+    pub revoking: bool = false
+}
+
+fn tree_grant_table_privileges() -> str[] {
+    ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"]
+}
+
+fn tree_grant_every_privilege() -> str[] {
+    ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "USAGE", "EXECUTE"]
+}
+
+fn tree_grant_object_privileges(word: str) -> str[] {
+    match word {
+        "TABLE" => tree_grant_table_privileges()
+        "SEQUENCE" => ["USAGE", "SELECT", "UPDATE"]
+        "FUNCTION" => ["EXECUTE"]
+        "PROCEDURE" => ["EXECUTE"]
+        "SCHEMA" => ["USAGE", "CREATE"]
+        "DATABASE" => ["CONNECT", "CREATE", "TEMPORARY"]
+        _ => ["USAGE"]
+    }
+}
+
+/// The privileges the form offers for a target, in the order it lists them.
+pub fn tree_grant_privileges(target: TreeGrantTarget) -> str[] {
+    match target {
+        Schema(_) => tree_grant_every_privilege()
+        Defaults(_) => tree_grant_every_privilege()
+        Object(word, _) => tree_grant_object_privileges(word)
+    }
+}
+
+/// The kinds of object a schema form grants on all at once, in the order it lists them. An object has none.
+pub fn tree_grant_kinds(target: TreeGrantTarget) -> str[] {
+    match target {
+        Schema(_) => ["TABLES", "SEQUENCES", "FUNCTIONS"]
+        Defaults(_) => ["TABLES", "SEQUENCES", "FUNCTIONS", "TYPES"]
+        Object(_, _) => []
+    }
+}
+
+/// The privileges a form starts with ticked: SELECT, or the only one offered.
+pub fn tree_grant_privileges_ticked(target: TreeGrantTarget) -> bool[] {
+    let offered = tree_grant_privileges(target)
+    var ticked: bool[] = []
+    for privilege in offered {
+        ticked.push(privilege == "SELECT" || offered.len == 1)
+    }
+    ticked
+}
+
+/// The kinds a form starts with ticked: tables.
+pub fn tree_grant_kinds_ticked(target: TreeGrantTarget) -> bool[] {
+    var ticked: bool[] = []
+    for kind in tree_grant_kinds(target) {
+        ticked.push(kind == "TABLES")
+    }
+    ticked
+}
+
+/// The word a grant names an object by: a view, materialized view or foreign table is granted on as a table.
+pub fn tree_grant_word(word: str) -> str {
+    match word {
+        "VIEW" => "TABLE"
+        "MATERIALIZED VIEW" => "TABLE"
+        "FOREIGN TABLE" => "TABLE"
+        _ => word
+    }
+}
+
+fn tree_grant_ticked(names: str[], on: bool[]) -> str[] {
+    var chosen: str[] = []
+    for position, name in names {
+        if position < on.len && on[position] {
+            chosen.push(name)
+        }
+    }
+    chosen
+}
+
+fn tree_grant_applies(kind: str, privilege: str) -> bool {
+    match kind {
+        "TABLES" => privilege != "USAGE" && privilege != "EXECUTE"
+        "SEQUENCES" => privilege == "USAGE" || privilege == "SELECT" || privilege == "UPDATE"
+        "FUNCTIONS" => privilege == "EXECUTE"
+        _ => privilege == "USAGE"
+    }
+}
+
+fn tree_grant_for_kind(kind: str, privileges: str[]) -> str {
+    var applicable: str[] = []
+    for privilege in privileges {
+        if tree_grant_applies(kind, privilege) {
+            applicable.push(privilege)
+        }
+    }
+    text.join(applicable, ", ")
+}
+
+fn tree_grant_grantee_named(grantee: str) -> str {
+    if text.lower(grantee) == "public" {
+        return "PUBLIC"
+    }
+    tree_quoted(grantee)
+}
+
+/// The statements the grant form makes: a GRANT or REVOKE on the object, or one for each ticked kind that takes a ticked privilege on everything in the schema or among its default privileges. None while there is no role or no privilege.
+pub fn tree_grant_statements(values: TreeGrantValues) -> str[] {
+    let grantee = text.trim(values.grantee)
+    let privileges = tree_grant_ticked(tree_grant_privileges(values.target), values.privileges)
+    if grantee == "" || privileges.len == 0 {
+        return []
+    }
+    let who = tree_grant_grantee_named(grantee)
+    let verb = if values.revoking { "REVOKE" } else { "GRANT" }
+    let preposition = if values.revoking { "FROM" } else { "TO" }
+    let option = if values.grant_option && !values.revoking { " WITH GRANT OPTION" } else { "" }
+    match values.target {
+        Object(word, target) => ["{verb} {text.join(privileges, ", ")} ON {word} {target} {preposition} {who}{option};"]
+        Schema(schema) => {
+            var statements: str[] = []
+            for kind in tree_grant_ticked(tree_grant_kinds(values.target), values.kinds) {
+                let chosen = tree_grant_for_kind(kind, privileges)
+                if chosen != "" {
+                    statements.push("{verb} {chosen} ON ALL {kind} IN SCHEMA {tree_quoted(schema)} {preposition} {who}{option};")
+                }
+            }
+            statements
+        }
+        Defaults(schema) => {
+            var statements: str[] = []
+            for kind in tree_grant_ticked(tree_grant_kinds(values.target), values.kinds) {
+                let chosen = tree_grant_for_kind(kind, privileges)
+                if chosen != "" {
+                    statements.push("ALTER DEFAULT PRIVILEGES IN SCHEMA {tree_quoted(schema)} {verb} {chosen} ON {kind} {preposition} {who}{option};")
+                }
+            }
+            statements
+        }
+    }
+}
+
+/// The title of the form that grants on `target`.
+pub fn tree_grant_title(target: TreeGrantTarget) -> str {
+    match target {
+        Schema(name) => "Grant on everything in {name}"
+        Defaults(name) => "Default privileges in {name}"
+        Object(_, name) => "Grant on {name}"
+    }
+}
+
+struct TreeGrantFields {
+    target: TreeGrantTarget
+    grantee: ui.Signal[str]
+    privileges: ui.Signal[bool[]]
+    kinds: ui.Signal[bool[]]
+    grant_option: ui.Signal[bool]
+    revoking: ui.Signal[bool]
+}
+
+fn tree_grant_values(fields: TreeGrantFields) -> TreeGrantValues {
+    TreeGrantValues { target: fields.target, grantee: ui.get(fields.grantee), privileges: ui.get(fields.privileges), kinds: ui.get(fields.kinds), grant_option: ui.get(fields.grant_option), revoking: ui.get(fields.revoking) }
+}
+
+fn tree_grant_fields_of(look: islands.Theme, tree_grant_fields: TreeGrantFields) -> ui.Element[] {
+    let direction = ui.row(ui.div()).items_center().gap(islands.step(3.0)).child(tree_admin_pair(look, "tree-grant-direction", "Grant", "Revoke", tree_grant_fields.revoking)).child(tree_admin_toggle(look, "tree-grant-option", "With grant option", tree_grant_fields.grant_option))
+    var fields: ui.Element[] = [direction, tree_admin_input(look, tree_grant_grantee_id, "Role", "Role, or PUBLIC", tree_grant_fields.grantee)]
+    fields.push(tree_admin_toggles(look, "tree-grant-privilege", tree_grant_privileges(tree_grant_fields.target), tree_grant_fields.privileges))
+    let kinds = tree_grant_kinds(tree_grant_fields.target)
+    if kinds.len > 0 {
+        fields.push(islands.form_caption(look, "On all"))
+        fields.push(tree_admin_toggles(look, "tree-grant-kind", kinds, tree_grant_fields.kinds))
+    }
+    fields
+}
+
+fn tree_grant_saved(state: ui.Signal[Shell], server: str, path: core.Path, fields: TreeGrantFields) -> fn() {
+    fn() {
+        let statements = tree_grant_statements(tree_grant_values(fields))
+        if statements.len == 0 {
+            return
+        }
+        tree_admin_saved(state, tree_grant_dialog_id, server, path, statements, TreeAfter.Added)
+    }
+}
+
+fn tree_grant_card(cx: ui.Context, look: islands.Theme, fields: TreeGrantFields, save: fn()) -> ui.Element {
+    let statements = tree_grant_statements(tree_grant_values(fields))
+    tree_admin_card(cx, look, tree_grant_dialog_id, tree_grant_title(fields.target), statements, tree_grant_empty, tree_grant_fields_of(look, fields), save)
+}
+
+/// Opens the form that grants or revokes privileges on `target` for the object at `path`, and reloads the object when saved.
+pub fn tree_grant_shown(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path, target: TreeGrantTarget) {
+    let cx = ui.get(state).host.context ?? return
+    let fields = TreeGrantFields {
+        target,
+        grantee: ui.signal(cx, ""),
+        privileges: ui.signal(cx, tree_grant_privileges_ticked(target)),
+        kinds: ui.signal(cx, tree_grant_kinds_ticked(target)),
+        grant_option: ui.signal(cx, false),
+        revoking: ui.signal(cx, false),
+    }
+    let save = tree_grant_saved(state, subject.server, path, fields)
+    tree_admin_shown(state, tree_grant_dialog_id, tree_grant_grantee_id, fn(host: ui.Context, look: islands.Theme) -> ui.Element { tree_grant_card(host, look, fields, save) })
+}
+
+fn tree_grant_identified(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path, identity: core.Identity) {
+    tree_grant_shown(state, subject, path, TreeGrantTarget.Object(tree_grant_word(identity.word), identity.target))
+}
+
+/// Reads what the object at `path` is called to the server, then opens the form that grants on it.
+pub fn tree_grant_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    tree_admin_identified(state, subject, path, tree_grant_identified)
+}
+
+/// Opens the form that grants on everything of a kind in the schema at `path`.
+pub fn tree_grant_wizard_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    tree_grant_shown(state, subject, path, TreeGrantTarget.Schema(core.path_name(path)))
+}
+
+/// Opens the form that sets the default privileges of the schema at `path`.
+pub fn tree_grant_defaults_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    tree_grant_shown(state, subject, path, TreeGrantTarget.Defaults(core.path_name(path)))
+}

@@ -1,0 +1,146 @@
+import app
+import auth
+import mssql
+import pg
+import profiles
+import std/text
+
+const tunnel_loopback: str = "127.0.0.1"
+
+pub enum EngineError {
+    Failed(reason: str)
+}
+
+struct EnginePlace {
+    host: str
+    port: i64
+}
+
+pub fn describe_engine_error(error: EngineError) -> str {
+    match error {
+        Failed(reason) => reason
+    }
+}
+
+fn engine_settings_failure(error: app.SettingsError) -> EngineError {
+    let reason = profiles.failure_text(error)
+    EngineError.Failed(reason)
+}
+
+fn engine_password(store: profiles.Profiles, profile: profiles.Profile) -> str? ! EngineError {
+    let stored = profiles.profile_password(store, profile) catch engine_settings_failure
+    stored
+}
+
+fn engine_sql_server_endpoint(profile: profiles.Profile, password: str?) -> profiles.Endpoint ! EngineError {
+    let secret = password ?? fail EngineError.Failed("{profile.name} has no saved password; edit the connection to add it.")
+    let target = mssql.Target { server: profiles.profile_address(profile), database: profile.database, user: profile.user, password: secret, read_only: profile.options.read_only }
+    profiles.Endpoint.SqlServer(target)
+}
+
+fn engine_postgres_endpoint(profile: profiles.Profile, password: str?) -> profiles.Endpoint ! EngineError {
+    let conninfo = profiles.profile_conninfo(profile, password)
+    let expanded = pg.conninfo_expand(conninfo) catch {
+        Invalid(reason) => fail EngineError.Failed(reason)
+    }
+    let rendered = pg.conninfo_text(expanded)
+    let target = pg.Target { conninfo: rendered, setup: profile.options.setup }
+    let label = profiles.profile_label(profile)
+    profiles.Endpoint.Postgres(target, label)
+}
+
+fn engine_sign(store: profiles.Profiles, profile: profiles.Profile, ssh: profiles.Ssh) -> auth.Sign ! EngineError {
+    let stored = profiles.profile_ssh_secret(store, profile) catch engine_settings_failure
+    match ssh.method {
+        Agent => auth.Sign.Agent
+        Password => {
+            let secret = stored ?? fail EngineError.Failed("{profile.name} has no saved SSH password; edit the connection to add it.")
+            auth.Sign.Password(secret)
+        }
+        Key => auth.Sign.Key(ssh.key, stored)
+    }
+}
+
+fn engine_jump(store: profiles.Profiles, profile: profiles.Profile) -> auth.Jump? ! EngineError {
+    let ssh = profile.options.ssh ?? return none
+    let sign = engine_sign(store, profile, ssh)?
+    auth.Jump { host: ssh.host, port: ssh.port ?? 22, user: ssh.user, sign }
+}
+
+fn engine_postgres_place(target: pg.Target) -> EnginePlace ! EngineError {
+    let conninfo = pg.conninfo_parse(target.conninfo) catch {
+        Invalid(reason) => fail EngineError.Failed(reason)
+    }
+    let host = pg.conninfo_host(conninfo)
+    let hosts = text.split_str(host, ",")
+    let port = i64(pg.conninfo_port(conninfo))
+    EnginePlace { host: hosts[0], port }
+}
+
+fn engine_place(profile: profiles.Profile, endpoint: profiles.Endpoint) -> EnginePlace ! EngineError {
+    match endpoint {
+        SqlServer(_) => {
+            let port = profile.port ?? fail EngineError.Failed("an SSH tunnel to SQL Server needs the server's port")
+            EnginePlace { host: profile.server, port }
+        }
+        Postgres(target, _) => engine_postgres_place(target)?
+    }
+}
+
+fn engine_routed(endpoint: profiles.Endpoint, port: i64) -> profiles.Endpoint ! EngineError {
+    match endpoint {
+        SqlServer(target) => {
+            let routed = mssql.Target { server: "{tunnel_loopback},{port}", database: target.database, user: target.user, password: target.password, read_only: target.read_only }
+            profiles.Endpoint.SqlServer(routed)
+        }
+        Postgres(target, label) => {
+            var conninfo = pg.conninfo_parse(target.conninfo) catch {
+                Invalid(reason) => fail EngineError.Failed(reason)
+            }
+            pg.conninfo_set(mut conninfo, "hostaddr", tunnel_loopback)
+            pg.conninfo_set(mut conninfo, "port", "{port}")
+            let rendered = pg.conninfo_text(conninfo)
+            let routed = pg.Target { conninfo: rendered, setup: target.setup }
+            profiles.Endpoint.Postgres(routed, label)
+        }
+    }
+}
+
+fn engine_direct(profile: profiles.Profile, password: str?) -> profiles.Endpoint ! EngineError {
+    match profile.kind {
+        SqlServer => engine_sql_server_endpoint(profile, password)?
+        Postgres => engine_postgres_endpoint(profile, password)?
+    }
+}
+
+fn engine_tunnel(jump: auth.Jump, place: EnginePlace) -> auth.Tunnel ! EngineError {
+    auth.open(jump, place.host, place.port) catch {
+        error => fail EngineError.Failed(auth.describe(error))
+    }
+}
+
+/// Reads the profile's secrets, opens its SSH tunnel when it has one and calls `serve` with the endpoint to connect to while the tunnel is open. A missing SSH secret is reported before a missing password, and `serve` is not called when the route cannot be made.
+pub fn engine_route(store: profiles.Profiles, profile: profiles.Profile, serve: fn(profiles.Endpoint)) ! EngineError {
+    let password = engine_password(store, profile)?
+    let jump = engine_jump(store, profile)?
+    let endpoint = engine_direct(profile, password)?
+    let found = jump ?? {
+        serve(endpoint)
+        return
+    }
+    let place = engine_place(profile, endpoint)?
+    using tunnel = engine_tunnel(found, place)?
+    let routed = engine_routed(endpoint, auth.port(tunnel))?
+    serve(routed)
+}
+
+pub fn engine_actor(serve: fn(profiles.Endpoint, *EngineLink), store: profiles.Profiles, profile: profiles.Profile, link: *EngineLink) {
+    engine_route(store, profile, fn(endpoint: profiles.Endpoint) {
+        serve(endpoint, link)
+    }) catch {
+        error => {
+            let reason = describe_engine_error(error)
+            link.engine_link_failed(reason)
+        }
+    }
+}

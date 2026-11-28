@@ -1,0 +1,283 @@
+import app
+import search
+import std/atomic
+import std/filepath
+import std/slices
+import std/text
+
+pub const search_limit_note: str = "stopped at 10000 results, so narrow the search"
+pub const search_nothing_text: str = "No results"
+pub const search_whole_workspace_tip: str = "Search the whole workspace"
+
+pub enum SearchPhase {
+    Idle
+    Running
+    Done(truncated: bool)
+    Failed(message: str)
+}
+
+pub enum SearchRow {
+    File(file: i64)
+    Hit(file: i64, hit: i64)
+}
+
+/// The Search panel: the query and its switches, the folder it is scoped to, the hits found so far and the one chosen.
+pub struct SearchState {
+    pub query: str = ""
+    pub include: str = ""
+    pub case: bool = false
+    pub word: bool = false
+    pub regex: bool = false
+    pub scope: str? = none
+    pub results: search.Found[] = []
+    pub collapsed: [str: bool] = [:]
+    pub chosen_path: str = ""
+    pub chosen_hit: i64 = -1
+    pub phase: SearchPhase = SearchPhase.Idle
+    pub cancel: atomic.Int? = none
+    pub generation: i64 = 0
+}
+
+pub fn with_search(shell: Shell, state: SearchState) -> Shell {
+    var next = shell
+    next.search = state
+    next
+}
+
+pub fn search_with_query(shell: Shell, query: str) -> Shell {
+    var state = shell.search
+    state.query = query
+    with_search(shell, state)
+}
+
+pub fn search_with_include(shell: Shell, include: str) -> Shell {
+    var state = shell.search
+    state.include = include
+    with_search(shell, state)
+}
+
+pub fn search_query_of(state: SearchState) -> search.Query {
+    search.Query { text: state.query, case: state.case, word: state.word, regex: state.regex, include: state.include }
+}
+
+fn path_byte(path: str, at: i64) -> u8 {
+    let byte = path[at]
+    if byte == '\\' || byte == '/' { 0 } else { byte }
+}
+
+fn path_before(left_path: str, right_path: str) -> bool {
+    let shared = if left_path.len < right_path.len { left_path.len } else { right_path.len }
+    for at in 0..shared {
+        let left = path_byte(left_path, at)
+        let right = path_byte(right_path, at)
+        if left != right {
+            return left < right
+        }
+    }
+    left_path.len < right_path.len
+}
+
+fn search_merged(results: search.Found[], fresh: search.Found[]) -> search.Found[] {
+    if fresh.len == 0 {
+        return results
+    }
+    var next = results
+    if results.len == 0 || path_before(results[results.len - 1].path, fresh[0].path) {
+        for found in fresh {
+            next.push(found)
+        }
+        return next
+    }
+    next = []
+    var left = 0
+    var right = 0
+    for left < results.len || right < fresh.len {
+        if left >= results.len || (right < fresh.len && path_before(fresh[right].path, results[left].path)) {
+            next.push(fresh[right])
+            right += 1
+        } else {
+            next.push(results[left])
+            left += 1
+        }
+    }
+    next
+}
+
+/// Takes one report of a running search into the panel: the hits of a file, the end of the search or its failure.
+pub fn search_applied(state: SearchState, progress: search.Progress) -> SearchState {
+    var next = state
+    match progress {
+        File(found) => {
+            next.results = search_merged(state.results, [found])
+        }
+        Walking => {}
+        Done(truncated) => {
+            next.phase = SearchPhase.Done(truncated)
+        }
+        Failed(message) => {
+            next.phase = SearchPhase.Failed(message)
+        }
+    }
+    next
+}
+
+/// Takes a batch of reports into the panel, sorting its files by path and merging them into the results in one pass.
+pub fn search_batch_applied(state: SearchState, batch: search.Progress[]) -> SearchState {
+    var next = state
+    var fresh: search.Found[] = []
+    for progress in batch {
+        match progress {
+            File(found) => fresh.push(found)
+            _ => {
+                next = search_applied(next, progress)
+            }
+        }
+    }
+    slices.sort_by(mut fresh, fn(left: search.Found, right: search.Found) -> bool { path_before(left.path, right.path) })
+    next.results = search_merged(next.results, fresh)
+    next
+}
+
+pub fn search_hit_count(state: SearchState) -> i64 {
+    var hits = 0
+    for found in state.results {
+        hits += found.hits.len
+    }
+    hits
+}
+
+fn search_plural(count: i64, one: str, many: str) -> str {
+    if count == 1 { one } else { many }
+}
+
+/// Words where a search stands: how much it has found while it runs, then the total, or why it stopped.
+pub fn search_summary(state: SearchState) -> str? {
+    let hits = search_hit_count(state)
+    let files = state.results.len
+    let counted = "{hits} {search_plural(hits, "result", "results")} in {files} {search_plural(files, "file", "files")}"
+    match state.phase {
+        Idle => none
+        Running => "Searching… {counted}"
+        Done(truncated) => {
+            if truncated {
+                return "{counted}; {search_limit_note}"
+            }
+            if hits == 0 {
+                return search_nothing_text
+            }
+            counted
+        }
+        Failed(message) => message
+    }
+}
+
+pub fn search_failed(state: SearchState) -> bool {
+    match state.phase {
+        Failed(_) => true
+        _ => false
+    }
+}
+
+pub fn search_is_collapsed(state: SearchState, path: str) -> bool {
+    state.collapsed[path] ?? false
+}
+
+pub fn search_rows(state: SearchState) -> SearchRow[] {
+    var rows: SearchRow[] = []
+    for index, found in state.results {
+        rows.push(SearchRow.File(index))
+        if !search_is_collapsed(state, found.path) {
+            for hit in 0..found.hits.len {
+                rows.push(SearchRow.Hit(index, hit))
+            }
+        }
+    }
+    rows
+}
+
+pub fn search_file_toggled(state: SearchState, path: str) -> SearchState {
+    let next = state
+    next.collapsed[path] = !search_is_collapsed(state, path)
+    next
+}
+
+pub fn search_all_collapsed(state: SearchState) -> SearchState {
+    var next = state
+    let collapsed: [str: bool] = [:]
+    for found in state.results {
+        collapsed[found.path] = true
+    }
+    next.collapsed = collapsed
+    next
+}
+
+pub fn search_cleared(state: SearchState) -> SearchState {
+    var next = state
+    next.results = []
+    next.collapsed = [:]
+    next.chosen_path = ""
+    next.chosen_hit = -1
+    next
+}
+
+pub fn search_chose(state: SearchState, path: str, hit: i64) -> SearchState {
+    var next = state
+    next.chosen_path = path
+    next.chosen_hit = hit
+    next
+}
+
+pub fn search_is_chosen(state: SearchState, path: str, hit: i64) -> bool {
+    state.chosen_hit == hit && state.chosen_path == path
+}
+
+fn search_slashed(path: str) -> str {
+    text.replace(path, "\\", "/")
+}
+
+fn search_inside(path: str, folder: str) -> str? {
+    let whole = search_slashed(path)
+    let base = text.trim_suffix(search_slashed(folder), "/")
+    if text.starts_with_fold(whole, base) && whole.len > base.len && whole[base.len] == '/' {
+        return whole[base.len + 1..]
+    }
+    none
+}
+
+/// The folder a file sits in as the panel names it: below its workspace folder, led by that folder's name when the workspace has several.
+pub fn search_folder_text(workspace: app.Workspace, path: str) -> str {
+    let parent = filepath.dir(path)
+    match app.root_of(workspace, path) {
+        some(root) => {
+            let inner = search_inside(parent, root.path) ?? ""
+            let shown = if workspace.roots.len > 1 { filepath.join([root.name, inner]) } else { inner }
+            return shown
+        }
+        none => {}
+    }
+    parent
+}
+
+pub fn search_scoped(state: SearchState, folder: str?) -> SearchState {
+    var next = state
+    next.scope = folder
+    next
+}
+
+pub fn search_case_toggled(state: SearchState) -> SearchState {
+    var next = state
+    next.case = !state.case
+    next
+}
+
+pub fn search_word_toggled(state: SearchState) -> SearchState {
+    var next = state
+    next.word = !state.word
+    next
+}
+
+pub fn search_regex_toggled(state: SearchState) -> SearchState {
+    var next = state
+    next.regex = !state.regex
+    next
+}

@@ -1,0 +1,105 @@
+import std/file
+import std/filepath
+import std/os
+import std/testing
+import std/text
+
+const cli_secret = "nWGxne/9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A="
+const cli_public = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
+
+fn workspace(t: *testing.T) -> str {
+    file.temp_dir("release-cli") catch { e => t.unexpected(e, "") }
+}
+
+fn failure_text(arguments: str[]) -> str {
+    run_command(arguments) catch { Message(text) => return text }
+    ""
+}
+
+fn success_text(t: *testing.T, arguments: str[]) -> str {
+    run_command(arguments) catch { Message(text) => t.unexpected(text, "") }
+}
+
+fn use_signing_key(t: *testing.T, value: str) {
+    os.set_env("DATUM_SIGNING_KEY", value) catch { e => t.error("the signing key was not set: {e}") }
+}
+
+fn write_exe(t: *testing.T, folder: str, contents: str) -> str {
+    let exe = filepath.join([folder, "datum.exe"])
+    file.write_text(exe, contents) catch { e => t.error("{exe} was not written: {e}") }
+    exe
+}
+
+fn test_keygen_prints_a_fresh_pair(t: *testing.T) {
+    let report = success_text(t, ["keygen"])
+    let lines = text.lines(report)
+    t.equal(lines.len, 2)
+    t.is_true(text.starts_with(lines[0], "Signing key (secret, for the pipeline only): "))
+    t.is_true(text.starts_with(lines[1], "Release key (public, built into Datum): "))
+    let secret = text.trim_prefix(lines[0], "Signing key (secret, for the pipeline only): ")
+    let public = text.trim_prefix(lines[1], "Release key (public, built into Datum): ")
+    t.equal(key_failure(secret), none)
+    t.equal(public_failure(public), none)
+}
+
+fn test_unknown_commands_print_usage(t: *testing.T) {
+    t.equal(failure_text([]), usage)
+    t.equal(failure_text(["frobnicate"]), usage)
+}
+
+fn test_manifest_then_verify_round_trips_through_files(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let exe = write_exe(t, folder, "datum.exe bytes")
+    let out = filepath.join([folder, "nested", "channel", "manifest.json"])
+    use_signing_key(t, cli_secret)
+    let signed_report = success_text(t, ["manifest", exe, "--version", "0.2.0", "--channel", "stable", "--file", "0.2.0/datum.exe", "--out", out])
+    t.equal(signed_report, "Signed stable 0.2.0 (15 bytes) into {out}")
+    let verified = success_text(t, ["verify", out, exe, "--public", cli_public])
+    t.equal(verified, "{out} is signed and matches {exe}")
+    let written = file.read_text(out) catch { e => t.unexpected(e, "") }
+    t.equal(written, reference_manifest)
+}
+
+fn test_verify_reports_a_changed_executable_and_a_wrong_key(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let exe = write_exe(t, folder, "datum.exe bytes")
+    let out = filepath.join([folder, "manifest.json"])
+    use_signing_key(t, cli_secret)
+    success_text(t, ["manifest", exe, "--version", "0.2.0", "--channel", "stable", "--file", "0.2.0/datum.exe", "--out", out])
+    let other = write_exe(t, folder, "different bytes")
+    t.equal(failure_text(["verify", out, other, "--public", cli_public]), "{other} does not match {out}")
+    let stranger = generate()
+    t.equal(failure_text(["verify", out, exe, "--public", stranger.public]), "The update's signature does not match Datum's release key")
+    t.equal(failure_text(["verify", out, exe]), "--public is missing\n{usage}")
+    t.equal(failure_text(["verify", out]), usage)
+}
+
+fn test_manifest_needs_its_options_and_a_signing_key(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let exe = write_exe(t, folder, "datum.exe bytes")
+    use_signing_key(t, "not a key")
+    t.equal(failure_text(["manifest", exe]), "The signing key is not 32 bytes of base64")
+    use_signing_key(t, cli_secret)
+    t.equal(failure_text(["manifest", exe]), "--version is missing\n{usage}")
+    t.equal(failure_text(["manifest", exe, "--version", "1.0.0", "--channel"]), "--channel is missing\n{usage}")
+    t.equal(failure_text(["manifest"]), usage)
+    let missing = filepath.join([folder, "absent.exe"])
+    let unreadable = failure_text(["manifest", missing, "--version", "1.0.0", "--channel", "stable", "--file", "x", "--out", filepath.join([folder, "m.json"])])
+    t.is_true(text.starts_with(unreadable, "{missing} could not be read: "))
+}
+
+fn test_verify_rejects_a_file_that_is_not_a_manifest(t: *testing.T) {
+    let folder = workspace(t)
+    defer file.remove_all(folder) or {}
+    let exe = write_exe(t, folder, "datum.exe bytes")
+    let bogus = filepath.join([folder, "bogus.json"])
+    file.write_text(bogus, "not json") catch { e => t.error("{bogus} was not written: {e}") }
+    let rejected = failure_text(["verify", bogus, exe, "--public", cli_public])
+    t.is_true(text.starts_with(rejected, "{bogus} is not a manifest: "))
+    let absent = filepath.join([folder, "absent.json"])
+    let unreadable = failure_text(["verify", absent, exe, "--public", cli_public])
+    t.is_true(text.starts_with(unreadable, "{absent} could not be read: "))
+}

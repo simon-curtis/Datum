@@ -1,0 +1,177 @@
+import std/math
+import std/text
+
+const hot_share: f64 = 0.25
+const thousand_group: i64 = 3
+
+/// The options of a Postgres EXPLAIN. Each option the statement carries is written out, on or off.
+pub struct Options {
+    pub verbose: bool = false
+    pub costs: bool = true
+    pub buffers: bool = false
+    pub timing: bool = true
+    pub summary: bool = true
+    pub settings: bool = false
+    pub wal: bool = false
+}
+
+/// One operator of a plan: what it does, what it works on, what the planner expected of it and, when the statement ran, what it did.
+pub struct Node {
+    pub kind: str
+    pub detail: str
+    pub total_cost: f64
+    pub plan_rows: f64
+    pub actual_rows: f64?
+    pub loops: f64
+    pub inclusive: f64?
+    pub exclusive: f64?
+    pub exclusive_cost: f64
+    pub relation: str?
+    pub children: Node[]
+}
+
+/// A plan as a tree of operators, with the server's planning and execution times when it reported them. An analyzed plan carries the time each operator took.
+pub struct Plan {
+    pub root: Node
+    pub planning: f64?
+    pub execution: f64?
+    pub analyzed: bool
+}
+
+pub enum PlanError {
+    Invalid(reason: str)
+}
+
+/// An operator and how deep it sits in the tree, in the order the plan is read from its root.
+pub struct Placed {
+    pub depth: i64
+    pub node: Node
+}
+
+pub fn describe_plan_error(error: PlanError) -> str {
+    match error {
+        Invalid(reason) => reason
+    }
+}
+
+fn flag(name: str, on: bool) -> str {
+    "{name} {on}"
+}
+
+fn without_semicolons(query: str) -> str {
+    var body = text.trim_end(query)
+    for text.ends_with(body, ";") {
+        body = body[..body.len - 1]
+    }
+    body
+}
+
+/// The EXPLAIN statement for `query` with the options written out. A closing semicolon of the query is dropped.
+pub fn options_statement(options: Options, analyze: bool, query: str) -> str {
+    var flags: str[] = ["FORMAT JSON", flag("ANALYZE", analyze), flag("VERBOSE", options.verbose), flag("COSTS", options.costs), flag("BUFFERS", options.buffers), flag("SETTINGS", options.settings), flag("SUMMARY", options.summary)]
+    if analyze {
+        flags.push(flag("TIMING", options.timing))
+        flags.push(flag("WAL", options.wal))
+    }
+    let listed = text.join(flags, ", ")
+    "EXPLAIN ({listed}) {without_semicolons(query)}"
+}
+
+/// The sum of the time of every operator in `nodes`, or none when any of them has none.
+pub fn inclusive_sum(nodes: Node[]) -> f64? {
+    var total = 0.0
+    for node in nodes {
+        let value = node.inclusive ?? return none
+        total += value
+    }
+    total
+}
+
+/// The cost of every operator in `nodes` added up.
+pub fn cost_sum(nodes: Node[]) -> f64 {
+    var total = 0.0
+    for node in nodes {
+        total += node.total_cost
+    }
+    total
+}
+
+/// How far the planner was from the rows an operator returned: a factor of at least 1 when it expected too few, and its negative when it expected too many. None when the statement did not run.
+pub fn misestimate(node: Node) -> f64? {
+    let actual = node.actual_rows ?? return none
+    let planned = node.plan_rows * node.loops
+    if actual >= planned {
+        return math.max(actual, 1.0) / math.max(planned, 1.0)
+    }
+    -(math.max(planned, 1.0) / math.max(actual, 1.0))
+}
+
+fn walk(node: Node, depth: i64, mut into: Placed[]) {
+    into.push(Placed { depth, node })
+    for child in node.children {
+        walk(child, depth + 1, mut into)
+    }
+}
+
+/// Every operator of the plan, parents before their children.
+pub fn plan_nodes(plan: Plan) -> Placed[] {
+    var found: Placed[] = []
+    walk(plan.root, 0, mut found)
+    found
+}
+
+/// The time the whole plan took when it ran, else the cost the planner gave it.
+pub fn plan_total(plan: Plan) -> f64 {
+    if plan.analyzed {
+        return plan.root.inclusive ?? 0.0
+    }
+    plan.root.total_cost
+}
+
+/// The time or cost an operator accounts for by itself.
+pub fn node_own(plan: Plan, node: Node) -> f64 {
+    if plan.analyzed {
+        return node.exclusive ?? 0.0
+    }
+    node.exclusive_cost
+}
+
+/// The part of the plan an operator accounts for by itself, from 0 to 1.
+pub fn node_share(plan: Plan, node: Node) -> f64 {
+    let total = plan_total(plan)
+    if total > 0.0 {
+        return node_own(plan, node) / total
+    }
+    0.0
+}
+
+/// Whether an operator accounts for enough of the plan to be marked as hot.
+pub fn share_is_hot(share: f64) -> bool {
+    share >= hot_share
+}
+
+/// A time in milliseconds, or in seconds from a second up.
+pub fn milliseconds(value: f64) -> str {
+    if value >= 1000.0 {
+        let seconds = value / 1000.0
+        return "{seconds:f2} s"
+    }
+    "{value:f3} ms"
+}
+
+/// A row count rounded to a whole number with a comma between each three digits.
+pub fn count(value: f64) -> str {
+    let rounded = math.round(value)
+    if !(rounded > 0.0) {
+        return "0"
+    }
+    let digits = "{u64(rounded)}"
+    var grouped = ""
+    for index, digit in digits {
+        if index > 0 && (digits.len - index) % thousand_group == 0 {
+            grouped = "{grouped},"
+        }
+        grouped = "{grouped}{text.from_char(digit)}"
+    }
+    grouped
+}

@@ -1,0 +1,257 @@
+import islands = std/ui/islands
+import app
+import profiles
+import sql
+import std/testing
+import std/ui
+import std/ui/platform
+
+fn press(r: Rig, name: str) {
+    shot(r)
+    ui.set_focus(r.cx, name)
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(platform.NamedKey.Enter) }))
+}
+
+fn titles(tabs: Tabs) -> str[] {
+    var found: str[] = []
+    for tab in tabs.items {
+        found.push(tab.document.title)
+    }
+    found
+}
+
+fn blank_tabs(count: i64) -> Tabs {
+    var tabs = Tabs {}
+    for _ in 0..count {
+        tabs = tabs_new_query(tabs)
+    }
+    tabs
+}
+
+fn server_profile(id: str, kind: profiles.Kind, database: str) -> profiles.Profile {
+    profiles.Profile { id, name: id, kind, server: "host-{id}", port: none, database, user: "reader" }
+}
+
+fn test_a_new_query_takes_the_lowest_number_no_open_tab_uses(t: *testing.T) {
+    var tabs = blank_tabs(3)
+    t.equal_slice(titles(tabs), ["SQLQuery1.sql", "SQLQuery2.sql", "SQLQuery3.sql"])
+    tabs = tabs_closed(tabs, 1)
+    tabs = tabs_new_query(tabs)
+    t.equal_slice(titles(tabs), ["SQLQuery1.sql", "SQLQuery3.sql", "SQLQuery2.sql"])
+    tabs = tabs_closed(tabs_closed(tabs, 0), 1)
+    tabs = tabs_new_query(tabs)
+    t.equal_slice(titles(tabs), ["SQLQuery3.sql", "SQLQuery1.sql"])
+    t.equal(untitled_highest(tabs), 3)
+}
+
+fn test_a_new_tab_becomes_the_active_one(t: *testing.T) {
+    let tabs = blank_tabs(3)
+    t.equal(tabs.active, 2)
+    let first = tabs_selected(tabs, 0)
+    t.equal(first.active, 0)
+    t.equal(tabs_new_query(first).active, 3)
+}
+
+fn test_selecting_keeps_the_index_within_the_tabs(t: *testing.T) {
+    let tabs = blank_tabs(2)
+    t.equal(tabs_selected(tabs, 9).active, 1)
+    t.equal(tabs_selected(tabs, -4).active, 0)
+    t.equal(tabs_selected(Tabs {}, 3).active, 0)
+}
+
+fn test_closing_the_active_last_tab_selects_the_one_before(t: *testing.T) {
+    let tabs = blank_tabs(3)
+    let closed = tabs_closed(tabs, 2)
+    t.equal(closed.items.len, 2)
+    t.equal(closed.active, 1)
+}
+
+fn test_closing_a_tab_before_the_active_one_keeps_the_same_tab_active(t: *testing.T) {
+    let tabs = blank_tabs(3)
+    let closed = tabs_closed(tabs, 0)
+    t.equal(closed.active, 1)
+    t.equal((tabs_active(closed) ?? tabs.items[0]).id, tabs.items[2].id)
+}
+
+fn test_closing_the_active_middle_tab_selects_its_successor(t: *testing.T) {
+    let tabs = tabs_selected(blank_tabs(3), 1)
+    let closed = tabs_closed(tabs, 1)
+    t.equal(closed.active, 1)
+    t.equal_slice(titles(closed), ["SQLQuery1.sql", "SQLQuery3.sql"])
+}
+
+fn test_closing_a_tab_after_the_active_one_leaves_the_selection(t: *testing.T) {
+    let tabs = tabs_selected(blank_tabs(3), 0)
+    t.equal(tabs_closed(tabs, 2).active, 0)
+}
+
+fn test_closing_the_only_tab_leaves_none(t: *testing.T) {
+    let closed = tabs_closed(blank_tabs(1), 0)
+    t.is_false(tabs_has(closed))
+    t.equal(closed.active, 0)
+    t.is_none(tabs_active(closed))
+}
+
+fn test_closing_an_index_that_is_not_a_tab_changes_nothing(t: *testing.T) {
+    let tabs = blank_tabs(2)
+    t.equal(tabs_closed(tabs, 5).items.len, 2)
+    t.equal(tabs_closed(tabs, -1).items.len, 2)
+}
+
+fn test_a_new_query_starts_on_the_last_connection_used(t: *testing.T) {
+    let target = target_of(server_profile("one", profiles.Kind.SqlServer, "sales"))
+    var tabs = tabs_new_query(Tabs {})
+    t.is_none(tabs.items[0].target)
+    tabs = tabs_targeted(tabs, target)
+    tabs = tabs_new_query(tabs)
+    t.equal(tabs.items.len, 2)
+    t.equal((tabs.items[1].target ?? target).id, "one")
+}
+
+fn test_targeting_the_active_tab_leaves_the_others_alone(t: *testing.T) {
+    let target = target_of(server_profile("one", profiles.Kind.Postgres, ""))
+    let tabs = tabs_targeted(tabs_selected(blank_tabs(2), 0), target)
+    t.is_some(tabs.items[0].target)
+    t.is_none(tabs.items[1].target)
+}
+
+fn test_targeting_with_no_tab_only_remembers_the_connection(t: *testing.T) {
+    let target = target_of(server_profile("one", profiles.Kind.SqlServer, ""))
+    let tabs = tabs_targeted(Tabs {}, target)
+    t.is_false(tabs_has(tabs))
+    t.is_some(tabs.recent)
+}
+
+fn test_a_target_names_the_login_server_and_database(t: *testing.T) {
+    let target = target_of(server_profile("one", profiles.Kind.SqlServer, "sales"))
+    t.equal(target_label(target), "reader@host-one · sales")
+    let bare = target_of(server_profile("two", profiles.Kind.SqlServer, ""))
+    t.equal(target_label(bare), "reader@host-two")
+}
+
+fn test_the_tab_dialect_follows_the_connection_kind(t: *testing.T) {
+    let postgres = target_of(server_profile("pg", profiles.Kind.Postgres, ""))
+    let server = target_of(server_profile("ms", profiles.Kind.SqlServer, ""))
+    t.equal(target_dialect(postgres), sql.Dialect.Postgres)
+    t.equal(target_dialect(server), sql.Dialect.TSql)
+    t.equal(target_dialect(none), sql.Dialect.TSql)
+}
+
+fn test_switching_to_a_postgres_target_reindexes_the_text(t: *testing.T) {
+    let opened = app.untitled_document("q.sql", "select $$a\nb$$\nselect 1")
+    let added = tabs_added(Tabs {}, opened.document, "select $$a\nb$$\nselect 1", none)
+    let before = added.items[0].lines
+    let after = tabs_targeted(added, target_of(server_profile("pg", profiles.Kind.Postgres, ""))).items[0].lines
+    t.equal(before.len, 3)
+    t.equal(after.len, 3)
+    t.not_equal(before[1].start, after[1].start)
+}
+
+fn test_a_path_finds_its_open_tab_regardless_of_case(t: *testing.T) {
+    var document = app.untitled_document("a.sql", "").document
+    document.path = "C:\\Work\\A.sql"
+    let tabs = tabs_added(tabs_new_query(Tabs {}), document, "", none)
+    t.equal(tabs_position_of(tabs, "c:\\work\\a.SQL") ?? -1, 1)
+    t.is_none(tabs_position_of(tabs, "c:\\work\\b.sql"))
+}
+
+fn test_a_path_finds_its_open_tab_however_its_separators_and_dots_are_spelled(t: *testing.T) {
+    var document = app.untitled_document("a.sql", "").document
+    document.path = "C:\\Work\\sub\\A.sql"
+    let tabs = tabs_added(tabs_new_query(Tabs {}), document, "", none)
+    t.equal(tabs_position_of(tabs, "c:/work/sub/a.sql") ?? -1, 1)
+    t.equal(tabs_position_of(tabs, "C:\\Work\\sub\\..\\sub\\A.sql") ?? -1, 1)
+    t.equal(tabs_position_of(tabs, "C:\\Work\\\\sub\\A.sql") ?? -1, 1)
+}
+
+fn recent_document(path: str) -> app.Document {
+    var document = app.untitled_document("a.sql", "").document
+    document.path = path
+    document
+}
+
+fn test_opening_a_file_puts_it_first_among_the_recent_files_once(t: *testing.T) {
+    var tabs = tabs_opened(Tabs {}, recent_document("C:\\Work\\a.sql"), "", none)
+    tabs = tabs_opened(tabs, recent_document("C:\\Work\\b.sql"), "", none)
+    tabs = tabs_opened(tabs, recent_document("c:/work/A.sql"), "", none)
+    tabs = tabs_new_query(tabs)
+    t.equal_slice(tabs.recent_files, ["c:/work/A.sql", "C:\\Work\\b.sql"])
+}
+
+fn test_the_recent_files_keep_the_latest_fifty(t: *testing.T) {
+    var older: str[] = []
+    for index in 0..60 {
+        older.push("C:\\f{index}.sql")
+    }
+    let merged = recent_files_merged(["C:\\new.sql"], older)
+    t.equal(merged.len, 50)
+    t.equal(merged[0], "C:\\new.sql")
+    t.equal(merged[49], "C:\\f48.sql")
+}
+
+fn test_tabs_with_one_name_are_told_apart_by_their_folders(t: *testing.T) {
+    var one = app.untitled_document("a.sql", "").document
+    one.path = "C:\\Work\\one\\a.sql"
+    var two = app.untitled_document("a.sql", "").document
+    two.path = "C:\\Work\\two\\a.sql"
+    let tabs = tabs_added(tabs_added(Tabs {}, one, "", none), two, "", none)
+    let places = tabs_places(tabs)
+    t.is_some(places[0])
+    t.not_equal(places[0] ?? "", places[1] ?? "")
+}
+
+fn test_dropping_a_tab_while_changes_shows_keeps_the_active_tab_for_when_it_closes(t: *testing.T) {
+    let tabs = tabs_selected(blank_tabs(3), 2)
+    let shown = chg_compared(tabs)
+    t.is_none(tabs_active(shown))
+    let dropped = tabs_dropped(shown, tabs.items[0].id, TabInsertion { id: tabs.items[1].id, after: true })
+    t.equal_slice(titles(dropped), ["SQLQuery2.sql", "SQLQuery1.sql", "SQLQuery3.sql"])
+    t.is_some(changes_on_show(dropped))
+    let closed = changes_closed(dropped)
+    t.is_some(tabs_active(closed))
+    t.equal(closed.items[closed.active].document.title, "SQLQuery3.sql")
+}
+
+fn test_shifting_a_tab_while_changes_shows_keeps_the_active_tab_for_when_it_closes(t: *testing.T) {
+    let tabs = tabs_selected(blank_tabs(3), 1)
+    let shifted = tabs_shifted(chg_compared(tabs), 1)
+    t.equal_slice(titles(shifted), ["SQLQuery1.sql", "SQLQuery3.sql", "SQLQuery2.sql"])
+    let closed = changes_closed(shifted)
+    t.is_some(tabs_active(closed))
+    t.equal(closed.items[closed.active].document.title, "SQLQuery2.sql")
+}
+
+fn test_the_new_query_button_opens_a_tab_and_shows_its_chip(t: *testing.T) {
+    let r = rig(initial())
+    press(r, "new-query")
+    t.equal(ui.get(r.state).tabs.items.len, 1)
+    let sc = shot(r)
+    t.is_true(count_with(sc, islands.default_theme().rail_selected) >= 2)
+    press(r, "new-query")
+    t.equal(ui.get(r.state).tabs.active, 1)
+    t.equal_slice(titles(ui.get(r.state).tabs), ["SQLQuery1.sql", "SQLQuery2.sql"])
+}
+
+fn test_a_chip_selects_its_tab_and_its_close_button_closes_it(t: *testing.T) {
+    let r = rig(initial())
+    press(r, "new-query")
+    press(r, "new-query")
+    press(r, "tab-0")
+    t.equal(ui.get(r.state).tabs.active, 0)
+    press(r, "tab-1-close")
+    t.equal(ui.get(r.state).tabs.items.len, 1)
+    t.equal(ui.get(r.state).tabs.active, 0)
+    press(r, "tab-0-close")
+    t.is_false(tabs_has(ui.get(r.state).tabs))
+    let sc = shot(r)
+    t.is_true(count_with(sc, islands.default_theme().rail_selected) >= 1)
+}
+
+fn test_closing_the_last_tab_returns_to_the_empty_screen(t: *testing.T) {
+    let r = rig(initial())
+    press(r, "new-query")
+    press(r, "tab-0-close")
+    let sc = shot(r)
+    let lines = lines_at(sc, islands.default_theme().border, islands.title_height + islands.header_height)
+    t.is_true(lines.len >= 1)
+}

@@ -1,0 +1,178 @@
+import std/file
+import std/testing
+import std/text
+
+fn history_record(at: u64, connection: str, database: str?, script: str) -> HistoryRecord {
+    HistoryRecord { at, connection, database, text: script, millis: 5, rows: 1, errors: 0, outcome: "completed" }
+}
+
+fn no_records() -> HistoryRecord[] {
+    []
+}
+
+fn appended(t: *testing.T, folder: str, record: HistoryRecord) {
+    append_history(folder, record) catch { e => t.fatal(failure_text(e)) }
+}
+
+fn loaded_history(t: *testing.T, folder: str, connection: str, database: str?) -> HistoryRecord[] {
+    load_history(folder, connection, database) catch { e => t.unexpected(failure_text(e), no_records()) }
+}
+
+fn latest_records(t: *testing.T, folder: str, count: i64) -> HistoryRecord[] {
+    latest_history(folder, count) catch { e => t.unexpected(failure_text(e), no_records()) }
+}
+
+fn size_of(t: *testing.T, location: str) -> i64 {
+    let info = file.stat(location) catch { e => return t.unexpected(describe_io(e), 0) }
+    info.size
+}
+
+fn history_failure(folder: str) -> str {
+    let records = load_history(folder, "reader@db01", none) catch { e => return failure_text(e) }
+    "loaded {records.len}"
+}
+
+fn scripts_of(records: HistoryRecord[]) -> str[] {
+    var scripts: str[] = []
+    for record in records {
+        scripts.push(record.text)
+    }
+    scripts
+}
+
+fn test_history_is_kept_per_connection_and_database_newest_first(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    appended(t, folder, history_record(1, "reader@db01", "sales", "SELECT 1"))
+    appended(t, folder, history_record(2, "reader@db01", "hr", "SELECT 2"))
+    appended(t, folder, history_record(3, "reader@db01", "sales", "SELECT\n3"))
+    let location = "{folder}/history.jsonl"
+    write_file(t, location, "{read_file(t, location)}not json\n")
+    t.equal_slice(scripts_of(loaded_history(t, folder, "reader@db01", "sales")), ["SELECT\n3", "SELECT 1"])
+    t.equal(loaded_history(t, folder, "other@db02", none).len, 0)
+}
+
+fn test_latest_keeps_each_connection_and_database_once_newest_first(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let databases = ["sales", "hr", "sales", "stock"]
+    for i in 0..databases.len {
+        appended(t, folder, history_record(u64(i + 1), "reader@db01", databases[i], "SELECT 1"))
+    }
+    let shown = latest_records(t, folder, 2)
+    t.equal(shown.len, 2)
+    t.equal(shown[0].at, 4)
+    t.equal(shown[0].database, "stock")
+    t.equal(shown[1].at, 3)
+    t.equal(shown[1].database, "sales")
+}
+
+fn test_large_scripts_trim_the_history_to_half_its_limit_so_runs_do_not_rewrite_it_each_time(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let script = text.repeat("x", 200 * 1024)
+    for at in 0..45 {
+        appended(t, folder, history_record(u64(at), "reader@db01", none, script))
+    }
+    t.is_true(size_of(t, "{folder}/history.jsonl") <= 5 * 1024 * 1024)
+    let records = loaded_history(t, folder, "reader@db01", none)
+    t.equal(records[0].at, 44)
+    t.is_false(file.exists("{folder}/history.jsonl.saving"))
+}
+
+fn test_ages_read_as_people_say_them(t: *testing.T) {
+    t.equal(history_age(100, 130), "just now")
+    t.equal(history_age(0, 600), "10 min ago")
+    t.equal(history_age(0, 7200), "2 h ago")
+    t.equal(history_age(0, 90000), "yesterday")
+    t.equal(history_age(0, 400000), "4 days ago")
+    t.equal(history_age(500, 100), "just now")
+}
+
+fn test_the_lines_the_rust_app_writes_load_with_missing_fields_defaulted_and_unknown_ones_ignored(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let full = "{{\"at\":1700000000,\"connection\":\"reader@db01\",\"database\":null,\"text\":\"SELECT 1\",\"millis\":5,\"rows\":1,\"errors\":0,\"outcome\":\"completed\"}}"
+    let bare = "{{\"at\":1700000001,\"connection\":\"reader@db01\",\"text\":\"SELECT 2\",\"millis\":7,\"rows\":2,\"errors\":1,\"outcome\":\"failed\",\"plan\":{{\"cost\":1.5}}}}"
+    let missing = "{{\"at\":1700000002,\"connection\":\"reader@db01\",\"database\":null,\"text\":\"SELECT 3\",\"rows\":2,\"errors\":1,\"outcome\":\"failed\"}}"
+    write_file(t, "{folder}/history.jsonl", "{full}\n{bare}\n{missing}\n")
+    let records = loaded_history(t, folder, "reader@db01", none)
+    t.equal(records.len, 2)
+    t.equal(records[0], HistoryRecord { at: 1700000001, connection: "reader@db01", database: none, text: "SELECT 2", millis: 7, rows: 2, errors: 1, outcome: "failed" })
+    t.equal(records[1], history_record(1700000000, "reader@db01", none, "SELECT 1"))
+}
+
+fn test_a_record_is_written_as_the_compact_line_serde_json_writes(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    appended(t, folder, history_record(1700000000, "reader@db01", none, "SELECT \"a\"\n\tFROM t"))
+    appended(t, folder, history_record(1700000001, "reader@db01", "sales", "SELECT 1"))
+    let expected = "{{\"at\":1700000000,\"connection\":\"reader@db01\",\"database\":null,\"text\":\"SELECT \\\"a\\\"\\n\\tFROM t\",\"millis\":5,\"rows\":1,\"errors\":0,\"outcome\":\"completed\"}}\n{{\"at\":1700000001,\"connection\":\"reader@db01\",\"database\":\"sales\",\"text\":\"SELECT 1\",\"millis\":5,\"rows\":1,\"errors\":0,\"outcome\":\"completed\"}}\n"
+    t.equal(read_file(t, "{folder}/history.jsonl"), expected)
+}
+
+fn test_a_missing_history_is_empty_and_a_directory_in_its_place_is_a_read_failure(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    t.equal(loaded_history(t, folder, "reader@db01", none).len, 0)
+    t.equal(latest_records(t, folder, 5).len, 0)
+    file.mkdir_all("{folder}/history.jsonl") catch { e => t.fatal("not prepared") }
+    t.is_true(text.starts_with(history_failure(folder), "the query history could not be read: "))
+}
+
+fn racing_appends(folder: str, writer: u64, count: u64, script: str, done: chan[str]) {
+    for seq in 0..count {
+        let record = HistoryRecord { at: writer * 1000 + seq, connection: "reader@db01", database: none, text: script, millis: 1, rows: 1, errors: 0, outcome: "completed" }
+        append_history(folder, record) catch {
+            e => {
+                done <- failure_text(e)
+                return
+            }
+        }
+    }
+    done <- ""
+}
+
+fn test_history_appends_from_several_threads_lose_no_record_to_a_trim_and_leave_no_temporary_file(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let writers: u64 = 6
+    let count: u64 = 16
+    var script = "x"
+    for _ in 0..17 {
+        script = "{script}{script}"
+    }
+    let done = chan[str](6)
+    for writer in 0..writers {
+        spawn racing_appends(folder, writer, count, script, done)
+    }
+    for _ in 0..writers {
+        let failed = <-done ?? "closed"
+        t.equal(failed, "")
+    }
+    let kept = loaded_history(t, folder, "reader@db01", none)
+    var survivors: u64 = 0
+    for writer in 0..writers {
+        var seen: u64[] = []
+        for record in kept {
+            if record.at / 1000 == writer {
+                seen.push(record.at % 1000)
+            }
+        }
+        survivors += u64(seen.len)
+        if seen.len > 0 {
+            t.equal(seen[0], count - 1)
+            t.equal(seen[seen.len - 1], count - u64(seen.len))
+        }
+    }
+    t.is_true(survivors > 0)
+    t.is_true(survivors < writers * count)
+    let names = file.list(folder) catch { e => t.unexpected(describe_io(e), no_names()) }
+    for name in names {
+        t.is_false(text.ends_with(name, ".saving"))
+    }
+}
+
+fn test_now_is_the_unix_time_in_seconds(t: *testing.T) {
+    t.is_true(now_seconds() > 1700000000)
+}

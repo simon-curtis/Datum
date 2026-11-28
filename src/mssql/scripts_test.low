@@ -1,0 +1,47 @@
+import core
+import std/testing
+import std/text
+
+fn test_modules_alter_their_first_create_after_comments_and_strings(t: *testing.T) {
+    t.equal(altered("/* CREATE */\n-- create\nCREATE   PROCEDURE dbo.Run AS SELECT 'CREATE'"), "/* CREATE */\n-- create\nALTER   PROCEDURE dbo.Run AS SELECT 'CREATE'")
+    t.equal(altered("create view v as select 1"), "ALTER view v as select 1")
+}
+
+fn test_modules_come_after_what_they_use_and_cycles_still_finish(t: *testing.T) {
+    t.equal_slice(order([1, 2, 3], [Edge { from: 1, to: 3 }, Edge { from: 3, to: 2 }]), [2, 3, 1])
+    t.equal_slice(order([1, 2], [Edge { from: 1, to: 2 }, Edge { from: 2, to: 1 }]), [1, 2])
+    t.equal_slice(order([5, 6], [Edge { from: 5, to: 99 }]), [5, 6])
+}
+
+fn test_statements_are_built_from_catalog_rows(t: *testing.T) {
+    let table = orders()
+    t.equal(drop_script(core.Folder.Procedures, "[dbo].[Run]"), "DROP PROCEDURE [dbo].[Run];")
+    t.equal(module_header(true, false), "SET ANSI_NULLS ON\nGO\nSET QUOTED_IDENTIFIER OFF\nGO\n")
+    t.equal(module_script(row_of(["  create view v as select 1\n", "1", "1"]), true), "SET ANSI_NULLS ON\nGO\nSET QUOTED_IDENTIFIER ON\nGO\nALTER view v as select 1\nGO")
+    t.equal(execute_script("[dbo].[Run]", []), "EXECUTE [dbo].[Run];")
+    t.equal(execute_script("[dbo].[Run]", [row_of(["@a", "int"]), row_of(["@b", "nvarchar(10)"])]), "EXECUTE [dbo].[Run]\n    @a = <@a, int,>,\n    @b = <@b, nvarchar(10),>;")
+    let limit: u32? = 10
+    let unlimited: u32? = none
+    t.equal(rows_script(core.Script.Rows(limit, true), table.qualified, table.columns), "SELECT TOP (10) [Id], [Placed], [Customer], [Total]\nFROM [dbo].[Orders]\nORDER BY 1 DESC;")
+    t.equal(rows_script(core.Script.Rows(unlimited, false), table.qualified, table.columns), "SELECT [Id], [Placed], [Customer], [Total]\nFROM [dbo].[Orders]\nORDER BY 1;")
+    t.equal(rows_script(core.Script.Select, table.qualified, table.columns), "SELECT TOP (1000) [Id], [Placed], [Customer], [Total]\nFROM [dbo].[Orders];")
+    t.equal(rows_script(core.Script.Insert, table.qualified, table.columns), "INSERT INTO [dbo].[Orders] ([Placed], [Customer])\nVALUES (<Placed, datetime2(7),>, <Customer, int,>);")
+    t.equal(rows_script(core.Script.Update, table.qualified, table.columns), "UPDATE [dbo].[Orders]\nSET [Placed] = <Placed, datetime2(7),>,\n    [Customer] = <Customer, int,>\nWHERE <search condition,,>;")
+    t.equal(rows_script(core.Script.Delete, table.qualified, table.columns), "DELETE FROM [dbo].[Orders]\nWHERE <search condition,,>;")
+    t.is_true(text.contains(parameters_query("[Db]", "OBJECT_ID(N'x')"), "CAST(p.max_length / 2 AS varchar(10))"))
+}
+
+fn test_generated_scripts_run_schemas_tables_keys_and_modules_in_dependency_order(t: *testing.T) {
+    let schemas = [row_of(["sales"])]
+    let modules = [row_of(["2", "CREATE VIEW dbo.B AS SELECT 1 ", "1", "1"]), row_of(["1", "CREATE VIEW dbo.A AS SELECT * FROM dbo.B", "0", "1"])]
+    let dependencies = [row_of(["1", "2"])]
+    let script = generate_script("Shop", schemas, [orders()], modules, dependencies)
+    let blocks = text.split_str(script, "\n\n")
+    t.equal(blocks.len, 6)
+    t.equal(blocks[0], "-- Script of Shop: schemas, tables, keys, indexes, views, functions, procedures and triggers\nUSE [Shop];\nGO")
+    t.equal(blocks[1], "CREATE SCHEMA [sales];\nGO")
+    t.is_true(text.ends_with(blocks[2], "\nGO") && text.contains(blocks[2], "CREATE NONCLUSTERED INDEX"))
+    t.equal(blocks[3], "ALTER TABLE [dbo].[Orders] ADD CONSTRAINT [FK_Orders_Customers] FOREIGN KEY ([Customer]) REFERENCES [dbo].[Customers] ([Id]) ON DELETE CASCADE;\nGO")
+    t.is_true(text.contains(blocks[4], "CREATE VIEW dbo.B"))
+    t.is_true(text.contains(blocks[5], "CREATE VIEW dbo.A"))
+}

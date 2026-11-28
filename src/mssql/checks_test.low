@@ -1,0 +1,68 @@
+import std/testing
+import std/text
+
+fn check_of(t: *testing.T, checks: Check[], finding: str) -> Check {
+    for check in checks {
+        if check.finding == finding {
+            return check
+        }
+    }
+    t.fatal("expected a check named {finding}")
+    checks[0]
+}
+
+fn fix_text(found: Finding) -> str {
+    found.fix ?? ""
+}
+
+fn test_duplicate_indexes_drop_the_one_that_is_not_a_constraint_and_prefixes_overlap(t: *testing.T) {
+    let rows = [
+        row_of(["Shop", "dbo", "Orders", "PK_Orders", "1", "0", "1", "[Id]", "1"]),
+        row_of(["Shop", "dbo", "Orders", "IX_Id", "0", "0", "1", "[Id]", "2"]),
+        row_of(["Shop", "dbo", "Orders", "IX_Customer", "0", "0", "3", "[Customer]", "3"]),
+        row_of(["Shop", "dbo", "Orders", "IX_Customer_Placed", "0", "0", "3,4d", "[Customer], [Placed]", "4"]),
+        row_of(["Shop", "dbo", "Orders", "IX_Filtered", "0", "1", "3", "[Customer]", "5"])
+    ]
+    let found = overlapping(rows)
+    t.equal(found.len, 2)
+    t.equal(found[0].fix, "DROP INDEX [IX_Id] ON [Shop].[dbo].[Orders];")
+    t.equal(found[1].finding, "Overlapping index")
+    t.is_none(found[1].fix)
+    t.is_true(text.starts_with(found[1].detail, "[IX_Customer]'s keys ([Customer]) begin [IX_Customer_Placed]'s"))
+}
+
+fn test_findings_explain_themselves_and_offer_fixes_that_quote_names(t: *testing.T) {
+    let checks = health_checks()
+    let backup = check_of(t, checks, "No recent full backup")
+    let never = finding_of(backup, row_of(["Sales]Db", ""]))
+    t.equal(never.detail, "It has never been backed up.")
+    t.equal(never.fix, "BACKUP DATABASE [Sales]]Db] TO DISK = N'<backup file>' WITH CHECKSUM;")
+    let memory = check_of(t, checks, "Max server memory not set")
+    t.contains(fix_text(finding_of(memory, row_of(["max server memory (MB)", "32000"]))), "N'max server memory (MB)', 25600;")
+    let missing = check_of(t, index_checks(), "Missing index")
+    let found = finding_of(missing, row_of(["Shop", "dbo", "Orders", "[Customer], [Status]", "[Placed]", "[Total]", "40", "92.5"]))
+    t.equal(found.fix, "CREATE INDEX [IX_Orders_Customer_Status_Placed] ON [Shop].[dbo].[Orders] ([Customer], [Status], [Placed]) INCLUDE ([Total]);")
+    t.equal(found.detail, "Queries asked 40 times for an index on [Customer], [Status], [Placed] including [Total], expecting 92.5% less cost.")
+}
+
+fn test_checks_fill_their_placeholders_and_sort_by_priority_area_and_object(t: *testing.T) {
+    let backup = check_of(t, health_checks(), "No recent full backup")
+    let sql = check_sql(backup, "", "")
+    t.is_false(text.contains(sql, "{{live}}"))
+    t.is_true(text.contains(sql, "d.database_id <> 2 AND d.state = 0"))
+    let disabled = check_of(t, index_checks(), "Disabled index")
+    let scoped = check_sql(disabled, "[Shop]", "N'Shop'")
+    t.is_true(text.contains(scoped, "SELECT N'Shop', s.name") && text.contains(scoped, "FROM [Shop].sys.indexes i"))
+    t.is_true(text.contains(index_keys_query("[Shop]", "N'Shop'"), "FROM [Shop].sys.index_columns ic"))
+    let late = unchecked(backup, "denied")
+    let early = finding_of(backup, row_of(["Zeta", ""]))
+    let middle = finding_of(backup, row_of(["Alpha", ""]))
+    let ordered = sorted_findings([late, early, middle])
+    t.equal(ordered[0].object, "Alpha")
+    t.equal(ordered[1].object, "Zeta")
+    t.equal(ordered[2].area, "Not checked")
+    t.equal(late.detail, "denied")
+    t.equal(wait_meaning("PAGEIOLATCH_SH"), "Reading data pages from disk; storage is slow or the data does not fit in memory.")
+    t.equal(wait_meaning("CXSYNC_PORT"), wait_meaning("CXPACKET"))
+    t.equal(wait_meaning("UNKNOWN"), "")
+}

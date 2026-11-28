@@ -1,0 +1,257 @@
+import std/atomic
+import std/sync
+import std/time/duration
+
+pub const lane_closed_reason: str = "The connection was closed"
+const tree_permits = 2
+const tool_permits = 3
+const action_permits = 2
+const poll_permits = 1
+const tree_limit_seconds = 120
+const tool_limit_seconds = 300
+const poll_limit_seconds = 120
+const server_margin_seconds = 5
+const ticket_running = 0
+const ticket_delivered = 1
+const ticket_abandoned = 2
+
+/// The four request lanes of a connection. Each has its own permits and idle catalogs, so a slow tool window never holds up the tree.
+pub enum Lane {
+    Tree
+    Tools
+    Actions
+    Polls
+}
+
+/// A result or the reason there is none.
+pub struct Answer[T] {
+    pub value: T?
+    pub failure: str?
+}
+
+/// The outcome of a limited call: what it answered, and whether the limit cut it short.
+pub struct Limited[T] {
+    pub answer: Answer[T]
+    pub expired: bool
+}
+
+/// What a lane does with the catalogs it keeps: open one, set its limits for the lane, stop what it is running, and close it.
+pub struct Hooks[C] {
+    pub open: fn() -> Answer[C]
+    pub bind: fn(C, Lane)
+    pub abandon: fn(C)
+    pub discard: fn(C)
+}
+
+struct Pool[C] {
+    lock: sync.Mutex
+    idle: C[]
+    permits: sync.Semaphore
+}
+
+/// The idle catalogs and permits of every lane of one connection, and the generation that tells a request it outlived a disconnect.
+pub struct Lanes[C] {
+    hooks: Hooks[C]
+    tree: *Pool[C]
+    tools: *Pool[C]
+    actions: *Pool[C]
+    polls: *Pool[C]
+    generation: atomic.Int
+}
+
+pub fn answered[T](value: T) -> Answer[T] {
+    Answer[T] { value: some(value), failure: none }
+}
+
+pub fn unanswered_by[T](reason: str) -> Answer[T] {
+    Answer[T] { value: none, failure: some(reason) }
+}
+
+pub fn lane_permits(lane: Lane) -> i64 {
+    match lane {
+        Tree => tree_permits
+        Tools => tool_permits
+        Actions => action_permits
+        Polls => poll_permits
+    }
+}
+
+/// How many databases a catalog on the lane keeps clients for.
+pub fn lane_databases(lane: Lane) -> i64 {
+    match lane {
+        Tree => 4
+        Tools => 2
+        Actions => 1
+        Polls => 2
+    }
+}
+
+/// How long a request on the lane may take before it is given up on. Actions have no limit.
+pub fn lane_limit(lane: Lane) -> duration.Duration? {
+    match lane {
+        Tree => duration.seconds(tree_limit_seconds)
+        Tools => duration.seconds(tool_limit_seconds)
+        Polls => duration.seconds(poll_limit_seconds)
+        Actions => none
+    }
+}
+
+/// The limit the server enforces on each statement, a margin under the lane's limit so the server answers first.
+pub fn lane_statement_limit(lane: Lane) -> duration.Duration? {
+    let limit = lane_limit(lane) ?? return none
+    duration.minus(limit, duration.seconds(server_margin_seconds))
+}
+
+pub fn stopped_text(timeout: duration.Duration) -> str {
+    "The request took longer than {duration.floor_seconds(timeout)} seconds and was stopped."
+}
+
+fn pool_new[C](size: i64) -> *Pool[C] {
+    new(Pool[C] { lock: sync.mutex(), idle: [], permits: sync.semaphore(size) })
+}
+
+pub fn lanes_new[C](hooks: Hooks[C]) -> *Lanes[C] {
+    new(Lanes[C] {
+        hooks
+        tree: pool_new[C](tree_permits)
+        tools: pool_new[C](tool_permits)
+        actions: pool_new[C](action_permits)
+        polls: pool_new[C](poll_permits)
+        generation: atomic.int(0)
+    })
+}
+
+fn lanes_pool[C](lanes: *Lanes[C], lane: Lane) -> *Pool[C] {
+    match lane {
+        Tree => lanes.tree
+        Tools => lanes.tools
+        Actions => lanes.actions
+        Polls => lanes.polls
+    }
+}
+
+pub fn lanes_generation[C](lanes: *Lanes[C]) -> i64 {
+    atomic.load_int(lanes.generation)
+}
+
+/// Idle catalogs held for the lane.
+pub fn lanes_idle[C](lanes: *Lanes[C], lane: Lane) -> i64 {
+    let pool = lanes_pool(lanes, lane)
+    sync.lock(pool.lock)
+    defer sync.unlock(pool.lock)
+    pool.idle.len
+}
+
+fn pool_pop[C](pool: *Pool[C]) -> C? {
+    sync.lock(pool.lock)
+    defer sync.unlock(pool.lock)
+    if pool.idle.len == 0 {
+        return none
+    }
+    let last = pool.idle.len - 1
+    let found = pool.idle[last]
+    pool.idle = pool.idle[..last]
+    found
+}
+
+fn pool_emptied[C](pool: *Pool[C]) -> C[] {
+    sync.lock(pool.lock)
+    defer sync.unlock(pool.lock)
+    let held = pool.idle
+    pool.idle = []
+    held
+}
+
+fn lanes_clear[C](lanes: *Lanes[C], lane: Lane) {
+    for held in (lanes_pool(lanes, lane)).pool_emptied() {
+        lanes.hooks.discard(held)
+    }
+}
+
+/// Puts a catalog back for the lane's next request, or closes it when its connection has been closed since the request began.
+fn lanes_keep[C](lanes: *Lanes[C], lane: Lane, catalog: C, generation: i64) {
+    if generation != lanes_generation(lanes) {
+        lanes.hooks.discard(catalog)
+        return
+    }
+    let pool = lanes_pool(lanes, lane)
+    sync.lock(pool.lock)
+    pool.idle.push(catalog)
+    sync.unlock(pool.lock)
+}
+
+/// Invalidates every request started before now and closes the idle catalogs of every lane.
+pub fn lanes_close[C](lanes: *Lanes[C]) {
+    let _ = atomic.add_int(lanes.generation, 1)
+    lanes_clear(lanes, Lane.Tree)
+    lanes_clear(lanes, Lane.Tools)
+    lanes_clear(lanes, Lane.Actions)
+    lanes_clear(lanes, Lane.Polls)
+}
+
+fn lanes_catalog[C](lanes: *Lanes[C], lane: Lane) -> Answer[C] {
+    match (lanes_pool(lanes, lane)).pool_pop() {
+        some(idle) => answered(idle)
+        none => lanes.hooks.open()
+    }
+}
+
+fn limited_work[T](ticket: atomic.Int, finished: chan[Answer[T]], late: fn(), work: fn() -> Answer[T]) {
+    let answer = work()
+    if atomic.compare_and_swap_int(ticket, ticket_running, ticket_delivered) {
+        finished <- answer
+        return
+    }
+    late()
+}
+
+/// Runs `work` on its own green thread and waits for it at most `limit`. When the limit passes first, `abandon` is called to stop the work and `late` is called once it ends, so whatever it holds is closed. With no limit it waits as long as the work takes.
+pub fn limited[T](limit: duration.Duration?, abandon: fn(), late: fn(), work: fn() -> Answer[T]) -> Limited[T] {
+    let ticket = atomic.int(ticket_running)
+    let finished = chan[Answer[T]](1)
+    spawn limited_work(ticket, finished, late, work)
+    let allowed = limit ?? {
+        let answer = <-finished ?? unanswered_by[T](lane_closed_reason)
+        return Limited[T] { answer, expired: false }
+    }
+    let millis = duration.ceil_millis(allowed)
+    select {
+        value = <-finished => {
+            let answer = value ?? unanswered_by[T](lane_closed_reason)
+            return Limited[T] { answer, expired: false }
+        }
+        after(millis) => {}
+    }
+    if atomic.compare_and_swap_int(ticket, ticket_running, ticket_abandoned) {
+        abandon()
+        return Limited[T] { answer: unanswered_by[T](""), expired: true }
+    }
+    let answer = <-finished ?? unanswered_by[T](lane_closed_reason)
+    Limited[T] { answer, expired: false }
+}
+
+fn lanes_run[C, T](lanes: *Lanes[C], lane: Lane, limit: duration.Duration?, catalog: C, generation: i64, work: fn(C) -> Answer[T]) -> Answer[T] {
+    lanes.hooks.bind(catalog, lane)
+    let ran = limited(limit, fn() { lanes.hooks.abandon(catalog) }, fn() { lanes.hooks.discard(catalog) }, fn() -> Answer[T] { work(catalog) })
+    if ran.expired {
+        lanes_clear(lanes, lane)
+        let allowed = limit ?? duration.seconds(0)
+        return unanswered_by[T](unanswered(allowed))
+    }
+    lanes_keep(lanes, lane, catalog, generation)
+    ran.answer
+}
+
+/// Runs `work` on a catalog from the lane, waiting for a permit first and then for `limit`. It answers that the connection was closed when a disconnect happened in the meantime, and that the server did not answer when the limit passed.
+pub fn lanes_request[C, T](lanes: *Lanes[C], lane: Lane, limit: duration.Duration?, work: fn(C) -> Answer[T]) -> Answer[T] {
+    let generation = lanes_generation(lanes)
+    let pool = lanes_pool(lanes, lane)
+    sync.acquire(pool.permits)
+    defer sync.release(pool.permits)
+    if generation != lanes_generation(lanes) {
+        return unanswered_by[T](lane_closed_reason)
+    }
+    let found = lanes_catalog(lanes, lane)
+    let catalog = found.value ?? return unanswered_by[T](found.failure ?? lane_closed_reason)
+    lanes_run(lanes, lane, limit, catalog, generation, work)
+}

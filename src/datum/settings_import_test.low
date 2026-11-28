@@ -1,0 +1,133 @@
+import app
+import profiles
+import std/file
+import std/testing
+import std/text
+import std/time
+import std/ui
+
+fn import_rig(t: *testing.T, directory: str, items: profiles.Profile[]) -> Rig {
+    let opened = with_servers(settings_shell(directory), profile_form_stored(t, directory, items))
+    settings_rig(settings_page_shown(opened, "connections"))
+}
+
+fn import_status(r: Rig) -> str {
+    ui.get(r.state).settings_failure ?? ""
+}
+
+fn import_names(r: Rig) -> str[] {
+    var names: str[] = []
+    for item in ui.get(r.state).servers.items {
+        names.push(item.name)
+    }
+    names
+}
+
+fn import_no_credentials() -> profiles.AdsCredentials ! app.SettingsError {
+    profiles.AdsCredentials { targets: [], read: fn(target: str) -> str? { none } }
+}
+
+fn import_ads_source(secret: str) -> str {
+    let typed = "{{ \"options\": {{ \"connectionName\": \"Typed\", \"server\": \"sql01\", \"authenticationType\": \"SqlLogin\", \"user\": \"app\", \"password\": \"{secret}\" }}, \"groupId\": \"cc\", \"providerName\": \"MSSQL\", \"savePassword\": true }}"
+    let saved = "{{ \"options\": {{ \"connectionName\": \"Saved\", \"host\": \"pg01\", \"dbname\": \"reports\", \"authenticationType\": \"SqlLogin\", \"user\": \"reader\" }}, \"groupId\": \"root\", \"providerName\": \"PGSQL\", \"savePassword\": true }}"
+    let integrated = "{{ \"options\": {{ \"server\": \"sql02\", \"authenticationType\": \"Integrated\" }}, \"groupId\": \"root\", \"providerName\": \"MSSQL\" }}"
+    let groups = "[ {{ \"name\": \"ROOT\", \"id\": \"root\" }}, {{ \"name\": \"R&D\", \"id\": \"cc\", \"parentId\": \"root\" }} ]"
+    "{{ \"datasource.connectionGroups\": {groups}, \"datasource.connections\": [ {typed}, {saved}, {integrated} ] }}"
+}
+
+const pgadmin_source: str = "{{\"Servers\": {{\"1\": {{\"Name\": \"Reports\", \"Group\": \"Production\", \"Host\": \"db01\", \"Port\": 5433, \"MaintenanceDB\": \"sales\", \"Username\": \"reader\"}}}}}}"
+
+fn test_importing_from_azure_data_studio_adds_the_connections_and_says_what_was_left_out(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    defer profile_form_forget(directory)
+    let secret = "typed-{time.now_nanos()}"
+    let path = file.child_path(directory, "settings.json")
+    file.write_text(path, import_ads_source(secret)) catch { e => t.fatal("the settings were not written") }
+    let r = import_rig(t, directory, [])
+    settings_import_ads_from(r.state, path, import_no_credentials)
+    t.equal(import_status(r), "Imported 2 connections and 1 group from Azure Data Studio. Left out 1 with a sign-in or provider Datum does not support. 1 has no saved password; edit it to add one.")
+    t.equal(text.join(import_names(r), ","), "Typed,Saved")
+    t.equal(text.join(ui.get(r.state).servers.groups, ","), "R&D")
+    let typed = profile_form_reloaded(directory).items[0]
+    t.equal(typed.group, "R&D")
+    t.equal(profile_form_password_of(directory, typed.id), secret)
+    settings_import_ads_from(r.state, path, import_no_credentials)
+    t.equal(import_status(r), "Imported 0 connections and 0 groups from Azure Data Studio. Left out 2 already in Datum and 1 with a sign-in or provider Datum does not support.")
+    t.equal(import_names(r).len, 2)
+}
+
+fn test_a_missing_azure_data_studio_file_is_reported_on_the_page(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    let r = import_rig(t, directory, [])
+    let path = file.child_path(directory, "absent.json")
+    settings_import_ads_from(r.state, path, import_no_credentials)
+    t.equal(import_status(r), "Azure Data Studio's settings were not found at {path}.")
+    t.equal(import_names(r).len, 0)
+}
+
+fn test_importing_from_pgadmin_asks_for_a_file_and_adds_its_servers(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    defer profile_form_forget(directory)
+    let path = file.child_path(directory, "servers.json")
+    file.write_text(path, pgadmin_source) catch { e => t.fatal("the servers were not written") }
+    let r = import_rig(t, directory, [])
+    let script = dialogs_choosing([path])
+    dialogs_attached(r.cx, r.state, script, false)
+    press(r, "settings-import-pgadmin")
+    t.equal(import_status(r), "Imported 1 connection and 1 group from pgAdmin. 1 has no saved password; edit it to add one.")
+    t.equal(text.join(import_names(r), ","), "Reports")
+    let asked = dialogs_asked(script)
+    t.equal(asked.len, 1)
+    t.equal(asked[0].label, "Import")
+    t.is_false(asked[0].folders)
+    t.is_false(asked[0].multiple)
+}
+
+fn test_a_cancelled_import_dialog_changes_nothing(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    let r = import_rig(t, directory, [])
+    dialogs_attached(r.cx, r.state, dialogs_scripted([Prompted {}]), false)
+    press(r, "settings-import-pgadmin")
+    t.equal(import_status(r), "")
+    t.equal(import_names(r).len, 0)
+}
+
+fn test_exporting_for_pgadmin_writes_only_the_postgres_connections_and_no_password(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    let sql = profiles.Profile { id: "2", name: "Sql", kind: profiles.Kind.SqlServer, server: "sql01", port: none, database: "master", user: "app", group: "" }
+    let r = import_rig(t, directory, [connection_of("1", "Reports", "db01", "Team"), sql])
+    let target = file.child_path(directory, "out.json")
+    let script = dialogs_choosing([target])
+    dialogs_attached(r.cx, r.state, script, false)
+    press(r, "settings-export-pgadmin")
+    t.equal(import_status(r), "Exported 1 Postgres connection to {target} for pgAdmin's Import/Export Servers. Passwords are not exported.")
+    let written = file.read_text(target) catch { e => t.unexpected("the export was not written", "") }
+    let found = profiles.pgadmin_import_text(written, target) catch { e => t.unexpected(profiles.failure_text(e), profiles.Import { connections: [], groups: [], unsupported: 0 }) }
+    t.equal(found.connections.len, 1)
+    t.equal(found.connections[0].profile.name, "Reports")
+    t.equal(found.connections[0].profile.group, "Team")
+    let saves = dialogs_asked_to_save(script)
+    t.equal(saves.len, 1)
+    t.equal(saves[0].name, "servers.json")
+    t.is_true(saves[0].directory.len > 0)
+}
+
+fn test_a_dialog_that_cannot_open_is_reported_on_the_page(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    let r = import_rig(t, directory, [])
+    dialogs_attached(r.cx, r.state, dialogs_scripted([Prompted { failure: some("the dialog is unavailable") }]), false)
+    press(r, "settings-export-pgadmin")
+    t.equal(import_status(r), "the dialog is unavailable")
+}
+
+fn test_counts_are_grouped_and_singular_only_for_one(t: *testing.T) {
+    t.equal(plural(0, "group"), "0 groups")
+    t.equal(plural(1, "group"), "1 group")
+    t.equal(plural(1200, "connection"), "1,200 connections")
+}

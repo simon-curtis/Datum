@@ -1,0 +1,302 @@
+import core
+import mssql
+import std/text
+import std/ui
+
+fn msagent_editor_started(pane: MsAgentPane, draft: mssql.AgentDraft) {
+    ui.set(pane.history, none)
+    ui.set(pane.free, none)
+    ui.set(pane.draft, some(draft))
+    ui.set(pane.page, MsAgentPage.General)
+    ui.update(pane.detail_ticket, fn(previous: i64) -> i64 { previous + 1 })
+    ui.update(pane.history_ticket, fn(previous: i64) -> i64 { previous + 1 })
+    ui.update(pane.free_ticket, fn(previous: i64) -> i64 { previous + 1 })
+}
+
+/// Starts a new job in the editor, owned by the connection's login.
+pub fn msagent_new_started(pane: MsAgentPane) {
+    let lookups = ui.get(pane.lookups)
+    msagent_editor_started(pane, mssql.agent_new_draft(lookups.login))
+}
+
+/// Starts a new job in the editor on its General page, with the name field focused in `cx`.
+pub fn msagent_created(cx: ui.Context, pane: MsAgentPane) {
+    msagent_new_started(pane)
+    ui.set_focus(cx, msagent_name_entry_id)
+}
+
+fn msagent_detail_statements(id: str) -> str[] ! mssql.AgentError {
+    let job = mssql.agent_job_sql(id)?
+    let steps = mssql.agent_steps_sql(id)?
+    let schedules = mssql.agent_schedules_sql(id)?
+    [job, steps, schedules]
+}
+
+fn msagent_detail_failure(answers: core.Answer[core.Table][]) -> str? {
+    for answer in answers {
+        match answer.failure {
+            some(reason) => return some(mssql.agent_failure(reason))
+            none => {}
+        }
+    }
+    none
+}
+
+/// Applies what a read of a job answered to the draft: the first read of a job keeps what was changed while it loaded, and a read after a save replaces everything. A reply is dropped when the editor was closed or moved to another job since `ticket` was given, and a job that is gone closes the editor with a note.
+pub fn msagent_detail_settled(pane: MsAgentPane, ticket: i64, answers: core.Answer[core.Table][]) {
+    if ui.get(pane.detail_ticket) != ticket || answers.len < 3 {
+        return
+    }
+    let held = ui.get(pane.draft) ?? return
+    let failure = msagent_detail_failure(answers)
+    match failure {
+        some(reason) => {
+            msagent_noted(pane, reason, true)
+            return
+        }
+        none => {}
+    }
+    let job = answers[0].value ?? return
+    let steps = answers[1].value ?? return
+    let schedules = answers[2].value ?? return
+    let detail = mssql.agent_detail_of(job, steps, schedules) ?? {
+        msagent_noted(pane, "{held.fields.name} no longer exists", true)
+        ui.set(pane.draft, none)
+        return
+    }
+    ui.set(pane.draft, some(mssql.agent_detail_applied(held, detail)))
+}
+
+/// Reads the steps and schedules of the job `id` into the draft being edited, away from the window thread.
+pub fn msagent_detail_read(pane: MsAgentPane, id: str) {
+    let statements = msagent_detail_statements(id) catch {
+        Invalid(reason) => {
+            msagent_noted(pane, reason, true)
+            return
+        }
+    }
+    ui.update(pane.detail_ticket, fn(previous: i64) -> i64 { previous + 1 })
+    let ticket = ui.get(pane.detail_ticket)
+    let done = fn(answers: core.Answer[core.Table][]) { msagent_detail_settled(pane, ticket, answers) }
+    let began = pane.line.read(statements, done)
+    if !began {
+        msagent_unreached(pane)
+    }
+}
+
+/// Opens `job` in the editor: its fields show at once, and its steps and schedules are read away from the window thread.
+pub fn msagent_edit(pane: MsAgentPane, job: mssql.AgentJob) {
+    msagent_editor_started(pane, mssql.agent_draft_of(job))
+    msagent_detail_read(pane, job.id)
+}
+
+/// Saves the job being edited as one transaction, reporting what a person must put right when it cannot be written. A job is refused until it has been read, and the editor stays as it is when the server refuses the change.
+pub fn msagent_saved(pane: MsAgentPane) {
+    if ui.get(pane.busy) {
+        msagent_noted(pane, msagent_busy_note, true)
+        return
+    }
+    let draft = ui.get(pane.draft) ?? return
+    let sql = mssql.agent_save_sql(draft) catch {
+        Invalid(reason) => {
+            msagent_noted(pane, reason, true)
+            return
+        }
+    }
+    if sql == "" {
+        msagent_noted(pane, msagent_nothing_note, false)
+        return
+    }
+    match draft.id {
+        some(id) => msagent_executed(pane, sql, msagent_saved_note, MsAgentAfter.Saved(id))
+        none => msagent_executed(pane, sql, msagent_created_note, MsAgentAfter.Created(text.trim(draft.fields.name)))
+    }
+}
+
+fn msagent_draft_edited(pane: MsAgentPane, change: fn(mssql.AgentDraft) -> mssql.AgentDraft) {
+    ui.update(pane.draft, fn(held: mssql.AgentDraft?) -> mssql.AgentDraft? {
+        let draft = held ?? return none
+        some(change(draft))
+    })
+}
+
+/// Changes the fields of the job being edited.
+pub fn msagent_fields_edited(pane: MsAgentPane, change: fn(mssql.AgentFields) -> mssql.AgentFields) {
+    msagent_draft_edited(pane, fn(draft: mssql.AgentDraft) -> mssql.AgentDraft {
+        var next = draft
+        next.fields = change(draft.fields)
+        next
+    })
+}
+
+/// Changes the step at `index` of the job being edited.
+pub fn msagent_step_edited(pane: MsAgentPane, index: i64, change: fn(mssql.AgentStep) -> mssql.AgentStep) {
+    msagent_draft_edited(pane, fn(draft: mssql.AgentDraft) -> mssql.AgentDraft {
+        if index < 0 || index >= draft.steps.len {
+            return draft
+        }
+        var next = draft
+        next.steps = mssql.agent_replaced(draft.steps, index, change(draft.steps[index]))
+        next
+    })
+}
+
+/// Moves the step at `index` of the job being edited one place up or down, taking the go-to steps that named it with it.
+pub fn msagent_step_moved(pane: MsAgentPane, index: i64, delta: i64) {
+    msagent_draft_edited(pane, fn(draft: mssql.AgentDraft) -> mssql.AgentDraft {
+        var next = draft
+        next.steps = mssql.agent_steps_moved(draft.steps, index, delta)
+        next
+    })
+}
+
+/// Takes the step at `index` out of the job being edited. Saving deletes it from the server.
+pub fn msagent_step_removed(pane: MsAgentPane, index: i64) {
+    msagent_draft_edited(pane, fn(draft: mssql.AgentDraft) -> mssql.AgentDraft {
+        var next = draft
+        next.steps = mssql.agent_steps_dropped(draft.steps, index)
+        next
+    })
+}
+
+/// Adds a Transact-SQL step to the job being edited, after the ones it has. A job whose steps have not been read yet takes none.
+pub fn msagent_step_added(pane: MsAgentPane) {
+    msagent_draft_edited(pane, fn(draft: mssql.AgentDraft) -> mssql.AgentDraft {
+        if !mssql.agent_draft_loaded(draft) {
+            return draft
+        }
+        var next = draft
+        next.steps = mssql.agent_steps_appended(draft.steps)
+        next
+    })
+}
+
+/// Changes the schedule at `index` of the job being edited.
+pub fn msagent_schedule_edited(pane: MsAgentPane, index: i64, change: fn(mssql.AgentSchedule) -> mssql.AgentSchedule) {
+    msagent_draft_edited(pane, fn(draft: mssql.AgentDraft) -> mssql.AgentDraft {
+        if index < 0 || index >= draft.schedules.len {
+            return draft
+        }
+        var next = draft
+        next.schedules = mssql.agent_replaced(draft.schedules, index, change(draft.schedules[index]))
+        next
+    })
+}
+
+/// Takes the schedule at `index` out of the job being edited. Saving detaches it from the job, and deletes it when no other job uses it.
+pub fn msagent_schedule_removed(pane: MsAgentPane, index: i64) {
+    msagent_draft_edited(pane, fn(draft: mssql.AgentDraft) -> mssql.AgentDraft {
+        var next = draft
+        next.schedules = mssql.agent_dropped(draft.schedules, index)
+        next
+    })
+}
+
+fn msagent_schedule_name(taken: mssql.AgentSchedule[]) -> str {
+    var number = taken.len + 1
+    for msagent_schedule_named(taken, "Schedule {number}") {
+        number += 1
+    }
+    "Schedule {number}"
+}
+
+fn msagent_schedule_named(schedules: mssql.AgentSchedule[], name: str) -> bool {
+    for schedule in schedules {
+        if text.equal_fold(text.trim(schedule.name), name) {
+            return true
+        }
+    }
+    false
+}
+
+/// Adds a daily schedule to the job being edited, named so that no other schedule of the job has its name. A job whose schedules have not been read yet takes none.
+pub fn msagent_schedule_added(pane: MsAgentPane) {
+    let today = msagent_today()
+    msagent_draft_edited(pane, fn(draft: mssql.AgentDraft) -> mssql.AgentDraft {
+        if !mssql.agent_draft_loaded(draft) {
+            return draft
+        }
+        var added = mssql.agent_new_schedule(today)
+        added.name = msagent_schedule_name(draft.schedules)
+        var next = draft
+        next.schedules = mssql.agent_joined(draft.schedules, [added])
+        next
+    })
+}
+
+/// Turns one weekday of a schedule's list on or off.
+pub fn msagent_weekday_flipped(schedule: mssql.AgentSchedule, day: i64) -> mssql.AgentSchedule {
+    var next = schedule
+    next.weekdays = mssql.agent_replaced(schedule.weekdays, day, !schedule.weekdays[day])
+    next
+}
+
+fn msagent_free_settled(pane: MsAgentPane, ticket: i64, answers: core.Answer[core.Table][]) {
+    if ui.get(pane.free_ticket) != ticket || answers.len < 1 {
+        return
+    }
+    match answers[0].failure {
+        some(reason) => {
+            msagent_noted(pane, mssql.agent_failure(reason), true)
+            return
+        }
+        none => {}
+    }
+    let table = answers[0].value ?? return
+    ui.set(pane.free, some(mssql.agent_schedules_of(table)))
+}
+
+/// Reads the schedules the job being edited does not use yet, for it to attach one.
+pub fn msagent_free_read(pane: MsAgentPane) {
+    let draft = ui.get(pane.draft) ?? return
+    let id = draft.id ?? return
+    let statement = mssql.agent_free_schedules_sql(id) catch {
+        Invalid(reason) => {
+            msagent_noted(pane, reason, true)
+            return
+        }
+    }
+    ui.update(pane.free_ticket, fn(previous: i64) -> i64 { previous + 1 })
+    let ticket = ui.get(pane.free_ticket)
+    let done = fn(answers: core.Answer[core.Table][]) { msagent_free_settled(pane, ticket, answers) }
+    let began = pane.line.read([statement], done)
+    if !began {
+        msagent_unreached(pane)
+    }
+}
+
+fn msagent_schedule_present(schedules: mssql.AgentSchedule[], id: i64) -> bool {
+    for schedule in schedules {
+        let held = schedule.id ?? continue
+        if held == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Attaches the schedule `chosen`, one that exists on the server, to the job being edited, unless the job has it already or its schedules have not been read yet. The schedule is kept as the server held it, so that a change made on its card is saved after the attach.
+pub fn msagent_schedule_attached(pane: MsAgentPane, chosen: mssql.AgentSchedule) {
+    let id = chosen.id ?? return
+    let draft = ui.get(pane.draft) ?? return
+    if !mssql.agent_draft_loaded(draft) || msagent_schedule_present(draft.schedules, id) {
+        return
+    }
+    msagent_draft_edited(pane, fn(held: mssql.AgentDraft) -> mssql.AgentDraft {
+        var next = held
+        next.schedules = mssql.agent_joined(held.schedules, [chosen])
+        next.attached = mssql.agent_joined(held.attached, [chosen])
+        next
+    })
+    ui.update(pane.free, fn(held: mssql.AgentSchedule[]?) -> mssql.AgentSchedule[]? {
+        let all = held ?? return none
+        var rest: mssql.AgentSchedule[] = []
+        for schedule in all {
+            let other = schedule.id ?? continue
+            if other != id {
+                rest.push(schedule)
+            }
+        }
+        some(rest)
+    })
+}

@@ -1,0 +1,72 @@
+import std/io
+import std/testing
+
+fn test_numbers_round_trip_through_the_varint_encoding(t: *testing.T) {
+    let values: u64[] = [0, 1, 127, 128, 300, 16383, 16384, 4294967295, 0x7FFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF]
+    let encoder = new_encoder()
+    for value in values {
+        encode_number(encoder, value)
+    }
+    let decoder = new_decoder(encoder.bytes)
+    for value in values {
+        let decoded = decode_number(decoder) catch { e => t.must(e, u64(0)) }
+        t.equal(decoded, value)
+    }
+    t.equal(decoder.at, encoder.bytes.len)
+}
+
+fn test_text_and_optional_text_round_trip(t: *testing.T) {
+    let encoder = new_encoder()
+    encode_text(encoder, "")
+    encode_text(encoder, "héllo £")
+    encode_optional_text(encoder, none)
+    encode_optional_text(encoder, "present")
+    let decoder = new_decoder(encoder.bytes)
+    t.equal(decode_text(decoder) catch { e => t.must(e, "?") }, "")
+    t.equal(decode_text(decoder) catch { e => t.must(e, "?") }, "héllo £")
+    t.is_none(decode_optional_text(decoder) catch { e => t.must(e, absent_text()) })
+    t.equal(decode_optional_text(decoder) catch { e => t.must(e, absent_text()) }, "present")
+}
+
+fn test_truncated_input_reports_end_of_input(t: *testing.T) {
+    let encoder = new_encoder()
+    encode_text(encoder, "abcdef")
+    let truncated = new_decoder(encoder.bytes[..encoder.bytes.len - 2])
+    let outcome = decode_text(truncated) catch { e => t.expect_error(e, io.Error.Eof, "") }
+    t.equal(outcome, "")
+    let empty = new_decoder([])
+    let byte = decode_byte(empty) catch { e => t.expect_error(e, io.Error.Eof, u8(0)) }
+    t.equal(byte, u8(0))
+}
+
+fn test_overlong_numbers_and_invalid_text_are_corrupt(t: *testing.T) {
+    var overlong: u8[] = []
+    for _ in 0..11 {
+        overlong.push(0x80)
+    }
+    let number = decode_number(new_decoder(overlong)) catch { e => t.expect_error(e, io.Error.Malformed, u64(0)) }
+    t.equal(number, u64(0))
+    let invalid = new_decoder([2, 0xC3, 0x28])
+    let text = decode_text(invalid) catch { e => t.expect_error(e, io.Error.Malformed, "") }
+    t.equal(text, "")
+}
+
+fn test_unknown_entry_tags_are_corrupt(t: *testing.T) {
+    let entry = decode_entry(new_decoder([9])) catch { e => t.expect_error(e, io.Error.Malformed, Entry.Rows(0)) }
+    t.equal(entry, Entry.Rows(0))
+}
+
+fn test_chunks_serve_reads_from_the_cache_after_eviction(t: *testing.T) {
+    let log = new_log()
+    defer release_log(log)
+    let total = log_chunk * 6 + 1
+    for index in 0..total {
+        log_push(log, Entry.Rows(u64(index))) catch { e => t.fatal("entry not recorded: {e}") }
+    }
+    for chunk_index in [0, 5, 1, 2, 3, 4, 0, 5] {
+        let start = chunk_index * log_chunk
+        let read = log_read(log, start, start + 3) catch { e => t.must(e, no_entries()) }
+        t.equal_slice(read, [Entry.Rows(u64(start)), Entry.Rows(u64(start + 1)), Entry.Rows(u64(start + 2))])
+    }
+    t.equal(log.entries.cached.len, 4)
+}

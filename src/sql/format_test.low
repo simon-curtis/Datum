@@ -1,0 +1,140 @@
+import std/testing
+
+fn test_a_postgres_select_breaks_into_clauses(t: *testing.T) {
+    t.equal(format_script("select a,b from t where a=1;\r\n", Dialect.Postgres, "\r\n"), "SELECT\r\n    a,\r\n    b\r\nFROM\r\n    t\r\nWHERE\r\n    a = 1;\r\n")
+}
+
+struct FormatCase {
+    name: str
+    dialect: Dialect
+    sql: str
+    want: str
+}
+
+fn format_cases() -> FormatCase[] {
+    [
+        FormatCase { name: "simple_select", dialect: Dialect.TSql, sql: "select a,b,c from dbo.t where a=1 and b<>2 or c is null", want: "SELECT\n    a,\n    b,\n    c\nFROM\n    dbo.t\nWHERE\n    a = 1\n    AND b <> 2\n    OR c IS NULL" },
+        FormatCase { name: "upper_select", dialect: Dialect.TSql, sql: "SELECT a, b FROM dbo.Orders o INNER JOIN dbo.Lines l ON l.OrderId = o.Id LEFT OUTER JOIN dbo.X x ON x.Id = l.XId WHERE o.Id > 5 GROUP BY a, b HAVING COUNT(*) > 1 ORDER BY a DESC, b", want: "SELECT\n    a,\n    b\nFROM\n    dbo.Orders o\n    INNER JOIN dbo.Lines l ON l.OrderId = o.Id\n    LEFT OUTER JOIN dbo.X x ON x.Id = l.XId\nWHERE\n    o.Id > 5\nGROUP BY\n    a,\n    b\nHAVING\n    COUNT(*) > 1\nORDER BY\n    a DESC,\n    b" },
+        FormatCase { name: "subquery_in", dialect: Dialect.TSql, sql: "select * from t where id in (select id from u where z > 1 and y < 2)", want: "SELECT\n    *\nFROM\n    t\nWHERE\n    id IN (\n        SELECT\n            id\n        FROM\n            u\n        WHERE\n            z > 1\n            AND y < 2\n    )" },
+        FormatCase { name: "short_subquery", dialect: Dialect.TSql, sql: "select * from t where id in (select 1)", want: "SELECT\n    *\nFROM\n    t\nWHERE\n    id IN (\n        SELECT\n            1)" },
+        FormatCase { name: "function_calls", dialect: Dialect.TSql, sql: "select count(*), max(a), coalesce(b, 0) as x, dateadd(day, 1, getdate()) from t", want: "SELECT\n    count(*),\n    max(a),\n    coalesce(b, 0) AS x,\n    dateadd(DAY, 1, getdate())\nFROM\n    t" },
+        FormatCase { name: "case_expression", dialect: Dialect.TSql, sql: "select case when a = 1 then 'x' when a = 2 then 'y' else 'z' end as c, b from t", want: "SELECT\n    CASE\n        WHEN a = 1 THEN 'x'\n        WHEN a = 2 THEN 'y'\n        ELSE 'z'\n    END AS c,\n    b\nFROM\n    t" },
+        FormatCase { name: "long_case", dialect: Dialect.TSql, sql: "select case when aaaaaaaaaaaaaaaa = 1 then 'xxxxxxxxxxxxxxxxxxx' when bbbbbbbbbbbbbbbbbbbbbbb = 2 then 'yyyyyyyyyyyyyyyyyyyyyyyyyy' else 'z' end as c from t", want: "SELECT\n    CASE\n        WHEN aaaaaaaaaaaaaaaa = 1 THEN 'xxxxxxxxxxxxxxxxxxx'\n        WHEN bbbbbbbbbbbbbbbbbbbbbbb = 2 THEN 'yyyyyyyyyyyyyyyyyyyyyyyyyy'\n        ELSE 'z'\n    END AS c\nFROM\n    t" },
+        FormatCase { name: "cte", dialect: Dialect.TSql, sql: "with a as (select 1 as x), b as (select 2 as y) select * from a cross join b", want: "WITH\na AS (\n    SELECT\n        1 AS x),\nb AS (\n    SELECT\n        2 AS y)\nSELECT\n    *\nFROM\n    a\n    CROSS JOIN b" },
+        FormatCase { name: "insert_values", dialect: Dialect.TSql, sql: "insert into dbo.t (a, b, c) values (1, 'two', 3.5), (4, 'five', 6e2)", want: "INSERT INTO\n    dbo.t (a, b, c)\nVALUES\n    (1, 'two', 3.5),\n    (4, 'five', 6e2)" },
+        FormatCase { name: "insert_select", dialect: Dialect.TSql, sql: "insert into dbo.t (a, b) select a, b from dbo.u where a > 0", want: "INSERT INTO\n    dbo.t (a, b)\nSELECT\n    a,\n    b\nFROM\n    dbo.u\nWHERE\n    a > 0" },
+        FormatCase { name: "update_set_upper", dialect: Dialect.TSql, sql: "UPDATE dbo.t SET a = 1, b = 'x' WHERE id = 5", want: "UPDATE\n    dbo.t\nSET\n    a = 1,\n    b = 'x'\nWHERE\n    id = 5" },
+        FormatCase { name: "update_set_lower", dialect: Dialect.TSql, sql: "update dbo.t set a = 1, b = 'x' where id = 5", want: "UPDATE\n    dbo.t\nSET\n    a = 1,\n    b = 'x'\nWHERE\n    id = 5" },
+        FormatCase { name: "delete_from", dialect: Dialect.TSql, sql: "delete from dbo.t where id in (1,2,3)", want: "DELETE FROM\n    dbo.t\nWHERE\n    id IN (1, 2, 3)" },
+        FormatCase { name: "merge_upper", dialect: Dialect.TSql, sql: "MERGE INTO dbo.t AS tgt USING dbo.s AS src ON tgt.id = src.id WHEN MATCHED THEN UPDATE SET a = src.a WHEN NOT MATCHED THEN INSERT (a) VALUES (src.a);", want: "MERGE INTO\n    dbo.t AS tgt\nUSING\n    dbo.s AS src ON tgt.id = src.id\n    WHEN MATCHED THEN\nUPDATE\nSET\n    a = src.a\n    WHEN NOT MATCHED THEN\nINSERT\n    (a)\nVALUES\n    (src.a);" },
+        FormatCase { name: "create_table", dialect: Dialect.TSql, sql: "create table dbo.t (id int not null primary key, name nvarchar(50) null, created datetime2 default getdate())", want: "CREATE TABLE\n    dbo.t (\n        id int NOT NULL PRIMARY KEY,\n        name nvarchar(50) NULL,\n        created datetime2 DEFAULT getdate()\n    )" },
+        FormatCase { name: "alter_table", dialect: Dialect.TSql, sql: "alter table dbo.t add constraint pk primary key (id), drop column x", want: "ALTER TABLE\n    dbo.t\nADD\n    CONSTRAINT pk PRIMARY KEY (id),\n    DROP COLUMN x" },
+        FormatCase { name: "union", dialect: Dialect.TSql, sql: "select a from t union all select a from u union select 1", want: "SELECT\n    a\nFROM\n    t\nUNION ALL\nSELECT\n    a\nFROM\n    u\nUNION\nSELECT\n    1" },
+        FormatCase { name: "except_upper", dialect: Dialect.TSql, sql: "SELECT a FROM t EXCEPT SELECT a FROM u", want: "SELECT\n    a\nFROM\n    t\nEXCEPT\nSELECT\n    a\nFROM\n    u" },
+        FormatCase { name: "except_lower", dialect: Dialect.TSql, sql: "select a from t except select a from u", want: "SELECT\n    a\nFROM\n    t\nEXCEPT\nSELECT\n    a\nFROM\n    u" },
+        FormatCase { name: "between_upper", dialect: Dialect.TSql, sql: "select * from t where a between 1 and 2 and b = 3", want: "SELECT\n    *\nFROM\n    t\nWHERE\n    a BETWEEN 1\n    AND 2\n    AND b = 3" },
+        FormatCase { name: "between_lower", dialect: Dialect.TSql, sql: "select * from t where a between 1 and 2 and b = 3", want: "SELECT\n    *\nFROM\n    t\nWHERE\n    a BETWEEN 1\n    AND 2\n    AND b = 3" },
+        FormatCase { name: "line_comments", dialect: Dialect.TSql, sql: "select a, -- the a\n b -- the b\nfrom t -- tail\nwhere x = 1", want: "SELECT\n    a,  -- the a\n    b -- the b\nFROM\n    t -- tail\nWHERE\n    x = 1" },
+        FormatCase { name: "block_comments", dialect: Dialect.TSql, sql: "select /* inline */ a from t\n/* multi\n   line\n  comment */\nwhere x = 1", want: "SELECT\n    /* inline */\n    a\nFROM\n    t\n    /* multi\n     line\n     comment */\nWHERE\n    x = 1" },
+        FormatCase { name: "comment_first", dialect: Dialect.TSql, sql: "-- header\nselect 1", want: "-- header\nSELECT\n    1" },
+        FormatCase { name: "fmt_off", dialect: Dialect.TSql, sql: "select   a  from t\n-- fmt: off\nselect     b      from    u\n-- fmt: on\nselect   c   from   v", want: "SELECT\n    a\nFROM\n    t select     b      from    u\nSELECT\n    c\nFROM\n    v" },
+        FormatCase { name: "strings", dialect: Dialect.TSql, sql: "select 'it''s', N'unicode', \"quoted\", [bracket name].[x y], x'ab', E'esc\\'aped' from t", want: "SELECT\n    'it''s',\n    N'unicode',\n    \"quoted\",\n    [bracket name].[x y],\n    x'ab',\n    E'esc\\'aped'\nFROM\n    t" },
+        FormatCase { name: "unterminated_string", dialect: Dialect.TSql, sql: "select 'abc from t", want: "SELECT\n    ' abc\nFROM\n    t" },
+        FormatCase { name: "numbers", dialect: Dialect.TSql, sql: "select 1, -2, 3.5, 4., 5e3, 6.1E-2, 0x1F, a-1, a - 1, a*-1 from t", want: "SELECT\n    1,\n    -2,\n    3.5,\n    4.,\n    5e3,\n    6.1 E -2,\n    0 x1F,\n    a -1,\n    a - 1,\n    a *- 1\nFROM\n    t" },
+        FormatCase { name: "operators", dialect: Dialect.TSql, sql: "select a<=b, a>=b, a<>b, a!=b, a||b, a&b, a|b, a^b, ~a, a%b, a/b from t", want: "SELECT\n    a <= b,\n    a >= b,\n    a <> b,\n    a != b,\n    a || b,\n    a & b,\n    a | b,\n    a ^ b,\n    ~ a,\n    a % b,\n    a / b\nFROM\n    t" },
+        FormatCase { name: "declare_set", dialect: Dialect.TSql, sql: "declare @a int = 1, @b nvarchar(50)\nset @b = 'x'", want: "DECLARE\n@a int = 1,\n@b nvarchar(50)\nSET\n    @b = 'x'" },
+        FormatCase { name: "if_begin_end", dialect: Dialect.TSql, sql: "if @a = 1 begin update t set a = 1 where c in (select id from u where z > 1) end else print 'no'", want: "IF @a = 1\nBEGIN\nUPDATE\n    t\nSET\n    a = 1\nWHERE\n    c IN (\n        SELECT\n            id\n        FROM\n            u\n        WHERE\n            z > 1\n    )\nEND\nELSE print 'no'" },
+        FormatCase { name: "try_catch", dialect: Dialect.TSql, sql: "begin try select 1 end try begin catch select error_message() end catch", want: "BEGIN\ntry\nSELECT\n    1\nEND try\nBEGIN\ncatch\nSELECT\n    error_message()\nEND catch" },
+        FormatCase { name: "exec_proc", dialect: Dialect.TSql, sql: "exec dbo.p @a = 1, @b = 'x'", want: "EXEC dbo.p @a = 1,\n@b = 'x'" },
+        FormatCase { name: "while_loop", dialect: Dialect.TSql, sql: "while @i < 10 begin set @i = @i + 1 end", want: "while @i < 10\nBEGIN\nSET\n    @i = @i + 1\nEND" },
+        FormatCase { name: "multiple_statements", dialect: Dialect.TSql, sql: "select 1; select 2;\nselect 3", want: "SELECT\n    1;\n\nSELECT\n    2;\n\nSELECT\n    3" },
+        FormatCase { name: "select_top", dialect: Dialect.TSql, sql: "select top 10 a, b from t order by a", want: "SELECT\n    top 10 a,\n    b\nFROM\n    t\nORDER BY\n    a" },
+        FormatCase { name: "select_distinct", dialect: Dialect.TSql, sql: "select distinct a from t", want: "SELECT DISTINCT\n    a\nFROM\n    t" },
+        FormatCase { name: "window", dialect: Dialect.TSql, sql: "select row_number() over (partition by a order by b desc) as rn, sum(c) over win from t", want: "SELECT\n    row_number() over (\n        PARTITION BY\n            a\n        ORDER BY\n            b DESC\n    ) AS rn,\n    sum(c) over win\nFROM\n    t" },
+        FormatCase { name: "exists", dialect: Dialect.TSql, sql: "select 1 where exists (select 1 from t where a = 1) and not exists (select 1 from u)", want: "SELECT\n    1\nWHERE\n    EXISTS (\n        SELECT\n            1\n        FROM\n            t\n        WHERE\n            a = 1\n    )\n    AND NOT EXISTS (\n        SELECT\n            1\n        FROM\n            u\n    )" },
+        FormatCase { name: "cross_apply", dialect: Dialect.TSql, sql: "select * from t cross apply f(t.a) x outer apply g(t.b) y", want: "SELECT\n    *\nFROM\n    t\n    CROSS APPLY f(t.a) x\n    OUTER APPLY g(t.b) y" },
+        FormatCase { name: "for_xml", dialect: Dialect.TSql, sql: "select a from t for xml path('x')", want: "SELECT\n    a\nFROM\n    t FOR xml path('x')" },
+        FormatCase { name: "nested_parens", dialect: Dialect.TSql, sql: "select ((a + b) * (c - d)) / (e + (f * g)) from t", want: "SELECT\n    ((a + b) * (c - d)) / (e + (f * g))\nFROM\n    t" },
+        FormatCase { name: "type_specifier", dialect: Dialect.TSql, sql: "select cast(a as int), a::int, b[], c from t", want: "SELECT\n    cast(a AS int),\n    a::int,\n    b[],\n    c\nFROM\n    t" },
+        FormatCase { name: "empty", dialect: Dialect.TSql, sql: "", want: "" },
+        FormatCase { name: "only_comment", dialect: Dialect.TSql, sql: "-- nothing here", want: "-- nothing here" },
+        FormatCase { name: "reserved_dot", dialect: Dialect.TSql, sql: "select t.from, t.select, a.order from t", want: "SELECT\n    t.from,\n    t.select,\n    a.order\nFROM\n    t" },
+        FormatCase { name: "whitespace_variants", dialect: Dialect.TSql, sql: "select\n\ta,\r\n\tb\n\n\nfrom\t\tt", want: "SELECT\n    a,\n    b\nFROM\n    t" },
+        FormatCase { name: "group_by_spaces", dialect: Dialect.TSql, sql: "select a from t group   by   a order\nby a", want: "SELECT\n    a\nFROM\n    t\nGROUP BY\n    a\nORDER BY\n    a" },
+        FormatCase { name: "non_ascii", dialect: Dialect.TSql, sql: "select 'é;ü', 日本 from täble where ñ = 1", want: "SELECT\n    'é;ü',\n    日本\nFROM\n    täble\nWHERE\n    ñ = 1" },
+        FormatCase { name: "placeholders", dialect: Dialect.TSql, sql: "select * from t where a = @a and b = @b_1 and c = ? and d = $1", want: "SELECT\n    *\nFROM\n    t\nWHERE\n    a = @a\n    AND b = @b_1\n    AND c = ?\n    AND d = $1" },
+        FormatCase { name: "string_placeholders", dialect: Dialect.TSql, sql: "select * from t where a = @'x y' and b = :\"z\"", want: "SELECT\n    *\nFROM\n    t\nWHERE\n    a = @'x y'\n    AND b = :\"z\"" },
+        FormatCase { name: "nested_subquery", dialect: Dialect.TSql, sql: "select * from (select a, b from (select a, b from t where x = 1) y where b > 2) z", want: "SELECT\n    *\nFROM\n    (\n        SELECT\n            a,\n            b\n        FROM\n            (\n                SELECT\n                    a,\n                    b\n                FROM\n                    t\n                WHERE\n                    x = 1\n            ) y\n        WHERE\n            b > 2\n    ) z" },
+        FormatCase { name: "insert_default", dialect: Dialect.TSql, sql: "insert into t default values", want: "INSERT INTO\n    t DEFAULT\nVALUES" },
+        FormatCase { name: "truncate_drop", dialect: Dialect.TSql, sql: "truncate table t\ndrop table if exists u", want: "TRUNCATE TABLE t\nDROP TABLE IF EXISTS u" },
+        FormatCase { name: "go_word", dialect: Dialect.TSql, sql: "select 1 go select 2", want: "SELECT\n    1\nGO\nSELECT\n    2" },
+        FormatCase { name: "pg_select", dialect: Dialect.Postgres, sql: "select a,b from t where a=1;", want: "SELECT\n    a,\n    b\nFROM\n    t\nWHERE\n    a = 1;" },
+        FormatCase { name: "pg_casts", dialect: Dialect.Postgres, sql: "select a::int, b[1], x -> 'k', y ->> 'j' from t where a ilike 'x' limit 5 offset 3", want: "SELECT\n    a::int,\n    b[1],\n    x -> 'k',\n    y ->> 'j'\nFROM\n    t\nWHERE\n    a ilike 'x'\nLIMIT\n    5 OFFSET 3" },
+        FormatCase { name: "pg_limit_comma", dialect: Dialect.Postgres, sql: "select a from t limit 5, 3", want: "SELECT\n    a\nFROM\n    t\nLIMIT\n    5, 3" },
+        FormatCase { name: "pg_arrays", dialect: Dialect.Postgres, sql: "select array[1, 2, 3], arr[1], a[1:2] from t", want: "SELECT\n    array[1, 2, 3],\n    arr[1],\n    a[1 :2]\nFROM\n    t" },
+        FormatCase { name: "pg_on_conflict", dialect: Dialect.Postgres, sql: "insert into t (a) values (1) on conflict (a) do nothing", want: "INSERT INTO\n    t (a)\nVALUES\n    (1)\nON CONFLICT\n    (a)\nDO NOTHING" },
+        FormatCase { name: "pg_on_conflict_update", dialect: Dialect.Postgres, sql: "insert into t (a, b) values (1, 2) on conflict (a) do update set b = excluded.b returning a", want: "INSERT INTO\n    t (a, b)\nVALUES\n    (1, 2)\nON CONFLICT\n    (a)\nDO UPDATE SET\n    b = excluded.b\nRETURNING\n    a" },
+        FormatCase { name: "pg_for_update", dialect: Dialect.Postgres, sql: "select * from t where a = 1 for update", want: "SELECT\n    *\nFROM\n    t\nWHERE\n    a = 1\nFOR UPDATE" },
+        FormatCase { name: "pg_function", dialect: Dialect.Postgres, sql: "create function f() returns int as $$ begin return 1; end $$ language plpgsql;", want: "CREATE FUNCTION f() RETURNS int AS $$ begin return 1; end $$ language plpgsql;" },
+        FormatCase { name: "pg_function_tagged", dialect: Dialect.Postgres, sql: "create or replace function f(a int) returns text as $body$ select 'x'; $body$ language sql; select f(1);", want: "CREATE\nOR REPLACE FUNCTION f(a int) RETURNS text AS $body$ select 'x'; $body$ language SQL;\n\nSELECT\n    f(1);" },
+        FormatCase { name: "pg_dollar_in_string", dialect: Dialect.Postgres, sql: "select '$$ not a body $$', 1 from t; select 2", want: "SELECT\n    '$$ not a body $$',\n    1\nFROM\n    t;\n\nSELECT\n    2" },
+        FormatCase { name: "pg_dollar_in_comment", dialect: Dialect.Postgres, sql: "select 1 -- $$ nope\n; select 2", want: "SELECT\n    1 -- $$ nope\n;\n\nSELECT\n    2" },
+        FormatCase { name: "pg_positional", dialect: Dialect.Postgres, sql: "select * from t where a = $1 and b = $2", want: "SELECT\n    *\nFROM\n    t\nWHERE\n    a = $1\n    AND b = $2" },
+        FormatCase { name: "pg_quoted_ident", dialect: Dialect.Postgres, sql: "select \"A\", \"b c\" from \"Public\".\"T\" where \"x\" = 1", want: "SELECT\n    \"A\",\n    \"b c\"\nFROM\n    \"Public\".\"T\"\nWHERE\n    \"x\" = 1" },
+        FormatCase { name: "pg_create_table", dialect: Dialect.Postgres, sql: "create table if not exists public.t (id serial primary key, name text not null default '', tags text[], meta jsonb)", want: "CREATE TABLE\n    IF NOT EXISTS public.t (\n        id serial PRIMARY KEY,\n        name text NOT NULL DEFAULT '',\n        tags text[],\n        meta jsonb\n    )" },
+        FormatCase { name: "pg_unlogged_table", dialect: Dialect.Postgres, sql: "create unlogged table t (a int)", want: "CREATE UNLOGGED TABLE\n    t (a int)" },
+        FormatCase { name: "pg_temp_table", dialect: Dialect.Postgres, sql: "create temporary table t (a int)", want: "CREATE TEMPORARY TABLE t (a int)" },
+        FormatCase { name: "pg_do_block", dialect: Dialect.Postgres, sql: "do $$ begin perform 1; end $$;", want: "DO $$ begin perform 1; end $$;" },
+        FormatCase { name: "pg_window", dialect: Dialect.Postgres, sql: "select a, sum(b) over (partition by c order by d rows between unbounded preceding and current row) from t", want: "SELECT\n    a,\n    sum(b) over (\n        PARTITION BY\n            c\n        ORDER BY\n            d ROWS BETWEEN unbounded preceding\n            AND current ROW\n    )\nFROM\n    t" },
+        FormatCase { name: "pg_lateral", dialect: Dialect.Postgres, sql: "select * from t cross join lateral (select * from u where u.a = t.a limit 1) x", want: "SELECT\n    *\nFROM\n    t\n    CROSS JOIN lateral (\n        SELECT\n            *\n        FROM\n            u\n        WHERE\n            u.a = t.a\n        LIMIT\n            1\n    ) x" },
+        FormatCase { name: "pg_returning", dialect: Dialect.Postgres, sql: "update t set a = 1 where b = 2 returning *", want: "UPDATE\n    t\nSET\n    a = 1\nWHERE\n    b = 2\nRETURNING\n    *" },
+        FormatCase { name: "pg_copy", dialect: Dialect.Postgres, sql: "copy t (a, b) from stdin;", want: "copy t (a, b)\nFROM\n    stdin;" },
+        FormatCase { name: "pg_multiple", dialect: Dialect.Postgres, sql: "select 1;\n\n\nselect 2;\nselect 3;", want: "SELECT\n    1;\n\nSELECT\n    2;\n\nSELECT\n    3;" },
+        FormatCase { name: "pg_set_schema", dialect: Dialect.Postgres, sql: "set search_path to public, other; set schema 'x'", want: "SET\n    search_path TO public,\n    other;\n\nSET SCHEMA\n    'x'" },
+        FormatCase { name: "pg_with_recursive", dialect: Dialect.Postgres, sql: "with recursive r(n) as (select 1 union all select n + 1 from r where n < 5) select * from r", want: "WITH\nrecursive r(n) AS (\n    SELECT\n        1\n    UNION ALL\n    SELECT\n        n + 1\n    FROM\n        r\n    WHERE\n        n < 5\n)\nSELECT\n    *\nFROM\n    r" },
+        FormatCase { name: "pg_distinct_from", dialect: Dialect.Postgres, sql: "select a is distinct from b, a is not distinct from c from t", want: "SELECT\n    a IS DISTINCT FROM b,\n    a IS NOT DISTINCT FROM c\nFROM\n    t" },
+        FormatCase { name: "pg_empty_dollar", dialect: Dialect.Postgres, sql: "select $$$$", want: "SELECT\n    $$$$" },
+        FormatCase { name: "pg_dollar_nested_tags", dialect: Dialect.Postgres, sql: "select $a$ x $$ y $a$, 1", want: "SELECT\n    $a$ x $$ y $a$,\n    1" },
+    ]
+}
+
+fn test_every_corpus_case_formats_as_the_rust_formatter_does(t: *testing.T) {
+    var failed: str[] = []
+    for entry in format_cases() {
+        let got = format_script(entry.sql, entry.dialect, "\n")
+        if got != entry.want {
+            failed.push(entry.name)
+        }
+    }
+    t.equal_slice(failed, [])
+}
+
+fn test_sql_server_batches_format_apart_and_keep_their_go_lines(t: *testing.T) {
+    t.equal(format_script("select 1\ngo\nselect [x] from t\nGO 2\n", Dialect.TSql, "\n"), "SELECT\n    1\ngo\nSELECT\n    [x]\nFROM\n    t\nGO 2\n")
+}
+
+fn test_go_lines_keep_the_crlf_ending(t: *testing.T) {
+    t.equal(format_script("select 1\r\ngo\r\nselect 2", Dialect.TSql, "\r\n"), "SELECT\r\n    1\r\ngo\r\nSELECT\r\n    2")
+}
+
+fn test_a_go_inside_a_block_comment_is_not_a_batch_separator(t: *testing.T) {
+    t.equal(format_script("select 1 /*\ngo\n*/ from t", Dialect.TSql, "\n"), "SELECT\n    1\n    /*\ngo\n*/\nFROM\n    t")
+}
+
+fn test_postgres_dollar_bodies_stay_untouched(t: *testing.T) {
+    t.equal(format_script("create function f() returns int as $$ begin  return   1; end $$ language plpgsql;\nselect   2", Dialect.Postgres, "\n"), "CREATE FUNCTION f() RETURNS int AS $$ begin  return   1; end $$ language plpgsql;\n\nSELECT\n    2")
+}
+
+fn test_a_whitespace_only_script_formats_to_its_line_break(t: *testing.T) {
+    t.equal(format_script("   \n", Dialect.TSql, "\n"), "\n")
+    t.equal(format_script("", Dialect.Postgres, "\n"), "")
+}
+
+fn test_sql_server_temporary_tables_and_global_variables_stay_whole(t: *testing.T) {
+    t.equal(format_script("select * from #t t1 join ##g on 1 = 1 where @@rowcount > 0 and a = @x", Dialect.TSql, "\n"), "SELECT\n    *\nFROM\n    #t t1\n    JOIN ##g ON 1 = 1\nWHERE\n    @@rowcount > 0\n    AND a = @x")
+}
+
+fn test_a_hash_is_not_a_line_comment(t: *testing.T) {
+    t.equal(format_script("select a #> 'x', b from t where c = 1", Dialect.Postgres, "\n"), "SELECT\n    a #> 'x',\n    b\nFROM\n    t\nWHERE\n    c = 1")
+}
+

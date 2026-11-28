@@ -1,0 +1,190 @@
+import core
+import std/testing
+import std/ui
+
+fn sec_server_role_tables() -> core.Table[] {
+    [
+        sec_rows([["ops", "sa", "0"]]),
+        sec_rows([["app"], ["old"], ["sa"]]),
+        sec_rows([["app", "S", "0"], ["old", "S", "0"], ["sa", "S", "1"]]),
+        sec_rows([["sysadmin", "1"], ["ops", "0"], ["other", "0"]])
+    ]
+}
+
+fn sec_database_role_tables() -> core.Table[] {
+    [
+        sec_rows([["clerks", "dbo", "0"]]),
+        sec_rows([["app"], ["old"]]),
+        sec_rows([["app"], ["clerks"], ["old"], ["other"]])
+    ]
+}
+
+fn sec_server_role_model() -> SecurityRoleModel {
+    security_server_role_model(false, "ops", sec_server_role_tables()) ?? panic("no role model")
+}
+
+fn sec_database_role_model() -> SecurityRoleModel {
+    security_database_role_model(false, "Harbour", "clerks", sec_database_role_tables()) ?? panic("no role model")
+}
+
+fn test_security_role_a_server_role_offers_logins_and_user_defined_roles_but_never_sa_fixed_roles_or_itself(t: *testing.T) {
+    let model = sec_server_role_model()
+    t.equal(model.database, "")
+    t.equal(model.owner, "sa")
+    t.is_false(model.fixed)
+    t.equal_slice(model.candidates, ["app", "old", "other"])
+    t.equal_slice(model.members, ["app", "old"])
+    let created = security_server_role_model(true, "", [sec_rows([["app", "S", "0"], ["sa", "S", "1"]]), sec_rows([["sysadmin", "1"], ["other", "0"]])]) ?? panic("no role model")
+    t.is_true(created.creating)
+    t.equal_slice(created.candidates, ["app", "other"])
+}
+
+fn test_security_role_a_fixed_or_missing_server_role_is_read_as_what_it_is(t: *testing.T) {
+    var tables = sec_server_role_tables()
+    tables[0] = sec_rows([["sysadmin", "", "1"]])
+    tables[1] = sec_rows([["sa"], ["app"]])
+    let model = security_server_role_model(false, "sysadmin", tables) ?? panic("no role model")
+    t.is_true(model.fixed)
+    t.equal_slice(model.members, ["app"])
+    tables[0] = sec_rows([])
+    t.is_true(security_server_role_model(false, "ghost", tables) == none)
+}
+
+fn test_security_role_a_database_role_offers_users_and_user_defined_roles_other_than_itself(t: *testing.T) {
+    let model = sec_database_role_model()
+    t.equal(model.database, "Harbour")
+    t.equal(model.owner, "dbo")
+    t.equal_slice(model.candidates, ["app", "old", "other"])
+    t.equal_slice(model.members, ["app", "old"])
+    var tables = sec_database_role_tables()
+    tables[0] = sec_rows([])
+    t.is_true(security_database_role_model(false, "Harbour", "ghost", tables) == none)
+}
+
+fn test_security_role_dbo_is_the_database_owner_and_is_neither_a_member_to_untick_nor_a_candidate(t: *testing.T) {
+    var tables = sec_database_role_tables()
+    tables[0] = sec_rows([["db_owner", "", "1"]])
+    tables[1] = sec_rows([["app"], ["dbo"]])
+    let model = security_database_role_model(false, "Harbour", "db_owner", tables) ?? panic("no role model")
+    t.equal_slice(model.members, ["app"])
+    t.equal_slice(model.candidates, ["app", "clerks", "old", "other"])
+    var values = security_role_values(model)
+    values.members = [false, false, false, false]
+    t.equal_slice(sec_step_runs(security_role_plan(model, values).steps), ["EXEC [Harbour].sys.sp_executesql N'ALTER ROLE [db_owner] DROP MEMBER [app]'"])
+}
+
+fn test_security_role_the_values_start_from_the_role_and_a_new_role_waits_for_a_name(t: *testing.T) {
+    let model = sec_server_role_model()
+    let values = security_role_values(model)
+    t.equal(values.owner, "sa")
+    t.equal_slice(values.members, [true, true, false])
+    t.equal(security_role_plan(model, values).steps.len, 0)
+    let fresh = security_server_role_model(true, "", [sec_rows([["app", "S", "0"]]), sec_rows([])]) ?? panic("no role model")
+    t.equal(security_role_plan(fresh, security_role_values(fresh)).problem ?? "", "The role needs a name")
+}
+
+fn test_security_role_a_server_role_plan_changes_the_owner_and_the_members_and_a_new_one_is_created_with_them(t: *testing.T) {
+    let model = sec_server_role_model()
+    var values = security_role_values(model)
+    values.owner = " admin "
+    values.members = [true, false, true]
+    t.equal_slice(sec_step_runs(security_role_plan(model, values).steps), [
+        "ALTER AUTHORIZATION ON SERVER ROLE::[ops] TO [admin]",
+        "ALTER SERVER ROLE [ops] DROP MEMBER [old]",
+        "ALTER SERVER ROLE [ops] ADD MEMBER [other]"
+    ])
+    let fresh = security_server_role_model(true, "", [sec_rows([["app", "S", "0"]]), sec_rows([])]) ?? panic("no role model")
+    var made = security_role_values(fresh)
+    made.name = " crew "
+    made.members = [true]
+    t.equal_slice(sec_step_runs(security_role_plan(fresh, made).steps), ["CREATE SERVER ROLE [crew]", "ALTER SERVER ROLE [crew] ADD MEMBER [app]"])
+}
+
+fn test_security_role_a_database_role_plan_runs_inside_its_database(t: *testing.T) {
+    let model = sec_database_role_model()
+    var values = security_role_values(model)
+    values.members = [false, true, true]
+    t.equal_slice(sec_step_runs(security_role_plan(model, values).steps), [
+        "EXEC [Harbour].sys.sp_executesql N'ALTER ROLE [clerks] DROP MEMBER [app]'",
+        "EXEC [Harbour].sys.sp_executesql N'ALTER ROLE [clerks] ADD MEMBER [other]'"
+    ])
+}
+
+fn test_security_role_a_fixed_role_or_one_with_members_is_refused_a_drop_with_the_reason(t: *testing.T) {
+    t.equal(security_role_drop_refusal("sysadmin", true, []) ?? "", "sysadmin is a fixed role and cannot be dropped")
+    t.equal(security_role_drop_refusal("public", false, []) ?? "", "public is a fixed role and cannot be dropped")
+    t.equal(security_role_drop_refusal("ops", false, ["app", "old"]) ?? "", "ops still has members: app, old. Remove them in its properties first")
+    t.is_none(security_role_drop_refusal("ops", false, []))
+}
+
+fn test_security_role_a_new_server_role_form_saves_once_it_has_a_name_and_reloads_the_roles_folder(t: *testing.T) {
+    let id = "sr1"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    let r = tr.r
+    let seen = sec_recorder(r)
+    let folder = core.Path.Section(none, core.Section.ServerRoles)
+    let fresh = security_server_role_model(true, "", [sec_rows([["app", "S", "0"]]), sec_rows([])]) ?? panic("no role model")
+    security_role_shown(r.state, sec_runner(seen), "s1", folder, fresh)
+    shot(r)
+    click_centre(r, "dialog-save")
+    t.is_true(sec_open(r, security_role_dialog_id))
+    t.equal(ui.get(seen).len, 0)
+    ui.set_focus(r.cx, "{security_role_name_id}-entry")
+    typed(r, "crew")
+    click_centre(r, "dialog-save")
+    t.is_false(sec_open(r, security_role_dialog_id))
+    let statements = ui.get(seen)
+    t.equal(statements.len, 1)
+    t.equal(statements[0].sql, "CREATE SERVER ROLE [crew];")
+    t.equal(statements[0].shown ?? "", "Saved role [crew]")
+    t.is_true(statements[0].after == TreeAfter.Added)
+    t.is_true(core.paths_equal(statements[0].path, folder))
+}
+
+fn test_security_role_a_fixed_role_form_has_no_owner_field_and_saves_member_changes_against_its_node(t: *testing.T) {
+    let id = "sr2"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    let r = tr.r
+    let seen = sec_recorder(r)
+    var tables = sec_database_role_tables()
+    tables[0] = sec_rows([["db_datareader", "dbo", "1"]])
+    let fixed = security_database_role_model(false, "Harbour", "db_datareader", tables) ?? panic("no role model")
+    let node = sec_item(some("Harbour"), core.Section.Roles, "db_datareader")
+    security_role_shown(r.state, sec_runner(seen), "s1", node, fixed)
+    shot(r)
+    t.is_none(ui.bounds_of(r.cx, security_role_owner_id))
+    click_centre(r, "security-role-members-0")
+    click_centre(r, "dialog-save")
+    t.is_false(sec_open(r, security_role_dialog_id))
+    let statements = ui.get(seen)
+    t.equal(statements.len, 1)
+    t.equal(statements[0].sql, "EXEC [Harbour].sys.sp_executesql N'ALTER ROLE [db_datareader] DROP MEMBER [app]';")
+    t.is_true(statements[0].after == TreeAfter.Changed)
+}
+
+fn test_security_role_a_drop_runs_only_for_a_user_defined_role_with_no_members(t: *testing.T) {
+    let id = "sr3"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    let r = tr.r
+    let seen = sec_recorder(r)
+    let node = sec_item(some("Harbour"), core.Section.Roles, "clerks")
+    security_role_drop_shown(r.state, sec_runner(seen), "s1", node, [sec_rows([["clerks", "dbo", "0"]]), sec_rows([["app"]])])
+    shot(r)
+    t.is_false(sec_open(r, security_role_drop_dialog_id))
+    t.equal(sec_status(r).text, "clerks still has members: app. Remove them in its properties first")
+    security_role_drop_shown(r.state, sec_runner(seen), "s1", node, [sec_rows([]), sec_rows([])])
+    shot(r)
+    t.equal(sec_status(r).text, "clerks no longer exists")
+    security_role_drop_shown(r.state, sec_runner(seen), "s1", node, [sec_rows([["clerks", "dbo", "0"]]), sec_rows([])])
+    shot(r)
+    t.is_true(sec_open(r, security_role_drop_dialog_id))
+    t.equal(ui.get(seen).len, 0)
+    click_centre(r, "dialog-save")
+    let statements = ui.get(seen)
+    t.equal(statements.len, 1)
+    t.equal(statements[0].sql, "EXEC [Harbour].sys.sp_executesql N'DROP ROLE [clerks]';")
+    t.is_true(statements[0].after == TreeAfter.Removed)
+}

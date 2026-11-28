@@ -1,0 +1,98 @@
+import std/slices
+import std/testing
+
+fn test_a_schema_backup_names_its_schema_as_a_quoted_pattern(t: *testing.T) {
+    var choices = choices_for(Target.Schema("Sales Team"), false)
+    choices.file = "D:\\b\\sales.backup"
+    t.equal_slice(first_arguments(t, choices), ["--file=D:\\b\\sales.backup", "--format=c", "--verbose", "--schema=\"Sales Team\""])
+}
+
+fn test_options_for_another_format_or_newer_tools_stay_out(t: *testing.T) {
+    var choices = choices_for(Target.Database, false)
+    choices.file = "x"
+    turn(mut choices, "--clean", Tool.Dump)
+    turn(mut choices, "--no-policies", Tool.Dump)
+    choices.versions = [ToolVersion { tool: Tool.Dump, version: 17 }]
+    let older = first_arguments(t, choices)
+    t.is_false(slices.contains(older, "--clean"))
+    t.is_false(slices.contains(older, "--no-policies"))
+    choices.format = Format.Plain
+    choices.versions = [ToolVersion { tool: Tool.Dump, version: 18 }]
+    let newer = first_arguments(t, choices)
+    t.is_true(slices.contains(newer, "--clean"))
+    t.is_true(slices.contains(newer, "--no-policies"))
+}
+
+fn test_compression_follows_the_method_the_tools_understand(t: *testing.T) {
+    var choices = choices_for(Target.Database, false)
+    choices.file = "x"
+    choices.compression = Compression.Zstd
+    set(mut choices, level_flag, "5")
+    t.equal(compression_argument(choices), some("--compress=zstd:5"))
+    choices.versions = [ToolVersion { tool: Tool.Dump, version: 15 }]
+    t.equal(compression_argument(choices), some("--compress=5"))
+    choices.format = Format.Tar
+    t.equal(compression_argument(choices), none)
+}
+
+fn test_restoring_onto_the_server_creates_the_named_database_first(t: *testing.T) {
+    var choices = choices_for(Target.Server, true)
+    choices.request.database = ""
+    choices.file = "D:\\b\\sales.backup"
+    choices.archive = Archive.Custom
+    t.equal(refusal(choices), some("Name the new database"))
+    choices.name = "sales copy"
+    let made = planned(t, choices)
+    t.equal(made.steps.len, 2)
+    t.equal(made.steps[0].program, "psql")
+    t.equal(made.steps[0].database, none)
+    t.equal(made.steps[1].program, "pg_restore")
+    t.equal(made.steps[1].database, some("sales copy"))
+    t.equal(made.steps[0].arguments[1], "--command=CREATE DATABASE \"sales copy\" TEMPLATE template0")
+    t.equal(made.steps[1].arguments[made.steps[1].arguments.len - 1], "D:\\b\\sales.backup")
+    t.equal(made.refresh, Refresh.Server)
+    choices.creation = Creation.AsBackedUp
+    let created = planned(t, choices)
+    t.equal(created.steps.len, 1)
+    t.equal(created.steps[0].database, none)
+    t.equal(created.steps[0].arguments[0], "--create")
+}
+
+fn test_a_table_restore_passes_bare_names(t: *testing.T) {
+    var choices = choices_for(Target.Table("Shop", "orders"), true)
+    choices.file = "x"
+    choices.archive = Archive.Custom
+    let arguments = first_arguments(t, choices)
+    t.is_true(slices.contains(arguments, "--schema=Shop"))
+    t.is_true(slices.contains(arguments, "--table=orders"))
+}
+
+fn test_scripts_run_through_psql_and_whole_server_scripts_only_onto_the_server(t: *testing.T) {
+    var choices = choices_for(Target.Database, true)
+    choices.file = "x.sql"
+    choices.archive = Archive.Script(false, false)
+    turn(mut choices, "--verbose", Tool.Script)
+    let made = planned(t, choices)
+    t.equal(made.steps[0].program, "psql")
+    t.equal_slice(made.steps[0].arguments, ["--file=x.sql", "--set=ON_ERROR_STOP=1", "--echo-errors", "--quiet", "--output=NUL"])
+    choices.archive = Archive.Script(true, true)
+    t.is_some(refusal(choices))
+}
+
+fn test_conflicting_choices_are_refused_before_running(t: *testing.T) {
+    var choices = choices_for(Target.Database, true)
+    choices.file = "x"
+    choices.archive = Archive.Directory
+    turn(mut choices, "--single-transaction", Tool.Restore)
+    set(mut choices, jobs_flag, "4")
+    t.equal(refusal(choices), some("A single transaction runs on one job"))
+    set(mut choices, jobs_flag, "four")
+    t.equal(refusal(choices), some("Jobs must be a whole number from 1 to 256"))
+    choices.content = Content.Data
+    choices.request.read_only = true
+    t.equal(refusal(choices), some("The connection is read only, so it cannot restore"))
+}
+
+fn test_lists_split_on_commas_outside_quotes_and_parentheses(t: *testing.T) {
+    t.equal_slice(split_names("a, \"b,c\"\ntotal(integer, text) ,"), ["a", "\"b,c\"", "total(integer, text)"])
+}

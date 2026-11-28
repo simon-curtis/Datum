@@ -1,0 +1,325 @@
+import core
+import profiles
+import sql
+import std/testing
+import std/ui
+import std/ui/platform
+
+const transactions_settle_ms: i64 = 5000
+
+struct TransactionsServe {
+    open: i64
+    failing: bool
+    refusal: str? = none
+    gate: chan[bool]? = none
+}
+
+fn transactions_ending(job: EngineJob, commit: bool, refusal: str?, seen: chan[str]) {
+    seen <- if commit { "commit" } else { "rollback" }
+    engine_job_settled(job, refusal, commit && refusal == none)
+}
+
+fn transactions_script(job: EngineJob, rig: TransactionsServe, seen: chan[str]) {
+    let mode = job.autocommit ?? true
+    seen <- if mode { "run auto" } else { "run manual" }
+    core.record(job.output, core.Entry.Batch(1, 1)) or {}
+    if rig.failing {
+        core.record(job.output, core.Entry.Message(some(1), none, "50000", 16, "boom")) or {}
+    }
+    core.record(job.output, core.Entry.Finished(core.Outcome.Completed)) or {}
+    match rig.gate {
+        some(gate) => {
+            <-gate
+        }
+        none => {}
+    }
+    engine_job_ended(job, rig.open)
+}
+
+fn transactions_serve(rig: TransactionsServe, seen: chan[str]) -> fn(profiles.Endpoint, *EngineLink) {
+    fn(endpoint: profiles.Endpoint, link: *EngineLink) {
+        engine_link_opened(link)
+        for job in engine_link_jobs(link) {
+            match job.work {
+                Ending(commit) => transactions_ending(job, commit, rig.refusal, seen)
+                _ => transactions_script(job, rig, seen)
+            }
+        }
+    }
+}
+
+fn transactions_rig_of(kind: profiles.Kind, rig: TransactionsServe, seen: chan[str]) -> Rig {
+    let profile = engine_profile_of("1", kind)
+    let r = engine_rig(engine_running_shell("select 1", profile), transactions_serve(rig, seen))
+    shot(r)
+    r
+}
+
+fn transactions_rig(open: i64, failing: bool, seen: chan[str]) -> Rig {
+    transactions_rig_of(profiles.Kind.Postgres, TransactionsServe { open, failing }, seen)
+}
+
+fn transactions_tab(r: Rig) -> Tab {
+    tabs_active(ui.get(r.state).tabs) ?? panic("the shell has no tab")
+}
+
+fn transactions_open_count(r: Rig) -> i64 {
+    let run = transactions_tab(r).run ?? return -1
+    run.open_transactions
+}
+
+fn transactions_run(r: Rig) {
+    ui.set_focus(r.cx, editor_key(1))
+    run_active(r.state)
+}
+
+fn transactions_pick(r: Rig, index: i64) {
+    press(r, transactions_anchor)
+    shot(r)
+    let place = ui.bounds_of(r.cx, "{transactions_id}-{index}") ?? panic("the transactions menu shows no row {index}")
+    let x = place.x + place.width / 2.0
+    let y = place.y + place.height / 2.0
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Left, x, y }))
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Left, x, y }))
+    shot(r)
+}
+
+fn transactions_seen(seen: chan[str]) -> str {
+    select {
+        v = <-seen => v ?? ""
+        after(transactions_settle_ms) => ""
+    }
+}
+
+fn transactions_quiet(seen: chan[str]) -> bool {
+    select {
+        <-seen => false
+        after(300) => true
+    }
+}
+
+fn transactions_banner_shown(r: Rig) -> bool {
+    shot(r)
+    ui.bounds_of(r.cx, "commit-transaction") != none
+}
+
+fn test_the_menu_switches_the_active_tab_to_manual_commit_and_back(t: *testing.T) {
+    let r = transactions_rig(0, false, chan[str](8))
+    transactions_pick(r, 0)
+    t.is_false(transactions_tab(r).transactions.autocommit)
+    t.equal(transactions_label(transactions_tab(r).transactions), "Manual commit")
+    transactions_pick(r, 0)
+    t.is_true(transactions_tab(r).transactions.autocommit)
+}
+
+fn test_the_menu_turns_auto_rollback_on_without_touching_the_commit_mode(t: *testing.T) {
+    let r = transactions_rig(0, false, chan[str](8))
+    transactions_pick(r, 1)
+    let modes = transactions_tab(r).transactions
+    t.is_true(modes.autorollback)
+    t.is_true(modes.autocommit)
+}
+
+fn test_a_run_in_manual_commit_tells_the_session_so(t: *testing.T) {
+    let seen = chan[str](8)
+    let r = transactions_rig(0, false, seen)
+    transactions_run(r)
+    t.equal(transactions_seen(seen), "run auto")
+    t.is_true(engine_eventually(r, fn() -> bool { engine_finished(r) }))
+    transactions_pick(r, 0)
+    transactions_run(r)
+    t.equal(transactions_seen(seen), "run manual")
+}
+
+fn test_a_run_that_leaves_a_transaction_open_offers_commit_and_roll_back(t: *testing.T) {
+    let seen = chan[str](8)
+    let r = transactions_rig(2, false, seen)
+    t.is_false(transactions_banner_shown(r))
+    transactions_run(r)
+    t.is_true(engine_eventually(r, fn() -> bool { transactions_open_count(r) == 2 }))
+    t.is_true(transactions_banner_shown(r))
+    t.is_true(ui.bounds_of(r.cx, "rollback-transaction") != none)
+}
+
+fn test_a_run_that_leaves_nothing_open_shows_no_banner(t: *testing.T) {
+    let seen = chan[str](8)
+    let r = transactions_rig(0, false, seen)
+    transactions_run(r)
+    t.is_true(engine_eventually(r, fn() -> bool { engine_finished(r) }))
+    t.is_false(transactions_banner_shown(r))
+}
+
+fn test_rolling_back_from_the_banner_ends_the_transaction_and_says_so(t: *testing.T) {
+    let seen = chan[str](8)
+    let r = transactions_rig(1, false, seen)
+    transactions_run(r)
+    t.equal(transactions_seen(seen), "run auto")
+    t.is_true(engine_eventually(r, fn() -> bool { transactions_open_count(r) == 1 }))
+    press(r, "rollback-transaction")
+    t.equal(transactions_seen(seen), "rollback")
+    t.is_true(engine_eventually(r, fn() -> bool { transactions_open_count(r) == 0 }))
+    t.equal(transactions_tab(r).notice, some(rolled_back_notice))
+    t.is_false(transactions_banner_shown(r))
+}
+
+fn test_committing_from_the_banner_commits_the_session(t: *testing.T) {
+    let seen = chan[str](8)
+    let r = transactions_rig(1, false, seen)
+    transactions_run(r)
+    t.equal(transactions_seen(seen), "run auto")
+    t.is_true(engine_eventually(r, fn() -> bool { transactions_open_count(r) == 1 }))
+    press(r, "commit-transaction")
+    t.equal(transactions_seen(seen), "commit")
+    t.is_true(engine_eventually(r, fn() -> bool { transactions_tab(r).notice == some(committed_notice) }))
+}
+
+fn test_auto_rollback_rolls_back_a_failed_run_that_left_a_transaction_open(t: *testing.T) {
+    let seen = chan[str](8)
+    let r = transactions_rig(1, true, seen)
+    transactions_pick(r, 1)
+    transactions_run(r)
+    t.is_true(engine_eventually(r, fn() -> bool { transactions_tab(r).notice == some(rolled_back_notice) }))
+    t.equal(transactions_seen(seen), "run auto")
+    t.equal(transactions_seen(seen), "rollback")
+    t.is_true(engine_eventually(r, fn() -> bool { transactions_open_count(r) == 0 }))
+}
+
+fn test_a_failed_run_is_left_open_when_auto_rollback_is_off(t: *testing.T) {
+    let seen = chan[str](8)
+    let r = transactions_rig(1, true, seen)
+    transactions_run(r)
+    t.equal(transactions_seen(seen), "run auto")
+    t.is_true(engine_eventually(r, fn() -> bool { transactions_open_count(r) == 1 }))
+    t.is_true(transactions_quiet(seen))
+}
+
+fn test_ending_a_transaction_on_a_tab_with_no_connection_says_why(t: *testing.T) {
+    let engine = engine_new(fn(endpoint: profiles.Endpoint, link: *EngineLink) {}, fn(changed: *Engine) {})
+    let done = chan[EngineSettled](1)
+    engine_end_transaction(engine, 9, core.new_output(), true, done)
+    let answer = <-done ?? panic("the end was not answered")
+    t.equal(answer.failure, some("the connection is closed"))
+}
+
+fn test_a_sql_server_banner_names_the_open_transaction_count_and_a_postgres_one_does_not(t: *testing.T) {
+    t.equal(transaction_open_message(sql.Dialect.TSql, 2), "A transaction is still open (@@TRANCOUNT 2).")
+    t.equal(transaction_open_message(sql.Dialect.Postgres, 2), "A transaction is still open.")
+}
+
+fn test_a_refused_commit_shows_why_and_keeps_the_banner(t: *testing.T) {
+    let seen = chan[str](8)
+    let r = transactions_rig_of(profiles.Kind.Postgres, TransactionsServe { open: 1, failing: false, refusal: some("the server refused") }, seen)
+    transactions_run(r)
+    t.equal(transactions_seen(seen), "run auto")
+    t.is_true(engine_eventually(r, fn() -> bool { transactions_open_count(r) == 1 }))
+    press(r, "commit-transaction")
+    t.equal(transactions_seen(seen), "commit")
+    t.is_true(engine_eventually(r, fn() -> bool { transactions_tab(r).notice == some("the server refused") }))
+    t.equal(transactions_open_count(r), 1)
+    t.is_true(transactions_banner_shown(r))
+}
+
+fn test_a_settle_for_a_run_the_tab_has_since_replaced_is_ignored(t: *testing.T) {
+    let seen = chan[str](8)
+    let r = transactions_rig(1, false, seen)
+    transactions_run(r)
+    t.equal(transactions_seen(seen), "run auto")
+    t.is_true(engine_eventually(r, fn() -> bool { transactions_open_count(r) == 1 }))
+    let tab = transactions_tab(r)
+    let stale = tabs_transaction_settled(ui.get(r.state).tabs, tab.id, core.new_output(), true, none)
+    let after = tabs_find(stale, tab.id) ?? panic("the tab went missing")
+    t.equal(after.notice, tab.notice)
+    t.is_true(transactions_open(after))
+    let current = tabs_transaction_settled(ui.get(r.state).tabs, tab.id, tab.output, true, none)
+    t.is_false(transactions_open(tabs_find(current, tab.id) ?? panic("the tab went missing")))
+}
+
+fn test_a_second_run_cannot_overtake_the_roll_back_after_an_error(t: *testing.T) {
+    let seen = chan[str](8)
+    let gate = chan[bool](1)
+    let r = transactions_rig_of(profiles.Kind.Postgres, TransactionsServe { open: 1, failing: true, gate: some(gate) }, seen)
+    transactions_pick(r, 1)
+    transactions_run(r)
+    t.equal(transactions_seen(seen), "run auto")
+    t.is_true(engine_eventually(r, fn() -> bool { engine_finished(r) }))
+    t.is_true(tab_running(transactions_tab(r)))
+    run_active(r.state)
+    t.equal(transactions_tab(r).notice, some(running_notice))
+    gate <- true
+    t.is_true(engine_eventually(r, fn() -> bool { transactions_tab(r).notice == some(rolled_back_notice) }))
+    t.equal(transactions_seen(seen), "rollback")
+    t.is_false(tab_running(transactions_tab(r)))
+    t.is_true(transactions_quiet(seen))
+    gate <- true
+    transactions_run(r)
+    t.equal(transactions_seen(seen), "run auto")
+}
+
+fn test_a_run_counts_as_running_until_its_transaction_count_arrives(t: *testing.T) {
+    let seen = chan[str](8)
+    let gate = chan[bool](1)
+    let r = transactions_rig_of(profiles.Kind.Postgres, TransactionsServe { open: 0, failing: false, gate: some(gate) }, seen)
+    transactions_run(r)
+    t.equal(transactions_seen(seen), "run auto")
+    t.is_true(engine_eventually(r, fn() -> bool { engine_finished(r) }))
+    t.is_true(tab_running(transactions_tab(r)))
+    gate <- true
+    t.is_true(engine_eventually(r, fn() -> bool { !tab_running(transactions_tab(r)) }))
+}
+
+fn transactions_close_asked(r: Rig) {
+    let ask = tab_close_asked(r.state, chrome_of(r), transactions_tab(r).id)
+    ask()
+    shot(r)
+}
+
+fn transactions_linked(r: Rig) -> bool {
+    let engine = ui.get(r.state).host.engine ?? return false
+    engine_link_find(engine, engine_tab_key(transactions_tab(r).id)) != none
+}
+
+fn test_closing_a_tab_with_an_open_transaction_asks_first_and_confirming_releases_its_session(t: *testing.T) {
+    let seen = chan[str](8)
+    let r = transactions_rig(1, false, seen)
+    transactions_run(r)
+    t.equal(transactions_seen(seen), "run auto")
+    t.is_true(engine_eventually(r, fn() -> bool { transactions_open_count(r) == 1 }))
+    let id = transactions_tab(r).id
+    transactions_close_asked(r)
+    t.is_true(ui.overlay_open(r.cx, tab_close_dialog_id))
+    t.is_true(transactions_linked(r))
+    let confirm = chrome_centre(r, "dialog-confirm")
+    click(r, confirm.x, confirm.y)
+    shot(r)
+    t.is_false(ui.overlay_open(r.cx, tab_close_dialog_id))
+    let engine = ui.get(r.state).host.engine ?? panic("the shell has no engine")
+    t.is_none(engine_link_find(engine, engine_tab_key(id)))
+}
+
+fn test_cancelling_the_close_of_a_tab_with_an_open_transaction_keeps_the_tab_and_its_session(t: *testing.T) {
+    let seen = chan[str](8)
+    let r = transactions_rig(1, false, seen)
+    transactions_run(r)
+    t.equal(transactions_seen(seen), "run auto")
+    t.is_true(engine_eventually(r, fn() -> bool { transactions_open_count(r) == 1 }))
+    transactions_close_asked(r)
+    let cancel = chrome_centre(r, "dialog-cancel")
+    click(r, cancel.x, cancel.y)
+    shot(r)
+    t.is_false(ui.overlay_open(r.cx, tab_close_dialog_id))
+    t.is_true(transactions_linked(r))
+    t.is_true(transactions_open(transactions_tab(r)))
+}
+
+fn test_closing_a_tab_that_holds_no_transaction_closes_at_once_and_releases_its_session(t: *testing.T) {
+    let seen = chan[str](8)
+    let r = transactions_rig(0, false, seen)
+    transactions_run(r)
+    t.equal(transactions_seen(seen), "run auto")
+    t.is_true(engine_eventually(r, fn() -> bool { !tab_running(transactions_tab(r)) }))
+    let id = transactions_tab(r).id
+    transactions_close_asked(r)
+    t.is_false(ui.overlay_open(r.cx, tab_close_dialog_id))
+    let engine = ui.get(r.state).host.engine ?? panic("the shell has no engine")
+    t.is_none(engine_link_find(engine, engine_tab_key(id)))
+}

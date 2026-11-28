@@ -1,0 +1,392 @@
+import core
+import forms
+import std/testing
+import std/text
+import std/ui
+
+fn tf_role() -> core.Path {
+    core.Path.Entry(new(core.path_group(core.Path.Server, core.Kind.Role)), core.Kind.Role, 16500, "app", "")
+}
+
+fn tf_partitioned() -> core.Path {
+    core.Path.Entry(new(core.path_group(pg_schema(), core.Kind.Table)), core.Kind.PartitionedTable, 5000, "events", "")
+}
+
+fn tf_subject(id: str, path: core.Path) -> TreeSubject {
+    TreeSubject { key: "{id}:tf", server: id, kind: RowKind.Node, path: some(path) }
+}
+
+fn tf_open(r: Rig) -> bool {
+    ui.overlay_open(r.cx, tree_form_dialog_id)
+}
+
+fn tf_has(r: Rig, control: str) -> bool {
+    ui.bounds_of(r.cx, control) != none
+}
+
+fn tf_answer(columns: str[], cells: str?[]) -> core.Answer[core.Table] {
+    var row: core.Cell[] = []
+    for cell in cells {
+        row.push(core.Cell { value: cell })
+    }
+    core.Answer[core.Table] { value: some(core.Table { columns, rows: [row], truncated: false }), failure: none }
+}
+
+fn test_a_group_offers_to_create_what_it_holds_before_its_template_and_nothing_for_a_kind_with_no_form(t: *testing.T) {
+    t.equal_slice(menu_pg(core.path_group(core.Path.Database("sales"), core.Kind.Schema)), ["Create schema…", "New schema script"])
+    t.equal_slice(menu_pg(core.path_group(menu_schema(), core.Kind.Sequence)), ["Create sequence…", "New sequence script"])
+    t.equal_slice(menu_pg(core.path_group(pg_orders(), core.Kind.Index)), ["Create index…", "New index script"])
+    t.equal_slice(menu_pg(core.path_group(tf_partitioned(), core.Kind.Partition)), ["New partition script"])
+    t.equal_slice(menu_pg(core.path_group(core.Path.Server, core.Kind.Table)), ["New table script"])
+}
+
+fn test_a_role_menu_edits_the_role_and_hands_over_what_it_owns_between_its_script_and_its_drops(t: *testing.T) {
+    t.equal_slice(menu_pg(tf_role()), ["CREATE script", "Edit role…", "Reassign/drop owned…", "Properties…", "Security label…", "Drop…", "Drop cascade…"])
+}
+
+fn test_a_partitioned_table_creates_and_attaches_partitions_a_plain_table_inherits_and_a_partition_neither(t: *testing.T) {
+    let parted = menu_pg(tf_partitioned())
+    t.equal_slice(parted[parted.len - 7..], ["Create partition…", "Attach partition…", "Import/Export data…", "Properties…", "Security label…", "Drop…", "Drop cascade…"])
+    t.is_false(tf_listed(parted, "Inheritance…"))
+    t.is_true(tf_listed(parted, "Edit…"))
+    let plain = menu_pg(pg_orders())
+    t.equal_slice(plain[plain.len - 6..], ["Inheritance…", "Import/Export data…", "Properties…", "Security label…", "Drop…", "Drop cascade…"])
+    t.is_false(tf_listed(plain, "Create partition…"))
+    let partition = menu_entry(tf_partitioned(), core.Kind.Partition, core.Kind.Table, 5001, "events_2024")
+    let detached = menu_pg(partition)
+    t.is_false(tf_listed(detached, "Inheritance…"))
+    t.equal_slice(detached[detached.len - 7..], ["Detach partition…", "Detach partition concurrently…", "Import/Export data…", "Properties…", "Security label…", "Drop…", "Drop cascade…"])
+}
+
+fn tf_listed(labels: str[], label: str) -> bool {
+    for each in labels {
+        if each == label {
+            return true
+        }
+    }
+    false
+}
+
+fn test_an_object_is_placed_on_the_table_wrapper_or_server_that_holds_it(t: *testing.T) {
+    let wrapper = core.Path.Entry(new(core.path_group(core.Path.Database(pg_db), core.Kind.ForeignDataWrapper)), core.Kind.ForeignDataWrapper, 1, "fdw", "")
+    let foreign = core.Path.Entry(new(core.path_group(pg_schema(), core.Kind.Table)), core.Kind.ForeignTable, 2, "remote", "")
+    let onto = tree_place_in(some(pg_orders()), some("public"))
+    t.equal(onto.table ?? "", "\"public\".\"orders\"")
+    t.equal(onto.schema ?? "", "public")
+    t.is_false(onto.foreign)
+    t.is_true(tree_place_in(some(foreign), some("public")).foreign)
+    t.equal(tree_place_in(some(wrapper), none).parent ?? "", "fdw")
+    let free = tree_place_in(some(core.Path.Database(pg_db)), some("public"))
+    t.is_none(free.table)
+    t.is_none(free.parent)
+    t.is_none(tree_place_in(none, none).schema)
+}
+
+fn test_an_object_is_edited_by_the_name_its_statements_use(t: *testing.T) {
+    let column = core.Path.Entry(new(core.path_group(pg_orders(), core.Kind.Column)), core.Kind.Column, 2, "total", "")
+    t.equal(tree_edited_name(core.Kind.Column, column), "\"total\"")
+    t.equal(tree_edited_name(core.Kind.Table, pg_orders()), "\"public\".\"orders\"")
+    let server = core.Path.Entry(new(core.path_group(core.Path.Database(pg_db), core.Kind.ForeignServer)), core.Kind.ForeignServer, 3, "remote", "")
+    let named = core.Path.Entry(new(core.path_group(server, core.Kind.UserMapping)), core.Kind.UserMapping, 4, "app", "")
+    let everyone = core.Path.Entry(new(core.path_group(server, core.Kind.UserMapping)), core.Kind.UserMapping, 5, "public", "")
+    t.equal(tree_edited_name(core.Kind.UserMapping, named), "FOR \"app\" SERVER \"remote\"")
+    t.equal(tree_edited_name(core.Kind.UserMapping, everyone), "FOR PUBLIC SERVER \"remote\"")
+}
+
+fn test_the_row_an_edit_query_answers_becomes_the_form_s_initial_values_and_a_null_is_empty(t: *testing.T) {
+    let answered = core.Table { columns: ["definition", "note"], rows: [[core.Cell { value: some("SELECT 1") }, core.Cell { value: none }]], truncated: false }
+    let initial = tree_edit_initial(answered)
+    t.equal(initial.len, 2)
+    t.equal(initial[0].key, "definition")
+    t.equal(initial[0].value, "SELECT 1")
+    t.equal(initial[1].value, "")
+    t.equal(tree_edit_initial(core.Table { columns: ["definition"], rows: [], truncated: false }).len, 0)
+}
+
+struct PreviewCase {
+    label: str
+    model: TreeFormModel
+    entered: forms.Pair[]
+    text: str
+    draft: bool
+    problem: str
+}
+
+fn tf_values(m: TreeFormModel, entered: forms.Pair[]) -> forms.Values {
+    var values = tree_form_values(m)
+    for pair in entered {
+        values.entries[pair.key] = pair.value
+    }
+    values
+}
+
+fn tf_view() -> TreeFormModel {
+    let place = forms.Place { schema: some("public"), table: none, parent: none, foreign: false }
+    TreeFormModel.Object(forms.ObjectForm { kind: core.Kind.View, place, editing: none, initial: [], schemas: ["public"] })
+}
+
+fn test_a_form_previews_its_statements_drafts_them_with_a_name_standing_in_and_says_why_it_waits(t: *testing.T) {
+    let reassign = TreeFormModel.Admin(forms.AdminForm.Reassign("old"))
+    let attach = TreeFormModel.Admin(forms.AdminForm.Partition("\"public\".\"events\"", "public", true))
+    let cases = [
+        PreviewCase { label: "a view with its name", model: tf_view(), entered: [forms.Pair { key: "name", value: "recent" }], text: "CREATE VIEW \"public\".\"recent\" AS\nSELECT 1 AS column_name;", draft: false, problem: "" },
+        PreviewCase { label: "a view without one", model: tf_view(), entered: [], text: "CREATE VIEW \"public\".\"<name>\" AS\nSELECT 1 AS column_name;", draft: true, problem: "A name is needed" },
+        PreviewCase { label: "a reassignment naming no one", model: reassign, entered: [], text: "-- Choose a role and at least one privilege", draft: true, problem: "Name a role to take over, or drop what is left" },
+        PreviewCase { label: "an attachment naming no table", model: attach, entered: [], text: "ALTER TABLE \"public\".\"events\" ATTACH PARTITION <name> DEFAULT;", draft: true, problem: "A table is needed" },
+    ]
+    for c in cases {
+        let preview = tree_form_preview(c.model, tf_values(c.model, c.entered), [])
+        t.equal(preview.text, c.text)
+        t.equal(preview.draft, c.draft)
+        t.equal(preview.problem ?? "", c.problem)
+    }
+}
+
+fn test_a_role_form_runs_its_password_and_shows_asterisks_and_a_form_reloads_by_whether_it_adds_or_edits(t: *testing.T) {
+    let role = TreeFormModel.Admin(forms.AdminForm.Role)
+    let values = tf_values(role, [forms.Pair { key: "name", value: "ann" }, forms.Pair { key: "password", value: "hunter2" }])
+    let group = core.path_group(core.Path.Server, core.Kind.Role)
+    let request = tree_form_request("s1", group, role, values, []) catch { Message(reason) => t.unexpected(reason, TreeStatement { server: "", path: group, sql: "", after: TreeAfter.Added }) }
+    t.is_true(text.contains(request.sql, "PASSWORD 'hunter2'"))
+    t.is_false(text.contains(request.shown ?? "", "hunter2"))
+    t.is_true(text.contains(request.shown ?? "", "PASSWORD '********'"))
+    t.is_true(request.after == TreeAfter.Added)
+    let editing = TreeFormModel.Object(forms.ObjectForm { kind: core.Kind.View, place: forms.Place { schema: some("public"), table: none, parent: none, foreign: false }, editing: some("\"public\".\"recent\""), initial: [forms.Pair { key: "definition", value: "SELECT 1" }], schemas: [] })
+    let changed = tree_form_request("s1", pg_orders(), editing, tree_form_values(editing), []) catch { Message(reason) => t.unexpected(reason, request) }
+    t.is_true(changed.after == TreeAfter.Changed)
+}
+
+fn tf_created(tr: TreeRig, group: str, item: str) {
+    pg_choose(pg_menu(tr, group), item)
+    shot(tr.r)
+}
+
+fn test_the_create_view_form_opens_from_the_views_group_waits_for_a_name_then_saves_on_enter(t: *testing.T) {
+    let id = "tf1"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    tree_reveal(tr.r.state, id, pg_orders())
+    shot(tr.r)
+    tf_created(tr, "Views", "Create view…")
+    t.is_true(tf_open(tr.r))
+    t.equal(ui.focused(tr.r.cx), "object-name-entry")
+    t.is_true(tf_has(tr.r, "object-definition"))
+    t.is_true(tf_has(tr.r, "object-check_option-local"))
+    rp_enter(tr.r)
+    t.is_true(tf_open(tr.r))
+    t.is_false(pg_reported(tr.r))
+    typed(tr.r, "recent")
+    rp_enter(tr.r)
+    t.is_false(tf_open(tr.r))
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_reported(tr.r) }))
+}
+
+fn test_the_edit_form_opens_on_what_the_catalog_answered_and_saves_it_and_a_failed_read_opens_nothing(t: *testing.T) {
+    let id = "tf2"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    let view = menu_entry(pg_schema(), core.Kind.View, core.Kind.View, 4002, "recent")
+    let subject = tf_subject(id, view)
+    tree_edit_loaded(tr.r.state, subject, view, tree_form_asked(tr.r.state), core.Answer[core.Table] { value: none, failure: some("permission denied") })
+    shot(tr.r)
+    t.is_false(tf_open(tr.r))
+    t.equal(pg_status(tr.r).text, "permission denied")
+    t.is_true(pg_status(tr.r).failed)
+    tree_edit_loaded(tr.r.state, subject, view, tree_form_asked(tr.r.state), tf_answer(["definition"], [some("SELECT 1")]))
+    shot(tr.r)
+    t.is_true(tf_open(tr.r))
+    t.is_true(tf_has(tr.r, "object-definition"))
+    t.is_false(tf_has(tr.r, "object-name"))
+    click_centre(tr.r, "dialog-save")
+    t.is_false(tf_open(tr.r))
+}
+
+fn test_the_role_forms_create_a_role_and_edit_the_one_the_catalog_answered_and_refuse_a_form_that_changes_nothing(t: *testing.T) {
+    let id = "tf3"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    let group = core.path_group(core.Path.Server, core.Kind.Role)
+    tree_create_opened(tr.r.state, tf_subject(id, group), group)
+    shot(tr.r)
+    t.is_true(tf_open(tr.r))
+    t.is_true(tf_has(tr.r, "object-superuser"))
+    t.is_true(tf_has(tr.r, "object-password"))
+    typed(tr.r, "ann")
+    rp_enter(tr.r)
+    t.is_false(tf_open(tr.r))
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_reported(tr.r) }))
+    let role = tf_role()
+    let subject = tf_subject(id, role)
+    tree_role_edit_loaded(tr.r.state, subject, role, tree_form_asked(tr.r.state), core.Answer[core.Table] { value: some(core.Table { columns: [], rows: [], truncated: false }), failure: none })
+    shot(tr.r)
+    t.is_false(tf_open(tr.r))
+    t.equal(pg_status(tr.r).text, "The role no longer exists")
+    let row = tf_answer(["rolname"], [some("app"), some("true"), some("false"), some("false"), some("false"), some("true"), some("false"), some("false"), some("-1"), some(""), some(""), none])
+    tree_role_edit_loaded(tr.r.state, subject, role, tree_form_asked(tr.r.state), row)
+    shot(tr.r)
+    t.is_true(tf_open(tr.r))
+    t.is_true(tf_has(tr.r, "object-superuser"))
+    t.is_false(tf_has(tr.r, "object-name"))
+    click_centre(tr.r, "dialog-save")
+    t.is_true(tf_open(tr.r))
+    click_centre(tr.r, "object-createdb")
+    click_centre(tr.r, "dialog-save")
+    t.is_false(tf_open(tr.r))
+}
+
+fn test_the_table_form_edits_its_column_rows_and_saves_on_enter(t: *testing.T) {
+    let id = "tf4"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    tree_reveal(tr.r.state, id, pg_orders())
+    shot(tr.r)
+    tf_created(tr, "Tables", "Create table…")
+    t.is_true(tf_open(tr.r))
+    t.is_true(tf_has(tr.r, "column-name-0"))
+    t.is_false(tf_has(tr.r, "column-name-1"))
+    click_centre(tr.r, "column-add")
+    t.is_true(tf_has(tr.r, "column-name-1"))
+    click_centre(tr.r, "column-remove-1")
+    t.is_false(tf_has(tr.r, "column-name-1"))
+    typed(tr.r, "invoices")
+    rp_enter(tr.r)
+    t.is_false(tf_open(tr.r))
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_reported(tr.r) }))
+}
+
+fn test_the_partition_forms_create_a_partition_with_the_default_bound_or_attach_a_table_and_differ_in_their_fields(t: *testing.T) {
+    let id = "tf5"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    tree_connect_with(tr, pg_seeds_with([core.new_node(pg_orders(), none), core.new_node(tf_partitioned(), none)]))
+    t.is_true(tree_has(tr.r, pg_db))
+    tree_reveal(tr.r.state, id, tf_partitioned())
+    shot(tr.r)
+    tf_created(tr, "events", "Create partition…")
+    t.is_true(tf_open(tr.r))
+    t.is_true(tf_has(tr.r, "object-owner"))
+    t.is_true(tf_has(tr.r, "object-bound"))
+    typed(tr.r, "events_2024")
+    rp_enter(tr.r)
+    t.is_false(tf_open(tr.r))
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_reported(tr.r) }))
+    tf_created(tr, "events", "Attach partition…")
+    t.is_true(tf_open(tr.r))
+    t.is_false(tf_has(tr.r, "object-owner"))
+    t.is_true(tf_has(tr.r, "object-bound"))
+    rp_enter(tr.r)
+    t.is_true(tf_open(tr.r))
+    typed(tr.r, "public.events_old")
+    rp_enter(tr.r)
+    t.is_false(tf_open(tr.r))
+}
+
+fn test_the_schema_form_opens_from_the_schemas_group_and_saves_on_enter(t: *testing.T) {
+    let id = "tf8"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    tree_reveal(tr.r.state, id, pg_orders())
+    shot(tr.r)
+    tf_created(tr, "Schemas", "Create schema…")
+    t.is_true(tf_open(tr.r))
+    t.is_true(tf_has(tr.r, "object-owner"))
+    t.is_false(tf_has(tr.r, "object-schema"))
+    rp_enter(tr.r)
+    t.is_true(tf_open(tr.r))
+    typed(tr.r, "sales")
+    rp_enter(tr.r)
+    t.is_false(tf_open(tr.r))
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_reported(tr.r) }))
+}
+
+fn test_the_edit_items_read_the_catalog_and_report_what_it_could_not_answer_without_opening_a_form(t: *testing.T) {
+    let id = "tf9"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    tree_reveal(tr.r.state, id, pg_orders())
+    shot(tr.r)
+    pg_choose(pg_menu(tr, "orders"), "Edit…")
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_reported(tr.r) }))
+    t.is_true(pg_status(tr.r).failed)
+    t.is_false(tf_open(tr.r))
+    ui.update(tr.r.state, fn(s: Shell) -> Shell { tree_with(s, tree_reported(s.servers.tree, "", false)) })
+    let role = tf_role()
+    tree_role_edit_opened(tr.r.state, tf_subject(id, role), role)
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_status(tr.r).text != "" }))
+    t.is_true(pg_status(tr.r).failed)
+    t.is_false(tf_open(tr.r))
+}
+
+fn tf_schemas_form(schemas: str[]) -> TreeFormModel {
+    let place = forms.Place { schema: some("public"), table: none, parent: none, foreign: false }
+    TreeFormModel.Object(forms.ObjectForm { kind: core.Kind.View, place, editing: none, initial: [], schemas })
+}
+
+fn test_a_schema_field_picks_among_a_few_schemas_in_a_row_and_among_many_in_a_menu_below_it(t: *testing.T) {
+    let id = "tf10"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    tree_form_opened(tr.r.state, id, core.path_group(pg_schema(), core.Kind.View), tf_schemas_form(["public"]))
+    shot(tr.r)
+    t.is_true(tf_has(tr.r, "object-schema-entry"))
+    click_centre(tr.r, "dialog-cancel")
+    tree_form_opened(tr.r.state, id, core.path_group(pg_schema(), core.Kind.View), tf_schemas_form(["public", "sales"]))
+    shot(tr.r)
+    t.is_true(tf_has(tr.r, "object-schema-sales"))
+    t.is_false(tf_has(tr.r, "object-schema-entry"))
+    click_centre(tr.r, "object-schema-sales")
+    click_centre(tr.r, "dialog-cancel")
+    let many = ["public", "a", "b", "c", "d", "e", "f"]
+    tree_form_opened(tr.r.state, id, core.path_group(pg_schema(), core.Kind.View), tf_schemas_form(many))
+    shot(tr.r)
+    t.is_true(tf_has(tr.r, "object-schema"))
+    t.is_false(tf_has(tr.r, "object-schema-f"))
+    t.is_false(tf_has(tr.r, "tree-object-schema-menu-6"))
+    click_centre(tr.r, "object-schema")
+    t.is_true(tf_has(tr.r, "tree-object-schema-menu-6"))
+    click_centre(tr.r, "tree-object-schema-menu-6")
+    t.is_false(tf_has(tr.r, "tree-object-schema-menu-6"))
+}
+
+fn test_the_inherit_form_chooses_inherit_or_no_inherit_and_waits_for_the_parent(t: *testing.T) {
+    let id = "tf6"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    tree_reveal(tr.r.state, id, pg_orders())
+    shot(tr.r)
+    tf_created(tr, "orders", "Inheritance…")
+    t.is_true(tf_open(tr.r))
+    t.is_true(tf_has(tr.r, "object-direction-inherit"))
+    click_centre(tr.r, "object-direction-no-inherit")
+    rp_enter(tr.r)
+    t.is_true(tf_open(tr.r))
+    typed(tr.r, "base")
+    rp_enter(tr.r)
+    t.is_false(tf_open(tr.r))
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_reported(tr.r) }))
+}
+
+fn test_the_reassign_form_waits_for_a_role_to_take_over_or_a_drop_and_then_saves(t: *testing.T) {
+    let id = "tf7"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    let role = tf_role()
+    tree_reassign_opened(tr.r.state, tf_subject(id, role), role)
+    shot(tr.r)
+    t.is_true(tf_open(tr.r))
+    rp_enter(tr.r)
+    t.is_true(tf_open(tr.r))
+    typed(tr.r, "new_owner")
+    rp_enter(tr.r)
+    t.is_false(tf_open(tr.r))
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_reported(tr.r) }))
+}

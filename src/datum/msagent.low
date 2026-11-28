@@ -1,0 +1,519 @@
+import core
+import islands = std/ui/islands
+import mssql
+import std/time
+import std/time/calendar
+import std/ui
+
+pub const msagent_window_prefix: str = "msagent:"
+pub const msagent_body_id: str = "msagent-body"
+pub const msagent_delete_dialog_id: str = "msagent-delete-dialog"
+pub const msagent_start_dialog_id: str = "msagent-start-dialog"
+pub const msagent_name_entry_id: str = "msagent-name-entry"
+pub const msagent_no_jobs_note: str = "No jobs"
+pub const msagent_unread_note: str = "Reading the job"
+pub const msagent_no_history_note: str = "The job has not run"
+pub const msagent_nothing_note: str = "Nothing has changed"
+pub const msagent_busy_note: str = "Another change is still running, so this one was not started. Try again when it has finished"
+pub const msagent_created_note: str = "Created the job"
+pub const msagent_saved_note: str = "Saved the job"
+pub const msagent_deleted_note: str = "Deleted the job"
+pub const msagent_started_note: str = "Started the job"
+pub const msagent_stopped_note: str = "Asked the job to stop"
+pub const msagent_enabled_note: str = "Enabled the job"
+pub const msagent_disabled_note: str = "Disabled the job"
+pub const msagent_delete_verb: str = "Delete, for certain"
+pub const msagent_tick_ms: i64 = 5000
+const msagent_width: i64 = 1360
+const msagent_height: i64 = 880
+
+/// The page of the job editor that shows.
+pub enum MsAgentPage {
+    General
+    Steps
+    Schedules
+    Notifications
+}
+
+/// What the window does with a job once the list has been read: shows it, opens it for editing, shows its history, or starts a new job.
+pub enum MsAgentThen {
+    Select
+    Edit
+    History
+    New
+}
+
+/// A request waiting for the list: the name of the job it is about, and what to do with it.
+pub struct MsAgentWant {
+    pub name: str
+    pub then: MsAgentThen
+}
+
+/// The line the window shows beside its buttons: what the last action did, or why it failed.
+pub struct MsAgentNote {
+    pub text: str
+    pub failed: bool
+}
+
+/// What follows a statement the window ran once it succeeded.
+pub enum MsAgentAfter {
+    Keep
+    Created(name: str)
+    Saved(id: str)
+    Gone(id: str)
+}
+
+/// The history of the job the window shows it for, by the id and name it had when it was asked for.
+pub struct MsAgentHistory {
+    pub id: str
+    pub name: str
+    pub rows: mssql.AgentHistoryRow[]
+    pub read: bool
+}
+
+/// What the window asks of the server: the answers of statements read in order, the same read made for the clock that repeats it, and one statement run. Each returns false when there is no connection to run on.
+pub struct MsAgentLine {
+    pub read: fn(str[], fn(core.Answer[core.Table][])) -> bool
+    pub poll: fn(str[], fn(core.Answer[core.Table][])) -> bool
+    pub execute: fn(str, fn(core.Answer[EngineScalar])) -> bool
+}
+
+/// The state of one SQL Server Agent window: the jobs listed, the job being edited or whose history shows, and the last thing that happened.
+pub struct MsAgentPane {
+    pub server: str
+    pub title: str
+    pub line: MsAgentLine
+    pub jobs: ui.Signal[mssql.AgentJob[]]
+    pub lookups: ui.Signal[mssql.AgentLookups]
+    pub service: ui.Signal[mssql.AgentService]
+    pub problem: ui.Signal[str]
+    pub listed: ui.Signal[bool]
+    pub selected: ui.Signal[str]
+    pub draft: ui.Signal[mssql.AgentDraft?]
+    pub history: ui.Signal[MsAgentHistory?]
+    pub free: ui.Signal[mssql.AgentSchedule[]?]
+    pub page: ui.Signal[MsAgentPage]
+    pub note: ui.Signal[MsAgentNote?]
+    pub want: ui.Signal[MsAgentWant?]
+    pub detail_ticket: ui.Signal[i64]
+    pub history_ticket: ui.Signal[i64]
+    pub start_ticket: ui.Signal[i64]
+    pub free_ticket: ui.Signal[i64]
+    pub reading: ui.Signal[bool]
+    pub stale: ui.Signal[bool]
+    pub busy: ui.Signal[bool]
+}
+
+/// What a request for the delete confirmation says: its title and the statement it will run.
+pub struct MsAgentRequest {
+    pub title: str
+    pub sql: str
+}
+
+/// The key a connection's Agent window is kept under, so a second request shows the first.
+pub fn msagent_window_key(name: str) -> str {
+    "{msagent_window_prefix}{name}"
+}
+
+pub fn msagent_window_title(name: str) -> str {
+    "SQL Server Agent · {name}"
+}
+
+/// The title of the card that asks before a job is deleted.
+pub fn msagent_delete_title(name: str) -> str {
+    "Delete {name}?"
+}
+
+/// A pane with nothing loaded; opening the window reads the jobs.
+pub fn msagent_pane_made(cx: ui.Context, server: str, title: str, line: MsAgentLine) -> MsAgentPane {
+    let no_jobs: mssql.AgentJob[] = []
+    let no_names: str[] = []
+    let no_draft: mssql.AgentDraft? = none
+    let no_history: MsAgentHistory? = none
+    let no_free: mssql.AgentSchedule[]? = none
+    let no_note: MsAgentNote? = none
+    let no_want: MsAgentWant? = none
+    MsAgentPane {
+        server
+        title
+        line
+        jobs: ui.signal(cx, no_jobs)
+        lookups: ui.signal(cx, mssql.AgentLookups { categories: no_names, operators: no_names, login: "" })
+        service: ui.signal(cx, mssql.AgentService.Unknown)
+        problem: ui.signal(cx, "")
+        listed: ui.signal(cx, false)
+        selected: ui.signal(cx, "")
+        draft: ui.signal(cx, no_draft)
+        history: ui.signal(cx, no_history)
+        free: ui.signal(cx, no_free)
+        page: ui.signal(cx, MsAgentPage.General)
+        note: ui.signal(cx, no_note)
+        want: ui.signal(cx, no_want)
+        detail_ticket: ui.signal(cx, 0)
+        history_ticket: ui.signal(cx, 0)
+        start_ticket: ui.signal(cx, 0)
+        free_ticket: ui.signal(cx, 0)
+        reading: ui.signal(cx, false)
+        stale: ui.signal(cx, false)
+        busy: ui.signal(cx, false)
+    }
+}
+
+/// Today's date as yyyy-mm-dd, the start date a new schedule begins on.
+pub fn msagent_today() -> str {
+    let civil = calendar.civil_from_days(time.now() / 86400)
+    mssql.agent_date_text(civil.year * 10000 + civil.month * 100 + civil.day)
+}
+
+pub fn msagent_noted(pane: MsAgentPane, text: str, failed: bool) {
+    ui.set(pane.note, some(MsAgentNote { text, failed }))
+}
+
+fn msagent_unreached(pane: MsAgentPane) {
+    msagent_noted(pane, engine_closed_reason, true)
+}
+
+fn msagent_list_statements() -> str[] {
+    [mssql.agent_service_sql, mssql.agent_jobs_sql, mssql.agent_lookups_sql]
+}
+
+fn msagent_service_settled(pane: MsAgentPane, answer: core.Answer[core.Table]) {
+    let table = answer.value ?? {
+        ui.set(pane.service, mssql.AgentService.Unknown)
+        return
+    }
+    ui.set(pane.service, mssql.agent_service_of(table))
+}
+
+fn msagent_lookups_settled(pane: MsAgentPane, answer: core.Answer[core.Table]) {
+    let table = answer.value ?? return
+    ui.set(pane.lookups, mssql.agent_lookups_of(table))
+}
+
+fn msagent_wanted(pane: MsAgentPane) {
+    let want = ui.get(pane.want) ?? return
+    ui.set(pane.want, none)
+    if want.then == MsAgentThen.New {
+        msagent_new_started(pane)
+        return
+    }
+    let jobs = ui.get(pane.jobs)
+    let job = mssql.agent_job_named(jobs, want.name) ?? {
+        msagent_noted(pane, "{want.name} no longer exists", true)
+        return
+    }
+    msagent_chosen(pane, job.id)
+    match want.then {
+        Edit => msagent_edit(pane, job)
+        History => msagent_history_opened(pane, job)
+        _ => {}
+    }
+}
+
+/// Applies what a read of the list answered: the jobs, the service state and the lookups, and then what the window was asked to do once it has the jobs. A read that was overtaken by a request for another does not answer that request.
+pub fn msagent_listed(pane: MsAgentPane, answers: core.Answer[core.Table][]) {
+    ui.set(pane.reading, false)
+    if answers.len < 3 {
+        return
+    }
+    msagent_service_settled(pane, answers[0])
+    msagent_lookups_settled(pane, answers[2])
+    match answers[1].failure {
+        some(reason) => {
+            ui.set(pane.problem, mssql.agent_failure(reason))
+            return
+        }
+        none => {}
+    }
+    let table = answers[1].value ?? return
+    ui.set(pane.jobs, mssql.agent_jobs_of(table))
+    ui.set(pane.problem, "")
+    ui.set(pane.listed, true)
+    if ui.get(pane.stale) {
+        ui.set(pane.stale, false)
+        msagent_reload(pane)
+        return
+    }
+    msagent_wanted(pane)
+}
+
+fn msagent_list_read(pane: MsAgentPane, polled: bool) {
+    if ui.get(pane.reading) {
+        ui.set(pane.stale, true)
+        return
+    }
+    ui.set(pane.reading, true)
+    let done = fn(answers: core.Answer[core.Table][]) { msagent_listed(pane, answers) }
+    let read = if polled { pane.line.poll } else { pane.line.read }
+    let began = read(msagent_list_statements(), done)
+    if !began {
+        ui.set(pane.reading, false)
+        msagent_unreached(pane)
+    }
+}
+
+/// Reads the jobs again, away from the window thread. A read that is still out is not doubled: it is asked to be followed by another.
+pub fn msagent_reload(pane: MsAgentPane) {
+    msagent_list_read(pane, false)
+}
+
+/// Reads the jobs for a tick of the window's clock, on the line that repeating reads use and leaving a read that is still out alone.
+pub fn msagent_ticked(pane: MsAgentPane) {
+    if ui.get(pane.reading) {
+        return
+    }
+    msagent_list_read(pane, true)
+}
+
+/// Chooses the job with `id`, keeping a reply the window waits for from the job chosen before.
+pub fn msagent_chosen(pane: MsAgentPane, id: str) {
+    ui.set(pane.selected, id)
+    ui.update(pane.start_ticket, fn(previous: i64) -> i64 { previous + 1 })
+}
+
+/// The job chosen, as the list holds it now.
+pub fn msagent_chosen_job(pane: MsAgentPane) -> mssql.AgentJob? {
+    mssql.agent_job_with(ui.get(pane.jobs), ui.get(pane.selected))
+}
+
+fn msagent_after(pane: MsAgentPane, after: MsAgentAfter) {
+    match after {
+        Keep => {}
+        Created(name) => {
+            match ui.get(pane.draft) {
+                some(held) => {
+                    if held.id == none {
+                        ui.set(pane.draft, none)
+                    }
+                }
+                none => {}
+            }
+            ui.set(pane.want, some(MsAgentWant { name, then: MsAgentThen.Select }))
+        }
+        Saved(id) => {
+            let held = ui.get(pane.draft) ?? return
+            let held_id = held.id ?? return
+            if held_id != id {
+                return
+            }
+            ui.set(pane.draft, some(mssql.agent_draft_unread(held)))
+            msagent_detail_read(pane, id)
+        }
+        Gone(id) => msagent_job_forgotten(pane, id)
+    }
+}
+
+fn msagent_job_forgotten(pane: MsAgentPane, id: str) {
+    if ui.get(pane.selected) == id {
+        ui.set(pane.selected, "")
+    }
+    let draft = ui.get(pane.draft)
+    match draft {
+        some(held) => {
+            let held_id = held.id ?? ""
+            if held_id == id {
+                ui.set(pane.draft, none)
+                ui.update(pane.detail_ticket, fn(previous: i64) -> i64 { previous + 1 })
+            }
+        }
+        none => {}
+    }
+    let history = ui.get(pane.history)
+    match history {
+        some(held) => {
+            if held.id == id {
+                ui.set(pane.history, none)
+                ui.update(pane.history_ticket, fn(previous: i64) -> i64 { previous + 1 })
+            }
+        }
+        none => {}
+    }
+}
+
+/// Applies what a statement the window ran answered: the note, what follows a success, and a fresh read of the list.
+pub fn msagent_execute_settled(pane: MsAgentPane, answer: core.Answer[EngineScalar], done: str, after: MsAgentAfter) {
+    ui.set(pane.busy, false)
+    match answer.failure {
+        some(reason) => msagent_noted(pane, mssql.agent_failure(reason), true)
+        none => {
+            msagent_noted(pane, done, false)
+            msagent_after(pane, after)
+        }
+    }
+    msagent_reload(pane)
+}
+
+/// Runs `sql` on the connection, away from the window thread. Another statement still running is not queued behind: the window says so and `sql` does not run.
+pub fn msagent_executed(pane: MsAgentPane, sql: str, done: str, after: MsAgentAfter) {
+    if ui.get(pane.busy) {
+        msagent_noted(pane, msagent_busy_note, true)
+        return
+    }
+    ui.set(pane.busy, true)
+    let settled = fn(answer: core.Answer[EngineScalar]) { msagent_execute_settled(pane, answer, done, after) }
+    let began = pane.line.execute(sql, settled)
+    if !began {
+        ui.set(pane.busy, false)
+        msagent_unreached(pane)
+    }
+}
+
+fn msagent_start_run(pane: MsAgentPane, id: str, step: str?) {
+    let sql = mssql.agent_start_sql(id, step) catch {
+        Invalid(reason) => {
+            msagent_noted(pane, reason, true)
+            return
+        }
+    }
+    msagent_executed(pane, sql, msagent_started_note, MsAgentAfter.Keep)
+}
+
+/// Starts `job` at its first step.
+pub fn msagent_started(pane: MsAgentPane, job: mssql.AgentJob) {
+    msagent_start_run(pane, job.id, none)
+}
+
+/// Asks the job to stop.
+pub fn msagent_stopped(pane: MsAgentPane, job: mssql.AgentJob) {
+    let sql = mssql.agent_stop_sql(job.id) catch {
+        Invalid(reason) => {
+            msagent_noted(pane, reason, true)
+            return
+        }
+    }
+    msagent_executed(pane, sql, msagent_stopped_note, MsAgentAfter.Keep)
+}
+
+/// Turns `job` off when it is on and on when it is off.
+pub fn msagent_enabled_flipped(pane: MsAgentPane, job: mssql.AgentJob) {
+    let note = if job.enabled { msagent_disabled_note } else { msagent_enabled_note }
+    let sql = mssql.agent_enabled_sql(job.id, !job.enabled) catch {
+        Invalid(reason) => {
+            msagent_noted(pane, reason, true)
+            return
+        }
+    }
+    msagent_executed(pane, sql, note, MsAgentAfter.Keep)
+}
+
+/// What the delete confirmation of `job` says and will run, by the id and name the job has now.
+pub fn msagent_delete_request(job: mssql.AgentJob) -> MsAgentRequest ! mssql.AgentError {
+    let sql = mssql.agent_delete_sql(job.id)?
+    MsAgentRequest { title: msagent_delete_title(job.name), sql }
+}
+
+/// Asks before deleting `job`, on the window that holds `cx`. The confirmation names the job by what it was when it opened, so a refresh that re-sorts the list changes nothing it does.
+pub fn msagent_delete_asked(cx: ui.Context, look: islands.Theme, pane: MsAgentPane, job: mssql.AgentJob) {
+    let request = msagent_delete_request(job) catch {
+        Invalid(reason) => {
+            msagent_noted(pane, reason, true)
+            return
+        }
+    }
+    let id = job.id
+    let confirmed = fn() { msagent_executed(pane, request.sql, msagent_deleted_note, MsAgentAfter.Gone(id)) }
+    islands.open_confirm_dialog(cx, look, msagent_delete_dialog_id, request.title, request.sql, msagent_delete_verb, confirmed, dialog_kept)
+}
+
+fn msagent_start_at(cx: ui.Context, look: islands.Theme, pane: MsAgentPane, job: mssql.AgentJob, names: str[]) {
+    let chosen = ui.signal(cx, names[0])
+    let start = fn() {
+        ui.close_overlay(cx, msagent_start_dialog_id)
+        msagent_start_run(pane, job.id, some(ui.get(chosen)))
+    }
+    ui.open_dialog(cx, msagent_start_dialog_id, fn() -> ui.Element { msagent_start_card(cx, look, job, names, chosen, start) })
+}
+
+/// Applies the step names a job answered by opening the dialog that starts it at one of them. An answer is dropped when another job was chosen or another dialog asked for since.
+pub fn msagent_start_names_settled(cx: ui.Context, look: islands.Theme, pane: MsAgentPane, job: mssql.AgentJob, ticket: i64, answers: core.Answer[core.Table][]) {
+    if ui.get(pane.start_ticket) != ticket || answers.len < 1 {
+        return
+    }
+    match answers[0].failure {
+        some(reason) => {
+            msagent_noted(pane, mssql.agent_failure(reason), true)
+            return
+        }
+        none => {}
+    }
+    let table = answers[0].value ?? return
+    let names = mssql.agent_step_names_of(table)
+    if names.len == 0 {
+        msagent_noted(pane, "{job.name} has no steps", true)
+        return
+    }
+    msagent_start_at(cx, look, pane, job, names)
+}
+
+/// Reads the steps of `job`, then opens the dialog that starts it at the one chosen.
+pub fn msagent_start_at_asked(cx: ui.Context, look: islands.Theme, pane: MsAgentPane, job: mssql.AgentJob) {
+    let statement = mssql.agent_step_names_sql(job.id) catch {
+        Invalid(reason) => {
+            msagent_noted(pane, reason, true)
+            return
+        }
+    }
+    ui.update(pane.start_ticket, fn(previous: i64) -> i64 { previous + 1 })
+    let ticket = ui.get(pane.start_ticket)
+    let done = fn(answers: core.Answer[core.Table][]) { msagent_start_names_settled(cx, look, pane, job, ticket, answers) }
+    let began = pane.line.read([statement], done)
+    if !began {
+        msagent_unreached(pane)
+    }
+}
+
+/// Shows the history of `job`, closing the editor, and reads it away from the window thread.
+pub fn msagent_history_opened(pane: MsAgentPane, job: mssql.AgentJob) {
+    let statement = mssql.agent_history_sql(job.id) catch {
+        Invalid(reason) => {
+            msagent_noted(pane, reason, true)
+            return
+        }
+    }
+    ui.set(pane.draft, none)
+    ui.update(pane.detail_ticket, fn(previous: i64) -> i64 { previous + 1 })
+    ui.update(pane.history_ticket, fn(previous: i64) -> i64 { previous + 1 })
+    let ticket = ui.get(pane.history_ticket)
+    ui.set(pane.history, some(MsAgentHistory { id: job.id, name: job.name, rows: [], read: false }))
+    let done = fn(answers: core.Answer[core.Table][]) { msagent_history_settled(pane, ticket, answers) }
+    let began = pane.line.read([statement], done)
+    if !began {
+        msagent_unreached(pane)
+    }
+}
+
+/// Applies the history a read answered, unless the window has moved on to another job's history or closed it.
+pub fn msagent_history_settled(pane: MsAgentPane, ticket: i64, answers: core.Answer[core.Table][]) {
+    if ui.get(pane.history_ticket) != ticket || answers.len < 1 {
+        return
+    }
+    let held = ui.get(pane.history) ?? return
+    match answers[0].failure {
+        some(reason) => {
+            msagent_noted(pane, mssql.agent_failure(reason), true)
+            ui.set(pane.history, some(MsAgentHistory { id: held.id, name: held.name, rows: [], read: true }))
+            return
+        }
+        none => {}
+    }
+    let table = answers[0].value ?? return
+    ui.set(pane.history, some(MsAgentHistory { id: held.id, name: held.name, rows: mssql.agent_history_of(table), read: true }))
+}
+
+/// Closes the editor and the history, so that a reply still on its way is dropped.
+pub fn msagent_area_closed(pane: MsAgentPane) {
+    ui.set(pane.draft, none)
+    ui.set(pane.history, none)
+    ui.set(pane.free, none)
+    ui.update(pane.detail_ticket, fn(previous: i64) -> i64 { previous + 1 })
+    ui.update(pane.history_ticket, fn(previous: i64) -> i64 { previous + 1 })
+    ui.update(pane.free_ticket, fn(previous: i64) -> i64 { previous + 1 })
+}
+
+/// Reads the list and the open history again.
+pub fn msagent_refreshed(pane: MsAgentPane) {
+    msagent_reload(pane)
+    let held = ui.get(pane.history) ?? return
+    let job = mssql.agent_job_with(ui.get(pane.jobs), held.id) ?? return
+    msagent_history_opened(pane, job)
+}

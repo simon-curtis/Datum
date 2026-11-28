@@ -1,0 +1,116 @@
+import backup
+import core
+import pg
+import std/ui
+
+pub const jobs_unconnected_reason: str = "The server is not connected"
+pub const jobs_unready_reason: str = "The window is not ready to show the job"
+pub const jobs_not_postgres_reason: str = "Backups and restores are for PostgreSQL"
+
+/// A PostgreSQL connection prepared for the client tools: its connection string without the password, the password that goes in the environment, and whether the connection is read only. `failure` says why it could not be made.
+pub struct JobConnection {
+    pub conninfo: str = ""
+    pub password: str? = none
+    pub read_only: bool = false
+    pub failure: str? = none
+}
+
+/// A plan turned into what the runner starts, with the node to reload when it finishes. `failure` says why it could not be made.
+pub struct JobPlanned {
+    pub work: JobWork = JobWork { steps: [], password: none, output: none }
+    pub refresh: JobRefresh? = none
+    pub failure: str? = none
+}
+
+/// Reads the connection string the server's link opened with and takes the password out of it.
+pub fn jobs_connection(shell: Shell, server: str) -> JobConnection {
+    let link = tree_link(shell, server) ?? return JobConnection { failure: some(jobs_unconnected_reason) }
+    jobs_connection_of(link)
+}
+
+fn jobs_connection_of(link: *EngineLink) -> JobConnection {
+    let held = engine_link_conninfo(link) ?? return JobConnection { failure: some(jobs_not_postgres_reason) }
+    var parsed = pg.conninfo_parse(held) catch {
+        Invalid(reason) => return JobConnection { failure: some(reason) }
+    }
+    let password = pg.conninfo_take(mut parsed, "password")
+    JobConnection { conninfo: pg.conninfo_text(parsed), password, read_only: pg.conninfo_read_only(parsed) }
+}
+
+fn jobs_refresh_of(server: str, refresh: backup.Refresh) -> JobRefresh? {
+    match refresh {
+        Nothing => none
+        Server => some(JobRefresh { server, path: core.Path.Server })
+        Database(name) => some(JobRefresh { server, path: core.Path.Database(name) })
+    }
+}
+
+struct JobStepMade {
+    step: JobStep = JobStep { program: "", arguments: [], list: none }
+    failure: str? = none
+}
+
+fn jobs_step_of(shell: Shell, connection: JobConnection, base: pg.Conninfo, step: backup.Step) -> JobStepMade {
+    let found = shell.jobs.tools.locate(shell.host.directory, step.program)
+    match found.failure {
+        some(reason) => return JobStepMade { failure: some(reason) }
+        none => {}
+    }
+    var conninfo = connection.conninfo
+    match step.database {
+        some(database) => {
+            conninfo = pg.conninfo_text(pg.conninfo_with_database(base, database))
+        }
+        none => {}
+    }
+    var arguments = ["--dbname={conninfo}"]
+    for argument in step.arguments {
+        arguments.push(argument)
+    }
+    JobStepMade { step: JobStep { program: found.path, arguments, list: step.list } }
+}
+
+/// Locates each program of the plan, aims it at the connection `link` opened with, leaves the password out, and names the node to reload.
+pub fn jobs_planned(shell: Shell, link: *EngineLink, server: str, plan: backup.Plan) -> JobPlanned {
+    let connection = jobs_connection_of(link)
+    match connection.failure {
+        some(reason) => return JobPlanned { failure: some(reason) }
+        none => {}
+    }
+    let base = pg.conninfo_parse(connection.conninfo) catch {
+        Invalid(reason) => return JobPlanned { failure: some(reason) }
+    }
+    var steps: JobStep[] = []
+    for step in plan.steps {
+        let made = jobs_step_of(shell, connection, base, step)
+        match made.failure {
+            some(reason) => return JobPlanned { failure: some(reason) }
+            none => {}
+        }
+        steps.push(made.step)
+    }
+    JobPlanned { work: JobWork { steps, password: connection.password, output: plan.output }, refresh: jobs_refresh_of(server, plan.refresh) }
+}
+
+/// Starts the plan as a job against the server's connection. The job holds the connection's link, and the SSH tunnel under it, until the job ends, even when the server is disconnected meanwhile. Returns why it could not start, or none once it is on the Jobs list.
+pub fn jobs_plan_started(state: ui.Signal[Shell], server: str, plan: backup.Plan) -> str? {
+    let shell = ui.get(state)
+    let link = tree_link(shell, server) ?? return some(jobs_unconnected_reason)
+    if !link.engine_link_hold() {
+        return some(jobs_unconnected_reason)
+    }
+    let planned = jobs_planned(shell, link, server, plan)
+    match planned.failure {
+        some(reason) => {
+            link.engine_link_unhold()
+            return some(reason)
+        }
+        none => {}
+    }
+    let id = jobs_started_releasing(state, plan.title, planned.work, planned.refresh, fn() { link.engine_link_unhold() })
+    if id < 0 {
+        link.engine_link_unhold()
+        return some(jobs_unready_reason)
+    }
+    none
+}

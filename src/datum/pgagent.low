@@ -1,0 +1,423 @@
+import core
+import islands = std/ui/islands
+import pg
+import std/ui
+
+pub const pgagent_window_prefix: str = "pgagent:"
+pub const pgagent_body_id: str = "pgagent-body"
+pub const pgagent_delete_dialog_id: str = "pgagent-delete-dialog"
+pub const pgagent_name_entry_id: str = "pgagent-name-entry"
+pub const pgagent_no_jobs_note: str = "No jobs"
+pub const pgagent_no_selection_note: str = "Choose a job, or create one"
+pub const pgagent_not_run_note: str = "The job has not run"
+pub const pgagent_created_note: str = "Created the job"
+pub const pgagent_saved_note: str = "Saved the job"
+pub const pgagent_deleted_note: str = "Deleted the job"
+pub const pgagent_run_note: str = "The job runs when an agent next checks"
+pub const pgagent_delete_verb: str = "Delete, for certain"
+const pgagent_width: i64 = 1280
+const pgagent_height: i64 = 840
+
+/// The page of a job's detail that shows.
+pub enum PgAgentPage {
+    General
+    Steps
+    Schedules
+    History
+}
+
+/// The line the window shows beside its buttons: what the last action did, or why it failed.
+pub struct PgAgentNote {
+    pub text: str
+    pub failed: bool
+}
+
+/// What follows a statement the window ran once it succeeded.
+pub enum PgAgentAfter {
+    Keep
+    Close
+    Reread(job: i64)
+}
+
+/// The state of one pgAgent window: the jobs listed, the job being edited with its history, whether its steps and schedules have been read, and the last thing that happened.
+pub struct PgAgentPane {
+    pub server: str
+    pub title: str
+    pub jobs: ui.Signal[pg.AgentJob[]]
+    pub classes: ui.Signal[pg.AgentClasses]
+    pub selected: ui.Signal[i64]
+    pub draft: ui.Signal[pg.AgentDraft?]
+    pub detailed: ui.Signal[bool]
+    pub history: ui.Signal[core.Table?]
+    pub page: ui.Signal[PgAgentPage]
+    pub note: ui.Signal[PgAgentNote?]
+    pub ticket: ui.Signal[i64]
+}
+
+struct PgAgentRead {
+    jobs: core.Answer[core.Table]
+    classes: core.Answer[core.Table]
+}
+
+struct PgAgentDetail {
+    steps: core.Answer[core.Table]
+    schedules: core.Answer[core.Table]
+    history: core.Answer[core.Table]
+}
+
+/// The key a connection's pgAgent window is kept under, so a second request shows the first.
+pub fn pgagent_window_key(name: str) -> str {
+    "{pgagent_window_prefix}{name}"
+}
+
+pub fn pgagent_window_title(name: str) -> str {
+    "pgAgent · {name}"
+}
+
+/// The title of the card that asks before a job is deleted.
+pub fn pgagent_delete_title(name: str) -> str {
+    "Delete {name}?"
+}
+
+/// A pane with nothing loaded; opening the window reads the jobs.
+pub fn pgagent_pane_made(cx: ui.Context, server: str, title: str) -> PgAgentPane {
+    let no_jobs: pg.AgentJob[] = []
+    let no_names: str[] = []
+    let no_draft: pg.AgentDraft? = none
+    let no_history: core.Table? = none
+    let no_note: PgAgentNote? = none
+    PgAgentPane {
+        server
+        title
+        jobs: ui.signal(cx, no_jobs)
+        classes: ui.signal(cx, pg.AgentClasses { names: no_names, database: "" })
+        selected: ui.signal(cx, -1)
+        draft: ui.signal(cx, no_draft)
+        detailed: ui.signal(cx, false)
+        history: ui.signal(cx, no_history)
+        page: ui.signal(cx, PgAgentPage.General)
+        note: ui.signal(cx, no_note)
+        ticket: ui.signal(cx, 0)
+    }
+}
+
+fn pgagent_noted(pane: PgAgentPane, text: str, failed: bool) {
+    ui.set(pane.note, some(PgAgentNote { text, failed }))
+}
+
+fn pgagent_read_of(link: *EngineLink) -> PgAgentRead {
+    let jobs = engine_table(link, "", pg.agent_jobs_sql)
+    let classes = engine_table(link, "", pg.agent_classes_sql)
+    PgAgentRead { jobs, classes }
+}
+
+fn pgagent_read_settled(pane: PgAgentPane, read: PgAgentRead) {
+    match read.jobs.failure {
+        some(reason) => {
+            pgagent_noted(pane, pg.agent_failure(reason), true)
+            return
+        }
+        none => {}
+    }
+    match read.classes.failure {
+        some(reason) => {
+            pgagent_noted(pane, pg.agent_failure(reason), true)
+            return
+        }
+        none => {}
+    }
+    let jobs = read.jobs.value ?? return
+    let classes = read.classes.value ?? return
+    ui.set(pane.jobs, pg.agent_jobs_of(jobs))
+    ui.set(pane.classes, pg.agent_classes_of(classes))
+}
+
+/// Reads the jobs and the job classes again, away from the window thread.
+pub fn pgagent_reload(state: ui.Signal[Shell], pane: PgAgentPane) {
+    tree_sql(state, pane.server, pgagent_read_of, fn(read: PgAgentRead) { pgagent_read_settled(pane, read) })
+}
+
+fn pgagent_detail_of(id: i64) -> fn(*EngineLink) -> PgAgentDetail {
+    fn(link: *EngineLink) -> PgAgentDetail {
+        let steps = engine_table(link, "", pg.agent_steps_sql(id))
+        let schedules = engine_table(link, "", pg.agent_schedules_sql(id))
+        let history = engine_table(link, "", pg.agent_history_sql(id))
+        PgAgentDetail { steps, schedules, history }
+    }
+}
+
+fn pgagent_detail_settled(pane: PgAgentPane, id: i64, ticket: i64, detail: PgAgentDetail) {
+    if ui.get(pane.ticket) != ticket {
+        return
+    }
+    ui.set(pane.history, detail.history.value)
+    match detail.steps.failure {
+        some(reason) => {
+            pgagent_noted(pane, reason, true)
+            return
+        }
+        none => {}
+    }
+    match detail.schedules.failure {
+        some(reason) => {
+            pgagent_noted(pane, reason, true)
+            return
+        }
+        none => {}
+    }
+    let steps = detail.steps.value ?? return
+    let schedules = detail.schedules.value ?? return
+    let held = ui.get(pane.draft) ?? return
+    var next = held
+    next.steps = pg.agent_steps_of(steps)
+    next.schedules = pg.agent_schedules_of(schedules)
+    next.removed_steps = []
+    next.removed_schedules = []
+    ui.set(pane.draft, some(next))
+    ui.set(pane.detailed, true)
+}
+
+fn pgagent_detail_read(state: ui.Signal[Shell], pane: PgAgentPane, id: i64) {
+    ui.set(pane.detailed, false)
+    let ticket = ui.get(pane.ticket) + 1
+    ui.set(pane.ticket, ticket)
+    tree_sql(state, pane.server, pgagent_detail_of(id), fn(detail: PgAgentDetail) { pgagent_detail_settled(pane, id, ticket, detail) })
+}
+
+/// Chooses a job: its fields show at once, and its steps, schedules and history are read away from the window thread.
+pub fn pgagent_selected(state: ui.Signal[Shell], pane: PgAgentPane, job: pg.AgentJob) {
+    ui.set(pane.selected, job.id)
+    ui.set(pane.draft, some(pg.agent_draft_of(job)))
+    ui.set(pane.history, none)
+    pgagent_detail_read(state, pane, job.id)
+}
+
+/// Starts a new job in the form, on its General page, with the name field focused in `cx`.
+pub fn pgagent_created(cx: ui.Context, pane: PgAgentPane) {
+    let classes = ui.get(pane.classes)
+    ui.set(pane.draft, some(pg.agent_new_draft(classes.names, classes.database)))
+    ui.set(pane.detailed, true)
+    ui.set(pane.selected, -1)
+    ui.set(pane.history, none)
+    ui.set(pane.page, PgAgentPage.General)
+    ui.update(pane.ticket, fn(ticket: i64) -> i64 { ticket + 1 })
+    ui.set_focus(cx, pgagent_name_entry_id)
+}
+
+fn pgagent_after(state: ui.Signal[Shell], pane: PgAgentPane, after: PgAgentAfter) {
+    match after {
+        Keep => {}
+        Close => {
+            ui.set(pane.draft, none)
+            ui.set(pane.selected, -1)
+        }
+        Reread(job) => pgagent_detail_read(state, pane, job)
+    }
+}
+
+fn pgagent_execute_settled(state: ui.Signal[Shell], pane: PgAgentPane, answer: core.Answer[EngineScalar], done: str, after: PgAgentAfter) {
+    match answer.failure {
+        some(reason) => pgagent_noted(pane, reason, true)
+        none => {
+            pgagent_after(state, pane, after)
+            pgagent_noted(pane, done, false)
+        }
+    }
+    pgagent_reload(state, pane)
+}
+
+fn pgagent_executed(state: ui.Signal[Shell], pane: PgAgentPane, sql: str, done: str, after: PgAgentAfter) {
+    let work = fn(link: *EngineLink) -> core.Answer[EngineScalar] { engine_execute(link, "", sql) }
+    tree_sql(state, pane.server, work, fn(answer: core.Answer[EngineScalar]) { pgagent_execute_settled(state, pane, answer, done, after) })
+}
+
+/// Saves the job being edited as one statement, reporting what a person must put right when it cannot be written. A new job closes its form once created.
+pub fn pgagent_saved(state: ui.Signal[Shell], pane: PgAgentPane) {
+    let draft = ui.get(pane.draft) ?? return
+    match pg.agent_blank_step(draft) {
+        some(at) => {
+            ui.set(pane.page, PgAgentPage.Steps)
+            pgagent_noted(pane, "{draft.steps[at].name} has no code to run", true)
+            return
+        }
+        none => {}
+    }
+    let sql = pg.agent_statements(draft) catch {
+        Invalid(reason) => {
+            pgagent_noted(pane, reason, true)
+            return
+        }
+    }
+    let id = draft.id ?? {
+        pgagent_executed(state, pane, sql, pgagent_created_note, PgAgentAfter.Close)
+        return
+    }
+    pgagent_executed(state, pane, sql, pgagent_saved_note, PgAgentAfter.Reread(id))
+}
+
+/// Asks the server to run the job being edited when an agent next checks.
+pub fn pgagent_run_now(state: ui.Signal[Shell], pane: PgAgentPane) {
+    let draft = ui.get(pane.draft) ?? return
+    let id = draft.id ?? return
+    pgagent_executed(state, pane, pg.agent_run_sql(id), pgagent_run_note, PgAgentAfter.Keep)
+}
+
+/// Asks before deleting the job being edited, on the window that holds `cx`.
+pub fn pgagent_delete_asked(state: ui.Signal[Shell], cx: ui.Context, look: islands.Theme, pane: PgAgentPane) {
+    let draft = ui.get(pane.draft) ?? return
+    let id = draft.id ?? return
+    let sql = pg.agent_delete_sql(id)
+    let confirmed = fn() { pgagent_executed(state, pane, sql, pgagent_deleted_note, PgAgentAfter.Close) }
+    islands.open_confirm_dialog(cx, look, pgagent_delete_dialog_id, pgagent_delete_title(draft.name), sql, pgagent_delete_verb, confirmed, dialog_kept)
+}
+
+fn pgagent_draft_edited(pane: PgAgentPane, change: fn(pg.AgentDraft) -> pg.AgentDraft) {
+    ui.update(pane.draft, fn(held: pg.AgentDraft?) -> pg.AgentDraft? {
+        let draft = held ?? return none
+        some(change(draft))
+    })
+}
+
+/// Changes the fields of the job being edited.
+pub fn pgagent_job_edited(pane: PgAgentPane, change: fn(pg.AgentDraft) -> pg.AgentDraft) {
+    pgagent_draft_edited(pane, change)
+}
+
+fn pgagent_dropped[T](items: T[], index: i64) -> T[] {
+    var next: T[] = []
+    for at, held in items {
+        if at != index {
+            next.push(held)
+        }
+    }
+    next
+}
+
+/// Changes the step at `index` of the job being edited.
+pub fn pgagent_step_edited(pane: PgAgentPane, index: i64, change: fn(pg.AgentStep) -> pg.AgentStep) {
+    pgagent_draft_edited(pane, fn(draft: pg.AgentDraft) -> pg.AgentDraft {
+        if index < 0 || index >= draft.steps.len {
+            return draft
+        }
+        var next = draft
+        next.steps = slice_replaced(draft.steps, index, change(draft.steps[index]))
+        next
+    })
+}
+
+/// Takes the step at `index` out of the job being edited, remembering its id so saving deletes it.
+pub fn pgagent_step_removed(pane: PgAgentPane, index: i64) {
+    pgagent_draft_edited(pane, fn(draft: pg.AgentDraft) -> pg.AgentDraft {
+        if index < 0 || index >= draft.steps.len {
+            return draft
+        }
+        var next = draft
+        let id = draft.steps[index].id
+        next.steps = pgagent_dropped(draft.steps, index)
+        match id {
+            some(held) => {
+                var removed = draft.removed_steps
+                removed.push(held)
+                next.removed_steps = removed
+            }
+            none => {}
+        }
+        next
+    })
+}
+
+/// Adds a step to the job being edited, named for its place and running in the connection's database.
+pub fn pgagent_step_added(pane: PgAgentPane) {
+    let database = ui.get(pane.classes).database
+    pgagent_draft_edited(pane, fn(draft: pg.AgentDraft) -> pg.AgentDraft {
+        var next = draft
+        var steps = draft.steps
+        steps.push(pg.agent_new_step(steps.len + 1, database))
+        next.steps = steps
+        next
+    })
+}
+
+/// Changes the schedule at `index` of the job being edited.
+pub fn pgagent_schedule_edited(pane: PgAgentPane, index: i64, change: fn(pg.AgentSchedule) -> pg.AgentSchedule) {
+    pgagent_draft_edited(pane, fn(draft: pg.AgentDraft) -> pg.AgentDraft {
+        if index < 0 || index >= draft.schedules.len {
+            return draft
+        }
+        var next = draft
+        next.schedules = slice_replaced(draft.schedules, index, change(draft.schedules[index]))
+        next
+    })
+}
+
+/// Takes the schedule at `index` out of the job being edited, remembering its id so saving deletes it.
+pub fn pgagent_schedule_removed(pane: PgAgentPane, index: i64) {
+    pgagent_draft_edited(pane, fn(draft: pg.AgentDraft) -> pg.AgentDraft {
+        if index < 0 || index >= draft.schedules.len {
+            return draft
+        }
+        var next = draft
+        let id = draft.schedules[index].id
+        next.schedules = pgagent_dropped(draft.schedules, index)
+        match id {
+            some(held) => {
+                var removed = draft.removed_schedules
+                removed.push(held)
+                next.removed_schedules = removed
+            }
+            none => {}
+        }
+        next
+    })
+}
+
+/// Adds a schedule to the job being edited.
+pub fn pgagent_schedule_added(pane: PgAgentPane) {
+    pgagent_draft_edited(pane, fn(draft: pg.AgentDraft) -> pg.AgentDraft {
+        var next = draft
+        var schedules = draft.schedules
+        schedules.push(pg.agent_new_schedule())
+        next.schedules = schedules
+        next
+    })
+}
+
+/// Turns one weekday of a schedule's list on or off.
+pub fn pgagent_weekday_flipped(schedule: pg.AgentSchedule, day: i64) -> pg.AgentSchedule {
+    var next = schedule
+    next.weekdays = slice_replaced(schedule.weekdays, day, !schedule.weekdays[day])
+    next
+}
+
+/// The name a connection's windows carry: the name of its profile.
+pub fn pgagent_server_name(shell: Shell, server: str) -> str {
+    let profile = profile_keyed(shell.servers, connection_key(server)) ?? return server
+    profile.name
+}
+
+/// Opens a window of its own for `pane` under `key`, with its body focused. Returns false when the window could not open.
+pub fn pgagent_window_opened(state: ui.Signal[Shell], key: str, pane: PgAgentPane) -> bool {
+    let opening = islands.ToolWindow { title: pane.title, width: pgagent_width, height: pgagent_height }
+    let window = tool_opened(state, key, opening, pgagent_view(state, pane)) ?? return false
+    ui.set_focus(ui.window_context(window), pgagent_body_id)
+    true
+}
+
+/// Opens the pgAgent window of the connection under `subject`, or brings the one that is open forward, and reads the jobs.
+pub fn pgagent_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let shell = ui.get(state)
+    let name = pgagent_server_name(shell, subject.server)
+    let key = pgagent_window_key(name)
+    match tool_shown(shell, key) {
+        some(window) => {
+            ui.activate_window(window)
+            return
+        }
+        none => {}
+    }
+    let cx = shell.host.context ?? return
+    let pane = pgagent_pane_made(cx, subject.server, pgagent_window_title(name))
+    if pgagent_window_opened(state, key, pane) {
+        pgagent_reload(state, pane)
+    }
+}

@@ -1,0 +1,318 @@
+import core
+import islands = std/ui/islands
+import plan
+import profiles
+import std/testing
+import std/text
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+import win32
+
+const explain_wait: i64 = 20000
+
+const explain_json: str = "[{{\"Plan\": {{\"Node Type\": \"Seq Scan\", \"Relation Name\": \"t\", \"Total Cost\": 8.0, \"Plan Rows\": 50}}}}]"
+
+const explain_showplan: str = "<ShowPlanXML xmlns=\"http://schemas.microsoft.com/sqlserver/2004/07/showplan\"><BatchSequence><Batch><Statements><StmtSimple><QueryPlan><RelOp NodeId=\"0\" PhysicalOp=\"Table Scan\" LogicalOp=\"Table Scan\" EstimateRows=\"10\" EstimatedTotalSubtreeCost=\"0.5\"><TableScan><Object Schema=\"[dbo]\" Table=\"[Orders]\"/></TableScan></RelOp></QueryPlan></StmtSimple></Statements></Batch></BatchSequence></ShowPlanXML>"
+
+fn explain_answer(column: str, cell: str) -> fn(EngineJob) {
+    fn(job: EngineJob) {
+        core.record(job.output, core.Entry.Batch(1, 1)) or {}
+        let results = core.begin(job.output, [column])
+        var rows = [cells_of([cell])]
+        core.store_rows(job.output, results, mut rows) or {}
+        core.finish(results)
+        core.record(job.output, core.Entry.Rows(1)) or {}
+        core.record(job.output, core.Entry.Finished(core.Outcome.Completed)) or {}
+        engine_job_ended(job, 0)
+    }
+}
+
+fn explain_serve(seen: chan[EngineJob], answer: fn(EngineJob)) -> fn(profiles.Endpoint, *EngineLink) {
+    fn(endpoint: profiles.Endpoint, link: *EngineLink) {
+        engine_link_opened(link)
+        for job in engine_link_jobs(link) {
+            seen <- job
+            answer(job)
+        }
+    }
+}
+
+
+fn explain_forgotten(id: str) {
+    win32.delete_credential(engine_test_service(), id) or {}
+}
+
+fn explain_rig_answering(id: str, body: str, kind: profiles.Kind, seen: chan[EngineJob], answer: fn(EngineJob)) -> Rig {
+    let profile = engine_profile_of(id, kind)
+    if kind == profiles.Kind.SqlServer {
+        win32.write_credential(engine_test_service(), id, "secret") or {}
+    }
+    let r = engine_rig(engine_running_shell(body, profile), explain_serve(seen, answer))
+    shot(r)
+    ui.set_focus(r.cx, editor_key(1))
+    shot(r)
+    r
+}
+
+fn explain_rig(id: str, body: str, kind: profiles.Kind, seen: chan[EngineJob], column: str, cell: str) -> Rig {
+    explain_rig_answering(id, body, kind, seen, explain_answer(column, cell))
+}
+
+fn explain_unserved(r: Rig) -> str {
+    let tab = ed_tab(r)
+    let slice = log_slice(tab.output, 0, 10)
+    if slice.entries.len == 0 {
+        return "nothing was run: no output entry, notice [{commands_notice(r)}]"
+    }
+    let last = slice.entries[slice.entries.len - 1]
+    "nothing was run: {entry_text(last, false, 0)}"
+}
+
+fn explain_pulled(r: Rig, seen: chan[EngineJob]) -> EngineJob {
+    let job: EngineJob? = select {
+        v = <-seen => v
+        after(explain_wait) => none
+    }
+    job ?? panic(explain_unserved(r))
+}
+
+fn explain_f7(r: Rig, shift: bool) {
+    ed_modified(r, platform.NamedKey.Function(7), shift, false)
+}
+
+fn explain_run_of(r: Rig) -> Run {
+    ed_tab(r).run ?? panic("no run")
+}
+
+fn explain_shown(r: Rig) -> bool {
+    let run = ed_tab(r).run ?? return false
+    run.report != none || run.plan_failure != none
+}
+
+fn explain_batch_texts(work: EngineWork) -> str[] {
+    var texts: str[] = []
+    match work {
+        Batches(batches) => {
+            for batch in batches {
+                texts.push(batch.text)
+            }
+        }
+        Script(_, _) => {}
+        Ending(_) => {}
+    }
+    texts
+}
+
+fn explain_item(items: islands.MenuItem[], label: str) -> islands.MenuItem {
+    for item in items {
+        if item.label == label {
+            return item
+        }
+    }
+    panic("the menu has no {label}")
+}
+
+fn test_f7_on_postgres_sends_an_explain_of_the_statement_with_the_tabs_options_and_opens_the_plan(t: *testing.T) {
+    let seen = chan[EngineJob](2)
+    let r = explain_rig("explain-1", "select 1;\nselect 2;", profiles.Kind.Postgres, seen, "QUERY PLAN", explain_json)
+    let id = ed_tab(r).id
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, tabs_plan_options_changed(s.tabs, id, fn(o: plan.Options) -> plan.Options {
+        var next = o
+        next.verbose = true
+        next
+    })) })
+    ed_put(r, 1, 3)
+    explain_f7(r, false)
+    let job = explain_pulled(r, seen)
+    t.equal(engine_script_of(job.work), "EXPLAIN (FORMAT JSON, ANALYZE false, VERBOSE true, COSTS true, BUFFERS false, SETTINGS false, SUMMARY true) select 2")
+    t.equal(engine_line_of(job.work), 2)
+    t.is_none(job.plan_option)
+    t.is_true(engine_eventually(r, fn() -> bool { explain_shown(r) }))
+    let run = explain_run_of(r)
+    t.is_true(run.explained)
+    t.equal(run.view, OutputView.Plan)
+    t.equal(run.plan_pane, PlanPane.Graphical)
+    t.is_none(run.plan_failure)
+    let report = run.report ?? panic("no report")
+    t.equal(report.rows.len, 1)
+    t.is_true(text.contains(report.rows[0].label, "Seq Scan"))
+    t.is_false(text.contains(engine_status_line(r), "row"))
+    core.release_output(ed_tab(r).output)
+}
+
+fn test_shift_f7_on_postgres_asks_for_analyze(t: *testing.T) {
+    let seen = chan[EngineJob](2)
+    let r = explain_rig("explain-2", "select 1", profiles.Kind.Postgres, seen, "QUERY PLAN", explain_json)
+    explain_f7(r, true)
+    let job = explain_pulled(r, seen)
+    t.is_true(text.starts_with(engine_script_of(job.work), "EXPLAIN (FORMAT JSON, ANALYZE true, "))
+    t.is_true(engine_eventually(r, fn() -> bool { explain_shown(r) }))
+    core.release_output(ed_tab(r).output)
+}
+
+fn test_f7_on_sql_server_sends_the_batch_between_the_estimated_plan_settings_and_opens_the_plan(t: *testing.T) {
+    defer explain_forgotten("explain-3")
+    let seen = chan[EngineJob](2)
+    let r = explain_rig("explain-3", "select 1\nGO\nselect 2", profiles.Kind.SqlServer, seen, plan.showplan_column, explain_showplan)
+    ed_put(r, 0, 2)
+    explain_f7(r, false)
+    let job = explain_pulled(r, seen)
+    t.equal_slice(explain_batch_texts(job.work), ["SET SHOWPLAN_XML ON", "select 1", "SET SHOWPLAN_XML OFF"])
+    t.equal(job.plan_option, some("SHOWPLAN_XML"))
+    t.is_true(engine_eventually(r, fn() -> bool { explain_shown(r) }))
+    let run = explain_run_of(r)
+    t.equal(run.view, OutputView.Plan)
+    let report = run.report ?? panic("no report")
+    t.is_true(text.contains(report.rows[0].label, "Table Scan"))
+    core.release_output(ed_tab(r).output)
+}
+
+fn test_shift_f7_on_sql_server_asks_for_the_actual_plan(t: *testing.T) {
+    defer explain_forgotten("explain-4")
+    let seen = chan[EngineJob](2)
+    let r = explain_rig("explain-4", "select 1", profiles.Kind.SqlServer, seen, plan.showplan_column, explain_showplan)
+    explain_f7(r, true)
+    let job = explain_pulled(r, seen)
+    t.equal_slice(explain_batch_texts(job.work), ["SET STATISTICS XML ON", "select 1", "SET STATISTICS XML OFF"])
+    t.equal(job.plan_option, some("STATISTICS XML"))
+    t.is_true(engine_eventually(r, fn() -> bool { explain_shown(r) }))
+    core.release_output(ed_tab(r).output)
+}
+
+fn test_a_run_after_an_explain_on_sql_server_sends_the_batches_as_written_and_is_not_an_explain(t: *testing.T) {
+    defer explain_forgotten("explain-5")
+    let seen = chan[EngineJob](4)
+    let planned = explain_answer(plan.showplan_column, explain_showplan)
+    let answer = fn(job: EngineJob) {
+        match job.plan_option {
+            some(option) => planned(job)
+            none => engine_answer(job)
+        }
+    }
+    let r = explain_rig_answering("explain-5", "select 1", profiles.Kind.SqlServer, seen, answer)
+    explain_f7(r, false)
+    explain_pulled(r, seen)
+    t.is_true(engine_eventually(r, fn() -> bool { explain_shown(r) && !tab_running(ed_tab(r)) }))
+    run_active(r.state)
+    let job = explain_pulled(r, seen)
+    t.equal_slice(explain_batch_texts(job.work), ["select 1"])
+    t.is_none(job.plan_option)
+    t.is_true(engine_eventually(r, fn() -> bool { engine_finished(r) }))
+    let run = explain_run_of(r)
+    t.is_false(run.explained)
+    t.is_none(run.report)
+    t.is_true(text.contains(engine_status_line(r), "2 rows"))
+    core.release_output(ed_tab(r).output)
+}
+
+fn test_a_sql_server_run_that_returns_a_showplan_is_shown_as_a_plan_whatever_was_asked(t: *testing.T) {
+    defer explain_forgotten("explain-6")
+    let seen = chan[EngineJob](2)
+    let r = explain_rig("explain-6", "set showplan_xml on", profiles.Kind.SqlServer, seen, plan.showplan_column, explain_showplan)
+    run_active(r.state)
+    explain_pulled(r, seen)
+    t.is_true(engine_eventually(r, fn() -> bool { explain_shown(r) }))
+    let run = explain_run_of(r)
+    t.is_true(run.explained)
+    t.equal(run.view, OutputView.Plan)
+    core.release_output(ed_tab(r).output)
+}
+
+fn test_a_postgres_run_that_returns_json_is_not_taken_for_a_plan_unless_explain_was_asked(t: *testing.T) {
+    let seen = chan[EngineJob](2)
+    let r = explain_rig("explain-7", "select 1", profiles.Kind.Postgres, seen, "QUERY PLAN", explain_json)
+    run_active(r.state)
+    explain_pulled(r, seen)
+    t.is_true(engine_eventually(r, fn() -> bool { engine_finished(r) }))
+    let run = explain_run_of(r)
+    t.is_false(run.explained)
+    t.is_none(run.report)
+    t.is_true(text.contains(engine_status_line(r), "1 row"))
+    core.release_output(ed_tab(r).output)
+}
+
+fn test_an_explain_whose_plan_cannot_be_read_shows_why_in_the_plan_tab(t: *testing.T) {
+    let seen = chan[EngineJob](2)
+    let r = explain_rig("explain-8", "select 1", profiles.Kind.Postgres, seen, "QUERY PLAN", "not json")
+    explain_f7(r, false)
+    explain_pulled(r, seen)
+    t.is_true(engine_eventually(r, fn() -> bool { explain_shown(r) }))
+    let run = explain_run_of(r)
+    t.is_none(run.report)
+    t.is_true(text.starts_with(run.plan_failure ?? "", "the plan is not JSON"))
+    t.equal(run.view, OutputView.Plan)
+    core.release_output(ed_tab(r).output)
+}
+
+fn test_explain_on_a_blank_script_says_there_is_no_statement(t: *testing.T) {
+    let seen = chan[EngineJob](2)
+    let r = explain_rig("explain-9", "  \n", profiles.Kind.Postgres, seen, "QUERY PLAN", explain_json)
+    explain_f7(r, false)
+    t.equal(commands_notice(r), no_statement_notice)
+    t.is_none(ed_tab(r).run)
+}
+
+fn test_the_explain_menu_lists_the_actual_plan_alone_on_sql_server(t: *testing.T) {
+    defer explain_forgotten("explain-10")
+    let seen = chan[EngineJob](2)
+    let r = explain_rig("explain-10", "select 1", profiles.Kind.SqlServer, seen, plan.showplan_column, explain_showplan)
+    let items = explain_items(r.state, ed_tab(r))
+    t.equal_slice(engine_labels(items), ["Actual plan (Shift+F7)"])
+}
+
+fn test_the_explain_menu_lists_analyze_and_the_seven_options_on_postgres_and_a_choice_flips_only_that_option(t: *testing.T) {
+    let seen = chan[EngineJob](2)
+    let r = explain_rig("explain-11", "select 1", profiles.Kind.Postgres, seen, "QUERY PLAN", explain_json)
+    let before = explain_items(r.state, ed_tab(r))
+    t.equal_slice(engine_labels(before), ["Explain analyze (Shift+F7)", "Verbose", "Costs", "Buffers", "Timing (analyze)", "Summary", "Settings", "WAL (analyze)"])
+    t.equal(explain_item(before, "Verbose").icon, "square")
+    t.equal(explain_item(before, "Costs").icon, "square-check")
+    let verbose = explain_item(before, "Verbose").action
+    verbose()
+    shot(r)
+    let after = explain_items(r.state, ed_tab(r))
+    t.equal(explain_item(after, "Verbose").icon, "square-check")
+    t.equal(explain_item(after, "Costs").icon, "square-check")
+    t.is_true(ed_tab(r).plan_options.verbose)
+    t.is_true(ed_tab(r).plan_options.costs)
+}
+
+fn test_the_toolbar_chevron_opens_the_explain_menu_at_the_click(t: *testing.T) {
+    let seen = chan[EngineJob](2)
+    let r = explain_rig("explain-12", "select 1", profiles.Kind.Postgres, seen, "QUERY PLAN", explain_json)
+    let chevron = ui.bounds_of(r.cx, "toolbar-explain-options") ?? panic("no chevron")
+    let held = ui.get(r.state).explain_menu ?? panic("no explain menu")
+    t.is_false(islands.menu_is_open(held.menu))
+    let at = geometry.point(chevron.x + chevron.width / 2.0, chevron.y + chevron.height / 2.0)
+    click(r, at.x, at.y)
+    shot(r)
+    let opened = ui.get(r.state).explain_menu ?? panic("no explain menu")
+    t.is_true(islands.menu_is_open(opened.menu))
+    let menu = ui.bounds_of(r.cx, explain_menu_id) ?? panic("the menu is not shown")
+    t.is_true(ed_within(menu.x, at.x))
+    t.is_true(ed_within(menu.y, at.y))
+}
+
+fn test_the_toolbar_explain_button_explains_the_statement_and_hides_while_the_tab_runs(t: *testing.T) {
+    let seen = chan[EngineJob](2)
+    let proceed = chan[bool](1)
+    let hold = fn(job: EngineJob) {
+        core.record(job.output, core.Entry.Batch(1, 1)) or {}
+        <-proceed
+        explain_answer("QUERY PLAN", explain_json)(job)
+    }
+    let r = explain_rig_answering("explain-13", "select 1", profiles.Kind.Postgres, seen, hold)
+    t.is_true(ui.bounds_of(r.cx, "toolbar-explain") != none)
+    press(r, "toolbar-explain")
+    let job = explain_pulled(r, seen)
+    t.is_true(text.starts_with(engine_script_of(job.work), "EXPLAIN ("))
+    t.is_true(engine_eventually(r, fn() -> bool { tab_running(ed_tab(r)) && ui.bounds_of(r.cx, "toolbar-cancel") != none }))
+    t.is_none(ui.bounds_of(r.cx, "toolbar-explain"))
+    t.is_none(ui.bounds_of(r.cx, "toolbar-explain-options"))
+    t.is_true(explain_run_of(r).explained)
+    proceed <- true
+    t.is_true(engine_eventually(r, fn() -> bool { explain_shown(r) }))
+    t.is_true(ui.bounds_of(r.cx, "toolbar-explain") != none)
+    core.release_output(ed_tab(r).output)
+}

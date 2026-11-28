@@ -1,0 +1,101 @@
+import emblem
+import islands = std/ui/islands
+import std/maps
+import std/ui
+
+pub fn tool_shown(shell: Shell, key: str) -> ui.Window? {
+    let window = shell.tools[key] ?? return none
+    if !ui.is_open(window) {
+        return none
+    }
+    some(window)
+}
+
+fn with_tool(shell: Shell, key: str, window: ui.Window) -> Shell {
+    let next = shell
+    next.tools[key] = window
+    next
+}
+
+fn without_tool(shell: Shell, key: str, why: ui.CloseReason) -> Shell {
+    var next = shell
+    next.tools.delete(key)
+    match why {
+        Failed(error) => with_notice(next, some("The window closed: {describe(error)}"))
+        Requested => next
+    }
+}
+
+fn tool_closed(state: ui.Signal[Shell], key: str, closing: fn()) -> fn(ui.CloseReason) {
+    fn(why: ui.CloseReason) {
+        closing()
+        ui.update(state, fn(shell: Shell) -> Shell { without_tool(shell, key, why) })
+    }
+}
+
+pub fn tool_painter(state: ui.Signal[Shell], key: str, window_view: fn(ui.Window) -> ui.Element) -> fn() -> ui.Element {
+    fn() -> ui.Element {
+        let current = ui.get(state)
+        let window = tool_shown(current, key) ?? return ui.div()
+        window_view(window)
+    }
+}
+
+/// Opens a window of its own for a tool, painted by `window_view`, and calls `closing` when the window closes for whatever reason.
+pub fn tool_opened_closing(state: ui.Signal[Shell], key: str, opening: islands.ToolWindow, window_view: fn(ui.Window) -> ui.Element, closing: fn()) -> ui.Window? {
+    let current = ui.get(state)
+    let chrome = current.chrome ?? return none
+    var iconed = opening
+    iconed.icon = some(emblem.app_icon_frames(current.scheme))
+    let options = islands.tool_window_options(islands.theme(current.scheme), iconed, tool_closed(state, key, closing))
+    let opened = ui.open_window(chrome.cx, options, tool_painter(state, key, window_view)) catch {
+        error => {
+            ui.update(state, fn(shell: Shell) -> Shell { with_notice(shell, some("The window could not open: {describe(error)}")) })
+            return none
+        }
+    }
+    ui.update(state, fn(shell: Shell) -> Shell { with_tool(shell, key, opened) })
+    some(opened)
+}
+
+pub fn tool_opened(state: ui.Signal[Shell], key: str, opening: islands.ToolWindow, window_view: fn(ui.Window) -> ui.Element) -> ui.Window? {
+    tool_opened_closing(state, key, opening, window_view, fn() {})
+}
+
+fn window_iconed(window: ui.Window, frames: ui.IconFrame[]) -> str? {
+    ui.set_window_icon(window, frames) catch {
+        error => return some("The window icon could not be set: {describe(error)}")
+    }
+    none
+}
+
+fn windows_iconed(shell: Shell) -> str? {
+    let chrome = shell.chrome ?? return none
+    let frames = emblem.app_icon_frames(shell.scheme)
+    var failure = window_iconed(ui.main_window(chrome.cx), frames)
+    for key in maps.keys(shell.tools) {
+        let window = tool_shown(shell, key) ?? continue
+        let next = window_iconed(window, frames)
+        if failure == none {
+            failure = next
+        }
+    }
+    failure
+}
+
+pub fn icons_followed(state: ui.Signal[Shell]) {
+    let current = ui.get(state)
+    let windows = windows_iconed(current)
+    let failure = explorer_icons_followed(current.settings.explorer_place, current.scheme) ?? windows
+    if failure != none {
+        ui.update(state, fn(shell: Shell) -> Shell { with_notice(shell, failure) })
+    }
+}
+
+pub fn in_main(chrome: RowChrome, act: fn()) -> fn() {
+    fn() {
+        let main = ui.main_window(chrome.cx)
+        ui.activate_window(main)
+        act()
+    }
+}

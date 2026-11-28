@@ -1,0 +1,305 @@
+import core
+import std/sql
+import std/sql/pool
+import std/text
+import std/time
+import std/time/duration
+
+const catalog_cancelled = "it was cancelled"
+
+struct Client {
+    database: str
+    handle: sql.ConnectionHandle
+}
+
+/// Connections that answer catalog and tool queries: one client per database, opened on first use, the most recently used kept up to a limit, and each closed when a request on it fails for any reason but the server refusing the statement.
+pub struct Catalog {
+    endpoint: Endpoint
+    clients: Client[]
+    kept: i64
+    statements: duration.Duration?
+    system: bool
+    cancel: *core.Cancel
+}
+
+pub fn catalog_new(target: Target) -> *Catalog ! EndpointError {
+    let endpoint = endpoint_parse(target)?
+    new(Catalog { endpoint, clients: [], kept: 8, statements: none, system: false, cancel: core.new_cancel() })
+}
+
+/// Sets how many databases keep a client and how long the server may spend on one statement, for clients opened from now on.
+pub fn catalog_bound(catalog: *Catalog, databases: i64, statements: duration.Duration?) {
+    catalog.kept = if databases < 1 { 1 } else { databases }
+    catalog.statements = statements
+}
+
+/// Sets whether the server's own objects are listed, for the requests that follow.
+pub fn catalog_show_system(catalog: *Catalog, shown: bool) {
+    catalog.system = shown
+}
+
+fn catalog_open(catalog: *Catalog, database: str) -> sql.ConnectionHandle ! SessionError {
+    var endpoint = catalog.endpoint
+    if database != "" {
+        endpoint.conninfo.conninfo_set("dbname", database)
+    }
+    using var connection = endpoint_open(endpoint, ignore_notice) catch {
+        error => fail SessionError.Failed(describe_endpoint_error(error))
+    }
+    let handle = pool.detach(mut connection)
+    match catalog.statements {
+        some(limit) => handle.execute("SET statement_timeout = {duration.ceil_millis(limit)}", []) catch {
+            error => {
+                handle.close()
+                fail SessionError.Failed(failure_text(error))
+            }
+        }
+        none => {}
+    }
+    handle
+}
+
+fn catalog_index(catalog: *Catalog, database: str) -> i64 {
+    for index, client in catalog.clients {
+        if client.database == database {
+            return index
+        }
+    }
+    -1
+}
+
+fn catalog_forget(catalog: *Catalog, database: str) {
+    var remaining: Client[] = []
+    for client in catalog.clients {
+        if client.database != database {
+            remaining.push(client)
+        }
+    }
+    catalog.clients = remaining
+}
+
+fn catalog_trim(catalog: *Catalog) {
+    for catalog.clients.len > catalog.kept {
+        catalog.clients[0].handle.close()
+        catalog.clients = catalog.clients[1..]
+    }
+}
+
+fn catalog_handle(catalog: *Catalog, database: str) -> sql.ConnectionHandle ! SessionError {
+    let found = catalog_index(catalog, database)
+    var handle: sql.ConnectionHandle? = none
+    if found >= 0 {
+        handle = some(catalog.clients[found].handle)
+        catalog.catalog_forget(database)
+    }
+    let ready = match handle {
+        some(held) => held
+        none => catalog_open(catalog, database)?
+    }
+    catalog.clients.push(Client { database, handle: ready })
+    catalog.catalog_trim()
+    core.cancel_attach(catalog.cancel, ready)
+    if core.cancel_requested(catalog.cancel) {
+        fail SessionError.Failed(catalog_cancelled)
+    }
+    ready
+}
+
+fn catalog_dropped(catalog: *Catalog, database: str, handle: sql.ConnectionHandle) {
+    handle.close()
+    catalog.catalog_forget(database)
+}
+
+fn catalog_server_refused(error: sql.Error) -> bool {
+    match error {
+        Server(_) => true
+        _ => false
+    }
+}
+
+fn catalog_timed_out(error: sql.Error, limit: duration.Duration?, elapsed: i64) -> bool {
+    let allowed = limit ?? return false
+    match error {
+        Server(errors) => {
+            for diagnostic in errors {
+                if diagnostic.code == query_canceled && elapsed >= duration.saturating_nanos(allowed) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+fn catalog_failure(catalog: *Catalog, database: str, handle: sql.ConnectionHandle, error: sql.Error, started: i64) -> SessionError {
+    if !catalog_server_refused(error) {
+        catalog.catalog_dropped(database, handle)
+    }
+    let allowed = catalog.statements ?? duration.seconds(0)
+    if catalog_timed_out(error, catalog.statements, time.monotonic() - started) {
+        return SessionError.Failed(core.unanswered(allowed))
+    }
+    SessionError.Failed(core.describe_sql_error(error))
+}
+
+/// Every row the text produced, under the columns of its last result set, with the simple protocol. A statement the server stops at the statement limit answers that the server did not answer.
+pub fn catalog_table(catalog: *Catalog, database: str, sql_text: str) -> core.Table ! SessionError {
+    let handle = catalog.catalog_handle(database)?
+    let started = time.monotonic()
+    let table = query_table(handle, sql_text) catch {
+        error => fail catalog.catalog_failure(database, handle, error, started)
+    }
+    core.cancel_detach(catalog.cancel)
+    table
+}
+
+fn catalog_rows(catalog: *Catalog, database: str, sql_text: str, values: sql.Value[]) -> core.Table ! SessionError {
+    let handle = catalog.catalog_handle(database)?
+    let table = query_table_with(handle, sql_text, values) catch {
+        error => fail catalog.catalog_failure(database, handle, error, time.monotonic())
+    }
+    core.cancel_detach(catalog.cancel)
+    table
+}
+
+/// The first column of the last row the text produced that has one, or nothing.
+pub fn catalog_execute(catalog: *Catalog, database: str, sql_text: str) -> str? ! SessionError {
+    let handle = catalog.catalog_handle(database)?
+    let table = query_table(handle, sql_text) catch {
+        error => fail catalog.catalog_failure(database, handle, error, time.monotonic())
+    }
+    core.cancel_detach(catalog.cancel)
+    var last = table.rows.len - 1
+    for last >= 0 {
+        let row = table.rows[last]
+        if row.len > 0 {
+            match row[0].value {
+                some(value) => return some(value)
+                none => {}
+            }
+        }
+        last -= 1
+    }
+    none
+}
+
+fn objects_of(table: core.Table) -> core.Node[] {
+    var nodes: core.Node[] = []
+    for row in table.rows {
+        match core.node_object(row) {
+            some(node) => nodes.push(node)
+            none => {}
+        }
+    }
+    nodes
+}
+
+fn catalog_entry_nodes(group: core.Path, table: core.Table) -> core.Node[] {
+    var nodes: core.Node[] = []
+    for row in table.rows {
+        match core.node_entry(group, row) {
+            some(node) => nodes.push(node)
+            none => {}
+        }
+    }
+    nodes
+}
+
+fn detail_of(row: core.Cell[]) -> str? {
+    if row.len < 2 {
+        return none
+    }
+    let value = row[1].value ?? return none
+    if value == "" {
+        return none
+    }
+    value
+}
+
+fn children_of(path: core.Path, table: core.Table) -> core.Node[] {
+    var nodes: core.Node[] = []
+    for row in table.rows {
+        if row.len == 0 {
+            continue
+        }
+        let name = row[0].value ?? continue
+        let child = core.path_child(path, name) ?? continue
+        nodes.push(core.new_node(child, detail_of(row)))
+    }
+    nodes
+}
+
+fn database_groups(path: core.Path) -> core.Node[] {
+    var nodes: core.Node[] = []
+    for kind in core.database_kinds() {
+        nodes.push(core.new_node(core.path_group(path, kind), none))
+    }
+    nodes
+}
+
+/// The tables, views, procedures and functions of the connection's database, in schema and name order.
+pub fn catalog_names(catalog: *Catalog) -> core.Node[] ! SessionError {
+    let table = catalog.catalog_rows("", names_statement, [])?
+    objects_of(table)
+}
+
+fn catalog_entries(catalog: *Catalog, group: core.Path, kind: core.Kind) -> core.Node[] ! SessionError {
+    let sql_text = entries_statement(kind, catalog.system)
+    var values: sql.Value[] = []
+    if text.contains(sql_text, "$1") {
+        values.push(sql.Value.Int(i64(core.path_owner(group))))
+    }
+    let database = core.path_database(group) ?? ""
+    let table = catalog.catalog_rows(database, sql_text, values)?
+    catalog_entry_nodes(group, table)
+}
+
+/// What sits directly under the path: the databases of the server, the kinds a database holds, the entries of a kind, the kinds an entry holds, the objects of a folder, or the columns of an object. A path with nothing to look up answers nothing.
+pub fn catalog_children(catalog: *Catalog, path: core.Path) -> core.Node[] ! SessionError {
+    match path {
+        Database(_) => return database_groups(path)
+        Entry(_, _, _, _, _) => return core.path_collections(path) ?? []
+        Group(_, kind) => return catalog.catalog_entries(path, kind)?
+        _ => {}
+    }
+    let query = path_query(path, catalog.system) ?? return []
+    let table = catalog.catalog_rows(query.database, query.sql, query.values)?
+    match path {
+        Folder(_, _) => objects_of(table)
+        _ => children_of(path, table)
+    }
+}
+
+/// The objects of a database whose name, or the name of a column, constraint, index, trigger, policy or rule on it, holds the words, at most 500, under the connection's own database unless one is named. `kind` narrows the hits to one kind.
+pub fn catalog_search(catalog: *Catalog, database: str, words: str, kind: core.Kind?) -> core.Node[] ! SessionError {
+    var code = ""
+    match kind {
+        some(wanted) => {
+            code = core.kind_code(wanted)
+        }
+        none => {}
+    }
+    let values = [sql.Value.Text(search_pattern(words)), sql.Value.Text(code)]
+    let table = catalog.catalog_rows(database, search_statement(catalog.system), values)?
+    var nodes: core.Node[] = []
+    for row in table.rows {
+        match searched(database, row) {
+            some(node) => nodes.push(node)
+            none => {}
+        }
+    }
+    nodes
+}
+
+/// Stops the statement the catalog is running, if any, and refuses every request after it.
+pub fn catalog_abandon(catalog: *Catalog) {
+    core.cancel_request(catalog.cancel)
+}
+
+pub fn catalog_close(catalog: *Catalog) {
+    for client in catalog.clients {
+        client.handle.close()
+    }
+    catalog.clients = []
+}

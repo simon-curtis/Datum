@@ -1,0 +1,124 @@
+import std/io
+import std/net
+import std/ssh
+import std/ssh/agent
+import std/ssh/key
+
+const connect_millis = 20000
+const keepalive_seconds = 30
+const keepalive_probes = 3
+
+fn classify(jump: Jump, probe: *Probe, error: ssh.Error) -> TunnelError {
+    match probe.refusal {
+        some(reason) => return TunnelError.HostKeyRefused(reason)
+        none => {}
+    }
+    let address = jump.address()
+    match error {
+        HostKeyRejected => TunnelError.HostKeyRefused("the host key of {jump.host} was refused")
+        AuthFailed => TunnelError.Refused(address, describe_sign(jump.sign))
+        Io(cause) => {
+            if !probe.keyed && cause == io.Error.TimedOut {
+                return TunnelError.TimedOut(address, connect_millis / 1000)
+            }
+            reach_failure(jump, probe, error)
+        }
+        Key(cause) => match jump.sign {
+            Agent => TunnelError.AgentSigningFailed(address, key_reason(cause))
+            _ => TunnelError.SignInFailed(address, key_reason(cause))
+        }
+        _ => reach_failure(jump, probe, error)
+    }
+}
+
+fn reach_failure(jump: Jump, probe: *Probe, error: ssh.Error) -> TunnelError {
+    if probe.keyed {
+        return TunnelError.SignInFailed(jump.address(), ssh_reason(error))
+    }
+    TunnelError.Unreachable(jump.address(), ssh_reason(error))
+}
+
+fn dial_failure(jump: Jump, cause: io.Error) -> TunnelError {
+    if cause == io.Error.TimedOut {
+        return TunnelError.TimedOut(jump.address(), connect_millis / 1000)
+    }
+    TunnelError.Unreachable(jump.address(), io_reason(cause))
+}
+
+fn establish(jump: Jump, methods: ssh.AuthMethod[], probe: *Probe) -> ssh.Connection ! TunnelError {
+    using var tcp = net.dial_within(jump.host, jump.port, connect_millis) catch {
+        error => fail dial_failure(jump, error)
+    }
+    net.set_nodelay(tcp, true) or {}
+    net.set_keepalive(tcp, keepalive_seconds, keepalive_seconds, keepalive_probes) or {}
+    net.set_read_timeout(tcp, connect_millis)
+    let stream = net.stream(tcp)
+    let config = ssh.ClientConfig { user: jump.user, verify_host_key: host_verifier(jump, probe), auth: methods }
+    using conn = ssh.client(stream, config) catch {
+        error => fail classify(jump, probe, error)
+    }
+    net.set_read_timeout(tcp, 0)
+    let _ = net.detach(mut tcp)
+    conn
+}
+
+fn key_signer(path: str, passphrase: str) -> key.Signer ! TunnelError {
+    let private = key.load_private_key(path, passphrase) catch {
+        error => fail TunnelError.KeyUnreadable(path, key_reason(error))
+    }
+    key.signer(private) catch {
+        error => fail TunnelError.KeyUnreadable(path, key_reason(error))
+    }
+}
+
+fn connect_with_key(jump: Jump, path: str, passphrase: str, probe: *Probe) -> ssh.Connection ! TunnelError {
+    let signer = key_signer(path, passphrase)?
+    using conn = establish(jump, [ssh.AuthMethod.PublicKey(signer)], probe)?
+    conn
+}
+
+fn plain_signers(held: agent.Agent) -> key.Signer[] ! TunnelError {
+    let listed = agent.signers(held) catch {
+        error => fail TunnelError.AgentListFailed(agent_reason(error))
+    }
+    var plain: key.Signer[] = []
+    for signer in listed {
+        if signer.public.certificate == none {
+            plain.push(signer)
+        }
+    }
+    plain
+}
+
+fn connect_with_agent(jump: Jump, probe: *Probe) -> ssh.Connection ! TunnelError {
+    using held = agent.connect_env() catch {
+        error => fail TunnelError.AgentUnavailable(agent_reason(error))
+    }
+    let signers = plain_signers(held)?
+    if signers.len == 0 {
+        fail TunnelError.Refused(jump.address(), describe_sign(jump.sign))
+    }
+    var methods: ssh.AuthMethod[] = []
+    for signer in signers {
+        methods.push(ssh.AuthMethod.PublicKey(signer))
+    }
+    using conn = establish(jump, methods, probe)?
+    conn
+}
+
+fn connect(jump: Jump, probe: *Probe) -> ssh.Connection ! TunnelError {
+    match jump.sign {
+        Password(password) => {
+            using conn = establish(jump, [ssh.AuthMethod.Password(password)], probe)?
+            conn
+        }
+        Key(path, passphrase) => {
+            using conn = connect_with_key(jump, path, passphrase ?? "", probe)?
+            conn
+        }
+        Agent => {
+            using conn = connect_with_agent(jump, probe)?
+            conn
+        }
+    }
+}

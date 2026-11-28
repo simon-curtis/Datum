@@ -1,0 +1,251 @@
+import mssql
+import std/testing
+import std/text
+
+fn mbf_facts(database: str, model: str) -> mssql.BackupDatabase {
+    mssql.BackupDatabase { name: database, recovery_model: model, state: "ONLINE", access: "MULTI_USER", last_full: "", last_file: "", last_log_file: "" }
+}
+
+fn mbf_server() -> mssql.BackupServer {
+    mssql.BackupServer { data_path: "D:\\data", log_path: "D:\\log", backup_path: "D:\\backups", major: 16, compressed: false, name: "SQL1" }
+}
+
+fn mbf_ready(database: str) -> MssqlBackupDraft {
+    let served = mssql_backup_with_server(mssql_backup_draft(database), mbf_server())
+    mssql_backup_with_facts(served, mbf_facts(database, "FULL"))
+}
+
+fn mbf_problem(draft: MssqlBackupDraft) -> str {
+    mssql_backup_built(draft).problem ?? ""
+}
+
+fn mbf_statements(draft: MssqlBackupDraft) -> str[] {
+    let backup = mssql_backup_built(draft).backup ?? panic("the draft built no backup: {mbf_problem(draft)}")
+    mssql.backup_statements(backup)
+}
+
+fn mbf_shown(draft: MssqlBackupDraft) -> str[] {
+    var shown: str[] = []
+    for medium in draft.media {
+        shown.push(mssql.medium_shown(medium))
+    }
+    shown
+}
+
+fn test_mssql_backup_form_a_name_with_a_bracket_a_quote_a_space_and_a_dot_is_quoted_in_every_clause(t: *testing.T) {
+    var draft = mbf_ready("Sa]les 'x'.v2")
+    draft.media = [mssql.Medium.Disk("D:\\it's here\\a.b.bak")]
+    draft.media_default = false
+    draft.name = "it's a]set"
+    let statements = mbf_statements(draft)
+    t.equal(statements.len, 1)
+    t.is_true(text.starts_with(statements[0], "BACKUP DATABASE [Sa]]les 'x'.v2] TO DISK = N'D:\\it''s here\\a.b.bak' WITH "))
+    t.is_true(text.contains(statements[0], "NAME = N'it''s a]set'"))
+}
+
+fn test_mssql_backup_form_a_draft_with_no_destination_is_refused_before_any_other_check(t: *testing.T) {
+    var draft = mbf_ready("master")
+    draft.kind = mssql.BackupKind.Differential
+    draft.media = []
+    draft.name = ""
+    t.equal(mbf_problem(draft), "Add a destination for the backup")
+}
+
+fn test_mssql_backup_form_each_problem_is_named_in_the_order_the_form_checks_them(t: *testing.T) {
+    var simple = mssql_backup_with_facts(mssql_backup_with_server(mssql_backup_draft("Harbour"), mbf_server()), mbf_facts("Harbour", "SIMPLE"))
+    simple.kind = mssql.BackupKind.Log
+    t.equal(mbf_problem(simple), "Harbour uses the simple recovery model, which keeps no log to back up")
+
+    var master = mbf_ready("MASTER")
+    master.kind = mssql.BackupKind.Differential
+    t.equal(mbf_problem(master), "master takes only full backups")
+
+    var parts = mbf_ready("Harbour")
+    parts.whole = false
+    t.equal(mbf_problem(parts), "Choose the files or filegroups to back up")
+
+    var unnamed = mbf_ready("Harbour")
+    unnamed.name = "   "
+    t.equal(mbf_problem(unnamed), "Name the backup set")
+
+    var days = mbf_ready("Harbour")
+    days.expiry = MssqlBackupExpiry.Days
+    days.expiry_value = "3.5"
+    t.equal(mbf_problem(days), "Keep the backup for a whole number of days")
+    days.expiry_value = ""
+    t.equal(mbf_problem(days), "Keep the backup for a whole number of days")
+    days.expiry_value = "99999999999"
+    t.equal(mbf_problem(days), "Keep the backup for a whole number of days")
+
+    var date = mbf_ready("Harbour")
+    date.expiry = MssqlBackupExpiry.Date
+    date.expiry_value = " "
+    t.equal(mbf_problem(date), "Give the date the backup set expires")
+}
+
+fn test_mssql_backup_form_encryption_needs_a_new_media_set_and_a_chosen_key(t: *testing.T) {
+    var draft = mbf_ready("Harbour")
+    draft.encrypt = true
+    t.equal(mbf_problem(draft), "An encrypted backup needs a new media set; choose one under Media")
+    draft.media_choice = MssqlBackupMedia.Format
+    t.equal(mbf_problem(draft), "Choose the certificate or asymmetric key that encrypts the backup")
+    draft.encryptors = [MssqlBackupEncryptor { encryptor: mssql.Encryptor.Certificate("Back]up cert"), expires: "" }]
+    draft.encryptor = 0
+    draft.algorithm = 2
+    let statements = mbf_statements(draft)
+    t.is_true(text.contains(statements[0], "ENCRYPTION (ALGORITHM = AES_256, SERVER CERTIFICATE = [Back]]up cert])"))
+}
+
+fn test_mssql_backup_form_the_default_destination_is_the_last_file_or_a_file_named_for_the_database(t: *testing.T) {
+    let draft = mbf_ready("Harbour")
+    t.equal_slice(mbf_shown(draft), ["D:\\backups\\Harbour.bak"])
+    var known = mbf_facts("Harbour", "FULL")
+    known.last_file = "E:\\old\\Harbour.bak"
+    known.last_log_file = "E:\\old\\Harbour.trn"
+    let remembered = mssql_backup_with_facts(draft, known)
+    t.equal_slice(mbf_shown(remembered), ["E:\\old\\Harbour.bak"])
+    let log = mssql_backup_kind_chosen(remembered, mssql.BackupKind.Log)
+    t.equal_slice(mbf_shown(log), ["E:\\old\\Harbour.trn"])
+}
+
+fn test_mssql_backup_form_choosing_a_kind_leaves_a_destination_the_person_chose(t: *testing.T) {
+    var draft = mbf_ready("Harbour")
+    draft.medium = "F:\\mine.bak"
+    draft = mssql_backup_medium_added(draft)
+    let log = mssql_backup_kind_chosen(draft, mssql.BackupKind.Differential)
+    t.equal_slice(mbf_shown(log), ["F:\\mine.bak"])
+}
+
+fn test_mssql_backup_form_a_simple_database_cannot_be_chosen_as_a_log_and_a_log_draft_falls_back_to_full(t: *testing.T) {
+    let draft = mbf_ready("Harbour")
+    let log = mssql_backup_kind_chosen(draft, mssql.BackupKind.Log)
+    let simple = mbf_facts("Harbour", "simple")
+    t.is_none(mssql_backup_kind_refusal(draft, mssql.BackupKind.Log))
+    let refused = mssql_backup_with_facts(draft, simple)
+    t.equal(mssql_backup_kind_refusal(refused, mssql.BackupKind.Log), some("Harbour uses the simple recovery model, which keeps no log to back up"))
+    t.equal(mssql_backup_kind_chosen(refused, mssql.BackupKind.Log).kind, mssql.BackupKind.Full)
+    t.equal(mssql_backup_with_facts(log, simple).kind, mssql.BackupKind.Full)
+}
+
+fn test_mssql_backup_form_the_set_name_follows_the_kind_and_database_until_it_is_edited(t: *testing.T) {
+    let draft = mbf_ready("Harbour")
+    t.equal(draft.name, "Harbour-Full Database Backup")
+    let differential = mssql_backup_kind_chosen(draft, mssql.BackupKind.Differential)
+    t.equal(differential.name, "Harbour-Differential Database Backup")
+    let moved = mssql_backup_database_chosen(differential, "Quay")
+    t.equal(moved.name, "Quay-Differential Database Backup")
+    var edited = moved
+    edited.name = "nightly"
+    let later = mssql_backup_kind_chosen(mssql_backup_database_chosen(edited, "Pier"), mssql.BackupKind.Full)
+    t.equal(later.name, "nightly")
+}
+
+fn test_mssql_backup_form_choosing_another_database_starts_its_files_and_destination_again(t: *testing.T) {
+    var draft = mbf_ready("Harbour")
+    draft.whole = false
+    draft.parts = [MssqlBackupPart { piece: mssql.Piece.Filegroup("PRIMARY"), detail: "ROWS_FILEGROUP", chosen: true }]
+    draft.medium = "F:\\mine.bak"
+    draft = mssql_backup_medium_added(draft)
+    let moved = mssql_backup_database_chosen(draft, "Quay")
+    t.is_true(moved.whole)
+    t.equal(moved.parts.len, 0)
+    t.is_true(moved.media_default)
+    t.equal_slice(mbf_shown(moved), ["D:\\backups\\Quay.bak"])
+}
+
+fn test_mssql_backup_form_adding_a_destination_replaces_the_default_then_stripes_and_skips_a_repeat(t: *testing.T) {
+    var draft = mbf_ready("Harbour")
+    draft.medium = "  F:\\a.bak "
+    draft = mssql_backup_medium_added(draft)
+    t.equal_slice(mbf_shown(draft), ["F:\\a.bak"])
+    t.equal(draft.medium, "")
+    draft.medium = "G:\\b.bak"
+    draft = mssql_backup_medium_added(draft)
+    draft.medium = "F:\\a.bak"
+    draft = mssql_backup_medium_added(draft)
+    t.equal_slice(mbf_shown(draft), ["F:\\a.bak", "G:\\b.bak"])
+    t.is_true(text.contains(mbf_statements(draft)[0], "TO DISK = N'F:\\a.bak', DISK = N'G:\\b.bak' WITH"))
+    draft.medium = "   "
+    t.equal(mssql_backup_medium_added(draft).media.len, 2)
+}
+
+fn test_mssql_backup_form_the_place_decides_whether_a_typed_destination_is_a_file_a_url_or_a_device(t: *testing.T) {
+    var url = mssql_backup_place_chosen(mbf_ready("Harbour"), MssqlBackupPlace.Url)
+    t.equal(url.media.len, 0)
+    url.medium = "https://acct.blob.core.windows.net/c/h.bak"
+    url = mssql_backup_medium_added(url)
+    t.is_true(text.contains(mbf_statements(url)[0], "TO URL = N'https://acct.blob.core.windows.net/c/h.bak' WITH"))
+    var device = mssql_backup_place_chosen(mbf_ready("Harbour"), MssqlBackupPlace.Device)
+    device.medium = "Tape ]1"
+    device = mssql_backup_medium_added(device)
+    t.is_true(text.contains(mbf_statements(device)[0], "TO [Tape ]]1] WITH"))
+    let disk = mssql_backup_place_chosen(device, MssqlBackupPlace.Disk)
+    t.equal_slice(mbf_shown(disk), ["D:\\backups\\Harbour.bak"])
+}
+
+fn test_mssql_backup_form_a_credential_reaches_the_statement_only_for_a_url(t: *testing.T) {
+    var draft = mbf_ready("Harbour")
+    draft.credential = some("cred's")
+    t.is_false(text.contains(mbf_statements(draft)[0], "CREDENTIAL"))
+    draft = mssql_backup_place_chosen(draft, MssqlBackupPlace.Url)
+    draft.medium = "https://h/c/x.bak"
+    draft = mssql_backup_medium_added(draft)
+    t.is_true(text.contains(mbf_statements(draft)[0], "CREDENTIAL = N'cred''s'"))
+}
+
+fn test_mssql_backup_form_removing_a_destination_keeps_the_others_and_stops_the_default_returning(t: *testing.T) {
+    var draft = mbf_ready("Harbour")
+    draft.medium = "F:\\a.bak"
+    draft = mssql_backup_medium_added(draft)
+    draft.medium = "G:\\b.bak"
+    draft = mssql_backup_medium_added(draft)
+    let one = mssql_backup_medium_removed(draft, 0)
+    t.equal_slice(mbf_shown(one), ["G:\\b.bak"])
+    let none_left = mssql_backup_medium_removed(one, 0)
+    t.equal(mbf_problem(none_left), "Add a destination for the backup")
+    t.equal(mssql_backup_with_facts(none_left, mbf_facts("Harbour", "FULL")).media.len, 0)
+    t.equal(mssql_backup_medium_removed(draft, 7).media.len, 2)
+}
+
+fn test_mssql_backup_form_ticked_files_and_filegroups_become_clauses_and_a_log_ignores_them(t: *testing.T) {
+    var draft = mbf_ready("Harbour")
+    draft.whole = false
+    draft.parts = [
+        MssqlBackupPart { piece: mssql.Piece.Filegroup("PRI]MARY"), detail: "ROWS_FILEGROUP", chosen: false }
+        MssqlBackupPart { piece: mssql.Piece.File("Harbour's data"), detail: "D:\\d.mdf", chosen: false }
+    ]
+    draft = mssql_backup_part_flipped(draft, 1)
+    draft = mssql_backup_part_flipped(draft, 0)
+    draft = mssql_backup_part_flipped(draft, 9)
+    t.is_true(text.starts_with(mbf_statements(draft)[0], "BACKUP DATABASE [Harbour] FILEGROUP = N'PRI]MARY', FILE = N'Harbour''s data' TO "))
+    draft = mssql_backup_part_flipped(draft, 0)
+    t.is_true(text.starts_with(mbf_statements(draft)[0], "BACKUP DATABASE [Harbour] FILE = N'Harbour''s data' TO "))
+    let log = mssql_backup_kind_chosen(draft, mssql.BackupKind.Log)
+    t.is_true(text.starts_with(mbf_statements(log)[0], "BACKUP LOG [Harbour] TO "))
+}
+
+fn test_mssql_backup_form_media_set_checks_and_formats_reach_the_statement(t: *testing.T) {
+    var draft = mbf_ready("Harbour")
+    draft.check_media = true
+    draft.media_name = " Set's one "
+    t.is_true(text.contains(mbf_statements(draft)[0], "MEDIANAME = N'Set''s one'"))
+    t.is_true(text.contains(mbf_statements(draft)[0], "NOSKIP"))
+    draft.media_choice = MssqlBackupMedia.Format
+    draft.media_description = "d"
+    let formatted = mbf_statements(draft)[0]
+    t.is_true(text.contains(formatted, "FORMAT, INIT, MEDIANAME = N'Set''s one', MEDIADESCRIPTION = N'd'"))
+    t.is_false(text.contains(formatted, "NOSKIP"))
+}
+
+fn test_mssql_backup_form_the_script_follows_each_statement_with_go_and_apart_by_a_blank_line(t: *testing.T) {
+    t.equal(mssql_backup_script(["A", "B"]), "A\nGO\n\nB\nGO\n")
+    var draft = mbf_ready("Harbour")
+    draft.verify = true
+    t.equal(mbf_statements(draft).len, 2)
+}
+
+fn test_mssql_backup_form_the_job_title_names_the_kind_and_the_database(t: *testing.T) {
+    var draft = mbf_ready("Harbour")
+    draft.kind = mssql.BackupKind.Log
+    t.equal(mssql_backup_title(draft), "Transaction log backup of Harbour")
+}

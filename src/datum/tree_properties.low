@@ -1,0 +1,106 @@
+import core
+import islands = std/ui/islands
+import pg
+import std/text
+import std/ui
+
+pub const tree_properties_dialog_id: str = "tree-properties-dialog"
+pub const tree_properties_name_id: str = "tree-properties-name"
+
+/// What the form that changes an object's name, owner, schema and comment holds in its fields.
+pub struct TreePropertiesValues {
+    pub name: str = ""
+    pub owner: str = ""
+    pub schema: str = ""
+    pub comment: str = ""
+}
+
+/// The title of the form that changes the object `identity` describes.
+pub fn tree_properties_title(identity: core.Identity) -> str {
+    "{text.lower(identity.word)} {identity.name}"
+}
+
+/// Whether the object's schema can be changed: it has one, and it is not an object that lives under another, nor a schema.
+pub fn tree_properties_has_schema(identity: core.Identity) -> bool {
+    if identity.schema == none {
+        return false
+    }
+    match identity.word {
+        "TABLE COLUMN" => false
+        "TABLE CONSTRAINT" => false
+        "INDEX" => false
+        "TRIGGER" => false
+        "POLICY" => false
+        "RULE" => false
+        "SCHEMA" => false
+        _ => true
+    }
+}
+
+/// The statements that bring the object `identity` describes to what the fields say, none while the name is blank or nothing differs. A blank owner or schema is no wish to change it, and a blank comment clears the comment.
+pub fn tree_properties_statements(identity: core.Identity, values: TreePropertiesValues) -> str[] {
+    let name = text.trim(values.name)
+    if name == "" {
+        return []
+    }
+    let wanted = core.Identity { word: identity.word, target: identity.target, name, schema: tree_admin_nonblank(values.schema), owner: tree_admin_nonblank(values.owner), comment: tree_admin_nonblank(values.comment) }
+    pg.alterations(identity, wanted)
+}
+
+struct TreePropertiesFields {
+    identity: core.Identity
+    name: ui.Signal[str]
+    owner: ui.Signal[str]
+    schema: ui.Signal[str]
+    comment: ui.Signal[str]
+}
+
+fn tree_properties_values(fields: TreePropertiesFields) -> TreePropertiesValues {
+    TreePropertiesValues { name: ui.get(fields.name), owner: ui.get(fields.owner), schema: ui.get(fields.schema), comment: ui.get(fields.comment) }
+}
+
+fn tree_properties_fields_of(look: islands.Theme, tree_properties_fields: TreePropertiesFields) -> ui.Element[] {
+    var fields: ui.Element[] = [tree_admin_row([
+        tree_admin_input(look, tree_properties_name_id, "Name", "Name", tree_properties_fields.name),
+        tree_admin_input(look, "tree-properties-owner", "Owner", "Owner (optional)", tree_properties_fields.owner),
+    ])]
+    if tree_properties_has_schema(tree_properties_fields.identity) {
+        fields.push(tree_admin_input(look, "tree-properties-schema", "Schema", "Schema", tree_properties_fields.schema))
+    }
+    fields.push(tree_admin_area(look, "tree-properties-comment", "Comment", "Comment (optional)", tree_properties_fields.comment))
+    fields
+}
+
+fn tree_properties_saved(state: ui.Signal[Shell], server: str, path: core.Path, fields: TreePropertiesFields) -> fn() {
+    fn() {
+        let statements = tree_properties_statements(fields.identity, tree_properties_values(fields))
+        if statements.len == 0 {
+            return
+        }
+        tree_admin_saved(state, tree_properties_dialog_id, server, path, statements, TreeAfter.Changed)
+    }
+}
+
+fn tree_properties_card(cx: ui.Context, look: islands.Theme, fields: TreePropertiesFields, save: fn()) -> ui.Element {
+    let statements = tree_properties_statements(fields.identity, tree_properties_values(fields))
+    tree_admin_card(cx, look, tree_properties_dialog_id, tree_properties_title(fields.identity), statements, tree_form_nothing, tree_properties_fields_of(look, fields), save)
+}
+
+/// Opens the form that changes what `identity` describes about the object at `path`, and reloads its group when saved.
+pub fn tree_properties_shown(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path, identity: core.Identity) {
+    let cx = ui.get(state).host.context ?? return
+    let fields = TreePropertiesFields {
+        identity,
+        name: ui.signal(cx, identity.name),
+        owner: ui.signal(cx, identity.owner ?? ""),
+        schema: ui.signal(cx, identity.schema ?? ""),
+        comment: ui.signal(cx, identity.comment ?? ""),
+    }
+    let save = tree_properties_saved(state, subject.server, path, fields)
+    tree_admin_shown(state, tree_properties_dialog_id, tree_properties_name_id, fn(host: ui.Context, look: islands.Theme) -> ui.Element { tree_properties_card(host, look, fields, save) })
+}
+
+/// Reads the name, owner, schema and comment of the object at `path` from the server, then opens the form that changes them.
+pub fn tree_properties_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    tree_admin_identified(state, subject, path, tree_properties_shown)
+}

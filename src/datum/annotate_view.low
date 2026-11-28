@@ -1,0 +1,625 @@
+import git
+import islands = std/ui/islands
+import rope
+import std/text
+import std/time/calendar
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+const annotate_author_width: i64 = 16
+const annotate_unit_reach: i64 = 5000
+const annotate_unit_commits: i64 = 8
+const annotate_blame_left: f32 = 10.0
+const annotate_peek_lines: i64 = 200
+const annotate_peek_head_rows: i64 = 2
+const annotate_peek_tint: f32 = 0.14
+const annotate_peek_id: str = "annotate-peek"
+const annotate_peek_text_id: str = "annotate-peek-text"
+const annotate_peek_shade: f32 = 3.0
+const annotate_age_tint: f32 = 0.16
+const annotate_uncommitted: i64 = -2
+const annotate_unknown: i64 = -1
+const annotate_uncommitted_label: str = "Not committed"
+const seconds_a_day: i64 = 86400
+
+/// The run of changed lines of tab `tab` whose lines of HEAD show above it in the editor, as it stood at `revision` of the tab.
+pub struct AnnotatePeek {
+    pub tab: i64
+    pub revision: u64
+    pub hunk: AnnotateHunk
+}
+
+/// The runs of changed lines a gutter marks, and the mark of each.
+pub struct AnnotateShown {
+    pub hunks: AnnotateHunk[] = []
+    pub changes: islands.GutterChange[] = []
+}
+
+/// The text that replaces characters `from` up to `to` of a tab.
+pub struct AnnotateSplice {
+    pub from: i64
+    pub to: i64
+    pub inserted: str
+}
+
+pub fn annotate_kind(hunk: AnnotateHunk) -> islands.GutterChangeKind {
+    if hunk.first == hunk.last {
+        return islands.GutterChangeKind.Removed
+    }
+    if hunk.base_first == hunk.base_last {
+        return islands.GutterChangeKind.Added
+    }
+    islands.GutterChangeKind.Changed
+}
+
+fn annotate_change(hunk: AnnotateHunk, total: i64) -> islands.GutterChange {
+    if hunk.first >= total {
+        return islands.GutterChange { first: total - 1, last: total - 1, kind: annotate_kind(hunk) }
+    }
+    islands.GutterChange { first: hunk.first, last: hunk.last, kind: annotate_kind(hunk) }
+}
+
+/// Returns the runs of the tab that differ from HEAD and reach lines `first` up to but not including `last`, with the gutter mark of each.
+pub fn annotate_changes(tab: Tab, first: i64, last: i64) -> AnnotateShown {
+    var shown = AnnotateShown {}
+    if !annotate_shown(tab) {
+        return shown
+    }
+    let hunks = tab.annotations.hunks
+    let total = tab_line_count(tab)
+    var at = annotate_first_from(hunks, first)
+    for at < hunks.len && hunks[at].first < last {
+        shown.hunks.push(hunks[at])
+        shown.changes.push(annotate_change(hunks[at], total))
+        at += 1
+    }
+    shown
+}
+
+fn annotate_peek_set(state: ui.Signal[Shell], peek: AnnotatePeek?) {
+    let shown = ui.get(state).peek
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var next = shell
+        next.peek = peek
+        next
+    })
+    let cx = ui.get(state).host.context ?? return
+    ui.reset_text_area(cx, annotate_peek_text_id)
+    let closed = shown ?? return
+    if peek == none && ui.focused(cx) == annotate_peek_text_id {
+        ui.set_focus(cx, editor_key(closed.tab))
+    }
+}
+
+fn annotate_peek_of(shell: Shell, tab: Tab) -> AnnotatePeek? {
+    let peek = shell.peek ?? return none
+    if peek.tab != tab.id || peek.revision != tab.revision {
+        return none
+    }
+    peek
+}
+
+fn annotate_peek_live(shell: Shell) -> AnnotatePeek? {
+    let peek = shell.peek ?? return none
+    let tab = tabs_find(shell.tabs, peek.tab) ?? return none
+    annotate_peek_of(shell, tab)
+}
+
+fn annotate_same_run(peek: AnnotatePeek?, id: i64, hunk: AnnotateHunk) -> bool {
+    let open = peek ?? return false
+    open.tab == id && open.hunk.first == hunk.first && open.hunk.last == hunk.last
+}
+
+/// Returns the handler of a press on the gutter mark of one of `hunks`: it shows the lines of HEAD that run stands for above it, or hides them when it is the run showing.
+pub fn annotate_peeked(state: ui.Signal[Shell], id: i64, revision: u64, hunks: AnnotateHunk[]) -> fn(i64) {
+    fn(index: i64) {
+        if index < 0 || index >= hunks.len {
+            return
+        }
+        let shell = ui.get(state)
+        if annotate_same_run(annotate_peek_live(shell), id, hunks[index]) {
+            annotate_peek_set(state, none)
+            return
+        }
+        annotate_peek_set(state, some(AnnotatePeek { tab: id, revision, hunk: hunks[index] }))
+        let cx = shell.host.context ?? return
+        ui.set_focus(cx, editor_key(id))
+    }
+}
+
+fn annotate_peek_showing(shell: Shell) -> bool {
+    let tab = tabs_active(shell.tabs) ?? return false
+    annotate_peek_of(shell, tab) != none
+}
+
+/// Hides the lines of HEAD showing in the editor, and returns whether any were showing in the active tab.
+pub fn annotate_peek_dismissed(state: ui.Signal[Shell]) -> bool {
+    let shell = ui.get(state)
+    if shell.peek == none {
+        return false
+    }
+    annotate_peek_set(state, none)
+    annotate_peek_showing(shell)
+}
+
+fn annotate_peek_side_rows(lines: i64) -> i64 {
+    if lines > annotate_peek_lines { annotate_peek_lines + 1 } else { lines }
+}
+
+/// Returns the number of rows the editor leaves empty above the run of `peek`: the heading and a row for each line of HEAD shown.
+pub fn annotate_peek_rows(peek: AnnotatePeek) -> i64 {
+    annotate_peek_head_rows + annotate_peek_side_rows(peek.hunk.base_last - peek.hunk.base_first)
+}
+
+fn annotate_brows_through(brows: i64[], line: i64) -> i64 {
+    var lo = 0
+    var hi = brows.len
+    for lo < hi {
+        let mid = (lo + hi) / 2
+        if brows[mid] <= line {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Returns how many rows the editor leaves empty above line `line` of the tab in all, those directly above it included: one for the eyebrow of each batch, and the rows of the run whose lines of HEAD show.
+pub fn annotate_blank_rows(shell: Shell, tab: Tab, line: i64) -> i64 {
+    let brows = annotate_brows_through(annotate_brows(tab), line)
+    let peek = annotate_peek_of(shell, tab) ?? return brows
+    if line < peek.hunk.first { brows } else { brows + annotate_peek_rows(peek) }
+}
+
+/// Returns the function a text area reads the blank rows of tab `id` from.
+pub fn annotate_blank_before(state: ui.Signal[Shell], id: i64) -> fn(i64) -> i64 {
+    fn(line: i64) -> i64 {
+        let shell = ui.get(state)
+        let tab = tabs_find(shell.tabs, id) ?? return 0
+        annotate_blank_rows(shell, tab, line)
+    }
+}
+
+/// Returns the number of rows between the top of the rows left empty above line `first` of the tab and line `line` at or below it.
+pub fn annotate_row_of(shell: Shell, tab: Tab, first: i64, line: i64) -> i64 {
+    let above = if first > 0 { annotate_blank_rows(shell, tab, first - 1) } else { 0 }
+    line - first + annotate_blank_rows(shell, tab, line) - above
+}
+
+fn annotate_browed(tab: Tab, line: i64) -> bool {
+    let brows = annotate_brows(tab)
+    let through = annotate_brows_through(brows, line)
+    through > 0 && brows[through - 1] == line
+}
+
+/// Returns the tint behind line `line` of tab `id` while it belongs to the run whose lines of HEAD show.
+pub fn annotate_fill(state: ui.Signal[Shell], look: islands.Theme, id: i64, line: i64) -> geometry.Color? {
+    let shell = ui.get(state)
+    let tab = tabs_find(shell.tabs, id) ?? return none
+    let peek = annotate_peek_of(shell, tab) ?? return none
+    if line < peek.hunk.first || line >= peek.hunk.last {
+        return none
+    }
+    geometry.with_alpha(look.ok, annotate_peek_tint)
+}
+
+fn annotate_line_start(tab: Tab, line: i64) -> i64 {
+    if line >= tab_line_count(tab) {
+        return rope.len_chars(tab.text)
+    }
+    rope.line_to_char(tab.text, line)
+}
+
+/// Returns the edit that puts the lines of HEAD back in place of the run `hunk` of the tab, each with the tab's line ending.
+pub fn annotate_revert_splice(tab: Tab, base: AnnotateBase, hunk: AnnotateHunk) -> AnnotateSplice {
+    let ending = tab.document.line_ending
+    let old = base.lines[hunk.base_first..hunk.base_last]
+    let joined = text.join(old, ending)
+    if hunk.last < tab_line_count(tab) {
+        let inserted = if old.len == 0 { "" } else { "{joined}{ending}" }
+        return AnnotateSplice { from: annotate_line_start(tab, hunk.first), to: annotate_line_start(tab, hunk.last), inserted }
+    }
+    let end = rope.len_chars(tab.text)
+    if hunk.first == 0 {
+        return AnnotateSplice { from: 0, to: end, inserted: joined }
+    }
+    let from = annotate_line_start(tab, hunk.first - 1) + text.char_count(rope_line(tab.text, hunk.first - 1))
+    let inserted = if old.len == 0 { "" } else { "{ending}{joined}" }
+    AnnotateSplice { from, to: end, inserted }
+}
+
+fn annotate_reverted(state: ui.Signal[Shell]) {
+    let site = editor_site(state) ?? return
+    let peek = annotate_peek_of(ui.get(state), site.tab) ?? return
+    let base = site.tab.annotations.base ?? return
+    let splice = annotate_revert_splice(site.tab, base, peek.hunk)
+    annotate_peek_set(state, none)
+    site_spliced(state, site, splice.from, splice.to, splice.inserted, splice.from)
+}
+
+fn annotate_copied(state: ui.Signal[Shell]) {
+    let site = editor_site(state) ?? return
+    let peek = annotate_peek_of(ui.get(state), site.tab) ?? return
+    let base = site.tab.annotations.base ?? return
+    ui.set_clipboard(site.cx, text.join(base.lines[peek.hunk.base_first..peek.hunk.base_last], site.tab.document.line_ending))
+}
+
+fn annotate_compared(state: ui.Signal[Shell]) {
+    let shell = ui.get(state)
+    let tab = tabs_active(shell.tabs) ?? return
+    let base = tab.annotations.base ?? return
+    let path = tab.document.path ?? return
+    annotate_peek_set(state, none)
+    changes_show(state, changes_at(base.repository, base.head, base.relative), changes_working_side(shell.tabs, path))
+}
+
+fn annotate_stepped(state: ui.Signal[Shell], step: i64) {
+    let site = editor_site(state) ?? return
+    let peek = annotate_peek_of(ui.get(state), site.tab) ?? return
+    let hunks = site.tab.annotations.hunks
+    let next = annotate_first_from(hunks, peek.hunk.first) + step
+    if next < 0 || next >= hunks.len {
+        return
+    }
+    annotate_peek_set(state, some(AnnotatePeek { tab: site.tab.id, revision: site.tab.revision, hunk: hunks[next] }))
+    ui.scroll_text_area_to_line(site.cx, editor_key(site.tab.id), if hunks[next].first > 2 { hunks[next].first - 2 } else { 0 })
+}
+
+fn annotate_count(count: i64) -> str {
+    if count == 1 { "1 line" } else { "{count} lines" }
+}
+
+/// Returns what the heading of the difference says of a run: how many lines it adds, removes or changes.
+pub fn annotate_peek_title(hunk: AnnotateHunk) -> str {
+    let now = hunk.last - hunk.first
+    let then = hunk.base_last - hunk.base_first
+    match annotate_kind(hunk) {
+        Added => "{annotate_count(now)} added"
+        Removed => "{annotate_count(then)} removed"
+        Changed => {
+            if now == then {
+                return "{annotate_count(now)} changed"
+            }
+            "{annotate_count(then)} changed to {now}"
+        }
+    }
+}
+
+fn annotate_peek_button(state: ui.Signal[Shell], look: islands.Theme, name: str, glyph: str, tip: str, act: fn(ui.Signal[Shell])) -> ui.Element {
+    islands.tooltip(look, islands.icon_button(look, "{annotate_peek_id}-{name}", glyph, fn() { act(state) }), tip)
+}
+
+fn annotate_peek_head(state: ui.Signal[Shell], look: islands.Theme, peek: AnnotatePeek, row: f32) -> ui.Element {
+    let title = ui.text(annotate_peek_title(peek.hunk)).nowrap().text_size(islands.small_size).font_family(islands.ui_font).text_color(look.muted)
+    var parts: ui.Element[] = [title]
+    parts.push(annotate_peek_button(state, look, "previous", "chevron-up", "Previous change", fn(held: ui.Signal[Shell]) { annotate_stepped(held, -1) }))
+    parts.push(annotate_peek_button(state, look, "next", "chevron-down", "Next change", fn(held: ui.Signal[Shell]) { annotate_stepped(held, 1) }))
+    if peek.hunk.base_last > peek.hunk.base_first {
+        parts.push(annotate_peek_button(state, look, "copy", "copy", "Copy the lines as HEAD holds them", annotate_copied))
+    }
+    parts.push(annotate_peek_button(state, look, "revert", "undo-2", "Revert to HEAD", annotate_reverted))
+    parts.push(annotate_peek_button(state, look, "compare", "git-compare", "Compare the file with HEAD", annotate_compared))
+    parts.push(annotate_peek_button(state, look, "close", "x", "Close (Escape)", fn(held: ui.Signal[Shell]) { annotate_peek_set(held, none) }))
+    let shade = ui.div().absolute().left(0.0).top(0.0).right(0.0).height(annotate_peek_shade).background(geometry.with_alpha(geometry.rgb(0), 0.22))
+    ui.row(ui.div()).height(row * f32(annotate_peek_head_rows)).shrink(0.0).items_center().gap(islands.step(1.0)).padding_xy(text_padding, 0.0).occlude().children(parts).child(shade)
+}
+
+fn annotate_peek_more(look: islands.Theme, hidden: i64, row: f32) -> ui.Element {
+    ui.row(ui.div()).height(row).shrink(0.0).items_center().padding_xy(text_padding, 0.0).background(geometry.with_alpha(look.danger, annotate_peek_tint)).child(ui.text("… {annotate_count(hidden)} more").nowrap().text_color(look.faint))
+}
+
+fn annotate_peek_source(look: islands.Theme, lines: str[]) -> ui.LineSource {
+    var source = ui.line_source(fn() -> i64 { lines.len }, fn(at: i64) -> str { if at < lines.len { lines[at] } else { "" } }, fn(edit: ui.TextEdit) {})
+    source.line_fill = fn(at: i64) -> geometry.Color? { geometry.with_alpha(look.danger, annotate_peek_tint) }
+    source
+}
+
+fn annotate_peek_lines_view(shell: Shell, look: islands.Theme, lines: str[], row: f32, width: f32) -> ui.Element[] {
+    if lines.len == 0 {
+        return []
+    }
+    let shown = if lines.len > annotate_peek_lines { lines[..annotate_peek_lines] } else { lines }
+    let area = ui.text_area(annotate_peek_source(look, shown)).id(annotate_peek_text_id).read_only().size(width, row * f32(shown.len)).shrink(0.0).padding_xy(text_padding, 0.0).line_height(row).tab_size(shell.tab_size)
+    if lines.len > shown.len {
+        return [area, annotate_peek_more(look, lines.len - shown.len, row)]
+    }
+    [area]
+}
+
+/// Draws the lines of HEAD that the run chosen on the gutter of `tab` stands for, in the rows the editor leaves empty above the run, `left` pixels into the pane and `shift` pixels above the top of line `first`, on the canvas colour under a shade so they read as sunk below the text: a heading with buttons to step between runs, copy or put back the lines of HEAD and compare the whole file, then the lines of HEAD in a read-only text area, so they can be selected and copied. Closing them while they hold the focus gives it to the editor, and the wheel over them scrolls the editor. Nothing is drawn once the tab is edited or the run is above the first line in view.
+pub fn annotate_peek_view(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, tab: Tab, first: i64, row: f32, left: f32, room: geometry.Size, shift: f32) -> ui.Element[] {
+    let peek = annotate_peek_of(shell, tab) ?? return []
+    let base = tab.annotations.base ?? return []
+    if peek.hunk.first < first {
+        return []
+    }
+    let brow = if annotate_browed(tab, peek.hunk.first) { 1 } else { 0 }
+    let top = f32(annotate_row_of(shell, tab, first, peek.hunk.first) - brow - annotate_peek_rows(peek)) * row - shift
+    if top >= room.height {
+        return []
+    }
+    let rows = annotate_peek_lines_view(shell, look, base.lines[peek.hunk.base_first..peek.hunk.base_last], row, room.width)
+    let block = ui.column(ui.div()).id(annotate_peek_id).absolute().left(0.0).top(top).width(room.width).background(look.canvas).occlude().on_scroll_wheel(editor_wheeled(state, tab.id)).child(annotate_peek_head(state, look, peek, row)).children(rows).child(ui.div().absolute().left(0.0).right(0.0).bottom(0.0).height(1.0).background(look.border))
+    [ui.div().absolute().left(left).top(0.0).size(room.width, room.height).overflow_hidden().child(block)]
+}
+
+fn annotate_two_digits(value: i64) -> str {
+    if value < 10 { "0{value}" } else { "{value}" }
+}
+
+/// Returns the date `seconds` after 1970 falls on in UTC, as `2026-11-28`.
+pub fn annotate_date(seconds: i64) -> str {
+    let civil = calendar.civil_from_days(seconds / seconds_a_day)
+    "{civil.year}-{annotate_two_digits(civil.month)}-{annotate_two_digits(civil.day)}"
+}
+
+/// Returns the index in the tab's blame of the commit that wrote `line` of the tab, `annotate_uncommitted` for a line that differs from HEAD, or `annotate_unknown` while the blame of HEAD is not read.
+pub fn annotate_owner(tab: Tab, line: i64) -> i64 {
+    let base = annotate_base_line(tab.annotations.hunks, line) ?? return annotate_uncommitted
+    let owners = tab.annotations.blame.lines
+    if base < 0 || base >= owners.len {
+        return annotate_unknown
+    }
+    owners[base]
+}
+
+fn annotate_author(commit: git.BlameCommit) -> str {
+    if text.char_count(commit.author) <= annotate_author_width {
+        return commit.author
+    }
+    var cut = 0
+    var kept = 0
+    for kept < annotate_author_width - 1 && cut < commit.author.len {
+        cut += text.lead_len(commit.author[cut])
+        kept += 1
+    }
+    "{commit.author[..cut]}…"
+}
+
+fn annotate_commit_press(opened: (fn(str))?, id: str) -> fn()? {
+    let open = opened ?? return none
+    some(fn() { open(id) })
+}
+
+/// The times of the oldest and the newest commit of a blame.
+struct AnnotateSpan {
+    oldest: i64 = 0
+    newest: i64 = 0
+}
+
+fn annotate_span(blame: git.Blame) -> AnnotateSpan {
+    if blame.commits.len == 0 {
+        return AnnotateSpan {}
+    }
+    var span = AnnotateSpan { oldest: blame.commits[0].time, newest: blame.commits[0].time }
+    for commit in blame.commits {
+        if commit.time < span.oldest {
+            span.oldest = commit.time
+        }
+        if commit.time > span.newest {
+            span.newest = commit.time
+        }
+    }
+    span
+}
+
+fn annotate_mixed(from: geometry.Color, to: geometry.Color, share: f32) -> geometry.Color {
+    geometry.Color { r: from.r + (to.r - from.r) * share, g: from.g + (to.g - from.g) * share, b: from.b + (to.b - from.b) * share, a: 1.0 }
+}
+
+/// Returns the colour of a commit made at `time` among the commits of `span`: `danger` for the oldest, through `warn`, to `ok` for the newest.
+pub fn annotate_age_colour(look: islands.Theme, span: AnnotateSpan, time: i64) -> geometry.Color {
+    if span.newest <= span.oldest {
+        return look.ok
+    }
+    let share = f32(time - span.oldest) / f32(span.newest - span.oldest)
+    if share < 0.5 {
+        return annotate_mixed(look.danger, look.warn, share * 2.0)
+    }
+    annotate_mixed(look.warn, look.ok, (share - 0.5) * 2.0)
+}
+
+fn annotate_line_label(look: islands.Theme, tab: Tab, span: AnnotateSpan, owner: i64, opened: (fn(str))?) -> islands.GutterLabel {
+    if owner < 0 {
+        return islands.GutterLabel { text: if owner == annotate_uncommitted { annotate_uncommitted_label } else { "" } }
+    }
+    let commit = tab.annotations.blame.commits[owner]
+    let date = annotate_date(commit.time)
+    let colour = annotate_age_colour(look, span, commit.time)
+    islands.GutterLabel { text: "{date}  {annotate_author(commit)}", fill: some(geometry.with_alpha(colour, annotate_age_tint)), edge: some(colour), notes: [commit.subject, "{commit.author} · {git.short_id(commit.id)} · {date}"], on_press: annotate_commit_press(opened, commit.id) }
+}
+
+/// What the commits behind the lines of one batch add up to: the lines each author wrote, the lines not committed, and the newest commit among them.
+struct AnnotateUnit {
+    owners: i64[] = []
+    authors: [str: i64] = [:]
+    uncommitted: i64 = 0
+    newest: i64 = -1
+}
+
+fn annotate_unit_end(tab: Tab, line: i64) -> i64 {
+    var end = line
+    for end < tab.lines.len && end - line < annotate_unit_reach && !tab.lines[end].separator {
+        end += 1
+    }
+    end
+}
+
+fn annotate_holds(values: i64[], value: i64) -> bool {
+    for each in values {
+        if each == value {
+            return true
+        }
+    }
+    false
+}
+
+fn annotate_unit_of(tab: Tab, line: i64) -> AnnotateUnit {
+    var unit = AnnotateUnit {}
+    let commits = tab.annotations.blame.commits
+    var last = -1
+    for at in line..annotate_unit_end(tab, line) {
+        let owner = annotate_owner(tab, at)
+        if owner == annotate_uncommitted {
+            unit.uncommitted += 1
+            continue
+        }
+        if owner < 0 {
+            continue
+        }
+        if owner != last && !annotate_holds(unit.owners, owner) {
+            unit.owners.push(owner)
+        }
+        last = owner
+        unit.authors[commits[owner].author] = (unit.authors[commits[owner].author] ?? 0) + 1
+        if unit.newest < 0 || commits[owner].time > commits[unit.newest].time {
+            unit.newest = owner
+        }
+    }
+    unit
+}
+
+fn annotate_unit_lead(unit: AnnotateUnit) -> str {
+    var lead = ""
+    var most = 0
+    for author, count in unit.authors {
+        if count > most {
+            lead = author
+            most = count
+        }
+    }
+    lead
+}
+
+fn annotate_newest_from(commits: git.BlameCommit[], owners: i64[], taken: i64[]) -> i64 {
+    var newest = -1
+    for owner in owners {
+        if annotate_holds(taken, owner) {
+            continue
+        }
+        if newest < 0 || commits[owner].time > commits[newest].time {
+            newest = owner
+        }
+    }
+    newest
+}
+
+fn annotate_unit_notes(tab: Tab, unit: AnnotateUnit) -> str[] {
+    let commits = tab.annotations.blame.commits
+    var notes: str[] = []
+    var taken: i64[] = []
+    for taken.len < unit.owners.len && taken.len < annotate_unit_commits {
+        let owner = annotate_newest_from(commits, unit.owners, taken)
+        taken.push(owner)
+        notes.push("{commits[owner].author} {annotate_date(commits[owner].time)} ∙ {commits[owner].subject}")
+    }
+    if unit.owners.len > taken.len {
+        notes.push("… {unit.owners.len - taken.len} more")
+    }
+    if unit.uncommitted > 0 {
+        notes.push("{annotate_uncommitted_label}: {annotate_count(unit.uncommitted)}")
+    }
+    notes
+}
+
+/// What the eyebrow of a batch reads: the author of most of its lines and how many other authors it has, or `annotate_uncommitted_label` for a batch HEAD holds no line of. Its notes name the batch's commits, newest first, each as its author, its date and its subject, and count the lines not committed.
+pub struct AnnotateBrow {
+    pub text: str
+    pub notes: str[]
+}
+
+/// Returns what the eyebrow above line `line` of the tab reads, summing up the lines from there to the end of the batch.
+pub fn annotate_brow_of(tab: Tab, line: i64) -> AnnotateBrow {
+    let unit = annotate_unit_of(tab, line)
+    let notes = annotate_unit_notes(tab, unit)
+    if unit.newest < 0 {
+        return AnnotateBrow { text: annotate_uncommitted_label, notes }
+    }
+    let lead = annotate_author(git.BlameCommit { id: "", author: annotate_unit_lead(unit) })
+    let others = if unit.authors.len > 1 { " +{unit.authors.len - 1}" } else { "" }
+    AnnotateBrow { text: "{lead}{others}", notes }
+}
+
+fn annotate_brow(state: ui.Signal[Shell], look: islands.Theme, tab: Tab, line: i64, row: f32, top: f32) -> ui.Element {
+    let brow = annotate_brow_of(tab, line)
+    let name = ui.text(brow.text).nowrap().text_size(islands.caption_size).font_family(islands.ui_font).text_color(look.faint)
+    let shown = ui.row(ui.div()).id("annotate-brow-{line}").absolute().left(text_padding).top(top).height(row).items_end().gap(islands.step(1.0)).cursor(platform.Cursor.Pointer).occlude().on_scroll_wheel(editor_wheeled(state, tab.id)).child(islands.small_icon_in("user-round", look.faint)).child(name)
+    islands.tooltip_lines(look, shown.on_mouse_down(platform.Button.Left, fn(event: ui.MouseDownEvent) { blame_toggled(state) }), brow.notes)
+}
+
+/// Draws the eyebrows of the batches that start on lines `first` up to but not including `last` of the tab, each in the row the editor leaves empty above its line, `left` pixels into the pane and `shift` pixels above the top of line `first`: the author of most of the batch and how many others, in small faint text after a person icon. A press on one shows the blame column, or hides it when it shows.
+pub fn annotate_brows_view(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, tab: Tab, first: i64, last: i64, row: f32, left: f32, room: geometry.Size, shift: f32) -> ui.Element[] {
+    let brows = annotate_brows(tab)
+    var shown: ui.Element[] = []
+    var at = if first > 0 { annotate_brows_through(brows, first - 1) } else { 0 }
+    for at < brows.len && brows[at] < last {
+        let top = f32(annotate_row_of(shell, tab, first, brows[at]) - 1) * row - shift
+        shown.push(annotate_brow(state, look, tab, brows[at], row, top))
+        at += 1
+    }
+    if shown.len == 0 {
+        return shown
+    }
+    [ui.div().absolute().left(left).top(0.0).size(room.width, room.height).overflow_hidden().children(shown)]
+}
+
+/// Returns the blame labels of lines `first` up to but not including `last`. A line a commit wrote names the commit's date and author on a tint and beside a bar of the commit's age, from `danger` for the oldest commit of the file to `ok` for the newest, with its subject, full author and short ID in the tooltip; a press on it calls `opened` with the commit's ID. A line that differs from HEAD reads `annotate_uncommitted_label`.
+pub fn annotate_blame_labels(look: islands.Theme, tab: Tab, first: i64, last: i64, opened: (fn(str))?) -> islands.GutterLabel[] {
+    var labels: islands.GutterLabel[] = []
+    if !annotate_shown(tab) {
+        return labels
+    }
+    let span = annotate_span(tab.annotations.blame)
+    for line in first..last {
+        labels.push(annotate_line_label(look, tab, span, annotate_owner(tab, line), opened))
+    }
+    labels
+}
+
+/// Returns whether the blame column shows for the tab: it is switched on and HEAD holds the tab's file.
+pub fn annotate_blame_shown(shell: Shell, tab: Tab) -> bool {
+    shell.appearance.show_blame && tab.annotations.base != none
+}
+
+/// Returns the width in pixels of the blame column of the tab at font `size`: the longest label it holds, a date with an author or `annotate_uncommitted_label`, and the space around it.
+pub fn annotate_blame_width(tab: Tab, size: f32) -> f32 {
+    var widest = text.char_count(annotate_uncommitted_label)
+    for commit in tab.annotations.blame.commits {
+        let held = text.char_count("0000-00-00  {annotate_author(commit)}")
+        if held > widest {
+            widest = held
+        }
+    }
+    islands.ruler_width(islands.ruler(), text.repeat("0", widest), size) + annotate_blame_left * 2.0
+}
+
+fn annotate_blame_spaced(labels: islands.GutterLabel[], marks: islands.Gutter, first: i64) -> islands.GutterLabel[] {
+    let blank = marks.blank_before ?? return labels
+    var spaced: islands.GutterLabel[] = []
+    var above = if first > 0 { blank(first - 1) } else { 0 }
+    for at in 0..labels.len + 1 {
+        let through = blank(first + at)
+        for row in above..through {
+            spaced.push(islands.GutterLabel { text: "" })
+        }
+        above = through
+        if at < labels.len {
+            spaced.push(labels[at])
+        }
+    }
+    spaced
+}
+
+/// Draws the blame column of lines `first` up to but not including `last`, `width` pixels wide, with the rows, the blank rows and the shift of the line numbers `marks` beside it. A press on a line a commit wrote calls `opened` with the commit's ID.
+pub fn annotate_blame_column(look: islands.Theme, tab: Tab, marks: islands.Gutter, first: i64, last: i64, width: f32, opened: (fn(str))?) -> ui.Element {
+    let column = islands.Gutter { width, row: marks.row, left: annotate_blame_left, gap: islands.gutter_padding, opacity: islands.code_number_opacity, leading: true }
+    islands.gutter_labels(look, column, annotate_blame_spaced(annotate_blame_labels(look, tab, first, last, opened), marks, first), marks.shift)
+}
+
+/// Returns the handler of a press on a blame line of the tab: it shows the commit in the Graph of the repository the tab's file is in.
+pub fn annotate_commit_opened(state: ui.Signal[Shell], tab: Tab) -> (fn(str))? {
+    let base = tab.annotations.base ?? return none
+    some(fn(id: str) { commits_revealed(state, base.repository, id) })
+}

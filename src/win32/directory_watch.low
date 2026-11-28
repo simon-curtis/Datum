@@ -1,0 +1,162 @@
+import std/filepath
+import std/io
+
+extern "kernel32" {
+    fn ReadDirectoryChangesW(directory: i64, buffer: ptr, length: u32, subtree: i32, filter: u32, mut returned: u32, overlapped: ptr, routine: ptr) -> i32
+}
+
+pub enum DirectoryAction {
+    Added
+    Removed
+    Modified
+    RenamedFrom
+    RenamedTo
+}
+
+pub struct DirectoryChange {
+    pub path: str
+    pub action: DirectoryAction
+}
+
+/// What one read of a watched directory reported. `overflow` means the system dropped changes, so anything below the directory may have changed.
+pub struct DirectoryChanges {
+    pub changes: DirectoryChange[] = []
+    pub overflow: bool = false
+}
+
+/// An open watch on a directory, recording changes from the moment `watch_directory` returns. `watch_changes` reads it on a green thread of its own, and `watch_stop` ends it from any other.
+pub struct DirectoryWatch {
+    pub path: str
+    recursive: bool
+    handle: i64
+    event: i64
+    buffer: u8[]
+    data: ptr
+    kept: ptr
+    stopped: bool = false
+    released: bool = false
+}
+
+const list_directory: u32 = 1
+const flag_overlapped_io: u32 = 0x40000000
+const notify_filter: u32 = 0x5B
+const changes_buffer = 65536
+const entry_next = 0
+const entry_action = 4
+const entry_length = 8
+const entry_name = 12
+const error_operation_aborted: u32 = 995
+const error_notify_enum_dir: u32 = 1022
+
+fn action_of(code: i64) -> DirectoryAction {
+    match code {
+        2 => DirectoryAction.Removed
+        3 => DirectoryAction.Modified
+        4 => DirectoryAction.RenamedFrom
+        5 => DirectoryAction.RenamedTo
+        _ => DirectoryAction.Added
+    }
+}
+
+fn changes_parsed(root: str, buffer: u8[], count: i64) -> DirectoryChanges {
+    if count == 0 {
+        return DirectoryChanges { overflow: true }
+    }
+    var changes: DirectoryChange[] = []
+    var at = 0
+    for {
+        let length = io.le32(buffer, at + entry_length)
+        let start = at + entry_name
+        let name = narrow_units(buffer[start..start + length], length / 2)
+        changes.push(DirectoryChange { path: filepath.join([root, name]), action: action_of(io.le32(buffer, at + entry_action)) })
+        let next = io.le32(buffer, at + entry_next)
+        if next == 0 || at + next >= count {
+            break
+        }
+        at += next
+    }
+    DirectoryChanges { changes }
+}
+
+fn watch_issued(watch: *DirectoryWatch) ! WatchError {
+    var done: u32 = 0
+    let subtree: i32 = if watch.recursive { 1 } else { 0 }
+    if ReadDirectoryChangesW(watch.handle, watch.data, u32(changes_buffer), subtree, notify_filter, mut done, watch.kept, null) == 0 {
+        fail WatchError.Failed("ReadDirectoryChangesW", last_error())
+    }
+    if watch.stopped {
+        CancelIoEx(watch.handle, watch.kept)
+    }
+}
+
+fn watch_released(watch: *DirectoryWatch) {
+    watch.released = true
+    unpin(watch.kept)
+    unpin(watch.data)
+    let _ = CloseHandle(watch.event)
+    CloseHandle(watch.handle)
+}
+
+/// Opens a watch on the directory at `path`, and on every folder below it when `recursive`. The directory stays open, shared for reading, writing and deleting, until `watch_changes` returns.
+pub fn watch_directory(path: str, recursive: bool) -> *DirectoryWatch ! WatchError {
+    let units = wide(path)
+    let address = pin(units)
+    defer unpin(address)
+    let handle = CreateFileW(address, list_directory, share_all, null, open_existing, flag_backup_semantics | flag_overlapped_io, 0)
+    if handle == no_handle {
+        fail WatchError.Failed("CreateFileW", last_error())
+    }
+    let event = CreateEventW(null, 1, 0, null)
+    if event == 0 {
+        let code = last_error()
+        let _ = CloseHandle(handle)
+        fail WatchError.Failed("CreateEventW", code)
+    }
+    let buffer = io.buffer(changes_buffer)
+    let operation = operation_for(event)
+    let watch = new(DirectoryWatch { path: filepath.clean(path), recursive, handle, event, buffer, data: pin(buffer), kept: pin(operation) })
+    watch_issued(watch) catch {
+        error => {
+            watch.watch_released()
+            fail error
+        }
+    }
+    watch
+}
+
+fn watch_completed(watch: *DirectoryWatch) -> DirectoryChanges? ! WatchError {
+    wait_readable(watch.event)
+    var done: u32 = 0
+    if GetOverlappedResult(watch.handle, watch.kept, mut done, 1) == 0 {
+        let code = last_error()
+        if code == error_operation_aborted {
+            return none
+        }
+        if code == error_notify_enum_dir {
+            return DirectoryChanges { overflow: true }
+        }
+        fail WatchError.Failed("ReadDirectoryChangesW", code)
+    }
+    changes_parsed(watch.path, watch.buffer, i64(done))
+}
+
+/// Hands each batch of changes to `deliver`, on the calling green thread, until `watch_stop` ends the watch or reading the directory fails, then closes the directory.
+pub fn watch_changes(watch: *DirectoryWatch, deliver: fn(DirectoryChanges)) ! WatchError {
+    defer watch.watch_released()
+    for {
+        let read = watch_completed(watch)? ?? return
+        if watch.stopped {
+            return
+        }
+        watch_issued(watch)?
+        deliver(read)
+    }
+}
+
+/// Ends the watch: `watch_changes` returns once its pending read is cancelled.
+pub fn watch_stop(watch: *DirectoryWatch) {
+    watch.stopped = true
+    if !watch.released {
+        CancelIoEx(watch.handle, null)
+    }
+}

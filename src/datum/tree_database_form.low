@@ -1,0 +1,202 @@
+import core
+import islands = std/ui/islands
+import pg
+import std/text
+import std/ui
+
+pub const tree_database_dialog_id: str = "tree-database-dialog"
+pub const tree_database_name_id: str = "tree-database-name"
+const tree_database_title: str = "Create a database"
+
+/// What the form that creates a database holds in its fields.
+pub struct TreeDatabaseValues {
+    pub name: str = ""
+    pub owner: str = ""
+    pub template: str = ""
+    pub encoding: str = ""
+    pub limit: str = ""
+    pub provider: str = "libc"
+    pub locale: str = ""
+    pub collation: str = ""
+    pub ctype: str = ""
+    pub tablespace: str = ""
+    pub comment: str = ""
+}
+
+struct TreeDatabaseFields {
+    name: ui.Signal[str]
+    owner: ui.Signal[str]
+    template: ui.Signal[str]
+    encoding: ui.Signal[str]
+    limit: ui.Signal[str]
+    provider: ui.Signal[str]
+    locale: ui.Signal[str]
+    collation: ui.Signal[str]
+    ctype: ui.Signal[str]
+    tablespace: ui.Signal[str]
+    comment: ui.Signal[str]
+}
+
+fn tree_database_providers() -> str[] {
+    ["libc", "icu", "builtin"]
+}
+
+fn tree_database_provider_label(provider: str) -> str {
+    match provider {
+        "icu" => "ICU"
+        "builtin" => "Built-in"
+        _ => provider
+    }
+}
+
+fn tree_database_option(mut options: str[], word: str, value: str, written: str) {
+    if value != "" {
+        options.push("{word} = {written}")
+    }
+}
+
+fn tree_database_locale_word(provider: str) -> str {
+    match provider {
+        "icu" => "ICU_LOCALE"
+        "builtin" => "BUILTIN_LOCALE"
+        _ => "LOCALE"
+    }
+}
+
+fn tree_database_options(values: TreeDatabaseValues, limit: str) -> str[] {
+    let owner = text.trim(values.owner)
+    let template = text.trim(values.template)
+    let encoding = text.trim(values.encoding)
+    let locale = text.trim(values.locale)
+    let collation = text.trim(values.collation)
+    let ctype = text.trim(values.ctype)
+    let tablespace = text.trim(values.tablespace)
+    var options: str[] = []
+    options.tree_database_option("OWNER", owner, tree_quoted(owner))
+    options.tree_database_option("TEMPLATE", template, tree_quoted(template))
+    options.tree_database_option("ENCODING", encoding, pg.literal(encoding))
+    if values.provider != "libc" {
+        options.push("LOCALE_PROVIDER = {values.provider}")
+    }
+    options.tree_database_option(tree_database_locale_word(values.provider), locale, pg.literal(locale))
+    options.tree_database_option("LC_COLLATE", collation, pg.literal(collation))
+    options.tree_database_option("LC_CTYPE", ctype, pg.literal(ctype))
+    options.tree_database_option("TABLESPACE", tablespace, tree_quoted(tablespace))
+    options.tree_database_option("CONNECTION LIMIT", limit, limit)
+    options
+}
+
+/// The statements that create the database the fields describe, then comment on it, or none while it has no name or the connection limit cannot be used. A statement for each so the comment does not share a transaction with CREATE DATABASE.
+pub fn tree_database_statements(values: TreeDatabaseValues) -> str[] {
+    let name = text.trim(values.name)
+    if name == "" {
+        return []
+    }
+    let limit = tree_admin_limit(values.limit) catch {
+        Message(reason) => return []
+    }
+    let options = tree_database_options(values, limit)
+    var clause = ""
+    if options.len > 0 {
+        clause = "\n    WITH {text.join(options, "\n    ")}"
+    }
+    var statements = ["CREATE DATABASE {tree_quoted(name)}{clause};"]
+    let comment = tree_admin_nonblank(values.comment) ?? return statements
+    statements.push("COMMENT ON DATABASE {tree_quoted(name)} IS {pg.literal(comment)};")
+    statements
+}
+
+/// Why the connection limit of the fields cannot be used, as the comment the preview shows in place of a statement, or none.
+pub fn tree_database_problem(values: TreeDatabaseValues) -> str? {
+    tree_admin_limit(values.limit) catch {
+        Message(reason) => return some("-- {reason}")
+    }
+    none
+}
+
+fn tree_database_values(fields: TreeDatabaseFields) -> TreeDatabaseValues {
+    TreeDatabaseValues {
+        name: ui.get(fields.name),
+        owner: ui.get(fields.owner),
+        template: ui.get(fields.template),
+        encoding: ui.get(fields.encoding),
+        limit: ui.get(fields.limit),
+        provider: ui.get(fields.provider),
+        locale: ui.get(fields.locale),
+        collation: ui.get(fields.collation),
+        ctype: ui.get(fields.ctype),
+        tablespace: ui.get(fields.tablespace),
+        comment: ui.get(fields.comment),
+    }
+}
+
+fn tree_database_providers_row(look: islands.Theme, provider: ui.Signal[str]) -> ui.Element {
+    var segments: ui.Element[] = []
+    for each in tree_database_providers() {
+        let label = tree_database_provider_label(each)
+        segments.push(islands.segment(look, "tree-database-provider-{each}", label, ui.get(provider) == each, fn() { ui.set(provider, each) }))
+    }
+    ui.row(ui.div()).items_center().gap(islands.step(2.0)).child(islands.form_caption(look, "Locale provider")).child(islands.segmented(look, segments))
+}
+
+fn tree_database_fields_of(look: islands.Theme, fields: TreeDatabaseFields) -> ui.Element[] {
+    let identity = tree_admin_row([
+        tree_admin_input(look, tree_database_name_id, "Name", "Name", fields.name),
+        tree_admin_input(look, "tree-database-owner", "Owner", "Owner (optional)", fields.owner),
+    ])
+    let placement = tree_admin_row([
+        tree_admin_input(look, "tree-database-template", "Template", "template1", fields.template),
+        tree_admin_input(look, "tree-database-encoding", "Encoding", "UTF8", fields.encoding),
+        tree_admin_input(look, "tree-database-limit", "Connection limit", "-1 for no limit", fields.limit),
+    ])
+    let locales = tree_admin_row([
+        tree_admin_input(look, "tree-database-locale", "Locale", "Such as en-GB for ICU (optional)", fields.locale),
+        tree_admin_input(look, "tree-database-collation", "Collation", "Such as en_GB.UTF-8 (optional)", fields.collation),
+        tree_admin_input(look, "tree-database-ctype", "Character type", "Same as the collation (optional)", fields.ctype),
+    ])
+    [
+        identity,
+        placement,
+        tree_database_providers_row(look, fields.provider),
+        locales,
+        tree_admin_input(look, "tree-database-tablespace", "Tablespace", "pg_default", fields.tablespace),
+        tree_admin_area(look, "tree-database-comment", "Comment", "Comment (optional)", fields.comment),
+    ]
+}
+
+fn tree_database_saved(state: ui.Signal[Shell], server: str, fields: TreeDatabaseFields) -> fn() {
+    fn() {
+        let statements = tree_database_statements(tree_database_values(fields))
+        if statements.len == 0 {
+            return
+        }
+        tree_admin_saved(state, tree_database_dialog_id, server, core.Path.Server, statements, TreeAfter.Added)
+    }
+}
+
+fn tree_database_card(cx: ui.Context, look: islands.Theme, fields: TreeDatabaseFields, save: fn()) -> ui.Element {
+    let values = tree_database_values(fields)
+    let statements = tree_database_statements(values)
+    let empty = tree_database_problem(values) ?? tree_form_nothing
+    tree_admin_card(cx, look, tree_database_dialog_id, tree_database_title, statements, empty, tree_database_fields_of(look, fields), save)
+}
+
+/// Opens the form that creates a database on the PostgreSQL server under `subject`, and reloads the server's databases when saved.
+pub fn tree_database_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let cx = ui.get(state).host.context ?? return
+    let fields = TreeDatabaseFields {
+        name: ui.signal(cx, ""),
+        owner: ui.signal(cx, ""),
+        template: ui.signal(cx, ""),
+        encoding: ui.signal(cx, ""),
+        limit: ui.signal(cx, ""),
+        provider: ui.signal(cx, "libc"),
+        locale: ui.signal(cx, ""),
+        collation: ui.signal(cx, ""),
+        ctype: ui.signal(cx, ""),
+        tablespace: ui.signal(cx, ""),
+        comment: ui.signal(cx, ""),
+    }
+    let save = tree_database_saved(state, subject.server, fields)
+    tree_admin_shown(state, tree_database_dialog_id, tree_database_name_id, fn(host: ui.Context, look: islands.Theme) -> ui.Element { tree_database_card(host, look, fields, save) })
+}

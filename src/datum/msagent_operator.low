@@ -1,0 +1,129 @@
+import core
+import islands = std/ui/islands
+import mssql
+import std/ui
+
+pub const msagent_operator_dialog_id: str = "msagent-operator-dialog"
+pub const msagent_operator_name_id: str = "msagent-operator-name"
+const msagent_operator_nothing: str = "-- Nothing to change"
+const msagent_operator_delete_verb: str = "Delete"
+
+struct MsOperatorPane {
+    server: str
+    path: core.Path
+    held: str?
+    after: TreeAfter
+    name: ui.Signal[str]
+    address: ui.Signal[str]
+    enabled: ui.Signal[bool]
+}
+
+fn msagent_operator_value(pane: MsOperatorPane) -> mssql.AgentOperator {
+    mssql.AgentOperator { name: ui.get(pane.name), enabled: ui.get(pane.enabled), address: ui.get(pane.address) }
+}
+
+/// The statement that adds `operator`, or renames and changes the operator `held` when it names one, or why the operator cannot be written.
+pub fn msagent_operator_statement(held: str?, operator: mssql.AgentOperator) -> str ! mssql.AgentError {
+    let name = held ?? {
+        let added = mssql.agent_operator_add_sql(operator)?
+        return added
+    }
+    let changed = mssql.agent_operator_update_sql(name, operator)?
+    changed
+}
+
+fn msagent_operator_problem(held: str?, operator: mssql.AgentOperator) -> str {
+    var problem = ""
+    msagent_operator_statement(held, operator) catch {
+        Invalid(reason) => {
+            problem = reason
+            return problem
+        }
+    }
+    problem
+}
+
+fn msagent_operator_title(pane: MsOperatorPane) -> str {
+    match pane.held {
+        some(name) => "Edit operator {name}"
+        none => "New operator"
+    }
+}
+
+fn msagent_operator_card(cx: ui.Context, look: islands.Theme, pane: MsOperatorPane, save: fn()) -> ui.Element {
+    let operator = msagent_operator_value(pane)
+    let problem = msagent_operator_problem(pane.held, operator)
+    var statements: str[] = []
+    if problem == "" {
+        let sql = msagent_operator_statement(pane.held, operator) or ""
+        statements.push(sql)
+    }
+    let empty = if problem == "" { msagent_operator_nothing } else { problem }
+    let name = tree_admin_input(look, msagent_operator_name_id, "Name", "Operator name", pane.name)
+    let address = tree_admin_input(look, "msagent-operator-address", "Email address", "Email address (optional)", pane.address)
+    let enabled = tree_admin_toggle(look, "msagent-operator-enabled", "Enabled", pane.enabled)
+    tree_admin_card(cx, look, msagent_operator_dialog_id, msagent_operator_title(pane), statements, empty, [name, address, enabled], save)
+}
+
+fn msagent_operator_saved(state: ui.Signal[Shell], pane: MsOperatorPane) -> fn() {
+    fn() {
+        let operator = msagent_operator_value(pane)
+        let sql = msagent_operator_statement(pane.held, operator) catch {
+            Invalid(reason) => return
+        }
+        tree_admin_saved(state, msagent_operator_dialog_id, pane.server, pane.path, [sql], pane.after)
+    }
+}
+
+/// Opens the form for an operator on the connection under `server`. Saving adds the operator, or changes the one `held` names, then reloads `path` for an add or the folder above it for a change.
+pub fn msagent_operator_form(state: ui.Signal[Shell], server: str, path: core.Path, held: str?, initial: mssql.AgentOperator, after: TreeAfter) {
+    let cx = ui.get(state).host.context ?? return
+    let _ = tree_form_asked(state)
+    let pane = MsOperatorPane {
+        server
+        path
+        held
+        after
+        name: ui.signal(cx, initial.name)
+        address: ui.signal(cx, initial.address)
+        enabled: ui.signal(cx, initial.enabled)
+    }
+    let save = msagent_operator_saved(state, pane)
+    tree_admin_shown(state, msagent_operator_dialog_id, msagent_operator_name_id, fn(card_cx: ui.Context, look: islands.Theme) -> ui.Element { msagent_operator_card(card_cx, look, pane, save) })
+}
+
+/// Opens the form that adds an operator under the Operators folder at `path`.
+pub fn msagent_operator_new_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let blank = mssql.AgentOperator { name: "", enabled: true, address: "" }
+    msagent_operator_form(state, subject.server, path, none, blank, TreeAfter.Added)
+}
+
+/// Opens the edit form of the operator at `path` from what the server answered, or reports that it could not be read or no longer exists. An answer is dropped when another form was asked for or opened since `ticket` was given.
+pub fn msagent_operator_loaded(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path, ticket: i64, answer: core.Answer[core.Table]) {
+    if !tree_form_awaited(state, ticket) {
+        return
+    }
+    match answer.failure {
+        some(reason) => return tree_edit_failed(state, mssql.agent_failure(reason))
+        none => {}
+    }
+    let table = answer.value ?? return
+    let name = core.path_name(path)
+    let operator = mssql.agent_operator_of(table) ?? return tree_edit_failed(state, "{name} no longer exists")
+    msagent_operator_form(state, subject.server, path, some(name), operator, TreeAfter.Changed)
+}
+
+/// Reads the operator at `path`, then opens the form that edits it.
+pub fn msagent_operator_edit_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let sql = mssql.agent_operator_sql(core.path_name(path))
+    let ticket = tree_form_asked(state)
+    let done = fn(answer: core.Answer[core.Table]) { msagent_operator_loaded(state, subject, path, ticket, answer) }
+    tree_catalog_read(state, subject.server, "", sql, done)
+}
+
+/// Asks before deleting the operator at `path`, the one the menu was opened on.
+pub fn msagent_operator_delete_asked(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let sql = mssql.agent_operator_delete_sql(core.path_name(path))
+    let statement = TreeStatement { server: subject.server, path, sql, after: TreeAfter.Removed }
+    tree_statement_offered(state, statement, some(msagent_operator_delete_verb))
+}

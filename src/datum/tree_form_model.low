@@ -1,0 +1,250 @@
+import core
+import forms
+import std/maps
+import std/slices
+import std/text
+
+pub const tree_form_name_draft: str = "<name>"
+const tree_form_picked_inline: i64 = 6
+
+/// What the form card edits: an object of the catalog, or one of the administration forms.
+pub enum TreeFormModel {
+    Object(form: forms.ObjectForm)
+    Admin(form: forms.AdminForm)
+}
+
+/// The statement a form's fields make as the preview shows it: its text, whether it is only a draft with `<name>` standing for a name not given yet, and why the fields make no statement.
+pub struct TreeFormPreview {
+    pub text: str
+    pub draft: bool
+    pub problem: str?
+}
+
+/// The title of the form.
+pub fn tree_form_title(model: TreeFormModel) -> str {
+    match model {
+        Object(form) => forms.form_title(form)
+        Admin(form) => forms.admin_title(form)
+    }
+}
+
+/// The fields of the form in the order they stand.
+pub fn tree_form_fields(model: TreeFormModel) -> forms.Field[] {
+    match model {
+        Object(form) => forms.form_fields(form)
+        Admin(form) => forms.admin_fields(form)
+    }
+}
+
+/// What the field holds when the form opens.
+pub fn tree_form_initial(model: TreeFormModel, field: forms.Field) -> str {
+    match model {
+        Object(form) => forms.form_value(form, field)
+        Admin(form) => forms.admin_value(form, field)
+    }
+}
+
+/// The label of the button that runs the form.
+pub fn tree_form_verb(model: TreeFormModel) -> str {
+    match model {
+        Object(form) => if form.editing != none { "Save" } else { "Create" }
+        Admin(_) => "Save"
+    }
+}
+
+/// How the tree reloads once the form's statements have run.
+pub fn tree_form_after(model: TreeFormModel) -> TreeAfter {
+    match model {
+        Object(form) => if form.editing != none { TreeAfter.Changed } else { TreeAfter.Added }
+        Admin(form) => match form {
+            RoleEdit(_) => TreeAfter.Changed
+            Reassign(_) => TreeAfter.Changed
+            _ => TreeAfter.Added
+        }
+    }
+}
+
+/// The width of the card: the object dialog's six hundred and forty, and the form dialog's five hundred and sixty.
+pub fn tree_form_width(model: TreeFormModel) -> f32 {
+    match model {
+        Object(_) => 640.0
+        Admin(_) => 560.0
+    }
+}
+
+fn tree_form_empty(model: TreeFormModel) -> str {
+    match model {
+        Object(_) => ""
+        Admin(form) => forms.admin_empty(form)
+    }
+}
+
+/// The statements the fields make, one per entry. The password of a role is asterisks unless `reveal` is set, which only the text that runs sets.
+pub fn tree_form_statements(model: TreeFormModel, values: forms.Values, columns: forms.TableColumn[], reveal: bool) -> str[] ! forms.FormError {
+    match model {
+        Object(form) => forms.form_statements(form, values, reveal)?
+        Admin(form) => forms.admin_statements(form, values, columns, reveal)?
+    }
+}
+
+/// The statement the form runs on the connection under `server`: every statement of the fields joined by newlines with the password written out, and the same text with the password as asterisks for the status strip.
+pub fn tree_form_request(server: str, path: core.Path, model: TreeFormModel, values: forms.Values, columns: forms.TableColumn[]) -> TreeStatement ! forms.FormError {
+    let run = tree_form_statements(model, values, columns, true)?
+    let shown = tree_form_statements(model, values, columns, false)?
+    let sql = text.join(run, "\n")
+    let preview = text.join(shown, "\n")
+    TreeStatement { server, path, sql, after: tree_form_after(model), shown: some(preview), parts: run }
+}
+
+fn tree_form_drafted(values: forms.Values) -> forms.Values {
+    let entries = maps.clone(values.entries)
+    if maps.has(entries, "name") && text.trim(entries["name"] ?? "") == "" {
+        entries["name"] = tree_form_name_draft
+    }
+    forms.Values { entries }
+}
+
+fn tree_form_blocked(model: TreeFormModel, values: forms.Values, columns: forms.TableColumn[], reason: str) -> TreeFormPreview {
+    let drafted = tree_form_drafted(values)
+    let statements = tree_form_statements(model, drafted, columns, false) catch {
+        Message(other) => return TreeFormPreview { text: tree_form_empty(model), draft: true, problem: some(reason) }
+    }
+    TreeFormPreview { text: text.join(statements, "\n"), draft: true, problem: some(reason) }
+}
+
+/// The statements for the preview, or the draft of them while the fields are not complete.
+pub fn tree_form_preview(model: TreeFormModel, values: forms.Values, columns: forms.TableColumn[]) -> TreeFormPreview {
+    let statements = tree_form_statements(model, values, columns, false) catch {
+        Message(reason) => return tree_form_blocked(model, values, columns, reason)
+    }
+    TreeFormPreview { text: text.join(statements, "\n"), draft: false, problem: none }
+}
+
+/// The values the fields hold when the form opens.
+pub fn tree_form_values(model: TreeFormModel) -> forms.Values {
+    let entries: [str: str] = [:]
+    for field in tree_form_fields(model) {
+        entries[field.key] = tree_form_opened_value(model, field)
+    }
+    forms.Values { entries }
+}
+
+fn tree_form_opened_value(model: TreeFormModel, field: forms.Field) -> str {
+    let value = tree_form_initial(model, field)
+    match field.input {
+        Choice(options) => if slices.contains(options, value) { value } else { options[0] }
+        _ => value
+    }
+}
+
+/// The column rows the form starts with.
+pub fn tree_form_columns(model: TreeFormModel) -> forms.TableColumn[] {
+    match model {
+        Admin(form) => match form {
+            Table(_) => forms.admin_table_columns()
+            _ => []
+        }
+        Object(_) => []
+    }
+}
+
+/// Whether the form draws column rows.
+pub fn tree_form_has_columns(model: TreeFormModel) -> bool {
+    match model {
+        Admin(form) => match form {
+            Table(_) => true
+            _ => false
+        }
+        Object(_) => false
+    }
+}
+
+fn tree_form_example_name(kind: str) -> str {
+    match kind {
+        "table" => "Such as orders"
+        "view" => "Such as order_summary"
+        "materialized view" => "Such as order_summary"
+        "function" => "Such as order_total"
+        "procedure" => "Such as order_total"
+        "sequence" => "Such as order_number"
+        "index" => "Such as orders_by_customer"
+        "schema" => "Such as sales"
+        "type" => "Such as order_status"
+        "domain" => "Such as order_status"
+        _ => {
+            let underscored = text.replace(kind, " ", "_")
+            "Such as new_{underscored}"
+        }
+    }
+}
+
+/// What a field shows while it is empty: the hint the form gives it, or an example for the name of an object being created.
+pub fn tree_form_placeholder(model: TreeFormModel, field: forms.Field) -> str {
+    if field.hint != "" {
+        return field.hint
+    }
+    match model {
+        Object(form) => {
+            if field.key == "name" {
+                return tree_form_example_name(text.lower(core.kind_singular(form.kind)))
+            }
+            ""
+        }
+        Admin(_) => ""
+    }
+}
+
+/// The sentence under a field that needs one, or none.
+pub fn tree_form_help(key: str) -> str? {
+    match key {
+        "check_option" => some("Rejects inserts and updates the view could not read back; Cascaded also applies the views it reads from.")
+        "security_barrier" => some("Stops functions in a query from seeing rows the view filters out.")
+        _ => none
+    }
+}
+
+/// The schemas a schema field offers as a pick, none unless there is more than one and the field holds one of them.
+pub fn tree_form_schemas_picked(model: TreeFormModel, field: forms.Field, value: str) -> str[] {
+    match model {
+        Object(form) => {
+            if field.key == "schema" && form.schemas.len > 1 && slices.contains(form.schemas, value) {
+                return form.schemas
+            }
+            []
+        }
+        Admin(_) => []
+    }
+}
+
+/// Whether a pick of `count` schemas is a menu and not a row of buttons.
+pub fn tree_form_pick_is_menu(count: i64) -> bool {
+    count > tree_form_picked_inline
+}
+
+fn tree_form_has_lower(option: str) -> bool {
+    text.upper(option) != option
+}
+
+/// Whether the options mix words that hold a lower case letter with words that hold none, so each shows as a sentence.
+pub fn tree_form_options_mixed(options: str[]) -> bool {
+    var lower = false
+    var other = false
+    for option in options {
+        if tree_form_has_lower(option) {
+            lower = true
+        } else {
+            other = true
+        }
+    }
+    lower && other
+}
+
+/// An option as a sentence: its first letter in capitals and the rest in lower case.
+pub fn tree_form_sentence(option: str) -> str {
+    if option.len == 0 {
+        return option
+    }
+    let lowered = text.lower(option)
+    let first = text.upper(lowered[..1])
+    "{first}{lowered[1..]}"
+}

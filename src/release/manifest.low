@@ -1,0 +1,68 @@
+import std/base64
+import std/crypto/ed25519
+import std/json
+import std/semver
+import std/serde
+
+const signature_length = 64
+
+pub struct Manifest {
+    pub version: str
+    pub channel: str
+    pub file: str
+    pub sha256: str
+    pub size: u64
+    pub signature: str
+}
+
+fn message(version: str, channel: str, file: str, sha256: str, size: u64) -> str {
+    "datum\n{channel}\n{version}\n{file}\n{sha256}\n{size}"
+}
+
+fn manifest_message(manifest: Manifest) -> str {
+    message(manifest.version, manifest.channel, manifest.file, manifest.sha256, manifest.size)
+}
+
+pub fn signed(version: str, channel: str, file: str, content: Content, key: SigningKey) -> Manifest {
+    let signed_text = message(version, channel, file, content.sha256, content.size)
+    let signature = ed25519.sign(key.seed, bytes(signed_text))
+    Manifest { version, channel, file, sha256: content.sha256, size: content.size, signature: base64.encode(signature) }
+}
+
+pub fn verify(manifest: Manifest, public: str) ! ReleaseError {
+    let key = verifying_key(public)?
+    let signature = base64.decode(manifest.signature) or fail SignatureUnreadable
+    if signature.len != signature_length {
+        fail SignatureUnreadable
+    }
+    let signed_text = manifest_message(manifest)
+    if !ed25519.verify(key.bytes, bytes(signed_text), signature) {
+        fail SignatureMismatch
+    }
+}
+
+fn parse_version(value: str) -> semver.Version? {
+    if value.len > 0 && value[0] == 'v' {
+        return none
+    }
+    semver.parse(value) or none
+}
+
+pub fn newer_than(manifest: Manifest, current: str) -> bool {
+    let offered = parse_version(manifest.version) ?? return false
+    let running = parse_version(current) ?? return false
+    semver.less(running, offered)
+}
+
+pub fn to_json(manifest: Manifest) -> str {
+    let options = json.Options { indent: 2 }
+    json.serialize_with(manifest, options)
+}
+
+pub fn from_json(document: str) -> Manifest ! serde.Error {
+    json.deserialize[Manifest](bytes(document))?
+}
+
+pub fn matches(manifest: Manifest, content: Content) -> bool {
+    manifest.sha256 == content.sha256 && manifest.size == content.size
+}

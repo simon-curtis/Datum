@@ -1,0 +1,527 @@
+import core
+import std/text
+
+fn before(form: ObjectForm, key: str) -> str {
+    text.trim(initial_of(form, key) ?? "")
+}
+
+fn changed(form: ObjectForm, values: Values, key: str) -> bool {
+    value_text(values, key) != before(form, key)
+}
+
+fn replace_first(source: str, old: str, fresh: str) -> str {
+    let at = text.index(source, old)
+    if at < 0 {
+        return source
+    }
+    let head = source[..at]
+    let tail = source[at + old.len..]
+    "{head}{fresh}{tail}"
+}
+
+fn definition_of(values: Values) -> str ! FormError {
+    let definition = needed(values, "definition", "A definition")?
+    trim_all_suffix(definition, ";")
+}
+
+fn alter_view(target: str, values: Values) -> str[] ! FormError {
+    let definition = definition_of(values)?
+    ["CREATE OR REPLACE VIEW {target} AS\n{definition};"]
+}
+
+fn alter_materialized_view(target: str, values: Values) -> str[] ! FormError {
+    let definition = definition_of(values)?
+    ["DROP MATERIALIZED VIEW {target};", "CREATE MATERIALIZED VIEW {target} AS\n{definition}\nWITH DATA;"]
+}
+
+fn alter_routine(values: Values) -> str[] ! FormError {
+    let definition = definition_of(values)?
+    ["{definition};"]
+}
+
+fn alter_rule(values: Values) -> str[] ! FormError {
+    let definition = definition_of(values)?
+    let replaced = replace_first(definition, "CREATE RULE", "CREATE OR REPLACE RULE")
+    ["{replaced};"]
+}
+
+fn alter_trigger(values: Values) -> str[] ! FormError {
+    let definition = definition_of(values)?
+    let replaced = replace_first(definition, "CREATE TRIGGER", "CREATE OR REPLACE TRIGGER")
+    ["{replaced};"]
+}
+
+fn alter_index(target: str, values: Values) -> str[] ! FormError {
+    let definition = definition_of(values)?
+    ["DROP INDEX {target};", "{definition};"]
+}
+
+fn alter_sequence(form: ObjectForm, target: str, values: Values) -> str[] ! FormError {
+    var parts: str[] = []
+    for clause in [Pair { key: "increment", value: "INCREMENT BY" }, Pair { key: "minimum", value: "MINVALUE" }, Pair { key: "maximum", value: "MAXVALUE" }, Pair { key: "cache", value: "CACHE" }] {
+        if changed(form, values, clause.key) {
+            let value = needed(values, clause.key, clause.value)?
+            parts.push("{clause.value} {value}")
+        }
+    }
+    if changed(form, values, "cycle") {
+        parts.push(if value_on(values, "cycle") { "CYCLE" } else { "NO CYCLE" })
+    }
+    if present(values, "restart") {
+        let restart = value_text(values, "restart")
+        parts.push("RESTART WITH {restart}")
+    }
+    var statements: str[] = []
+    if parts.len > 0 {
+        let joined = text.join(parts, " ")
+        statements.push("ALTER SEQUENCE {target} {joined};")
+    }
+    statements
+}
+
+fn alter_domain(form: ObjectForm, target: str, values: Values) -> str[] ! FormError {
+    var statements: str[] = []
+    if changed(form, values, "default") {
+        let default = value_text(values, "default")
+        if default == "" {
+            statements.push("ALTER DOMAIN {target} DROP DEFAULT;")
+        } else {
+            statements.push("ALTER DOMAIN {target} SET DEFAULT {default};")
+        }
+    }
+    if changed(form, values, "not_null") {
+        let verb = if value_on(values, "not_null") { "SET" } else { "DROP" }
+        statements.push("ALTER DOMAIN {target} {verb} NOT NULL;")
+    }
+    if present(values, "add_check") {
+        let expression = value_text(values, "add_check")
+        statements.push("ALTER DOMAIN {target} ADD CHECK ({expression});")
+    }
+    statements
+}
+
+fn attribute_pairs(source: str) -> Pair[] {
+    var pairs: Pair[] = []
+    for line in text.lines(source) {
+        let trimmed = trim_all_suffix(text.trim(line), ",")
+        var at = -1
+        for index in 0..trimmed.len {
+            if at < 0 && (trimmed[index] == ' ' || trimmed[index] == '\t' || trimmed[index] == '\r' || trimmed[index] == '\n') {
+                at = index
+            }
+        }
+        if at >= 0 {
+            pairs.push(Pair { key: trimmed[..at], value: text.trim(trimmed[at + 1..]) })
+        }
+    }
+    pairs
+}
+
+fn alter_composite(form: ObjectForm, target: str, values: Values) -> str[] ! FormError {
+    let old = attribute_pairs(before(form, "attributes"))
+    let fresh = attribute_pairs(value_text(values, "attributes"))
+    var actions: str[] = []
+    for pair in fresh {
+        match pair_value(old, pair.key) {
+            some(previous) => {
+                if text.lower(previous) != text.lower(pair.value) {
+                    actions.push("ALTER ATTRIBUTE {pair.key} TYPE {pair.value}")
+                }
+            }
+            none => actions.push("ADD ATTRIBUTE {pair.key} {pair.value}")
+        }
+    }
+    for pair in old {
+        if pair_value(fresh, pair.key) == none {
+            actions.push("DROP ATTRIBUTE {pair.key}")
+        }
+    }
+    var statements: str[] = []
+    if actions.len > 0 {
+        let joined = text.join(actions, ", ")
+        statements.push("ALTER TYPE {target} {joined};")
+    }
+    statements
+}
+
+fn alter_enum(form: ObjectForm, target: str, values: Values) -> str[] ! FormError {
+    let old = listed(before(form, "labels"))
+    let fresh = listed(value_text(values, "labels"))
+    for label in old {
+        if !is_listed(fresh, label) {
+            fail FormError.Message("Postgres cannot remove the label {label} from an enum")
+        }
+    }
+    var statements: str[] = []
+    for index in 0..fresh.len {
+        let label = fresh[index]
+        if is_listed(old, label) {
+            continue
+        }
+        var place = ""
+        var earlier: str? = none
+        for at in 0..index {
+            if is_listed(old, fresh[at]) {
+                earlier = some(fresh[at])
+            }
+        }
+        match earlier {
+            some(anchor) => {
+                let quoted = literal(anchor)
+                place = " AFTER {quoted}"
+            }
+            none => {
+                var later: str? = none
+                for at in index..fresh.len {
+                    if later == none && is_listed(old, fresh[at]) {
+                        later = some(fresh[at])
+                    }
+                }
+                match later {
+                    some(anchor) => {
+                        let quoted = literal(anchor)
+                        place = " BEFORE {quoted}"
+                    }
+                    none => {}
+                }
+            }
+        }
+        let quoted_label = literal(label)
+        statements.push("ALTER TYPE {target} ADD VALUE {quoted_label}{place};")
+    }
+    statements
+}
+
+fn alter_type(object_form: ObjectForm, target: str, values: Values) -> str[] ! FormError {
+    if initial_of(object_form, "form") == some("c") {
+        return alter_composite(object_form, target, values)?
+    }
+    alter_enum(object_form, target, values)?
+}
+
+fn alter_table_settings(form: ObjectForm, target: str, values: Values) -> str[] ! FormError {
+    var actions: str[] = []
+    if changed(form, values, "rls") {
+        actions.push(if value_on(values, "rls") { "ENABLE ROW LEVEL SECURITY" } else { "DISABLE ROW LEVEL SECURITY" })
+    }
+    if changed(form, values, "force_rls") {
+        actions.push(if value_on(values, "force_rls") { "FORCE ROW LEVEL SECURITY" } else { "NO FORCE ROW LEVEL SECURITY" })
+    }
+    if changed(form, values, "tablespace") {
+        let space = value_text(values, "tablespace")
+        let chosen = if space == "" { "pg_default" } else { identifier(space) }
+        actions.push("SET TABLESPACE {chosen}")
+    }
+    if changed(form, values, "unlogged") {
+        actions.push(if value_on(values, "unlogged") { "SET UNLOGGED" } else { "SET LOGGED" })
+    }
+    if changed(form, values, "fillfactor") {
+        let factor = value_text(values, "fillfactor")
+        if factor == "" {
+            actions.push("RESET (fillfactor)")
+        } else {
+            actions.push("SET (fillfactor = {factor})")
+        }
+    }
+    var statements: str[] = []
+    if actions.len > 0 {
+        let joined = text.join(actions, ", ")
+        statements.push("ALTER TABLE {target} {joined};")
+    }
+    statements
+}
+
+fn alter_fts_dictionary(form: ObjectForm, target: str, values: Values) -> str[] ! FormError {
+    var statements: str[] = []
+    if changed(form, values, "options") {
+        let options = needed(values, "options", "Options")?
+        statements.push("ALTER TEXT SEARCH DICTIONARY {target} ({options});")
+    }
+    statements
+}
+
+fn alter_foreign_table(form: ObjectForm, target: str, values: Values, reveal: bool) -> str[] {
+    var statements: str[] = []
+    match options_change(before(form, "options"), value_text(values, "options"), reveal) {
+        some(change) => statements.push("ALTER FOREIGN TABLE {target} {change};")
+        none => {}
+    }
+    statements
+}
+
+fn alter_extension(form: ObjectForm, target: str, values: Values) -> str[] ! FormError {
+    var statements: str[] = []
+    if changed(form, values, "version") {
+        let required = needed(values, "version", "A version")?
+        let version = literal(required)
+        statements.push("ALTER EXTENSION {target} UPDATE TO {version};")
+    }
+    if changed(form, values, "schema") {
+        let required = needed(values, "schema", "A schema")?
+        let schema = identifier(required)
+        statements.push("ALTER EXTENSION {target} SET SCHEMA {schema};")
+    }
+    statements
+}
+
+fn alter_policy(form: ObjectForm, target: str, values: Values) -> str[] ! FormError {
+    let table = table_of(form)?
+    let roles = needed(values, "roles", "Roles")?
+    var sql = "ALTER POLICY {target} ON {table} TO {roles}"
+    if present(values, "using") {
+        let expression = value_text(values, "using")
+        sql = "{sql} USING ({expression})"
+    }
+    if present(values, "with_check") {
+        let expression = value_text(values, "with_check")
+        sql = "{sql} WITH CHECK ({expression})"
+    }
+    ["{sql};"]
+}
+
+fn alter_publication(form: ObjectForm, target: str, values: Values) -> str[] {
+    var statements: str[] = []
+    if changed(form, values, "tables") && initial_of(form, "all_tables") != some("true") {
+        let tables = value_text(values, "tables")
+        if tables == "" {
+            let dropped = text.join(listed(before(form, "tables")), ", ")
+            statements.push("ALTER PUBLICATION {target} DROP TABLE {dropped};")
+        } else {
+            let kept = text.join(listed(tables), ", ")
+            statements.push("ALTER PUBLICATION {target} SET TABLE {kept};")
+        }
+    }
+    if changed(form, values, "publish") {
+        let publish = literal(value_text(values, "publish"))
+        statements.push("ALTER PUBLICATION {target} SET (publish = {publish});")
+    }
+    statements
+}
+
+fn alter_subscription(form: ObjectForm, target: str, values: Values, reveal: bool) -> str[] ! FormError {
+    var statements: str[] = []
+    if changed(form, values, "connection") {
+        let required = needed(values, "connection", "A connection string")?
+        let connection = connection_literal(required, reveal)
+        statements.push("ALTER SUBSCRIPTION {target} CONNECTION {connection};")
+    }
+    if changed(form, values, "publications") {
+        let wanted = needed(values, "publications", "Publications")?
+        let publications = quoted_names(listed(wanted))
+        let refresh = if value_on(values, "enabled") { "" } else { " WITH (refresh = false)" }
+        statements.push("ALTER SUBSCRIPTION {target} SET PUBLICATION {publications}{refresh};")
+    }
+    if changed(form, values, "enabled") {
+        let verb = if value_on(values, "enabled") { "ENABLE" } else { "DISABLE" }
+        statements.push("ALTER SUBSCRIPTION {target} {verb};")
+    }
+    statements
+}
+
+fn alter_event_trigger(form: ObjectForm, target: str, values: Values) -> str[] {
+    var statements: str[] = []
+    if changed(form, values, "enabled") {
+        let chosen = value_text(values, "enabled")
+        var state = "ENABLE"
+        if chosen == "disabled" {
+            state = "DISABLE"
+        } else if chosen == "replica" {
+            state = "ENABLE REPLICA"
+        } else if chosen == "always" {
+            state = "ENABLE ALWAYS"
+        }
+        statements.push("ALTER EVENT TRIGGER {target} {state};")
+    }
+    statements
+}
+
+fn alter_foreign_object(form: ObjectForm, target: str, values: Values, word: str, server: bool, reveal: bool) -> str[] {
+    var statements: str[] = []
+    if server && changed(form, values, "version") {
+        let version = literal(value_text(values, "version"))
+        statements.push("ALTER SERVER {target} VERSION {version};")
+    }
+    match options_change(before(form, "options"), value_text(values, "options"), reveal) {
+        some(change) => statements.push("ALTER {word} {target} {change};")
+        none => {}
+    }
+    statements
+}
+
+fn alter_column(form: ObjectForm, target: str, values: Values) -> str[] ! FormError {
+    let alter = alter_table(form)?
+    var statements: str[] = []
+    if changed(form, values, "type") {
+        let kind = needed(values, "type", "A type")?
+        statements.push("{alter} ALTER COLUMN {target} TYPE {kind};")
+    }
+    if changed(form, values, "default") {
+        let default = value_text(values, "default")
+        if default == "" {
+            statements.push("{alter} ALTER COLUMN {target} DROP DEFAULT;")
+        } else {
+            statements.push("{alter} ALTER COLUMN {target} SET DEFAULT {default};")
+        }
+    }
+    if changed(form, values, "not_null") {
+        let verb = if value_on(values, "not_null") { "SET" } else { "DROP" }
+        statements.push("{alter} ALTER COLUMN {target} {verb} NOT NULL;")
+    }
+    statements
+}
+
+fn alter_constraint(form: ObjectForm, target: str, values: Values) -> str[] ! FormError {
+    let alter = alter_table(form)?
+    var statements: str[] = []
+    if changed(form, values, "validated") {
+        if !value_on(values, "validated") {
+            fail FormError.Message("A validated constraint cannot be made unvalidated")
+        }
+        statements.push("{alter} VALIDATE CONSTRAINT {target};")
+    }
+    if changed(form, values, "deferrable") || changed(form, values, "deferred") {
+        var timing = "NOT DEFERRABLE"
+        if value_on(values, "deferrable") {
+            timing = if value_on(values, "deferred") { "DEFERRABLE INITIALLY DEFERRED" } else { "DEFERRABLE INITIALLY IMMEDIATE" }
+        }
+        statements.push("{alter} ALTER CONSTRAINT {target} {timing};")
+    }
+    statements
+}
+
+fn alter_tablespace(form: ObjectForm, target: str, values: Values) -> str[] {
+    var set: str[] = []
+    var reset: str[] = []
+    for option in space_options() {
+        if changed(form, values, option) {
+            let value = value_text(values, option)
+            if value == "" {
+                reset.push(option)
+            } else {
+                set.push("{option} = {value}")
+            }
+        }
+    }
+    var statements: str[] = []
+    if set.len > 0 {
+        let joined = text.join(set, ", ")
+        statements.push("ALTER TABLESPACE {target} SET ({joined});")
+    }
+    if reset.len > 0 {
+        let joined = text.join(reset, ", ")
+        statements.push("ALTER TABLESPACE {target} RESET ({joined});")
+    }
+    statements
+}
+
+fn mapping_pairs(source: str) -> Pair[] {
+    var pairs: Pair[] = []
+    for line in text.lines(source) {
+        let cut = text.cut(line, ":")
+        if cut.found {
+            let token = text.trim(cut.before)
+            if token.len > 0 {
+                pairs.push(Pair { key: token, value: text.trim(cut.after) })
+            }
+        }
+    }
+    pairs
+}
+
+fn has_mapping(pairs: Pair[], token: str, dictionaries: str) -> bool {
+    for pair in pairs {
+        if pair.key == token && pair.value == dictionaries {
+            return true
+        }
+    }
+    false
+}
+
+fn alter_fts_configuration(form: ObjectForm, target: str, values: Values) -> str[] {
+    let old = mapping_pairs(before(form, "mappings"))
+    let fresh = mapping_pairs(value_text(values, "mappings"))
+    var statements: str[] = []
+    for pair in fresh {
+        if has_mapping(old, pair.key, pair.value) {
+            continue
+        }
+        let verb = if pair_value(old, pair.key) != none { "ALTER" } else { "ADD" }
+        statements.push("ALTER TEXT SEARCH CONFIGURATION {target} {verb} MAPPING FOR {pair.key} WITH {pair.value};")
+    }
+    for pair in old {
+        if pair_value(fresh, pair.key) == none {
+            statements.push("ALTER TEXT SEARCH CONFIGURATION {target} DROP MAPPING FOR {pair.key};")
+        }
+    }
+    statements
+}
+
+fn estimator(values: Values, key: str) -> str {
+    let function = value_text(values, key)
+    if function == "" { "NONE" } else { function }
+}
+
+fn alter_operator(form: ObjectForm, values: Values) -> str[] {
+    let signature = before(form, "signature")
+    var statements: str[] = []
+    if changed(form, values, "restrict") || changed(form, values, "join") {
+        let restrict = estimator(values, "restrict")
+        let join = estimator(values, "join")
+        statements.push("ALTER OPERATOR {signature} SET (RESTRICT = {restrict}, JOIN = {join});")
+    }
+    statements
+}
+
+fn alter_collation(target: str, values: Values) -> str[] {
+    var statements: str[] = []
+    if value_on(values, "refresh") {
+        statements.push("ALTER COLLATION {target} REFRESH VERSION;")
+    }
+    statements
+}
+
+fn alter_one(form: ObjectForm, target: str, values: Values, reveal: bool) -> str[] ! FormError {
+    match form.kind {
+        View => alter_view(target, values)?
+        MaterializedView => alter_materialized_view(target, values)?
+        Function => alter_routine(values)?
+        Procedure => alter_routine(values)?
+        TriggerFunction => alter_routine(values)?
+        Rule => alter_rule(values)?
+        Trigger => alter_trigger(values)?
+        Index => alter_index(target, values)?
+        Sequence => alter_sequence(form, target, values)?
+        Domain => alter_domain(form, target, values)?
+        Type => alter_type(form, target, values)?
+        Table => alter_table_settings(form, target, values)?
+        PartitionedTable => alter_table_settings(form, target, values)?
+        FtsDictionary => alter_fts_dictionary(form, target, values)?
+        ForeignTable => alter_foreign_table(form, target, values, reveal)
+        Extension => alter_extension(form, target, values)?
+        Policy => alter_policy(form, target, values)?
+        Publication => alter_publication(form, target, values)
+        Subscription => alter_subscription(form, target, values, reveal)?
+        EventTrigger => alter_event_trigger(form, target, values)
+        ForeignServer => alter_foreign_object(form, target, values, "SERVER", true, reveal)
+        ForeignDataWrapper => alter_foreign_object(form, target, values, "FOREIGN DATA WRAPPER", false, reveal)
+        UserMapping => alter_foreign_object(form, target, values, "USER MAPPING", false, reveal)
+        Column => alter_column(form, target, values)?
+        Constraint => alter_constraint(form, target, values)?
+        Tablespace => alter_tablespace(form, target, values)
+        FtsConfiguration => alter_fts_configuration(form, target, values)
+        Operator => alter_operator(form, values)
+        Collation => alter_collation(target, values)
+        _ => {
+            let singular = core.kind_singular(form.kind)
+            fail FormError.Message("{singular} cannot be edited here; use Properties")
+        }
+    }
+}
+
+fn alterations(form: ObjectForm, target: str, values: Values, reveal: bool) -> str[] ! FormError {
+    let statements = alter_one(form, target, values, reveal)?
+    if statements.len == 0 {
+        fail FormError.Message("Nothing has changed")
+    }
+    statements
+}

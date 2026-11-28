@@ -1,0 +1,848 @@
+import std/text
+import std/unicode
+
+const expand_name_reach: i64 = 256
+
+fn expand_conditions() -> str[] {
+    ["IF", "ELSE", "WHILE"]
+}
+
+fn expand_definitions() -> str[] {
+    ["CREATE", "ALTER"]
+}
+
+fn expand_routines() -> str[] {
+    ["PROC", "PROCEDURE", "FUNCTION", "TRIGGER"]
+}
+
+fn expand_transactions() -> str[] {
+    ["TRAN", "TRANSACTION", "DISTRIBUTED", "DIALOG", "CONVERSATION"]
+}
+
+fn expand_handlers() -> str[] {
+    ["TRY", "CATCH"]
+}
+
+fn expand_dropped() -> str[] {
+    ["TABLE", "VIEW", "PROC", "PROCEDURE", "FUNCTION", "TRIGGER", "INDEX", "SCHEMA", "TYPE", "SYNONYM", "SEQUENCE", "DATABASE", "USER", "ROLE", "LOGIN", "STATISTICS", "ASSEMBLY"]
+}
+
+fn expand_starters() -> str[] {
+    [
+        "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "DECLARE", "SET", "IF", "ELSE", "WHILE", "BEGIN", "RETURN", "PRINT", "RAISERROR", "THROW", "EXEC", "EXECUTE", "CREATE",
+        "ALTER", "DROP", "TRUNCATE", "USE", "GRANT", "REVOKE", "DENY", "OPEN", "CLOSE", "FETCH", "DEALLOCATE", "COMMIT", "ROLLBACK", "SAVE", "WAITFOR", "BREAK", "CONTINUE",
+        "GOTO", "DBCC", "KILL", "CHECKPOINT", "REVERT", "BULK",
+    ]
+}
+
+fn expand_continues() -> str[] {
+    [",", ".", "AS", "WITH", "FOR", "AFTER", "OF", "THEN", "UNION", "ALL", "EXCEPT", "INTERSECT", "BULK", "ROWS", "ROW", "GRANT", "REVOKE", "DENY"]
+}
+
+fn expand_bodies() -> str[] {
+    ["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "EXEC"]
+}
+
+fn expand_subqueries() -> str[] {
+    ["SELECT", "WITH"]
+}
+
+fn expand_definition_leads() -> str[] {
+    ["ADD", "COLUMN"]
+}
+
+fn expand_clauses() -> str[] {
+    ["OFFSET", "USING"]
+}
+
+fn expand_in(list: str[], word: str) -> bool {
+    for entry in list {
+        if entry == word {
+            return true
+        }
+    }
+    false
+}
+
+fn expand_upper(word: str) -> str {
+    var bytes: u8[] = []
+    for at in 0..word.len {
+        bytes.push(text.upper_byte(word[at]))
+    }
+    str(bytes)
+}
+
+enum ExpandClass {
+    Space
+    Break
+    Word
+    Punctuation
+}
+
+fn expand_class(code: u32) -> ExpandClass {
+    if code == '\r' || code == '\n' {
+        return ExpandClass.Break
+    }
+    if code == ' ' || code == '\t' {
+        return ExpandClass.Space
+    }
+    if unicode.is_alphanumeric(code) || code == '_' || code == '@' || code == '#' || code == '$' {
+        return ExpandClass.Word
+    }
+    ExpandClass.Punctuation
+}
+
+fn expand_width_before(body: str, at: i64) -> i64 {
+    if at <= 0 {
+        return 0
+    }
+    var width = 1
+    for width < 4 && width < at && body[at - width] >= 0x80 && body[at - width] < 0xC0 {
+        width += 1
+    }
+    width
+}
+
+fn expand_char_at(body: str, at: i64) -> u32 {
+    unicode.decode_rune(body, at).code
+}
+
+fn expand_char_before(body: str, at: i64) -> u32 {
+    expand_char_at(body, at - expand_width_before(body, at))
+}
+
+fn expand_width_at(body: str, at: i64) -> i64 {
+    unicode.decode_rune(body, at).size
+}
+
+fn expand_word_around(body: str, offset: i64) -> Range {
+    var after: ExpandClass? = none
+    if offset < body.len {
+        after = some(expand_class(expand_char_at(body, offset)))
+    }
+    var before: ExpandClass? = none
+    if offset > 0 {
+        before = some(expand_class(expand_char_before(body, offset)))
+    }
+    var kind: ExpandClass? = none
+    match after {
+        some(found) => {
+            if found == ExpandClass.Word {
+                kind = some(found)
+            }
+        }
+        none => {}
+    }
+    if kind == none {
+        match before {
+            some(found) => {
+                if found == ExpandClass.Word {
+                    kind = some(found)
+                }
+            }
+            none => {}
+        }
+    }
+    if kind == none {
+        match after {
+            some(found) => {
+                if found != ExpandClass.Break {
+                    kind = some(found)
+                }
+            }
+            none => {}
+        }
+    }
+    if kind == none {
+        match before {
+            some(found) => {
+                if found != ExpandClass.Break {
+                    kind = some(found)
+                }
+            }
+            none => {}
+        }
+    }
+    let chosen = kind ?? return Range { start: offset, end: offset }
+    var start = offset
+    for start > 0 && expand_class(expand_char_before(body, start)) == chosen {
+        start -= expand_width_before(body, start)
+    }
+    var end = offset
+    for end < body.len && expand_class(expand_char_at(body, end)) == chosen {
+        end += expand_width_at(body, end)
+    }
+    Range { start, end }
+}
+
+fn expand_is_name(code: u32) -> bool {
+    unicode.is_alphanumeric(code) || code == '_' || code == '#' || code == '$' || code == '@'
+}
+
+fn expand_closer(opener: u32) -> u32? {
+    match opener {
+        '[' => some(u32(']'))
+        '"' => some(u32('"'))
+        _ => none
+    }
+}
+
+fn expand_opener(closer: u32) -> u32? {
+    match closer {
+        ']' => some(u32('['))
+        '"' => some(u32('"'))
+        _ => none
+    }
+}
+
+fn expand_part_before(body: str, end: i64) -> i64? {
+    if end <= 0 {
+        return none
+    }
+    let last = expand_char_before(body, end)
+    match expand_opener(last) {
+        some(open) => {
+            var at = end - expand_width_before(body, end)
+            var scanned = 1
+            for scanned < expand_name_reach && at > 0 {
+                at -= expand_width_before(body, at)
+                scanned += 1
+                if expand_char_at(body, at) == open {
+                    return some(at)
+                }
+            }
+            return none
+        }
+        none => {}
+    }
+    var at = end
+    var counted = 0
+    for counted < expand_name_reach && at > 0 && expand_is_name(expand_char_before(body, at)) {
+        at -= expand_width_before(body, at)
+        counted += 1
+    }
+    if counted > 0 {
+        return some(at)
+    }
+    none
+}
+
+fn expand_part_after(body: str, start: i64) -> i64? {
+    if start >= body.len {
+        return none
+    }
+    let first = expand_char_at(body, start)
+    match expand_closer(first) {
+        some(close) => {
+            var at = start + expand_width_at(body, start)
+            var scanned = 1
+            for scanned < expand_name_reach && at < body.len {
+                if expand_char_at(body, at) == close {
+                    return some(at + expand_width_at(body, at))
+                }
+                at += expand_width_at(body, at)
+                scanned += 1
+            }
+            return none
+        }
+        none => {}
+    }
+    var at = start
+    var counted = 0
+    for counted < expand_name_reach && at < body.len && expand_is_name(expand_char_at(body, at)) {
+        at += expand_width_at(body, at)
+        counted += 1
+    }
+    if counted > 0 {
+        return some(at)
+    }
+    none
+}
+
+fn expand_names(body: str, current: Range) -> Range[] {
+    var found: Range[] = []
+    var range = current
+    var quoted = false
+    if range.start > 0 && range.end < body.len {
+        match expand_closer(expand_char_before(body, range.start)) {
+            some(close) => {
+                quoted = close == expand_char_at(body, range.end)
+            }
+            none => {}
+        }
+    }
+    if quoted {
+        range = Range { start: range.start - expand_width_before(body, range.start), end: range.end + expand_width_at(body, range.end) }
+        found.push(range)
+    }
+    for range.start > 0 && body[range.start - 1] == '.' {
+        match expand_part_before(body, range.start - 1) {
+            some(start) => {
+                range.start = start
+            }
+            none => {
+                break
+            }
+        }
+    }
+    for range.end < body.len && body[range.end] == '.' {
+        match expand_part_after(body, range.end + 1) {
+            some(end) => {
+                range.end = end
+            }
+            none => {
+                break
+            }
+        }
+    }
+    found.push(range)
+    found
+}
+
+enum ExpandKind {
+    Word
+    Name
+    Open
+    Close
+    Semicolon
+    Other
+}
+
+struct ExpandLexeme {
+    start: i64
+    end: i64
+    kind: ExpandKind
+    text: str
+}
+
+fn expand_is(lexeme: ExpandLexeme, word: str) -> bool {
+    lexeme.kind == ExpandKind.Word && lexeme.text == word
+}
+
+fn expand_lexeme_of(source: Source, line: i64, span: Span, content: str) -> ExpandLexeme {
+    let base = line_start(source, line)
+    let word = content[span.start..span.end]
+    var kind = ExpandKind.Other
+    var upper = ""
+    match span.token {
+        Punctuation => {
+            match word {
+                "(" => {
+                    kind = ExpandKind.Open
+                }
+                ")" => {
+                    kind = ExpandKind.Close
+                }
+                ";" => {
+                    kind = ExpandKind.Semicolon
+                }
+                _ => {
+                    upper = word
+                }
+            }
+        }
+        Keyword => {
+            kind = ExpandKind.Word
+            upper = expand_upper(word)
+        }
+        Identifier => {
+            kind = ExpandKind.Name
+            upper = expand_upper(word)
+        }
+        _ => {}
+    }
+    ExpandLexeme { start: base + span.start, end: base + span.end, kind, text: upper }
+}
+
+fn expand_lex(source: Source, syntax: *Syntax, outer: Range) -> ExpandLexeme[] {
+    let first = line_at(source, outer.start)
+    let last = line_at(source, outer.end)
+    var state = start_state(syntax, first) ?? State.Code
+    var lexemes: ExpandLexeme[] = []
+    for line in first..last + 1 {
+        let content = line_text(source, line)
+        let lexed = spans(content, state, dialect_of(syntax))
+        state = lexed.end
+        let base = line_start(source, line)
+        for span in lexed.spans {
+            if span.token == Token.Comment {
+                continue
+            }
+            if base + span.start < outer.start || base + span.end > outer.end {
+                continue
+            }
+            lexemes.push(expand_lexeme_of(source, line, span, content))
+        }
+    }
+    lexemes
+}
+
+fn expand_parentheses(lexemes: ExpandLexeme[]) -> Range[] {
+    var opened: i64[] = []
+    var found: Range[] = []
+    for index in 0..lexemes.len {
+        let lexeme = lexemes[index]
+        if lexeme.kind == ExpandKind.Open {
+            opened.push(index)
+        } else if lexeme.kind == ExpandKind.Close {
+            if opened.len == 0 {
+                continue
+            }
+            let open = opened[opened.len - 1]
+            opened.truncate(opened.len - 1)
+            if index > open + 1 {
+                found.push(Range { start: lexemes[open + 1].start, end: lexemes[index - 1].end })
+            }
+            found.push(Range { start: lexemes[open].start, end: lexeme.end })
+        }
+    }
+    found
+}
+
+fn expand_first_starting(lexemes: ExpandLexeme[], start: i64) -> i64? {
+    for index in 0..lexemes.len {
+        if lexemes[index].start == start {
+            return some(index)
+        }
+    }
+    none
+}
+
+fn expand_first_ending(lexemes: ExpandLexeme[], end: i64) -> i64? {
+    for index in 0..lexemes.len {
+        if lexemes[index].end == end {
+            return some(index)
+        }
+    }
+    none
+}
+
+fn expand_in_query(lexemes: ExpandLexeme[], index: i64) -> bool {
+    var opened: i64[] = []
+    for position in 0..index {
+        let kind = lexemes[position].kind
+        if kind == ExpandKind.Open {
+            opened.push(position)
+        } else if kind == ExpandKind.Close && opened.len > 0 {
+            opened.truncate(opened.len - 1)
+        }
+    }
+    if opened.len == 0 {
+        return true
+    }
+    let lead = opened[opened.len - 1] + 1
+    if lead >= lexemes.len {
+        return false
+    }
+    for query in expand_subqueries() {
+        if expand_is(lexemes[lead], query) {
+            return true
+        }
+    }
+    false
+}
+
+fn expand_alias_after(lexemes: ExpandLexeme[], first: i64, last: i64) -> i64? {
+    let qualified = last > first
+    var led_by_definition = false
+    if first > 0 {
+        for lead in expand_definition_leads() {
+            if expand_is(lexemes[first - 1], lead) {
+                led_by_definition = true
+            }
+        }
+    }
+    if !(lexemes[last].kind == ExpandKind.Name || qualified) || led_by_definition || !expand_in_query(lexemes, first) {
+        return none
+    }
+    if last + 1 >= lexemes.len {
+        return none
+    }
+    var next = last + 1
+    if expand_is(lexemes[last + 1], "AS") {
+        next = last + 2
+    }
+    if next >= lexemes.len {
+        return none
+    }
+    let alias = lexemes[next]
+    if alias.kind == ExpandKind.Name && !expand_in(expand_clauses(), alias.text) {
+        return some(next)
+    }
+    none
+}
+
+fn expand_reference_around(body: str, lexemes: ExpandLexeme[], name: Range) -> Range? {
+    let first = expand_first_starting(lexemes, name.start) ?? return none
+    let last = expand_first_ending(lexemes, name.end) ?? return none
+    match expand_alias_after(lexemes, first, last) {
+        some(alias) => {
+            return some(Range { start: name.start, end: lexemes[alias].end })
+        }
+        none => {}
+    }
+    if first == 0 {
+        return none
+    }
+    let before = first - 1
+    var base_last = before
+    if expand_is(lexemes[before], "AS") {
+        if before == 0 {
+            return none
+        }
+        base_last = before - 1
+    }
+    let named = expand_names(body, Range { start: lexemes[base_last].start, end: lexemes[base_last].end })
+    let base = named[named.len - 1]
+    let base_first = expand_first_starting(lexemes, base.start) ?? return none
+    match expand_alias_after(lexemes, base_first, base_last) {
+        some(found) => {
+            if found == last {
+                return some(Range { start: base.start, end: name.end })
+            }
+        }
+        none => {}
+    }
+    none
+}
+
+struct ExpandStatement {
+    start: i64
+    end: i64
+    head: str
+    object: str?
+    body: bool
+    set: bool
+}
+
+fn expand_statement_of(lexeme: ExpandLexeme) -> ExpandStatement {
+    ExpandStatement { start: lexeme.start, end: lexeme.end, head: lexeme.text, object: none, body: false, set: false }
+}
+
+fn expand_awaits_statement(statement: *ExpandStatement) -> bool {
+    expand_in(expand_conditions(), statement.head) && !statement.body
+}
+
+fn expand_owns_block(statement: *ExpandStatement) -> bool {
+    var routine = false
+    if expand_in(expand_definitions(), statement.head) {
+        match statement.object {
+            some(object) => {
+                routine = expand_in(expand_routines(), object)
+            }
+            none => {}
+        }
+    }
+    (expand_awaits_statement(statement) || routine) && !statement.body
+}
+
+fn expand_take(statement: *ExpandStatement, lexeme: ExpandLexeme) {
+    statement.end = lexeme.end
+    let word = lexeme.text
+    if statement.object == none && word != "OR" && word != "ALTER" {
+        statement.object = some(lexeme.text)
+    }
+    if statement.head == "INSERT" && (word == "VALUES" || word == "DEFAULT") {
+        statement.body = true
+    }
+}
+
+struct ExpandScope {
+    begin: i64
+    owner: *ExpandStatement?
+    waiting: *ExpandStatement[]
+    current: *ExpandStatement?
+}
+
+struct ExpandSplitter {
+    lexemes: ExpandLexeme[]
+    scopes: *ExpandScope[]
+    found: Range[]
+    depth: i64
+    cases: i64
+}
+
+fn expand_scope_new(begin: i64, owner: *ExpandStatement?) -> *ExpandScope {
+    new(ExpandScope { begin, owner, waiting: [], current: none })
+}
+
+fn expand_top(splitter: *ExpandSplitter) -> *ExpandScope {
+    splitter.scopes[splitter.scopes.len - 1]
+}
+
+fn expand_text(splitter: *ExpandSplitter, index: i64) -> str {
+    if index < 0 || index >= splitter.lexemes.len {
+        return ""
+    }
+    splitter.lexemes[index].text
+}
+
+fn expand_finish(splitter: *ExpandSplitter) {
+    let scope = expand_top(splitter)
+    let current = scope.current ?? return
+    scope.current = none
+    let waiting = scope.waiting
+    scope.waiting = []
+    splitter.found.push(Range { start: current.start, end: current.end })
+    for owner in waiting {
+        splitter.found.push(Range { start: owner.start, end: current.end })
+    }
+}
+
+fn expand_touch(splitter: *ExpandSplitter, index: i64) {
+    let lexeme = splitter.lexemes[index]
+    let scope = expand_top(splitter)
+    match scope.current {
+        some(current) => {
+            current.expand_take(lexeme)
+        }
+        none => {
+            scope.current = some(new(expand_statement_of(lexeme)))
+        }
+    }
+}
+
+fn expand_begin(splitter: *ExpandSplitter, index: i64) -> i64 {
+    let scope = expand_top(splitter)
+    var owner: *ExpandStatement? = none
+    match scope.current {
+        some(current) => {
+            if expand_owns_block(current) {
+                owner = some(current)
+                scope.current = none
+            } else {
+                splitter.expand_finish()
+            }
+        }
+        none => {
+            splitter.expand_finish()
+        }
+    }
+    splitter.scopes.push(expand_scope_new(splitter.lexemes[index].start, owner))
+    if expand_in(expand_handlers(), expand_text(splitter, index + 1)) {
+        return index + 2
+    }
+    index + 1
+}
+
+fn expand_end(splitter: *ExpandSplitter, index: i64) -> i64 {
+    var last = index
+    if expand_in(expand_handlers(), expand_text(splitter, index + 1)) {
+        last = index + 1
+    }
+    let end = splitter.lexemes[last].end
+    splitter.expand_finish()
+    let scope = splitter.scopes[splitter.scopes.len - 1]
+    splitter.scopes.truncate(splitter.scopes.len - 1)
+    splitter.found.push(Range { start: scope.begin, end })
+    match scope.owner {
+        some(owner) => {
+            owner.end = end
+            owner.body = true
+            expand_top(splitter).current = some(owner)
+            splitter.expand_finish()
+        }
+        none => {}
+    }
+    last + 1
+}
+
+fn expand_start(splitter: *ExpandSplitter, index: i64) {
+    let statement = new(expand_statement_of(splitter.lexemes[index]))
+    let scope = expand_top(splitter)
+    match scope.current {
+        some(owner) => {
+            if expand_awaits_statement(owner) {
+                scope.waiting.push(owner)
+                scope.current = none
+            } else {
+                splitter.expand_finish()
+            }
+        }
+        none => {}
+    }
+    expand_top(splitter).current = some(statement)
+}
+
+fn expand_starts(splitter: *ExpandSplitter, index: i64) -> bool {
+    let word = expand_text(splitter, index)
+    var previous = ""
+    if index > 0 {
+        previous = expand_text(splitter, index - 1)
+    }
+    let next = expand_text(splitter, index + 1)
+    var called = false
+    if index + 1 < splitter.lexemes.len {
+        called = splitter.lexemes[index + 1].kind == ExpandKind.Open
+    }
+    if !expand_in(expand_starters(), word) || expand_in(expand_continues(), previous) {
+        return false
+    }
+    let current = expand_top(splitter).current ?? return true
+    let head = current.head
+    var verb = word
+    if word == "EXECUTE" {
+        verb = "EXEC"
+    }
+    if (head == "INSERT" || head == "WITH") && !current.body && expand_in(expand_bodies(), verb) {
+        current.body = true
+        return false
+    }
+    if (word == "UPDATE" || word == "DELETE") && previous == "ON" {
+        return false
+    }
+    if word == "UPDATE" && called {
+        return false
+    }
+    if word == "SET" && head == "UPDATE" && !current.set {
+        current.set = true
+        return false
+    }
+    if word == "SET" {
+        return previous != "UPDATE" && previous != "DELETE" && head != "ALTER"
+    }
+    if word == "ALTER" && head == "ALTER" {
+        return next != "COLUMN"
+    }
+    if word == "DROP" && head == "ALTER" {
+        return expand_in(expand_dropped(), next)
+    }
+    if word == "IF" {
+        return head != "DROP"
+    }
+    true
+}
+
+fn expand_word(splitter: *ExpandSplitter, index: i64) -> i64 {
+    let next = expand_text(splitter, index + 1)
+    let word = expand_text(splitter, index)
+    if word == "CASE" {
+        splitter.cases += 1
+    } else if word == "END" && splitter.cases > 0 {
+        splitter.cases -= 1
+    } else if splitter.cases > 0 {
+    } else if word == "BEGIN" && !expand_in(expand_transactions(), next) {
+        return splitter.expand_begin(index)
+    } else if word == "END" && splitter.scopes.len > 1 {
+        return splitter.expand_end(index)
+    } else if expand_starts(splitter, index) {
+        splitter.expand_start(index)
+        return index + 1
+    }
+    expand_touch(splitter, index)
+    index + 1
+}
+
+fn expand_feed(splitter: *ExpandSplitter, index: i64) -> i64 {
+    let lexeme = splitter.lexemes[index]
+    if lexeme.kind == ExpandKind.Open {
+        splitter.depth += 1
+    } else if lexeme.kind == ExpandKind.Close {
+        if splitter.depth > 0 {
+            splitter.depth -= 1
+        }
+    } else if lexeme.kind == ExpandKind.Semicolon && splitter.depth == 0 {
+        expand_touch(splitter, index)
+        splitter.cases = 0
+        splitter.expand_finish()
+        return index + 1
+    } else if (lexeme.kind == ExpandKind.Word || lexeme.kind == ExpandKind.Name) && splitter.depth == 0 {
+        return splitter.expand_word(index)
+    }
+    expand_touch(splitter, index)
+    index + 1
+}
+
+fn expand_split(lexemes: ExpandLexeme[]) -> Range[] {
+    let splitter = new(ExpandSplitter { lexemes, scopes: [expand_scope_new(0, none)], found: [], depth: 0, cases: 0 })
+    var index = 0
+    for index < lexemes.len {
+        index = splitter.expand_feed(index)
+    }
+    var end = 0
+    if lexemes.len > 0 {
+        end = lexemes[lexemes.len - 1].end
+    }
+    for splitter.scopes.len > 1 {
+        splitter.expand_finish()
+        let scope = splitter.scopes[splitter.scopes.len - 1]
+        splitter.scopes.truncate(splitter.scopes.len - 1)
+        match scope.owner {
+            some(owner) => {
+                owner.end = end
+                owner.body = true
+                expand_top(splitter).current = some(owner)
+            }
+            none => {}
+        }
+    }
+    splitter.expand_finish()
+    splitter.found
+}
+
+fn expand_covers(outer: Range, inner: Range) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+fn expand_smallest(body: str, candidates: Range[], current: Range) -> Range? {
+    var best: Range? = none
+    var best_length = 0
+    for candidate in candidates {
+        if !expand_covers(candidate, current) || (candidate.start == current.start && candidate.end == current.end) {
+            continue
+        }
+        let length = text.char_count(body[candidate.start..candidate.end])
+        match best {
+            some(_) => {
+                if length < best_length {
+                    best = some(candidate)
+                    best_length = length
+                }
+            }
+            none => {
+                best = some(candidate)
+                best_length = length
+            }
+        }
+    }
+    best
+}
+
+/// Returns the smallest range that strictly contains `current`, climbing from a word through names, a reference with its alias, brackets, blocks and the statement to the batch and the document.
+pub fn wider(source: Source, syntax: *Syntax, current: Range) -> Range? {
+    let body = source.body
+    if current.start == current.end {
+        let word = expand_word_around(body, current.start)
+        if word.end > word.start {
+            return some(word)
+        }
+    }
+    var candidates = expand_names(body, current)
+    let outer = around(source, syntax, current.start)
+    if expand_covers(outer, current) {
+        let lexemes = expand_lex(source, syntax, outer)
+        match expand_reference_around(body, lexemes, candidates[candidates.len - 1]) {
+            some(reference) => {
+                candidates.push(reference)
+            }
+            none => {}
+        }
+        for found in expand_parentheses(lexemes) {
+            candidates.push(found)
+        }
+        if dialect_of(syntax) == Dialect.TSql {
+            for found in expand_split(lexemes) {
+                candidates.push(found)
+            }
+        }
+        candidates.push(outer)
+    }
+    let whole = Range { start: 0, end: body.len }
+    let document = trimmed(body, whole)
+    if expand_covers(document, current) {
+        candidates.push(document)
+    } else {
+        candidates.push(whole)
+    }
+    expand_smallest(body, candidates, current)
+}

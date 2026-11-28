@@ -1,0 +1,152 @@
+import app
+import emblem
+import islands = std/ui/islands
+import profiles
+import std/io
+import std/os
+import std/stdio
+import std/ui
+import update
+import win32
+
+const window_title: str = "Datum"
+const restart_patience_ms: i64 = 10000
+
+fn describe(error: ui.Error) -> str {
+    match error {
+        Platform(reason) => "the window could not be opened or serviced: {reason}"
+        Gpu(reason) => "the GPU could not be opened or could not draw: {reason}"
+    }
+}
+
+fn start_shell(directory: str) -> Shell {
+    var failure: str? = none
+    let appearance = app.load_appearance(directory) catch {
+        error => {
+            failure = failure_message(error)
+            app.Appearance {}
+        }
+    }
+    settings_failed(with_appearance(initial(), appearance), failure)
+}
+
+fn shell_started(directory: str, environment: EnvironmentRead) -> Shell {
+    with_notice(with_environment(start_shell(directory), environment.environment), environment.notice)
+}
+
+pub fn host_of(cx: ui.Context, post: ui.Handle, directory: str) -> Host {
+    Host { post: some(post), context: some(cx), prompts: some(prompts_native(window_title)), recycler: some(recycler_native()), directory, psql: some(psql_registry_new(psql_native(directory))), altgr: win32.altgr_character, watcher: some(watcher_native()) }
+}
+
+fn start_face(directory: str) -> app.Identity? {
+    let identity = app.load_identity(directory) catch {
+        error => return none
+    }
+    some(identity)
+}
+
+fn instance_opened(state: ui.Signal[Shell], keeper: *Keeper, paths: str[]) {
+    let _ = win32.activate_window(window_title)
+    for path in paths {
+        keeper_visited(state, keeper, path)
+    }
+}
+
+fn instance_received(post: ui.Handle, state: ui.Signal[Shell], keeper: *Keeper, incoming: chan[str[]]) {
+    for {
+        let paths = select {
+            batch = <-incoming => batch ?? return
+        }
+        ui.post(post, fn() { instance_opened(state, keeper, paths) })
+    }
+}
+
+fn window_closed(state: ui.Signal[Shell], keeper: *Keeper, directory: str) {
+    psql_quit(state)
+    watching_stopped(state)
+    jobs_cancelled_all(state)
+    let _ = keeper_saved(state, keeper)
+    if panes_unsaved(ui.get(state)) {
+        panes_saved(ui.get(state).panes, directory) or {}
+    }
+}
+
+fn main_options(shell: Shell) -> ui.Options {
+    let look = islands.theme(shell.scheme)
+    let titlebar = ui.TitlebarOptions { appears_transparent: true }
+    ui.Options { title: window_title, width: window_width, height: window_height, background: look.canvas, border: some(look.window_border), titlebar, icon: some(emblem.app_icon_frames(shell.scheme)) }
+}
+
+fn run_window(directory: str, launched: str?, incoming: chan[str[]], notice: str?) ! ui.Error {
+    let started = shell_started(directory, environment_start())
+    let first = if notice != none { with_notice(started, notice) } else { started }
+    using window = ui.open(main_options(first))?
+    keys_install(window.cx)
+    let face = start_face(directory)
+    let state = ui.signal(window.cx, art_prepared(window.cx, with_face(first, face)))
+    let post = ui.handle(window.cx)
+    let host = host_of(window.cx, post, directory)
+    ui.update(state, fn(shell: Shell) -> Shell { with_host(shell, host) })
+    art_follows_scale(window.cx, state)
+    scm_attach(state, post)
+    watching_attach(window.cx, state)
+    engine_attach(state, post)
+    files_attach(state, post)
+    let keeper = keeper_new(directory)
+    spawn instance_received(post, state, keeper, incoming)
+    spawn startup_run(post, state, keeper, directory, launched)
+    spawn explorer_started(post, state, first.settings.explorer_place, first.scheme)
+    spawn keeper_tick(post, state, keeper)
+    spawn updates_watched(post, state)
+    defer window_closed(state, keeper, directory)
+    ui.run(window, render(window.cx, state))?
+}
+
+fn claim_patience() -> i64 {
+    if os.env(update.restarting) != none {
+        return restart_patience_ms
+    }
+    0
+}
+
+fn launched_path(launch: Launch) -> str? {
+    match launch {
+        Window(path) => path
+        _ => none
+    }
+}
+
+fn claimed(launch: Launch) -> app.Instance {
+    let directory = profiles.data_directory()
+    var paths: str[] = []
+    match launched_path(launch) {
+        some(path) => paths.push(path)
+        none => {}
+    }
+    app.claim(app.pipe_name(directory), paths, claim_patience())
+}
+
+fn main() {
+    let launch = launch_of(os.args())
+    match command_of(launch) {
+        Print(cli) => cli_finished(cli)
+        Headless => stdio.exit(headless_main(os.args()))
+        Serve => stdio.exit(mcp_main())
+        Open => {}
+    }
+    let notice = match updates_started(os.args()[1..]) {
+        Relaunched => return
+        Kept(failure) => failure
+    }
+    match claimed(launch) {
+        Forwarded => return
+        First(incoming) => {
+            run_window(profiles.data_directory(), launched_path(launch), incoming, notice) catch {
+                error => {
+                    io.write_str(stdio.stderr(), "Datum could not start: {describe(error)}\n") or {}
+                    stdio.exit(1)
+                }
+            }
+        }
+    }
+}

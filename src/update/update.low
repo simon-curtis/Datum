@@ -1,0 +1,216 @@
+import release
+import std/file
+import std/http
+import std/io
+import std/math
+import std/os
+import std/process
+import std/serde
+import std/text
+
+pub const restarting = "DATUM_RESTARTING"
+
+const ready_name = "ready.json"
+
+pub struct Config {
+    pub version: str
+    pub manifest: str = ""
+    pub downloads: str = ""
+    pub key: str = ""
+    pub folder: str
+    pub current: str
+    pub timeout: i64 = 300000
+}
+
+pub fn enabled(config: Config) -> bool {
+    config.version.len > 0 && config.manifest.len > 0 && config.downloads.len > 0 && config.key.len > 0 && config.current.len > 0
+}
+
+fn trim_slashes(value: str) -> str {
+    var trimmed = value
+    for text.ends_with(trimmed, "/") {
+        trimmed = text.trim_suffix(trimmed, "/")
+    }
+    trimmed
+}
+
+fn download_url(config: Config, manifest: release.Manifest) -> str {
+    "{trim_slashes(config.downloads)}/{manifest.file}"
+}
+
+fn staged(config: Config, manifest: release.Manifest) -> str {
+    file.child_path(config.folder, "datum-{manifest.version}.exe")
+}
+
+fn ready_path(config: Config) -> str {
+    file.child_path(config.folder, ready_name)
+}
+
+fn with_extension(location: str, extension: str) -> str {
+    let name_start = math.max(text.last_index_byte(location, '/'), text.last_index_byte(location, '\\')) + 1
+    let dot = text.last_index_byte(location, '.')
+    if dot > name_start {
+        return "{location[..dot]}.{extension}"
+    }
+    "{location}.{extension}"
+}
+
+fn feed_reason(error: http.Error) -> str {
+    match error {
+        InvalidUrl(url) => "{url} is not a usable address"
+        Connect(cause) => "the connection failed ({cause})"
+        Tls(cause) => "the secure connection failed ({cause})"
+        Timeout => "the request timed out"
+        TooManyRedirects(count) => "it redirected {count} times"
+        Protocol(cause) => "the reply was not understood ({cause})"
+        Decode(cause) => "the reply could not be decoded ({cause})"
+        Json(_) => "the reply was not valid JSON"
+        Status(code) => "the server answered {code}"
+        Io(cause) => "{cause}"
+    }
+}
+
+fn manifest_reason(error: serde.Error) -> str {
+    match error {
+        Syntax(at, message) => "{message} (at {at})"
+        Mismatch(expected, at) => "expected {expected} at {at}"
+        Missing(field) => "{field} is missing"
+        UnknownVariant(name) => "{name} is not a known variant"
+        Range(at) => "a number is out of range at {at}"
+        TooDeep => "it nests too deeply"
+        TooLarge => "it is too large"
+    }
+}
+
+fn fetch_failure(url: str, error: http.Error) -> UpdateError {
+    match error {
+        Io(cause) => DownloadFailed(url, "{cause}")
+        _ => FeedUnreachable(url, feed_reason(error))
+    }
+}
+
+fn content_of(location: str) -> release.Content ! UpdateError {
+    using opened = file.open(location) catch { error => fail Unreadable(location, "{error}") }
+    let reader = io.reader(file.stream(opened))
+    release.digest(reader) catch { error => fail Unreadable(location, "{error}") }
+}
+
+fn intact(manifest: release.Manifest, location: str) -> bool {
+    let found = content_of(location) or return false
+    release.matches(manifest, found)
+}
+
+fn same(left: release.Manifest, manifest: release.Manifest) -> bool {
+    left.version == manifest.version && left.channel == manifest.channel && left.file == manifest.file && left.sha256 == manifest.sha256 && left.size == manifest.size && left.signature == manifest.signature
+}
+
+fn ready(config: Config) -> release.Manifest? {
+    let document = file.read_text(ready_path(config)) or return none
+    let manifest = release.from_json(document) or return none
+    some(manifest)
+}
+
+fn verified(config: Config, manifest: release.Manifest) -> release.Manifest ! UpdateError {
+    if config.key.len == 0 {
+        fail NotConfigured
+    }
+    release.verify(manifest, config.key) catch Unverified
+    manifest
+}
+
+fn offered_manifest(client: *http.Client, url: str) -> release.Manifest ! UpdateError {
+    let response = client.get(url) catch { error => fail FeedUnreachable(url, feed_reason(error)) }
+    http.ensure_success(response) catch { error => fail FeedUnreachable(url, feed_reason(error)) }
+    release.from_json(http.text(response)) catch { error => fail NotAManifest(url, manifest_reason(error)) }
+}
+
+fn fetch_file(client: *http.Client, url: str, partial: str) ! UpdateError {
+    let response = client.request("GET", url).download(partial) catch { error => fail fetch_failure(url, error) }
+    http.ensure_success(response) catch {
+        error => {
+            file.remove(partial) or {}
+            fail fetch_failure(url, error)
+        }
+    }
+}
+
+fn forget(config: Config, manifest: release.Manifest) {
+    file.remove(staged(config, manifest)) or {}
+    file.remove(ready_path(config)) or {}
+}
+
+pub fn check(config: Config) -> str? ! UpdateError {
+    if !enabled(config) {
+        return none
+    }
+    let url = config.manifest
+    let client = http.client().with_timeout(config.timeout).build()
+    let fetched = offered_manifest(client, url)?
+    let offered = verified(config, fetched)?
+    if !release.newer_than(offered, config.version) {
+        return none
+    }
+    let target = staged(config, offered)
+    let recorded = ready(config)
+    if is_recorded(recorded, offered) && intact(offered, target) {
+        return some(offered.version)
+    }
+    file.mkdir_all(config.folder) catch { error => fail NotCreated(config.folder, "{error}") }
+    let source = download_url(config, offered)
+    let partial = with_extension(target, "part")
+    fetch_file(client, source, partial)?
+    let downloaded = content_of(partial)?
+    if !release.matches(offered, downloaded) {
+        file.remove(partial) or {}
+        fail Mismatch(offered.version)
+    }
+    file.rename(partial, target) catch { error => fail NotKept(target, "{error}") }
+    file.write_text(ready_path(config), release.to_json(offered)) catch { error => fail NotRecorded("{error}") }
+    some(offered.version)
+}
+
+fn is_recorded(recorded: release.Manifest?, offered: release.Manifest) -> bool {
+    match recorded {
+        some(found) => same(found, offered)
+        none => false
+    }
+}
+
+pub fn install(config: Config) -> str? ! UpdateError {
+    let recorded = ready(config) ?? return none
+    let manifest = verified(config, recorded) or {
+        forget(config, recorded)
+        return none
+    }
+    if !release.newer_than(manifest, config.version) {
+        forget(config, manifest)
+        return none
+    }
+    let source = staged(config, manifest)
+    if !intact(manifest, source) {
+        forget(config, manifest)
+        fail Damaged(manifest.version)
+    }
+    let previous = with_extension(config.current, "old")
+    file.remove(previous) or {}
+    file.rename(config.current, previous) catch { error => fail NotInstalledBeside(manifest.version, config.current, "{error}") }
+    file.copy(source, config.current) catch {
+        error => {
+            file.rename(previous, config.current) or {}
+            fail NotInstalled(manifest.version, "{error}")
+        }
+    }
+    forget(config, manifest)
+    some(manifest.version)
+}
+
+pub fn tidy(config: Config) {
+    file.remove(with_extension(config.current, "old")) or {}
+}
+
+pub fn relaunch(config: Config, arguments: str[]) ! UpdateError {
+    let environment = os.environment()
+    environment[restarting] = "1"
+    let command = process.Command { program: config.current, args: arguments, env: environment, stdin: process.Stdio.Null, stdout: process.Stdio.Null, stderr: process.Stdio.Null }
+    process.start_handle(command) catch { error => fail NotStarted(config.current, "{error}") }
+}

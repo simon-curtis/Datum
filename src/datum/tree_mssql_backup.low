@@ -1,0 +1,75 @@
+import core
+import std/ui
+
+const tree_mssql_restoring_state: str = "restoring"
+
+fn tree_mssql_database_of(path: core.Path) -> str? {
+    match path {
+        Database(name) => some(name)
+        _ => none
+    }
+}
+
+fn tree_mssql_restore_opened(mode: MssqlRestoreMode) -> fn(ui.Signal[Shell], TreeSubject, core.Path) {
+    fn(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+        mssql_restore_opened(state, subject.server, mode, tree_mssql_database_of(path))
+    }
+}
+
+fn tree_mssql_backup_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let database = tree_mssql_database_of(path) ?? return
+    mssql_backup_opened(state, subject.server, database)
+}
+
+fn tree_mssql_recovered(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let database = tree_mssql_database_of(path) ?? return
+    let refused = mssql_recover_started(state, subject.server, database)
+    match refused {
+        some(reason) => noticed(state, reason)
+        none => {}
+    }
+}
+
+/// The Restore database… item of a SQL Server connection and of its Databases folder.
+pub fn tree_mssql_server_entries() -> TreeMenuEntry[] {
+    [tree_entry_tool("Restore database…", "upload", tree_mssql_restore_opened(MssqlRestoreMode.Database))]
+}
+
+/// The items of a SQL Server database: back it up and restore it, or, while it is restoring, restore its log and end the restore.
+pub fn tree_mssql_backup_entries(restoring: bool) -> TreeMenuEntry[] {
+    var entries: TreeMenuEntry[] = []
+    if !restoring {
+        entries.push(tree_entry_tool("Back up…", "download", tree_mssql_backup_opened))
+    }
+    entries.push(tree_entry_tool("Restore…", "upload", tree_mssql_restore_opened(MssqlRestoreMode.Database)))
+    if !restoring {
+        entries.push(tree_entry_tool("Restore files and filegroups…", "upload", tree_mssql_restore_opened(MssqlRestoreMode.Files)))
+    }
+    if restoring {
+        entries.push(tree_entry_tool("Restore transaction log…", "upload", tree_mssql_restore_opened(MssqlRestoreMode.Log)))
+        entries.push(tree_entry_tool("Recover, ending the restore", "play", tree_mssql_recovered))
+    }
+    entries
+}
+
+/// Whether the server's tree lists `database` as restoring.
+pub fn tree_mssql_restoring(shell: Shell, server: str, database: str) -> bool {
+    let load = tree_load_of(shell.servers.tree, server, core.Path.Server) ?? return false
+    match load {
+        Loaded(nodes) => {
+            for node in nodes {
+                if core.path_name(node.path) == database && (node.detail ?? "") == tree_mssql_restoring_state {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// The backup and restore items of the object at `path` on the SQL Server connection `server`: those of a database, and none for any other object.
+pub fn tree_mssql_entries(shell: Shell, server: str, path: core.Path) -> TreeMenuEntry[] {
+    let database = tree_mssql_database_of(path) ?? return []
+    tree_mssql_backup_entries(tree_mssql_restoring(shell, server, database))
+}

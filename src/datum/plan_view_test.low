@@ -1,0 +1,192 @@
+import core
+import islands = std/ui/islands
+import plan
+import profiles
+import std/testing
+import std/ui
+import std/ui/geometry
+import std/ui/scene
+
+const plan_wide_leaves: i64 = 13
+
+fn plan_test_leaf(name: str) -> str {
+    "{{\"Node Type\": \"Seq Scan\", \"Relation Name\": \"{name}\", \"Total Cost\": 8.0, \"Plan Rows\": 2}}"
+}
+
+fn plan_test_chain(depth: i64) -> str {
+    if depth == 0 {
+        return plan_test_leaf("deep")
+    }
+    "{{\"Node Type\": \"Limit\", \"Total Cost\": 10.0, \"Plan Rows\": 1, \"Plans\": [{plan_test_chain(depth - 1)}]}}"
+}
+
+fn plan_test_wide(depth: i64) -> str {
+    var children = plan_test_chain(depth)
+    for index in 0..plan_wide_leaves {
+        children = "{children}, {plan_test_leaf("leaf{index}")}"
+    }
+    "[{{\"Plan\": {{\"Node Type\": \"Append\", \"Total Cost\": 1000.0, \"Plan Rows\": 4, \"Plans\": [{children}]}}}}]"
+}
+
+fn plan_test_rig(id: str, document: str) -> Rig {
+    let seen = chan[EngineJob](2)
+    let r = explain_rig(id, "select 1", profiles.Kind.Postgres, seen, "QUERY PLAN", document)
+    explain_f7(r, false)
+    explain_pulled(r, seen)
+    if !engine_eventually(r, fn() -> bool { explain_shown(r) && ui.bounds_of(r.cx, "plan-card-0") != none }) {
+        panic("the graph was not drawn")
+    }
+    r
+}
+
+fn plan_test_card_width(r: Rig) -> f32 {
+    let card = ui.bounds_of(r.cx, "plan-card-0") ?? panic("no card")
+    card.width
+}
+
+fn plan_test_pane_width(r: Rig) -> f32 {
+    let pane = ui.bounds_of(r.cx, "plan-graph") ?? panic("no graph")
+    pane.width
+}
+
+fn plan_test_settled(r: Rig, expected: f32) -> bool {
+    engine_eventually(r, fn() -> bool {
+        let card = ui.bounds_of(r.cx, "plan-card-0") ?? return false
+        card.width > expected - 0.5 && card.width < expected + 0.5
+    })
+}
+
+fn test_an_explained_run_opens_on_the_graphical_plan_with_a_card_beside_its_parent_for_each_operator(t: *testing.T) {
+    let r = plan_test_rig("plan-view-1", plan_test_wide(2))
+    let run = explain_run_of(r)
+    t.equal(run.plan_pane, PlanPane.Graphical)
+    let report = run.report ?? panic("no report")
+    t.equal(report.graph.kind, "Append")
+    t.equal(report.graph.children.len, plan_wide_leaves + 1)
+    let root = ui.bounds_of(r.cx, "plan-card-0") ?? panic("no root card")
+    let first = ui.bounds_of(r.cx, "plan-card-0-0") ?? panic("no first child")
+    let last = ui.bounds_of(r.cx, "plan-card-0-{plan_wide_leaves}") ?? panic("no last child")
+    let grandchild = ui.bounds_of(r.cx, "plan-card-0-0-0") ?? panic("no grandchild")
+    t.is_true(first.x > root.x + root.width)
+    t.is_true(last.y > first.y)
+    t.is_true(grandchild.x > first.x + first.width)
+    t.is_none(ui.bounds_of(r.cx, "plan-card-0-{plan_wide_leaves + 1}"))
+    core.release_output(ed_tab(r).output)
+}
+
+fn test_the_plan_segments_switch_between_the_graph_the_analysis_and_the_statistics(t: *testing.T) {
+    let r = plan_test_rig("plan-view-2", plan_test_wide(1))
+    press(r, "plan-analysis")
+    t.equal(explain_run_of(r).plan_pane, PlanPane.Analysis)
+    t.is_true(engine_eventually(r, fn() -> bool { ui.bounds_of(r.cx, "plan-card-0") == none }))
+    press(r, "plan-statistics")
+    t.equal(explain_run_of(r).plan_pane, PlanPane.Statistics)
+    press(r, "plan-graphical")
+    t.equal(explain_run_of(r).plan_pane, PlanPane.Graphical)
+    t.is_true(engine_eventually(r, fn() -> bool { ui.bounds_of(r.cx, "plan-card-0") != none }))
+    core.release_output(ed_tab(r).output)
+}
+
+fn test_the_plan_graph_fits_the_pane_and_the_zoom_buttons_and_fit_change_every_size(t: *testing.T) {
+    let r = plan_test_rig("plan-view-3", plan_test_wide(6))
+    let report = (explain_run_of(r).report) ?? panic("no report")
+    let levels = plan.graph_levels(report.graph)
+    t.equal(levels, 8)
+    let fitted = plan.graph_fit(plan_test_pane_width(r), levels)
+    t.is_true(fitted < 1.0)
+    t.is_true(plan_test_settled(r, plan.card_width * fitted))
+    t.is_none(explain_run_of(r).plan_zoom)
+    press(r, "plan-zoom-in")
+    let larger = plan.graph_zoomed(fitted, plan.zoom_step)
+    t.is_true(plan_test_settled(r, plan.card_width * larger))
+    t.equal(explain_run_of(r).plan_zoom, some(larger))
+    press(r, "plan-zoom-out")
+    press(r, "plan-zoom-out")
+    let smaller = plan.graph_zoomed(larger, 1.0 / plan.zoom_step / plan.zoom_step)
+    t.is_true(plan_test_settled(r, plan.card_width * smaller))
+    press(r, "plan-zoom-fit")
+    t.is_none(explain_run_of(r).plan_zoom)
+    t.is_true(plan_test_settled(r, plan.card_width * fitted))
+    core.release_output(ed_tab(r).output)
+}
+
+fn test_a_plan_graph_larger_than_the_pane_scrolls_both_ways(t: *testing.T) {
+    let r = plan_test_rig("plan-view-4", plan_test_wide(6))
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, tabs_plan_zoomed(s.tabs, some(plan.max_zoom))) })
+    t.is_true(plan_test_settled(r, plan.card_width * plan.max_zoom))
+    ui.scroll_to(r.cx, "plan-graph", geometry.point(100000.0, 100000.0))
+    shot(r)
+    shot(r)
+    let offset = ui.scroll_offset(r.cx, "plan-graph")
+    t.is_true(offset.x > 0.0)
+    t.is_true(offset.y > 0.0)
+    core.release_output(ed_tab(r).output)
+}
+
+fn plan_test_card_chain(depth: i64) -> plan.Card {
+    var card = plan.Card { kind: "Seq Scan", detail: "deep", icon: "table", share: "1%", figures: "2 rows", heat: plan.Heat.Faint, children: [] }
+    for _ in 0..depth {
+        card = plan.Card { kind: "Limit", detail: "", icon: "funnel", share: "1%", figures: "1 rows", heat: plan.Heat.Faint, children: [card] }
+    }
+    card
+}
+
+fn test_a_plan_three_hundred_operators_deep_draws_a_card_for_the_deepest(t: *testing.T) {
+    let look = islands.default_theme()
+    let cx = ui.headless(look.canvas)
+    let chain = plan_test_card_chain(299)
+    let _ = ui.frame(cx, fn() -> ui.Element { plan_tree(look, chain, 1.0) }, geometry.size(800.0, 600.0), 1.0)
+    var deepest = "plan-card-0"
+    for _ in 0..299 {
+        deepest = "{deepest}-0"
+    }
+    let card = ui.bounds_of(cx, deepest) ?? panic("no deepest card")
+    t.equal(card.x, 299.0 * (plan.card_width + 2.0 * plan.connector_reach))
+}
+
+fn plan_test_centre(r: Rig, id: str) -> f32 {
+    let card = ui.bounds_of(r.cx, id) ?? panic("no card {id}")
+    card.y + card.height / 2.0
+}
+
+fn plan_test_has_bus_from(sc: scene.Scene, x: f32, top: f32, bottom: f32) -> bool {
+    var from = false
+    var to = false
+    for q in sc.quads {
+        if q.bounds.width == 1.0 && q.bounds.x == x {
+            if q.bounds.y == top {
+                from = true
+            }
+            if q.bounds.y + q.bounds.height == bottom {
+                to = true
+            }
+        }
+    }
+    from && to
+}
+
+fn test_the_plan_bus_runs_from_the_first_child_to_the_last_and_the_parent_sits_level_with_the_middle_one(t: *testing.T) {
+    let document = "[{{\"Plan\": {{\"Node Type\": \"Append\", \"Total Cost\": 1000.0, \"Plan Rows\": 4, \"Plans\": [{plan_test_leaf("a")}, {plan_test_leaf("b")}, {plan_test_leaf("c")}]}}}}]"
+    let r = plan_test_rig("plan-view-5", document)
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, tabs_plan_zoomed(s.tabs, some(1.0))) })
+    t.is_true(plan_test_settled(r, plan.card_width))
+    let sc = shot(r)
+    let first = plan_test_centre(r, "plan-card-0-0")
+    let middle = plan_test_centre(r, "plan-card-0-1")
+    let last = plan_test_centre(r, "plan-card-0-2")
+    t.equal(plan_test_centre(r, "plan-card-0"), middle)
+    let root = ui.bounds_of(r.cx, "plan-card-0") ?? panic("no root card")
+    let bus = root.x + root.width + plan.connector_reach
+    t.is_true(plan_test_has_bus_from(sc, bus, first, last))
+    core.release_output(ed_tab(r).output)
+}
+
+fn test_the_plan_cards_and_zoom_controls_use_icons_the_islands_draw(t: *testing.T) {
+    let kinds = ["Index Scan", "Seq Scan", "Hash Join", "Sort", "Aggregate", "Hash", "Limit", "Gather", "Result"]
+    for kind in kinds {
+        t.is_true(islands.icon_known(plan.card_icon(kind)))
+    }
+    for name in ["zoom-in", "zoom-out", "maximize"] {
+        t.is_true(islands.icon_known(name))
+    }
+}

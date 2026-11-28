@@ -1,0 +1,198 @@
+import std/sync
+import std/text
+import std/unicode
+
+/// The lines a console keeps; the oldest go first.
+pub const psql_scrollback: i64 = 10000
+/// The characters a line keeps; the rest of a longer line is counted, not kept.
+pub const psql_line_characters: i64 = 4000
+/// The most lines one pass over the output takes before the window is told.
+pub const psql_batch_lines: i64 = 2000
+/// What a console says when the connection is not a Postgres one.
+pub const psql_postgres_only: str = "psql connects to Postgres only"
+/// What a console says once psql has ended.
+pub const psql_ended_text: str = "psql has ended"
+/// What a console says when psql has stopped reading and the line was not sent.
+pub const psql_busy_text: str = "psql is busy"
+const psql_line_bytes: i64 = 16384
+const psql_continuation_mask: u8 = 192
+const psql_continuation: u8 = 128
+
+/// Where a console line came from: what was typed, what psql wrote to standard output, or what it wrote to standard error.
+pub enum PsqlKind {
+    Input
+    Output
+    Error
+}
+
+/// One line of a console.
+pub struct PsqlLine {
+    pub text: str
+    pub kind: PsqlKind
+}
+
+/// The arguments psql starts with and the password it is given in its environment instead.
+pub struct PsqlCommand {
+    pub args: str[]
+    pub password: str?
+}
+
+/// A bounded log of console lines that a reader thread appends to and a window reads a range of. It is used through a pointer and locks itself.
+pub struct PsqlLog {
+    pub lock: sync.Mutex
+    pub lines: PsqlLine[]
+    pub first: i64
+    pub capacity: i64
+    pub total: i64
+}
+
+/// The unfinished line of one output stream of psql, and how many characters of it were dropped past `psql_line_bytes`. It is used through a pointer.
+pub struct PsqlSplitter {
+    pub line: u8[]
+    pub more: i64
+}
+
+/// The text of a line, cut to `psql_line_characters` characters and followed by how many more there were. `more` counts characters that were dropped before the text reached here.
+pub fn psql_cut(value: str, more: i64) -> str {
+    var characters = 0
+    var cut = -1
+    for index in 0..value.len {
+        if (value[index] & psql_continuation_mask) != psql_continuation {
+            if characters == psql_line_characters {
+                cut = index
+                break
+            }
+            characters += 1
+        }
+    }
+    if cut < 0 && more == 0 {
+        return value
+    }
+    if cut < 0 {
+        return "{value}… ({more} more characters)"
+    }
+    let rest = text.char_count(value[cut..]) + more
+    "{value[..cut]}… ({rest} more characters)"
+}
+
+/// A console line of `kind` holding `text`, cut as `psql_cut` does.
+pub fn psql_line(text: str, kind: PsqlKind) -> PsqlLine {
+    PsqlLine { text: psql_cut(text, 0), kind }
+}
+
+/// An empty log that keeps the last `capacity` lines.
+pub fn psql_log_new(capacity: i64) -> *PsqlLog {
+    new(PsqlLog { lock: sync.mutex(), lines: [], first: 0, capacity, total: 0 })
+}
+
+/// Appends `lines`, dropping the oldest ones past the capacity, under one lock.
+pub fn psql_log_push(log: *PsqlLog, lines: PsqlLine[]) {
+    sync.lock(log.lock)
+    defer sync.unlock(log.lock)
+    for line in lines {
+        if log.lines.len < log.capacity {
+            log.lines.push(line)
+        } else {
+            log.lines[log.first] = line
+            log.first = (log.first + 1) % log.capacity
+        }
+        log.total += 1
+    }
+}
+
+/// How many lines the log holds.
+pub fn psql_log_count(log: *PsqlLog) -> i64 {
+    sync.lock(log.lock)
+    defer sync.unlock(log.lock)
+    log.lines.len
+}
+
+/// How many lines have been appended since the log was made, including those dropped.
+pub fn psql_log_total(log: *PsqlLog) -> i64 {
+    sync.lock(log.lock)
+    defer sync.unlock(log.lock)
+    log.total
+}
+
+/// The lines from index `start` up to `end`, oldest first, both clamped to the lines held.
+pub fn psql_log_range(log: *PsqlLog, start: i64, end: i64) -> PsqlLine[] {
+    sync.lock(log.lock)
+    defer sync.unlock(log.lock)
+    var found: PsqlLine[] = []
+    let stop = if end > log.lines.len { log.lines.len } else { end }
+    let from = if start < 0 { 0 } else { start }
+    for index in from..stop {
+        found.push(log.lines[(log.first + index) % log.lines.len])
+    }
+    found
+}
+
+/// A splitter with no line started.
+pub fn psql_splitter_new() -> *PsqlSplitter {
+    new(PsqlSplitter { line: [], more: 0 })
+}
+
+fn psql_splitter_line(splitter: *PsqlSplitter, kind: PsqlKind) -> PsqlLine {
+    var end = splitter.line.len
+    for end > 0 && splitter.line[end - 1] == '\r' {
+        end -= 1
+    }
+    let valid = unicode.utf8_to_valid(str(splitter.line[..end]))
+    let line = PsqlLine { text: psql_cut(valid, splitter.more), kind }
+    splitter.line = []
+    splitter.more = 0
+    line
+}
+
+/// Takes the first `count` bytes of `chunk`, which is the next piece of one output stream, and returns the lines it completes. A line that grows past `psql_line_bytes` keeps its start and counts the characters after it.
+pub fn psql_splitter_feed(splitter: *PsqlSplitter, chunk: u8[], count: i64, kind: PsqlKind) -> PsqlLine[] {
+    var lines: PsqlLine[] = []
+    for index in 0..count {
+        let byte = chunk[index]
+        if byte == '\n' {
+            lines.push(splitter.psql_splitter_line(kind))
+        } else if splitter.line.len < psql_line_bytes {
+            splitter.line.push(byte)
+        } else if (byte & psql_continuation_mask) != psql_continuation {
+            splitter.more += 1
+        }
+    }
+    lines
+}
+
+/// The last line of a stream that ended without a line feed, or no line when none was started.
+pub fn psql_splitter_flush(splitter: *PsqlSplitter, kind: PsqlKind) -> PsqlLine[] {
+    if splitter.line.len == 0 && splitter.more == 0 {
+        return []
+    }
+    [splitter.psql_splitter_line(kind)]
+}
+
+/// The arguments to start psql with for `conninfo`, with the pager off, and the password taken out of the connection text so it travels only in the environment.
+pub fn psql_command(conninfo: str) -> PsqlCommand ! ConninfoError {
+    var parsed = conninfo_parse(conninfo)?
+    let password = parsed.conninfo_take("password")
+    PsqlCommand { args: [conninfo_text(parsed), "--pset=pager=off", "--echo-errors"], password }
+}
+
+/// `base` with the client encoding set to UTF8 and the password, when there is one, as `PGPASSWORD`.
+pub fn psql_environment(base: [str: str], password: str?) -> [str: str] {
+    base["PGCLIENTENCODING"] = "UTF8"
+    match password {
+        some(secret) => {
+            base["PGPASSWORD"] = secret
+        }
+        none => {}
+    }
+    base
+}
+
+/// The prompt a console shows before its entry field and before each line it echoes.
+pub fn psql_prompt(database: str) -> str {
+    "{database}=>"
+}
+
+/// The line a console echoes for what was typed.
+pub fn psql_echo(database: str, typed: str) -> PsqlLine {
+    psql_line("{psql_prompt(database)} {typed}", PsqlKind.Input)
+}

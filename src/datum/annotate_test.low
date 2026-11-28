@@ -1,0 +1,590 @@
+import app
+import git
+import islands = std/ui/islands
+import std/file
+import std/testing
+import std/text
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+const annotate_row: f32 = 20.0
+
+fn annotate_region(first: i64, last: i64, new_last: i64) -> LineRegion {
+    LineRegion { old_first: first, old_last: last, new_first: first, new_last }
+}
+
+fn annotate_same(t: *testing.T, got: AnnotateHunk[], want: AnnotateHunk[]) {
+    t.equal(got.len, want.len)
+    if got.len != want.len {
+        return
+    }
+    for at, hunk in got {
+        t.equal_slice([hunk.first, hunk.last, hunk.base_first, hunk.base_last], [want[at].first, want[at].last, want[at].base_first, want[at].base_last])
+    }
+}
+
+fn annotate_run(first: i64, last: i64, base_first: i64, base_last: i64) -> AnnotateHunk {
+    AnnotateHunk { first, last, base_first, base_last }
+}
+
+fn annotate_based(s: Shell, base: str[], blame: git.Blame) -> Shell {
+    with_tabs(s, tabs_changed(s.tabs, 1, fn(current: Tab) -> Tab {
+        var next = current
+        let held = AnnotateBase { repository: git.Repository { root: "C:\\work" }, relative: "q.sql", head: "abc", lines: base }
+        next.annotations = Annotations { base: some(held), hunks: annotate_hunks(base, annotate_lines(current.text)), checked: true, revision: current.revision, blame, blamed: "abc" }
+        next
+    }))
+}
+
+fn annotate_open(body: str, base: str[]) -> Rig {
+    let r = ed_rig(annotate_based(editing(body), base, git.Blame {}))
+    shot(r)
+    ui.set_focus(r.cx, editor_key(1))
+    shot(r)
+    r
+}
+
+fn annotate_bar_x(lines: i64) -> f32 {
+    gutter_edge(lines) - 2.0
+}
+
+fn annotate_line_y(line: i64) -> f32 {
+    editor_top + annotate_row * (f32(line) + 0.5)
+}
+
+fn test_the_runs_that_differ_from_head_are_the_hunks_git_diff_reports(t: *testing.T) {
+    let found = annotate_hunks(["a", "b", "c", "d"], ["a", "x", "c", "d", "e"])
+    annotate_same(t, found, [annotate_run(1, 2, 1, 2), annotate_run(4, 5, 4, 4)])
+    annotate_same(t, annotate_hunks(["a", "b", "c"], ["a", "c"]), [annotate_run(1, 1, 1, 2)])
+    annotate_same(t, annotate_hunks(["a", "b"], ["a", "b"]), [])
+}
+
+fn test_a_line_outside_every_run_maps_to_its_line_of_head_and_one_inside_maps_to_none(t: *testing.T) {
+    let hunks = [annotate_run(1, 3, 1, 2), annotate_run(5, 5, 4, 6)]
+    t.equal(annotate_base_line(hunks, 0), some(0))
+    t.equal(annotate_base_line(hunks, 1), none)
+    t.equal(annotate_base_line(hunks, 2), none)
+    t.equal(annotate_base_line(hunks, 3), some(2))
+    t.equal(annotate_base_line(hunks, 4), some(3))
+    t.equal(annotate_base_line(hunks, 5), some(6))
+    t.equal(annotate_base_line(hunks, 9), some(10))
+    t.equal(annotate_base_line([], 7), some(7))
+}
+
+fn test_an_edit_to_a_clean_line_becomes_a_run_and_moves_the_runs_below_it(t: *testing.T) {
+    let hunks = [annotate_run(10, 12, 10, 11)]
+    let carried = annotate_hunks_carried(hunks, [annotate_region(3, 3, 5)])
+    annotate_same(t, carried, [annotate_run(3, 6, 3, 4), annotate_run(12, 14, 10, 11)])
+    t.equal(annotate_base_line(carried, 6), some(4))
+    t.equal(annotate_base_line(carried, 14), some(11))
+}
+
+fn test_an_edit_that_touches_a_run_joins_it_and_keeps_the_lines_of_head_it_stood_for(t: *testing.T) {
+    let hunks = [annotate_run(2, 4, 2, 3), annotate_run(8, 8, 7, 9)]
+    let joined = annotate_hunks_carried(hunks, [annotate_region(4, 5, 4)])
+    annotate_same(t, joined, [annotate_run(2, 5, 2, 5), annotate_run(7, 7, 7, 9)])
+    let removed = annotate_hunks_carried(hunks, [annotate_region(7, 8, 8)])
+    annotate_same(t, removed, [annotate_run(2, 4, 2, 3), annotate_run(7, 9, 6, 10)])
+}
+
+fn test_an_edit_in_several_places_carries_each_place_on_its_own(t: *testing.T) {
+    let carried = annotate_hunks_carried([annotate_run(5, 6, 5, 6)], [annotate_region(1, 1, 2), annotate_region(9, 9, 9)])
+    annotate_same(t, carried, [annotate_run(1, 3, 1, 2), annotate_run(6, 7, 5, 6), annotate_run(10, 11, 9, 10)])
+}
+
+fn test_typing_marks_the_line_at_once_and_keeps_the_runs_on_the_tabs_revision(t: *testing.T) {
+    let r = annotate_open("select 1\r\nselect 2\r\nselect 3", ["select 1", "select 2", "select 3"])
+    t.equal(ed_tab(r).annotations.hunks.len, 0)
+    ed_put(r, 1, 0)
+    ed_type(r, "x")
+    let tab = ed_tab(r)
+    t.is_true(annotate_shown(tab))
+    t.is_true(tab.annotations.carried)
+    annotate_same(t, tab.annotations.hunks, [annotate_run(1, 2, 1, 2)])
+}
+
+fn test_the_gutter_marks_added_changed_and_removed_runs_in_their_colours(t: *testing.T) {
+    let look = islands.default_theme()
+    let body = "select 1\r\nselect 2\r\nselect 3\r\nselect 4\r\nselect 5"
+    let clean = annotate_open(body, text.split(text.replace(body, "\r", ""), '\n'))
+    let plain = shot(clean)
+    let r = annotate_open(body, ["select 1", "select two", "select 3", "gone", "select 5"])
+    let sc = shot(r)
+    annotate_same(t, ed_tab(r).annotations.hunks, [annotate_run(1, 2, 1, 2), annotate_run(3, 4, 3, 4)])
+    t.equal(count_with(sc, look.warn) - count_with(plain, look.warn), 2)
+    let added = annotate_open("select 1\r\nnew\r\nselect 3", ["select 1", "select 3"])
+    t.equal(count_with(shot(added), look.ok) - count_with(plain, look.ok), 1)
+    let removed = annotate_open("select 1\r\nselect 3", ["select 1", "gone", "select 3"])
+    t.equal(count_with(shot(removed), look.danger) - count_with(plain, look.danger), 1)
+}
+
+fn test_pressing_a_mark_shows_the_run_against_head_and_escape_or_a_second_press_hides_it(t: *testing.T) {
+    let r = annotate_open("select 1\r\nselect two\r\nselect 3", ["select 1", "select 2", "select 3"])
+    t.is_true(ui.get(r.state).peek == none)
+    click(r, annotate_bar_x(3), annotate_line_y(1))
+    shot(r)
+    let peek = ui.get(r.state).peek ?? AnnotatePeek { tab: 0, revision: 0, hunk: annotate_run(0, 0, 0, 0) }
+    t.equal(peek.tab, 1)
+    t.equal_slice([peek.hunk.first, peek.hunk.last], [1, 2])
+    t.is_true(ui.bounds_of(r.cx, annotate_peek_id) != none)
+    ed_press(r, platform.NamedKey.Escape)
+    shot(r)
+    t.is_true(ui.get(r.state).peek == none)
+    click(r, annotate_bar_x(3), annotate_line_y(1))
+    click(r, annotate_bar_x(3), annotate_line_y(1))
+    t.is_true(ui.get(r.state).peek == none)
+    click(r, annotate_bar_x(3), annotate_line_y(0))
+    t.is_true(ui.get(r.state).peek == none)
+}
+
+fn test_the_difference_hides_once_the_tab_is_edited(t: *testing.T) {
+    let r = annotate_open("select 1\r\nselect two\r\nselect 3", ["select 1", "select 2", "select 3"])
+    click(r, annotate_bar_x(3), annotate_line_y(1))
+    shot(r)
+    ui.set_focus(r.cx, editor_key(1))
+    ed_put(r, 0, 0)
+    ed_type(r, "x")
+    shot(r)
+    t.is_true(ui.bounds_of(r.cx, annotate_peek_id) == none)
+    t.equal(annotate_blank_rows(ui.get(r.state), ed_tab(r), 3), 0)
+    click(r, annotate_bar_x(3), annotate_line_y(1))
+    shot(r)
+    t.is_true(ui.bounds_of(r.cx, annotate_peek_id) != none)
+}
+
+fn test_the_lines_of_head_take_rows_above_the_run_and_the_text_below_moves_down(t: *testing.T) {
+    let r = annotate_open("select 1\r\nselect two\r\nselect 3", ["select 1", "select 2", "select 2b", "select 3"])
+    let before = ui.text_area_point_of(r.cx, editor_key(1), ui.TextPosition { line: 2, column: 0 }) ?? return t.fatal("line 3 is not drawn")
+    click(r, annotate_bar_x(3), annotate_line_y(1))
+    shot(r)
+    shot(r)
+    t.equal_slice([annotate_blank_rows(ui.get(r.state), ed_tab(r), 0), annotate_blank_rows(ui.get(r.state), ed_tab(r), 1)], [0, 4])
+    let after = ui.text_area_point_of(r.cx, editor_key(1), ui.TextPosition { line: 2, column: 0 }) ?? return t.fatal("line 3 is not drawn")
+    t.is_true(ed_within(after.y - before.y, annotate_row * 4.0))
+    let block = ui.bounds_of(r.cx, annotate_peek_id) ?? return t.fatal("the lines of HEAD are not drawn")
+    t.is_true(ed_within(block.height, annotate_row * 4.0))
+    let first = ui.text_area_point_of(r.cx, editor_key(1), ui.TextPosition { line: 1, column: 0 }) ?? return t.fatal("line 2 is not drawn")
+    t.is_true(ed_within(first.y - block.y, annotate_row * 4.0))
+}
+
+fn test_escape_closes_the_find_bar_at_once_after_an_edit_hid_the_lines_of_head(t: *testing.T) {
+    let r = annotate_open("select 1\r\nselect two\r\nselect 3", ["select 1", "select 2", "select 3"])
+    click(r, annotate_bar_x(3), annotate_line_y(1))
+    shot(r)
+    ed_put(r, 0, 0)
+    ed_type(r, "x")
+    t.is_false(annotate_peek_dismissed(r.state))
+    t.is_true(ui.get(r.state).peek == none)
+}
+
+fn annotate_reverted_body(body: str, base: str[], hunk: i64) -> str {
+    let r = annotate_open(body, base)
+    let tab = ed_tab(r)
+    annotate_peek_set(r.state, some(AnnotatePeek { tab: 1, revision: tab.revision, hunk: tab.annotations.hunks[hunk] }))
+    annotate_reverted(r.state)
+    ed_body(r)
+}
+
+fn test_reverting_a_run_puts_the_lines_of_head_back_with_the_tabs_line_ending(t: *testing.T) {
+    t.equal(annotate_reverted_body("a\r\nx\r\ny\r\nc\r\n", ["a", "b", "c", ""], 0), "a\r\nb\r\nc\r\n")
+    t.equal(annotate_reverted_body("a\r\nc\r\n", ["a", "b1", "b2", "c", ""], 0), "a\r\nb1\r\nb2\r\nc\r\n")
+    t.equal(annotate_reverted_body("a\r\nnew\r\nc\r\n", ["a", "c", ""], 0), "a\r\nc\r\n")
+    t.equal(annotate_reverted_body("a\r\nb\r\nx", ["a", "b", "c"], 0), "a\r\nb\r\nc")
+    t.equal(annotate_reverted_body("a", ["a", "b", "c"], 0), "a\r\nb\r\nc")
+    t.equal(annotate_reverted_body("a\r\nb\r\nextra", ["a", "b"], 0), "a\r\nb")
+    t.equal(annotate_reverted_body("x\r\ny", ["a"], 0), "a")
+}
+
+fn test_reverting_a_run_is_one_step_to_undo(t: *testing.T) {
+    let r = annotate_open("a\r\nx\r\nc", ["a", "b", "c"])
+    let tab = ed_tab(r)
+    annotate_peek_set(r.state, some(AnnotatePeek { tab: 1, revision: tab.revision, hunk: tab.annotations.hunks[0] }))
+    annotate_reverted(r.state)
+    t.equal(ed_body(r), "a\r\nb\r\nc")
+    t.is_true(ui.get(r.state).peek == none)
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "a\r\nx\r\nc")
+}
+
+fn annotate_blame_of(owners: i64[]) -> git.Blame {
+    let commits = [
+        git.BlameCommit { id: "1111111aaaa", author: "Ada Lovelace", time: 1700000000, subject: "Add the report" }
+        git.BlameCommit { id: "2222222bbbb", author: "Grace Brewster Murray Hopper", time: 1710000000, subject: "Join the totals" }
+    ]
+    git.Blame { commits, lines: owners }
+}
+
+fn annotate_blamed_tab(body: str, base: str[], owners: i64[]) -> Tab {
+    let s = annotate_based(editing(body), base, annotate_blame_of(owners))
+    tabs_find(s.tabs, 1) ?? s.tabs.items[0]
+}
+
+fn test_a_dates_label_is_its_day_in_utc(t: *testing.T) {
+    t.equal(annotate_date(1700000000), "2023-11-14")
+    t.equal(annotate_date(0), "1970-01-01")
+}
+
+struct AnnotatePressed {
+    id: str = ""
+}
+
+fn annotate_same_colour(t: *testing.T, got: geometry.Color?, want: geometry.Color) {
+    let colour = got ?? return t.fatal("the label has no colour")
+    t.is_true(ed_within(colour.r - want.r, 0.0) && ed_within(colour.g - want.g, 0.0) && ed_within(colour.b - want.b, 0.0))
+}
+
+fn test_the_blame_column_labels_every_line_with_its_commit_beside_the_colour_of_its_age_and_a_press_names_the_commit(t: *testing.T) {
+    let base = ["select 1", "from a", "join b", "go", "print 1"]
+    let tab = annotate_blamed_tab("select 1\r\nfrom a\r\njoin b\r\ngo\r\nprint 1", base, [0, 0, 1, 1, 0])
+    let pressed = new(AnnotatePressed {})
+    let look = islands.default_theme()
+    let labels = annotate_blame_labels(look, tab, 0, 5, some(fn(id: str) { pressed.id = id }))
+    t.equal(labels.len, 5)
+    t.equal(labels[0].text, "2023-11-14  Ada Lovelace")
+    t.equal(labels[1].text, "2023-11-14  Ada Lovelace")
+    t.equal(labels[2].text, "2024-03-09  Grace Brewster …")
+    t.equal_slice(labels[2].notes, ["Join the totals", "Grace Brewster Murray Hopper · 2222222 · 2024-03-09"])
+    t.equal(labels[3].text, "2024-03-09  Grace Brewster …")
+    annotate_same_colour(t, labels[1].edge, look.danger)
+    annotate_same_colour(t, labels[3].edge, look.ok)
+    t.is_true(labels[1].fill != none)
+    let second = labels[1].on_press ?? return t.fatal("the second line of a run takes no press")
+    second()
+    t.equal(pressed.id, "1111111aaaa")
+    let fourth = labels[3].on_press ?? return t.fatal("the last line of a run takes no press")
+    fourth()
+    t.equal(pressed.id, "2222222bbbb")
+}
+
+fn test_a_commit_halfway_between_the_oldest_and_the_newest_has_the_warning_colour(t: *testing.T) {
+    let look = islands.default_theme()
+    let span = AnnotateSpan { oldest: 100, newest: 300 }
+    annotate_same_colour(t, some(annotate_age_colour(look, span, 200)), look.warn)
+    annotate_same_colour(t, some(annotate_age_colour(look, AnnotateSpan { oldest: 100, newest: 100 }, 100)), look.ok)
+}
+
+fn test_a_line_that_differs_from_head_is_labelled_not_committed_takes_no_press_and_the_lines_below_keep_their_commits(t: *testing.T) {
+    let base = ["print 0", "go", "select 1", "from a", "join b"]
+    let tab = annotate_blamed_tab("print 0\r\ngo\r\nselect 1\r\nnew\r\nfrom a\r\njoin b", base, [0, 0, 0, 0, 1])
+    let labels = annotate_blame_labels(islands.default_theme(), tab, 2, 6, some(fn(id: str) {}))
+    t.equal(labels[0].text, "2023-11-14  Ada Lovelace")
+    t.equal(labels[1].text, "Not committed")
+    t.is_true(labels[1].on_press == none)
+    t.is_true(labels[1].fill == none)
+    t.equal(labels[2].text, "2023-11-14  Ada Lovelace")
+    t.equal(labels[3].text, "2024-03-09  Grace Brewster …")
+}
+
+fn test_each_batch_has_an_eyebrow_above_its_first_line_with_text_naming_who_wrote_most_of_it(t: *testing.T) {
+    let base = ["select 1", "from a", "join b", "go", "", "print 1", "go"]
+    let tab = annotate_blamed_tab("select 1\r\nfrom a\r\njoin b\r\ngo\r\n\r\nprint 1\r\ngo\r\n", base, [0, 0, 1, 1, 0, 0, 0])
+    t.equal_slice(annotate_brows(tab), [0, 5])
+    let first = annotate_brow_of(tab, 0)
+    t.equal(first.text, "Ada Lovelace +1")
+    t.equal_slice(first.notes, ["Grace Brewster Murray Hopper 2024-03-09 ∙ Join the totals", "Ada Lovelace 2023-11-14 ∙ Add the report"])
+    t.equal(annotate_brow_of(tab, 5).text, "Ada Lovelace")
+    let s = annotate_based(editing("select 1"), ["select 1"], git.Blame {})
+    let plain = tabs_find(s.tabs, 1) ?? s.tabs.items[0]
+    t.equal(annotate_brows(plain).len, 0)
+}
+
+fn test_a_batch_head_holds_no_line_of_has_an_eyebrow_reading_not_committed(t: *testing.T) {
+    let tab = annotate_blamed_tab("select 1\r\ngo\r\nnew 1\r\nnew 2", ["select 1"], [0])
+    t.equal_slice(annotate_brows(tab), [0, 2])
+    let brow = annotate_brow_of(tab, 2)
+    t.equal(brow.text, "Not committed")
+    t.equal_slice(brow.notes, ["Not committed: 2 lines"])
+}
+
+fn test_an_eyebrow_takes_a_row_above_its_line_in_the_text_and_the_gutter_and_a_press_on_it_shows_the_blame_column_and_a_second_hides_it(t: *testing.T) {
+    let body = "select 1\r\nfrom a\r\ngo\r\nprint 1"
+    let plain = annotate_open(body, ["select 1", "from a", "go", "print 1"])
+    let before = ui.text_area_point_of(plain.cx, editor_key(1), ui.TextPosition { line: 3, column: 0 }) ?? return t.fatal("line 4 is not drawn")
+    let r = ed_rig(annotate_based(editing(body), ["select 1", "from a", "go", "print 1"], annotate_blame_of([0, 0, 0, 1])))
+    shot(r)
+    shot(r)
+    let s = ui.get(r.state)
+    t.equal_slice([annotate_blank_rows(s, ed_tab(r), 0), annotate_blank_rows(s, ed_tab(r), 2), annotate_blank_rows(s, ed_tab(r), 3)], [1, 1, 2])
+    let after = ui.text_area_point_of(r.cx, editor_key(1), ui.TextPosition { line: 3, column: 0 }) ?? return t.fatal("line 4 is not drawn")
+    t.is_true(ed_within(after.y - before.y, annotate_row * 2.0))
+    let brow = ui.bounds_of(r.cx, "annotate-brow-3") ?? return t.fatal("the eyebrow of the second batch is not drawn")
+    t.is_true(ed_within(brow.y + brow.height, after.y))
+    t.is_true(!s.appearance.show_blame)
+    click(r, brow.x + brow.width / 2.0, brow.y + brow.height / 2.0)
+    shot(r)
+    shot(r)
+    t.is_true(ui.get(r.state).appearance.show_blame)
+    let moved = ui.bounds_of(r.cx, "annotate-brow-3") ?? return t.fatal("the eyebrow is not drawn beside the blame column")
+    t.is_true(ed_within(moved.x - brow.x, annotate_blame_width(ed_tab(r), 13.0)))
+    click(r, moved.x + moved.width / 2.0, moved.y + moved.height / 2.0)
+    shot(r)
+    t.is_false(ui.get(r.state).appearance.show_blame)
+}
+
+fn test_a_line_is_revealed_at_the_bottom_of_the_page_counting_the_eyebrow_rows_above_it(t: *testing.T) {
+    var lines: str[] = []
+    var owners: i64[] = []
+    for n in 0..12 {
+        lines.push(if n % 2 == 1 { "go" } else { "print {n}" })
+        owners.push(0)
+    }
+    let s = annotate_based(editing(text.join(lines, "\r\n")), lines, annotate_blame_of(owners))
+    let tab = tabs_find(s.tabs, 1) ?? s.tabs.items[0]
+    t.equal(annotate_row_of(s, tab, 8, 10), 4)
+    t.equal(editor_top_showing(s, tab, 10, 4), 8)
+    t.equal(editor_top_showing(s, tab, 10, 3), 9)
+    t.equal(editor_top_showing(s, tab, 1, 40), 0)
+}
+
+fn test_the_lines_of_head_open_above_the_eyebrow_of_a_run_that_starts_a_batch(t: *testing.T) {
+    let r = ed_rig(annotate_based(editing("select 1\r\ngo\r\nprint two"), ["select 1", "go", "print 2"], annotate_blame_of([0, 0, 1])))
+    shot(r)
+    let tab = ed_tab(r)
+    annotate_peek_set(r.state, some(AnnotatePeek { tab: 1, revision: tab.revision, hunk: tab.annotations.hunks[0] }))
+    shot(r)
+    shot(r)
+    let block = ui.bounds_of(r.cx, annotate_peek_id) ?? return t.fatal("the lines of HEAD are not drawn")
+    let brow = ui.bounds_of(r.cx, "annotate-brow-2") ?? return t.fatal("the eyebrow is not drawn")
+    let line = ui.text_area_point_of(r.cx, editor_key(1), ui.TextPosition { line: 2, column: 0 }) ?? return t.fatal("line 3 is not drawn")
+    t.is_true(ed_within(block.y + block.height, brow.y))
+    t.is_true(ed_within(brow.y + annotate_row, line.y))
+    t.is_true(ed_within(block.height, annotate_row * 3.0))
+}
+
+fn test_the_blame_column_takes_its_width_from_the_text_only_while_it_is_switched_on(t: *testing.T) {
+    let body = "select 1\r\nselect 2"
+    let off = annotate_open(body, ["select 1", "select 2"])
+    let narrow = ui.bounds_of(off.cx, editor_key(1)) ?? ui.bounds_of(off.cx, pane_name) ?? return
+    var s = annotate_based(editing(body), ["select 1", "select 2"], annotate_blame_of([0, 1]))
+    s.appearance.show_blame = true
+    let on = ed_rig(s)
+    shot(on)
+    shot(on)
+    let wide = ui.bounds_of(on.cx, editor_key(1)) ?? return
+    t.is_true(ed_within(wide.x - narrow.x, annotate_blame_width(ed_tab(on), 13.0)))
+    t.is_true(ed_within(narrow.width - wide.width, annotate_blame_width(ed_tab(on), 13.0)))
+}
+
+fn test_the_blame_column_is_as_wide_as_its_longest_label(t: *testing.T) {
+    let one = annotate_blamed_tab("select 1", ["select 1"], [0])
+    var short = one
+    short.annotations.blame = git.Blame { commits: [git.BlameCommit { id: "1111111aaaa", author: "Ada", time: 1700000000, subject: "Add the report" }], lines: [0] }
+    let label = islands.ruler_width(islands.ruler(), "0000-00-00  Ada", 13.0)
+    t.is_true(annotate_blame_width(short, 13.0) > label)
+    t.is_true(annotate_blame_width(short, 13.0) < label + 40.0)
+    t.is_true(annotate_blame_width(one, 13.0) > annotate_blame_width(short, 13.0))
+}
+
+fn test_the_wheel_over_the_numbers_a_blame_label_and_an_eyebrow_scrolls_the_editor(t: *testing.T) {
+    var lines: str[] = []
+    var owners: i64[] = []
+    for n in 0..200 {
+        lines.push(if n % 10 == 9 { "go" } else { "select {n}" })
+        owners.push(n % 2)
+    }
+    var s = annotate_based(editing(text.join(lines, "\n")), lines, annotate_blame_of(owners))
+    s.appearance.show_blame = true
+    let r = ed_rig(s)
+    shot(r)
+    shot(r)
+    let area = ui.bounds_of(r.cx, editor_key(1)) ?? return t.fatal("the editor is not drawn")
+    let pane = ui.bounds_of(r.cx, pane_name) ?? return t.fatal("the pane is not drawn")
+    let brow = ui.bounds_of(r.cx, "annotate-brow-10") ?? return t.fatal("the eyebrow is not drawn")
+    t.equal(ui.text_area_top_line(r.cx, editor_key(1)), 0)
+    wheel_over(r, area.x - 10.0, area.y + annotate_row * 5.5, 0.0, annotate_row * 2.0)
+    shot(r)
+    let numbered = ui.text_area_top_shift(r.cx, editor_key(1)) + f32(ui.text_area_top_line(r.cx, editor_key(1)))
+    t.is_true(numbered > 0.0)
+    wheel_over(r, pane.x + 30.0, area.y + annotate_row * 5.5, 0.0, annotate_row * 4.0)
+    shot(r)
+    let labelled = ui.text_area_top_line(r.cx, editor_key(1))
+    t.is_true(labelled >= 3)
+    let moved = ui.bounds_of(r.cx, "annotate-brow-10") ?? return t.fatal("the eyebrow is not drawn")
+    wheel_over(r, moved.x + moved.width / 2.0, moved.y + moved.height / 2.0, 0.0, annotate_row * 4.0)
+    shot(r)
+    t.is_true(ui.text_area_top_line(r.cx, editor_key(1)) > labelled)
+    t.is_true(brow.y > moved.y)
+}
+
+fn test_the_selection_in_the_lines_of_head_does_not_carry_to_the_next_run_and_closing_them_gives_the_editor_the_focus(t: *testing.T) {
+    let r = annotate_open("select 1\r\nselect two\r\nselect 3\r\nselect four", ["select 1", "select 2", "select 2b", "select 3", "select 4"])
+    click(r, annotate_bar_x(4), annotate_line_y(1))
+    shot(r)
+    shot(r)
+    let lines = ui.bounds_of(r.cx, annotate_peek_text_id) ?? return t.fatal("the lines of HEAD are not drawn")
+    click(r, lines.x + 40.0, lines.y + annotate_row * 0.5)
+    shot(r)
+    ed_ctrl(r, "a")
+    let tab = ed_tab(r)
+    annotate_peek_set(r.state, some(AnnotatePeek { tab: 1, revision: tab.revision, hunk: tab.annotations.hunks[1] }))
+    shot(r)
+    shot(r)
+    let carried = ui.text_area_selection(r.cx, annotate_peek_text_id)
+    t.equal_slice([carried.anchor.line, carried.anchor.column, carried.caret.line, carried.caret.column], [0, 0, 0, 0])
+    t.equal(ui.focused(r.cx), annotate_peek_text_id)
+    annotate_peek_set(r.state, none)
+    shot(r)
+    t.equal(ui.focused(r.cx), editor_key(1))
+}
+
+fn test_the_lines_of_head_stay_open_under_a_press_and_copy_as_text_and_escape_in_them_closes_them(t: *testing.T) {
+    let r = annotate_open("select 1\r\nselect two\r\nselect 3", ["select 1", "select 2", "select 2b", "select 3"])
+    click(r, annotate_bar_x(3), annotate_line_y(1))
+    shot(r)
+    shot(r)
+    let lines = ui.bounds_of(r.cx, annotate_peek_text_id) ?? return t.fatal("the lines of HEAD are not drawn")
+    click(r, lines.x + 40.0, lines.y + annotate_row * 0.5)
+    shot(r)
+    shot(r)
+    t.is_true(ui.get(r.state).peek != none)
+    ed_ctrl(r, "a")
+    ed_ctrl(r, "c")
+    t.equal(ui.clipboard(r.cx) ?? "", "select 2\nselect 2b")
+    ed_press(r, platform.NamedKey.Escape)
+    shot(r)
+    t.is_true(ui.get(r.state).peek == none)
+    ed_type(r, "x")
+    t.equal(ed_body(r), "xselect 1\r\nselect two\r\nselect 3")
+}
+
+fn annotate_written(t: *testing.T, path: str, body: str) {
+    file.write_text(path, body) catch { e => t.error("{path} was not written: {e}") }
+}
+
+fn test_a_file_is_read_as_head_holds_it_and_a_clean_file_with_a_bom_and_crlf_has_no_runs(t: *testing.T) {
+    let fixture = scm_fixture(t)
+    let path = git.file_path(fixture.repository, "Orders.sql")
+    annotate_written(t, path, "\xef\xbb\xbfselect 1\r\nfrom a\r\n")
+    scm_git(t, fixture.folder, ["add", "--all"])
+    scm_git(t, fixture.folder, ["commit", "--quiet", "-m", "Add orders"])
+    let base = annotate_base_read(path, none) ?? return t.fatal("HEAD holds no Orders.sql")
+    t.equal(base.relative, "Orders.sql")
+    t.equal_slice(base.lines, ["select 1", "from a", ""])
+    let clean = app.open_document(path) catch { e => return t.fatal("{path} was not opened") }
+    annotate_same(t, annotate_hunks(base.lines, annotate_lines(clean.text)), [])
+    annotate_written(t, path, "\xef\xbb\xbfselect 1\r\nfrom b\r\nwhere c\r\n")
+    let edited = app.open_document(path) catch { e => return t.fatal("{path} was not opened") }
+    annotate_same(t, annotate_hunks(base.lines, annotate_lines(edited.text)), [annotate_run(1, 3, 1, 2)])
+    let again = annotate_base_read(path, some(base)) ?? return t.fatal("HEAD holds no Orders.sql")
+    t.equal(again.head, base.head)
+}
+
+fn test_a_file_head_does_not_hold_and_a_file_outside_a_repository_have_nothing_to_compare_with(t: *testing.T) {
+    let fixture = scm_fixture(t)
+    let tracked = git.file_path(fixture.repository, "Orders.sql")
+    annotate_written(t, tracked, "select 1\n")
+    scm_git(t, fixture.folder, ["add", "--all"])
+    scm_git(t, fixture.folder, ["commit", "--quiet", "-m", "Add orders"])
+    let fresh = git.file_path(fixture.repository, "Fresh.sql")
+    annotate_written(t, fresh, "select 2\n")
+    t.is_true(annotate_base_read(fresh, none) == none)
+    let outside = scm_temporary(t)
+    t.is_true(annotate_base_read("{outside}/Loose.sql", none) == none)
+}
+
+fn annotate_budget_body() -> str {
+    var lines: str[] = []
+    for n in 0..budget_lines {
+        lines.push(if n % 40 == 39 { "go" } else { "    select {n} from dbo.Payment where Id = {n} -- summarises last month's sales" })
+    }
+    text.join(lines, "\r\n")
+}
+
+fn annotate_budget_rig() -> Rig {
+    let s = editing(annotate_budget_body())
+    let marked = with_tabs(s, tabs_changed(s.tabs, 1, fn(current: Tab) -> Tab {
+        var next = current
+        var hunks: AnnotateHunk[] = []
+        var owners: i64[] = []
+        for line in 0..budget_lines {
+            owners.push(line / 7 % 2)
+            if line % 1000 == 500 {
+                hunks.push(annotate_run(line, line + 1, line, line + 1))
+            }
+        }
+        let held = AnnotateBase { repository: git.Repository { root: "C:\\work" }, relative: "q.sql", head: "abc", lines: annotate_lines(current.text) }
+        next.annotations = Annotations { base: some(held), hunks, checked: true, revision: current.revision, blame: annotate_blame_of(owners), blamed: "abc" }
+        next
+    }))
+    let r = ed_rig(marked)
+    shot(r)
+    ui.set_focus(r.cx, editor_key(1))
+    shot(r)
+    r
+}
+
+fn test_typing_in_a_script_of_180000_lines_with_marks_and_blame_showing_stays_inside_the_budget(t: *testing.T) {
+    let r = annotate_budget_rig()
+    ed_put(r, budget_lines / 2 + 500, 4)
+    let marked = budget_worst(r, 20, fn(step: i64) { shot(r) })
+    t.log("an idle frame with marks: worst {marked} ms")
+    ui.update(r.state, fn(shell: Shell) -> Shell {
+        var next = shell
+        next.appearance.show_blame = true
+        next
+    })
+    shot(r)
+    let idle = budget_worst(r, 20, fn(step: i64) { shot(r) })
+    t.log("an idle frame with marks and blame: worst {idle} ms")
+    let typed = budget_worst(r, 20, fn(step: i64) { ed_type(r, "x") })
+    t.log("typing a character with marks and blame: worst {typed} ms")
+    t.is_true(typed < budget_ceiling_ms)
+    t.is_true(annotate_shown(ed_tab(r)))
+    t.equal(annotate_brows(ed_tab(r)).len, budget_lines / 40)
+    let tab = ed_tab(r)
+    let closed = annotate_blank_rows(ui.get(r.state), tab, budget_lines)
+    let run = tab.annotations.hunks[annotate_first_from(tab.annotations.hunks, budget_lines / 2)]
+    annotate_peek_set(r.state, some(AnnotatePeek { tab: 1, revision: tab.revision, hunk: run }))
+    shot(r)
+    t.is_true(annotate_blank_rows(ui.get(r.state), ed_tab(r), budget_lines) > closed)
+    let scrolled = budget_worst(r, 20, fn(step: i64) { shot(r) })
+    t.log("a frame with the lines of HEAD showing: worst {scrolled} ms")
+    t.is_true(scrolled < budget_ceiling_ms)
+}
+
+fn annotate_numbered(count: i64, changed: i64) -> str[] {
+    var lines: str[] = []
+    for line in 0..count {
+        lines.push(if line == changed { "select changed" } else { "select {line}" })
+    }
+    lines
+}
+
+fn test_the_wheel_scrolls_over_the_lines_of_head_and_a_press_in_the_text_closes_them(t: *testing.T) {
+    let r = ed_rig(annotate_based(editing(text.join(annotate_numbered(80, 1), "\n")), annotate_numbered(80, -1), git.Blame {}))
+    shot(r)
+    ui.set_focus(r.cx, editor_key(1))
+    shot(r)
+    click(r, annotate_bar_x(80), annotate_line_y(1))
+    shot(r)
+    shot(r)
+    t.equal(annotate_blank_rows(ui.get(r.state), ed_tab(r), 80), 3)
+    let block = ui.bounds_of(r.cx, annotate_peek_id) ?? return t.fatal("the lines of HEAD are not drawn")
+    let line = ui.text_area_point_of(r.cx, editor_key(1), ui.TextPosition { line: 6, column: 0 }) ?? return t.fatal("line 7 is not drawn")
+    wheel_over(r, block.x + 60.0, block.y + annotate_row * 2.5, 0.0, annotate_row * 2.0)
+    shot(r)
+    let sc = shot(r)
+    let number = numbers_in(sc, 81)[0]
+    let level = ui.text_area_point_of(r.cx, editor_key(1), ui.TextPosition { line: ui.text_area_top_line(r.cx, editor_key(1)), column: 0 }) ?? return t.fatal("the first line is not drawn")
+    t.is_true(number.bounds.y > level.y - 6.0 && number.bounds.y < level.y + 6.0)
+    let moved = ui.text_area_point_of(r.cx, editor_key(1), ui.TextPosition { line: 6, column: 0 }) ?? return t.fatal("line 7 is not drawn")
+    t.is_true(ed_within(line.y - moved.y, annotate_row * 2.0))
+    let followed = ui.bounds_of(r.cx, annotate_peek_id) ?? return t.fatal("the lines of HEAD are not drawn")
+    t.is_true(ed_within(block.y - followed.y, annotate_row * 2.0))
+    click(r, moved.x + 20.0, moved.y + annotate_row * 0.5)
+    shot(r)
+    shot(r)
+    t.equal(ui.text_area_selection(r.cx, editor_key(1)).caret.line, 6)
+    t.is_true(ui.get(r.state).peek == none)
+}
+
+fn test_escape_in_another_tab_is_not_taken_by_lines_of_head_showing_in_the_first(t: *testing.T) {
+    let r = annotate_open("select 1\nselect two\nselect 3", ["select 1", "select 2", "select 3"])
+    click(r, annotate_bar_x(3), annotate_line_y(1))
+    shot(r)
+    let opened = tab_opened_blank(r.state)
+    opened()
+    shot(r)
+    t.is_false(annotate_peek_dismissed(r.state))
+}

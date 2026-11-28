@@ -1,0 +1,271 @@
+import core
+import mssql
+import pg
+import profiles
+import std/sql
+import std/testing
+import std/text
+
+const serve_wait_ms: i64 = 5000
+
+fn serve_dialect() -> sql.Dialect {
+    let types = sql.ColumnTypes { boolean: "", small: "", medium: "", large: "", unsigned_large: "", single: "", double: "", text: "", short_text: "", binary: "", enumeration: "", document: "", identity: "" }
+    let lock = sql.Lock { key: sql.LockKey.Absent, acquire: "", release: "" }
+    sql.Dialect { system: "fake", default_port: 0, placeholder_prefix: "@", numbered_placeholders: true, open_quote: 34, close_quote: 34, key_return: sql.KeyReturn.Skipped, paging: sql.Paging.Limit, types, upsert: sql.Upsert.Absent, table_guard: sql.TableGuard.IfNotExists, lock, begin_write: "" }
+}
+
+fn serve_column(kind: str) -> sql.Column {
+    sql.Column { name: "", kind, precision: 0, scale: 0, length: 0, table: 0, number: 0 }
+}
+
+fn serve_scalar(kind: str, value: sql.Value) -> sql.Rows {
+    sql.Rows { columns: [serve_column(kind)], rows: [[value]], count: 1 }
+}
+
+fn serve_answer(statement: str, open: i64) -> sql.Rows {
+    if text.contains(statement, "@@TRANCOUNT") {
+        return serve_scalar("bigint", sql.Value.Int(open))
+    }
+    if text.contains(statement, "now()") {
+        return serve_scalar("text", sql.Value.Text("{open}"))
+    }
+    serve_scalar("nvarchar", sql.Value.Text("master"))
+}
+
+fn serve_connection(open: i64, aborted: bool, executed: chan[str]) -> sql.Connection {
+    let query = fn(statement: str, parameters: sql.Value[]) -> sql.Rows ! sql.Error {
+        if aborted && text.contains(statement, "now()") {
+            fail sql.Error.Server([sql.Diagnostic { level: sql.Level.Failure, code: "25P02", message: "current transaction is aborted" }])
+        }
+        serve_answer(statement, open)
+    }
+    let each = fn(statement: str, parameters: sql.Value[], visit: fn(sql.Column[], sql.Value[]) -> bool) ! sql.Error {
+    }
+    let stream = fn(statement: str, parameters: sql.Value[], visit: fn(sql.Event) -> bool) ! sql.Error {
+        visit(sql.Event.Columns([serve_column("bigint")]))
+        visit(sql.Event.Row([sql.Value.Int(1)]))
+        visit(sql.Event.Done(some(1)))
+    }
+    let execute = fn(statement: str, parameters: sql.Value[]) -> i64 ! sql.Error {
+        select {
+            executed <- statement => {}
+            else => {}
+        }
+        0
+    }
+    let describe = fn(statement: str) -> sql.Description ! sql.Error {
+        sql.Description { columns: [], parameters: [] }
+    }
+    let on_notice = fn(receive: fn(sql.Notice)) {
+    }
+    let transaction = fn() ! sql.Error {
+    }
+    let nothing = fn() {
+    }
+    let handle = sql.ConnectionHandle { dialect: serve_dialect(), query, each, stream, execute, describe, stream_prepared: stream, cancel: nothing, on_notice, begin: transaction, commit: transaction, rollback: transaction, close: nothing }
+    sql.Connection { handle }
+}
+
+fn serve_sql_server(open: i64, executed: chan[str]) -> fn(profiles.Endpoint, *EngineLink) {
+    fn(endpoint: profiles.Endpoint, link: *EngineLink) {
+        using session = mssql.session_through(fn() -> sql.Connection ! mssql.SessionError {
+            serve_connection(open, false, executed)
+        }, false) catch {
+            e => {
+                let reason = mssql.describe_session_error(e)
+                engine_link_failed(link, reason)
+                return
+            }
+        }
+        engine_serve_sql_server_session(session, link)
+    }
+}
+
+fn serve_postgres_in(open: i64, aborted: bool, executed: chan[str]) -> fn(profiles.Endpoint, *EngineLink) {
+    fn(endpoint: profiles.Endpoint, link: *EngineLink) {
+        using session = pg.session_through(fn(listener: fn(sql.Notice)) -> sql.Connection ! pg.EndpointError {
+            serve_connection(open, aborted, executed)
+        }, false) catch {
+            e => {
+                let reason = pg.describe_endpoint_error(e)
+                engine_link_failed(link, reason)
+                return
+            }
+        }
+        engine_serve_postgres_session(session, link)
+    }
+}
+
+fn serve_postgres(open: i64, executed: chan[str]) -> fn(profiles.Endpoint, *EngineLink) {
+    serve_postgres_in(open, false, executed)
+}
+
+fn serve_reported(serve: fn(profiles.Endpoint, *EngineLink), endpoint: profiles.Endpoint, work: EngineWork) -> i64? {
+    let engine = engine_new(serve, fn(changed: *Engine) {})
+    let output = core.new_output()
+    let cancel = core.new_cancel()
+    let done = chan[i64](1)
+    let link = engine_link_for_endpoint(engine, "serve-test", "serve-test", endpoint)
+    let job = EngineJob { work, output, cancel, transactions: some(done) }
+    engine_submit(link, job)
+    var reported: i64? = none
+    select {
+        count = <-done => {
+            reported = count
+        }
+        after(serve_wait_ms) => {}
+    }
+    engine_link_release(engine, "serve-test")
+    core.release_output(output)
+    reported
+}
+
+fn test_a_sql_server_job_reports_the_transactions_its_session_left_open(t: *testing.T) {
+    let target = mssql.Target { server: "fake", database: "", user: "u", password: "p", read_only: false }
+    let work = EngineWork.Batches([mssql.Batch { text: "BEGIN TRANSACTION", line: 1, repeat: 1 }])
+    let reported = serve_reported(serve_sql_server(2, chan[str](16)), profiles.Endpoint.SqlServer(target), work)
+    t.equal(reported, some(2))
+}
+
+fn test_a_postgres_job_reports_the_transactions_its_session_left_open(t: *testing.T) {
+    let target = pg.Target { conninfo: "host=fake user=u", setup: "" }
+    let work = EngineWork.Script("BEGIN", 1)
+    let reported = serve_reported(serve_postgres(1, chan[str](16)), profiles.Endpoint.Postgres(target, "fake"), work)
+    t.equal(reported, some(1))
+}
+
+struct ServeTarget {
+    endpoint: profiles.Endpoint
+    work: EngineWork
+}
+
+fn serve_sql_server_target() -> ServeTarget {
+    let target = mssql.Target { server: "fake", database: "", user: "u", password: "p", read_only: false }
+    ServeTarget { endpoint: profiles.Endpoint.SqlServer(target), work: EngineWork.Batches([mssql.Batch { text: "SELECT 1", line: 1, repeat: 1 }]) }
+}
+
+fn serve_postgres_target() -> ServeTarget {
+    let target = pg.Target { conninfo: "host=fake user=u", setup: "" }
+    ServeTarget { endpoint: profiles.Endpoint.Postgres(target, "fake"), work: EngineWork.Script("SELECT 1", 1) }
+}
+
+fn serve_drained(executed: chan[str]) -> str[] {
+    var statements: str[] = []
+    for {
+        select {
+            statement = <-executed => {
+                statements.push(statement ?? "")
+            }
+            else => return statements
+        }
+    }
+}
+
+fn serve_sequence(serve: fn(profiles.Endpoint, *EngineLink), executed: chan[str], target: ServeTarget, modes: bool?[]) -> str[] {
+    let engine = engine_new(serve, fn(changed: *Engine) {})
+    let link = engine_link_for_endpoint(engine, "serve-test", "serve-test", target.endpoint)
+    for autocommit in modes {
+        let done = chan[i64](1)
+        let output = core.new_output()
+        engine_submit(link, EngineJob { work: target.work, output, cancel: core.new_cancel(), transactions: some(done), autocommit })
+        select {
+            <-done => {}
+            after(serve_wait_ms) => {}
+        }
+        core.release_output(output)
+    }
+    engine_link_release(engine, "serve-test")
+    serve_drained(executed)
+}
+
+fn serve_set(serve: fn(profiles.Endpoint, *EngineLink), executed: chan[str], target: ServeTarget, autocommit: bool?) -> str[] {
+    serve_sequence(serve, executed, target, [autocommit])
+}
+
+struct Ended {
+    statements: str[]
+    answer: EngineSettled?
+}
+
+fn serve_ended(serve: fn(profiles.Endpoint, *EngineLink), executed: chan[str], target: ServeTarget, commit: bool) -> Ended {
+    let engine = engine_new(serve, fn(changed: *Engine) {})
+    let done = chan[EngineSettled](1)
+    let link = engine_link_for_endpoint(engine, "{engine_tab_prefix}7", "serve-test", target.endpoint)
+    engine_submit(link, EngineJob { work: EngineWork.Ending(commit), output: core.new_output(), cancel: core.new_cancel(), ended: some(done) })
+    var answer: EngineSettled? = none
+    select {
+        settled = <-done => {
+            answer = settled
+        }
+        after(serve_wait_ms) => {}
+    }
+    engine_link_release(engine, "{engine_tab_prefix}7")
+    Ended { statements: serve_drained(executed), answer }
+}
+
+fn serve_ended_cleanly(ended: Ended) -> bool {
+    let answer = ended.answer ?? return false
+    answer.failure == none
+}
+
+fn serve_ended_committed(ended: Ended) -> bool {
+    let answer = ended.answer ?? return false
+    answer.committed
+}
+
+fn test_a_sql_server_run_in_manual_commit_turns_implicit_transactions_on_first(t: *testing.T) {
+    let executed = chan[str](16)
+    let statements = serve_set(serve_sql_server(0, executed), executed, serve_sql_server_target(), some(false))
+    t.equal_slice(statements, ["SET IMPLICIT_TRANSACTIONS ON"])
+}
+
+fn test_a_sql_server_session_taken_from_manual_commit_back_to_auto_commit_turns_implicit_transactions_off(t: *testing.T) {
+    let executed = chan[str](16)
+    let statements = serve_sequence(serve_sql_server(0, executed), executed, serve_sql_server_target(), [some(false), some(true)])
+    t.equal_slice(statements, ["SET IMPLICIT_TRANSACTIONS ON", "SET IMPLICIT_TRANSACTIONS OFF"])
+}
+
+fn test_a_sql_server_run_in_auto_commit_or_without_a_mode_leaves_implicit_transactions_alone(t: *testing.T) {
+    let executed = chan[str](16)
+    t.equal_slice(serve_set(serve_sql_server(0, executed), executed, serve_sql_server_target(), some(true)), [])
+    t.equal_slice(serve_set(serve_sql_server(0, executed), executed, serve_sql_server_target(), none), [])
+}
+
+fn test_a_postgres_run_in_manual_commit_begins_a_transaction_only_when_none_is_open(t: *testing.T) {
+    let executed = chan[str](16)
+    t.equal_slice(serve_set(serve_postgres(0, executed), executed, serve_postgres_target(), some(false)), ["BEGIN"])
+    t.equal_slice(serve_set(serve_postgres(1, executed), executed, serve_postgres_target(), some(false)), [])
+    t.equal_slice(serve_set(serve_postgres(0, executed), executed, serve_postgres_target(), some(true)), [])
+}
+
+fn test_ending_a_sql_server_transaction_commits_or_rolls_back_the_session_without_running_the_script(t: *testing.T) {
+    let executed = chan[str](16)
+    let committed = serve_ended(serve_sql_server(1, executed), executed, serve_sql_server_target(), true)
+    t.equal_slice(committed.statements, ["WHILE @@TRANCOUNT > 0 COMMIT TRANSACTION"])
+    t.is_true(serve_ended_cleanly(committed))
+    t.is_true(serve_ended_committed(committed))
+    let rolled = serve_ended(serve_sql_server(1, executed), executed, serve_sql_server_target(), false)
+    t.equal_slice(rolled.statements, ["IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION"])
+    t.is_true(serve_ended_cleanly(rolled))
+    t.is_false(serve_ended_committed(rolled))
+}
+
+fn test_ending_a_postgres_transaction_commits_or_rolls_back_the_session_without_running_the_script(t: *testing.T) {
+    let executed = chan[str](16)
+    let committed = serve_ended(serve_postgres(1, executed), executed, serve_postgres_target(), true)
+    t.equal_slice(committed.statements, ["COMMIT"])
+    t.is_true(serve_ended_cleanly(committed))
+    t.is_true(serve_ended_committed(committed))
+    let rolled = serve_ended(serve_postgres(1, executed), executed, serve_postgres_target(), false)
+    t.equal_slice(rolled.statements, ["ROLLBACK"])
+    t.is_true(serve_ended_cleanly(rolled))
+    t.is_false(serve_ended_committed(rolled))
+}
+
+fn test_committing_a_failed_postgres_transaction_reports_the_roll_back_the_server_made(t: *testing.T) {
+    let executed = chan[str](16)
+    let ended = serve_ended(serve_postgres_in(1, true, executed), executed, serve_postgres_target(), true)
+    t.equal_slice(ended.statements, ["COMMIT"])
+    t.is_true(serve_ended_cleanly(ended))
+    t.is_false(serve_ended_committed(ended))
+}

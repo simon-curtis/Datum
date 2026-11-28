@@ -1,0 +1,212 @@
+import core
+import std/os
+import std/testing
+import std/text
+import std/time
+import std/time/duration
+
+const live_variable = "DATUM_TEST_MSSQL"
+
+fn target_from(connection: str) -> Target {
+    var target = Target { server: "", database: "master", user: "", password: "", read_only: false }
+    for pair in text.split(connection, ';') {
+        let cut = text.cut(pair, "=")
+        if !cut.found {
+            continue
+        }
+        let key = text.lower(text.trim(cut.before))
+        apply_setting(mut target, key, cut.after)
+    }
+    target
+}
+
+fn apply_setting(mut target: Target, key: str, value: str) {
+    if key == "server" || key == "data source" {
+        target.server = value
+    } else if key == "database" || key == "initial catalog" {
+        target.database = value
+    } else if key == "user" || key == "user id" || key == "uid" {
+        target.user = value
+    } else if key == "password" || key == "pwd" {
+        target.password = value
+    }
+}
+
+fn live_target(t: *testing.T) -> Target {
+    let connection = os.env(live_variable) ?? ""
+    if connection == "" {
+        t.skip("needs {live_variable}, a connection string such as Server=host\\instance or Server=host;User=name;Password=secret")
+    }
+    target_from(connection)
+}
+
+fn cancel_after(cancel: *core.Cancel, milliseconds: i64) {
+    time.sleep_for(duration.milliseconds(milliseconds))
+    core.cancel_request(cancel)
+}
+
+fn test_errors_carry_file_lines_and_execution_continues(t: *testing.T) {
+    let target = live_target(t)
+    using session = session_open(target) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    let output = core.new_output()
+    defer core.release_output(output)
+    let script = [
+        batch_of("PRINT 'one'\nSELECT 1 AS a UNION ALL SELECT 2", 1)
+        Batch { text: "\nSELECT 1/0", line: 4, repeat: 2 }
+        batch_of("USE tempdb", 7)
+    ]
+    let outcome = session_run(session, script, output, core.new_cancel())
+    let summary = summary_of(output)
+    t.equal(outcome, core.Outcome.Completed)
+    t.equal(summary.messages, u64(2))
+    t.equal(summary.errors, u64(2))
+    t.equal(summary.rows, u64(2))
+    t.equal(summary.database, "tempdb")
+    t.equal(error_lines(output).len, 2)
+    t.equal(error_lines(output)[0], 5)
+    t.equal(error_lines(output)[1], 5)
+}
+
+fn test_cancel_stops_a_wait_and_sends_no_further_batch(t: *testing.T) {
+    let target = live_target(t)
+    using session = session_open(target) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    let output = core.new_output()
+    defer core.release_output(output)
+    let cancel = core.new_cancel()
+    spawn cancel_after(cancel, 500)
+    let started = time.now_millis()
+    let outcome = session_run(session, [batch_of("WAITFOR DELAY '00:10:00'", 3), batch_of("PRINT 'after'", 5)], output, cancel)
+    let waited = time.now_millis() - started
+    t.equal(outcome, core.Outcome.Cancelled(3))
+    t.is_true(waited < 3000)
+    t.equal(summary_of(output).messages, u64(0))
+}
+
+fn test_an_open_transaction_is_counted_and_rolled_back(t: *testing.T) {
+    let target = live_target(t)
+    using session = session_open(target) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    let output = core.new_output()
+    defer core.release_output(output)
+    session_run(session, [batch_of("BEGIN TRANSACTION", 1)], output, core.new_cancel())
+    let open = session_transaction_count(session) catch { e => t.must(e, i64(-1)) }
+    session_end_transaction(session, false) catch { e => t.fatal(describe_session_error(e)) }
+    let closed = session_transaction_count(session) catch { e => t.must(e, i64(-1)) }
+    t.equal(open, 1)
+    t.equal(closed, 0)
+}
+
+fn test_read_only_sessions_write_only_temporary_tables_and_refuse_before_running(t: *testing.T) {
+    var target = live_target(t)
+    target.read_only = true
+    using session = session_open(target) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    let scratch = core.new_output()
+    defer core.release_output(scratch)
+    let temporary = session_run(session, [batch_of("CREATE TABLE #scratch (a int);\nINSERT INTO #scratch VALUES (1);\nSELECT a FROM #scratch", 1)], scratch, core.new_cancel())
+    t.equal(temporary, core.Outcome.Completed)
+    t.equal(summary_of(scratch).errors, u64(0))
+    let output = core.new_output()
+    defer core.release_output(output)
+    let outcome = session_run(session, [batch_of("PRINT 'before'", 1), batch_of("SELECT 1\nCREATE TABLE tempdb.dbo.datum_read_only_probe (a int)", 3)], output, core.new_cancel())
+    let summary = summary_of(output)
+    t.equal(outcome, core.Outcome.Completed)
+    t.equal(summary.messages, u64(0))
+    t.equal(summary.rows, u64(0))
+    t.equal(error_lines(output).len, 1)
+    t.equal(error_lines(output)[0], 4)
+}
+
+fn test_the_session_names_itself_its_database_and_performs_statements(t: *testing.T) {
+    let target = live_target(t)
+    using session = session_open(target) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    let id = session_id(session) catch { e => t.must(e, i64(-1)) }
+    t.is_true(id > 0)
+    t.equal(session_database(session), target.database)
+    session_use_database(session, "tempdb") catch { e => t.fatal(describe_session_error(e)) }
+    t.equal(session_database(session), "tempdb")
+    var notes: str[] = []
+    let errors = session_perform(session, "PRINT 'a'; SELECT 1/0", core.new_cancel(), fn(note: str) { notes.push(note) }) catch { e => t.must(e, u32(99)) }
+    t.equal(errors, u32(1))
+    t.equal(notes.len, 2)
+    t.equal(notes[0], "a")
+    t.contains(notes[1], "Divide by zero")
+    session_implicit_transactions(session, true) catch { e => t.fatal(describe_session_error(e)) }
+    let output = core.new_output()
+    defer core.release_output(output)
+    session_run(session, [batch_of("CREATE TABLE #implicit (a int)", 1)], output, core.new_cancel())
+    let open = session_transaction_count(session) catch { e => t.must(e, i64(-1)) }
+    session_end_transaction(session, false) catch { e => t.fatal(describe_session_error(e)) }
+    session_implicit_transactions(session, false) catch { e => t.fatal(describe_session_error(e)) }
+    t.equal(open, 1)
+}
+
+fn test_a_failed_statement_records_its_message_but_no_rows_or_count(t: *testing.T) {
+    let target = live_target(t)
+    using session = session_open(target) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    let output = core.new_output()
+    defer core.release_output(output)
+    let statements = "CREATE TABLE #failed (a int NOT NULL); INSERT INTO #failed VALUES (NULL); INSERT INTO #failed VALUES (1); SELECT 1/0; SELECT 3 AS c"
+    session_run(session, [batch_of(statements, 1)], output, core.new_cancel())
+    var shape: str[] = []
+    for entry in entries_of(output) {
+        match entry {
+            Message(_, _, code, _, _) => shape.push(code)
+            Rows(count) => shape.push("rows {count}")
+            Affected(count) => shape.push("affected {count}")
+            _ => {}
+        }
+    }
+    t.equal_slice(shape, ["515", "3621", "affected 1", "8134", "rows 1"])
+}
+
+fn test_a_raised_error_does_not_hide_the_next_count(t: *testing.T) {
+    let target = live_target(t)
+    using session = session_open(target) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    let output = core.new_output()
+    defer core.release_output(output)
+    let statements = "CREATE TABLE #raised (a int); RAISERROR('x', 16, 1); INSERT INTO #raised VALUES (1)"
+    session_run(session, [batch_of(statements, 1)], output, core.new_cancel())
+    var shape: str[] = []
+    for entry in entries_of(output) {
+        match entry {
+            Message(_, _, code, _, _) => shape.push(code)
+            Affected(count) => shape.push("affected {count}")
+            _ => {}
+        }
+    }
+    t.equal_slice(shape, ["50000", "affected 1"])
+}

@@ -1,0 +1,208 @@
+import islands = std/ui/islands
+import std/testing
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+const dashboard_test_id: str = "dash-window"
+
+struct DashboardRig {
+    tr: TreeRig
+    key: str
+}
+
+fn dashboard_rig() -> DashboardRig {
+    let tr = tree_sql_rig(dashboard_test_id)
+    tree_connected(tr)
+    DashboardRig { tr, key: dashboard_key(dashboard_test_id, none) }
+}
+
+fn dashboard_window_of(d: DashboardRig) -> ui.Window {
+    tool_shown(ui.get(d.tr.r.state), d.key) ?? panic("the dashboard is not open")
+}
+
+fn dashboard_rig_of(d: DashboardRig) -> Rig {
+    let s = ui.get(d.tr.r.state)
+    let dash = s.dashboards[d.key] ?? panic("the dashboard is not registered")
+    Rig { cx: ui.window_context(dashboard_window_of(d)), state: d.tr.r.state, paint: tool_painter(d.tr.r.state, d.key, dashboard_view_of(d.tr.r.state, dash)) }
+}
+
+fn dashboard_held(d: DashboardRig) -> Dashboard {
+    let s = ui.get(d.tr.r.state)
+    let dash = s.dashboards[d.key] ?? panic("the dashboard is not registered")
+    ui.get(dash)
+}
+
+fn dashboard_polled_once(d: DashboardRig) -> bool {
+    engine_eventually(dashboard_rig_of(d), fn() -> bool { !dashboard_held(d).waiting })
+}
+
+fn dashboard_escape(r: Rig) {
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(platform.NamedKey.Escape) }))
+    shot(r)
+}
+
+fn test_choosing_dashboard_opens_one_window_and_asking_again_shows_the_other_page_in_it(t: *testing.T) {
+    let d = dashboard_rig()
+    defer tree_sql_forgotten(dashboard_test_id)
+    dashboard_opened(d.tr.r.state, dashboard_test_id, none, DashboardPage.Sessions)
+    let first = dashboard_window_of(d)
+    t.equal(dashboard_held(d).page, DashboardPage.Sessions)
+    dashboard_opened(d.tr.r.state, dashboard_test_id, none, DashboardPage.Locks)
+    t.is_true(dashboard_window_of(d) == first)
+    t.equal(dashboard_held(d).page, DashboardPage.Locks)
+    ui.close_window(first)
+}
+
+fn test_the_window_draws_its_pages_its_filter_and_the_live_strip(t: *testing.T) {
+    let d = dashboard_rig()
+    defer tree_sql_forgotten(dashboard_test_id)
+    dashboard_opened(d.tr.r.state, dashboard_test_id, none, DashboardPage.Sessions)
+    let r = dashboard_rig_of(d)
+    shot(r)
+    t.is_some(ui.bounds_of(r.cx, dashboard_body_id))
+    t.is_some(ui.bounds_of(r.cx, dashboard_filter_id))
+    t.is_some(ui.bounds_of(r.cx, dashboard_live_id))
+    t.is_some(ui.bounds_of(r.cx, dashboard_page_id(DashboardPage.Health)))
+    t.is_none(ui.bounds_of(d.tr.r.cx, dashboard_body_id))
+    t.equal(ui.focused(r.cx), dashboard_body_id)
+    ui.close_window(dashboard_window_of(d))
+}
+
+fn test_opening_polls_once_and_a_tick_while_that_poll_is_out_asks_nothing_more(t: *testing.T) {
+    let d = dashboard_rig()
+    defer tree_sql_forgotten(dashboard_test_id)
+    dashboard_opened(d.tr.r.state, dashboard_test_id, none, DashboardPage.Sessions)
+    let dash = ui.get(d.tr.r.state).dashboards[d.key] ?? panic("the dashboard is not registered")
+    let opened = ui.get(dash)
+    t.is_true(opened.waiting)
+    dashboard_tick_now(d.tr.r.state, dash)
+    dashboard_tick_now(d.tr.r.state, dash)
+    t.equal(ui.get(dash).ticks, opened.ticks)
+    t.is_true(dashboard_polled_once(d))
+    dashboard_tick_now(d.tr.r.state, dash)
+    t.equal(ui.get(dash).ticks, opened.ticks + 1)
+    ui.close_window(dashboard_window_of(d))
+}
+
+fn test_closing_the_window_stops_its_loop_and_forgets_its_state(t: *testing.T) {
+    let d = dashboard_rig()
+    defer tree_sql_forgotten(dashboard_test_id)
+    dashboard_opened(d.tr.r.state, dashboard_test_id, none, DashboardPage.Sessions)
+    t.is_some(ui.get(d.tr.r.state).dashboards[d.key])
+    ui.close_window(dashboard_window_of(d))
+    let forgotten = engine_eventually(d.tr.r, fn() -> bool { ui.get(d.tr.r.state).dashboards[d.key] == none })
+    t.is_true(forgotten)
+}
+
+fn test_ending_a_session_asks_first_and_escape_closes_that_question_before_the_window(t: *testing.T) {
+    let d = dashboard_rig()
+    defer tree_sql_forgotten(dashboard_test_id)
+    dashboard_opened(d.tr.r.state, dashboard_test_id, none, DashboardPage.Sessions)
+    let r = dashboard_rig_of(d)
+    shot(r)
+    let dash = ui.get(d.tr.r.state).dashboards[d.key] ?? panic("the dashboard is not registered")
+    dashboard_effect_run(d.tr.r.state, dash, r.cx, DashboardEffect.Confirm("", "57"))
+    shot(r)
+    t.is_true(ui.overlay_open(r.cx, dashboard_confirm_id))
+    dashboard_escape(r)
+    t.is_false(ui.overlay_open(r.cx, dashboard_confirm_id))
+    t.is_true(ui.is_open(dashboard_window_of(d)))
+    dashboard_escape(r)
+    t.is_none(tool_shown(ui.get(d.tr.r.state), d.key))
+}
+
+fn test_a_page_that_answered_draws_its_rows_in_a_sheet_and_the_filter_narrows_them(t: *testing.T) {
+    let d = dashboard_rig()
+    defer tree_sql_forgotten(dashboard_test_id)
+    dashboard_opened(d.tr.r.state, dashboard_test_id, none, DashboardPage.Sessions)
+    let r = dashboard_rig_of(d)
+    t.is_true(dashboard_polled_once(d))
+    let dash = ui.get(d.tr.r.state).dashboards[d.key] ?? panic("the dashboard is not registered")
+    let held = ui.get(dash)
+    let answer = DashboardResult { table: some(dashboard_canned(["session_id", "command"], [["57", "SELECT"], ["58", "UPDATE"]])) }
+    ui.update(dash, fn(c: Dashboard) -> Dashboard { dashboard_applied(c, DashboardPolled { page: held.page, chosen: held.chosen, results: [answer], sample: none }) })
+    shot(r)
+    t.is_some(ui.bounds_of(r.cx, dashboard_table_id(0)))
+    ui.update(dash, fn(c: Dashboard) -> Dashboard { dashboard_filtered(c, "update") })
+    shot(r)
+    t.equal(ui.get(dash).sections[0].rows.table.rows.len, 1)
+    ui.close_window(dashboard_window_of(d))
+}
+
+fn test_delete_on_the_selected_session_row_asks_before_ending_it_and_only_that_row(t: *testing.T) {
+    let d = dashboard_rig()
+    defer tree_sql_forgotten(dashboard_test_id)
+    dashboard_opened(d.tr.r.state, dashboard_test_id, none, DashboardPage.Sessions)
+    let r = dashboard_rig_of(d)
+    t.is_true(dashboard_polled_once(d))
+    let dash = ui.get(d.tr.r.state).dashboards[d.key] ?? panic("the dashboard is not registered")
+    let held = ui.get(dash)
+    let answer = DashboardResult { table: some(dashboard_canned(["session_id", "command"], [["57", "SELECT"], ["58", "UPDATE"]])) }
+    ui.update(dash, fn(c: Dashboard) -> Dashboard { dashboard_applied(c, DashboardPolled { page: held.page, chosen: held.chosen, results: [answer], sample: none }) })
+    shot(r)
+    ui.set_focus(r.cx, dashboard_table_id(0))
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(platform.NamedKey.Delete) }))
+    shot(r)
+    t.is_false(ui.overlay_open(r.cx, dashboard_confirm_id))
+    t.is_none(dashboard_key_effect(ui.get(dash), 0, DashboardKey.Delete))
+    let at = islands.SheetAt { row: 1, column: 0 }
+    ui.update(dash, fn(c: Dashboard) -> Dashboard {
+        dashboard_sheet_edited(c, 0, fn(sheet: islands.SheetState) -> islands.SheetState {
+            var next = sheet
+            next.cell = some(at)
+            next.anchor = some(at)
+            return next
+        })
+    })
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(platform.NamedKey.Delete) }))
+    shot(r)
+    t.is_true(ui.overlay_open(r.cx, dashboard_confirm_id))
+    let effect = dashboard_key_effect(ui.get(dash), 0, DashboardKey.Delete) ?? DashboardEffect.Confirm("", "")
+    let asked = match effect {
+        Confirm(function, pid) => dashboard_confirm(held.kind, function, pid)
+        _ => dashboard_confirm(held.kind, "", "")
+    }
+    t.equal(asked.title, "End session 58?")
+    dashboard_escape(r)
+    t.is_false(ui.overlay_open(r.cx, dashboard_confirm_id))
+    ui.close_window(dashboard_window_of(d))
+}
+
+fn dashboard_menu_opened_on(dash: ui.Signal[Dashboard], row: i64) {
+    ui.update(dash, fn(c: Dashboard) -> Dashboard {
+        dashboard_sheet_edited(c, 0, fn(sheet: islands.SheetState) -> islands.SheetState {
+            var next = sheet
+            next.menu = some(islands.SheetMenu { kind: islands.SheetMenuKind.Cell, row })
+            return next
+        })
+    })
+    islands.show_menu(ui.get(dash).menus[0], geometry.Point {})
+}
+
+fn dashboard_sessions_answered(dash: ui.Signal[Dashboard], pids: str[]) {
+    var rows: str[][] = []
+    for pid in pids {
+        rows.push([pid, "UPDATE"])
+    }
+    let answer = DashboardResult { table: some(dashboard_canned(["session_id", "command"], rows)) }
+    ui.update(dash, fn(c: Dashboard) -> Dashboard { dashboard_applied(c, DashboardPolled { page: c.page, chosen: c.chosen, results: [answer], sample: none }) })
+    dashboard_menus_settled(dash)
+}
+
+fn test_a_poll_keeps_the_row_menu_open_while_its_row_remains_and_closes_it_when_the_row_is_gone(t: *testing.T) {
+    let d = dashboard_rig()
+    defer tree_sql_forgotten(dashboard_test_id)
+    dashboard_opened(d.tr.r.state, dashboard_test_id, none, DashboardPage.Sessions)
+    t.is_true(dashboard_polled_once(d))
+    let dash = ui.get(d.tr.r.state).dashboards[d.key] ?? panic("the dashboard is not registered")
+    dashboard_sessions_answered(dash, ["57", "58"])
+    dashboard_menu_opened_on(dash, 1)
+    dashboard_sessions_answered(dash, ["56", "57", "58"])
+    t.is_true(islands.menu_is_open(ui.get(dash).menus[0]))
+    let menu = ui.get(dash).sections[0].sheet.menu ?? panic("the menu closed")
+    t.equal(menu.row, 2)
+    dashboard_sessions_answered(dash, ["56", "57"])
+    t.is_false(islands.menu_is_open(ui.get(dash).menus[0]))
+    ui.close_window(dashboard_window_of(d))
+}

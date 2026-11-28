@@ -1,0 +1,75 @@
+import core
+
+fn checks_unanswered(failure: str?) -> bool {
+    let reason = failure ?? return false
+    core.is_unanswered(reason)
+}
+
+fn checks_failure(answer: core.Answer[core.Table]) -> str {
+    answer.failure ?? "The request was dropped"
+}
+
+/// Runs each check of `checks` through `ask`, in `scope` and for `database_name`, and gathers what they find. A check the server cannot answer becomes a finding that says it was not checked; a server that stops answering ends the run with that failure.
+pub fn run_checks(checks: Check[], scope: str, database_name: str, ask: fn(str) -> core.Answer[core.Table]) -> core.Answer[Finding[]] {
+    var found: Finding[] = []
+    for check in checks {
+        let answer = ask(check_sql(check, scope, database_name))
+        match answer.value {
+            some(table) => {
+                for finding in findings_of(check, table.rows) {
+                    found.push(finding)
+                }
+            }
+            none => {
+                if checks_unanswered(answer.failure) {
+                    return core.unanswered_by[Finding[]](checks_failure(answer))
+                }
+                found.push(unchecked(check, checks_failure(answer)))
+            }
+        }
+    }
+    core.answered(found)
+}
+
+/// The health check of a server: every server check, most urgent first.
+pub fn health_check(ask: fn(str) -> core.Answer[core.Table]) -> core.Answer[Finding[]] {
+    let ran = run_checks(health_checks(), "", "", ask)
+    let found = ran.value ?? return ran
+    core.answered(sorted_findings(found))
+}
+
+/// The index review of `database`: the index checks, then the duplicate and overlapping indexes its keys show, most urgent first. Failing to read the keys fails the review.
+pub fn index_review(database: str, ask: fn(str) -> core.Answer[core.Table]) -> core.Answer[Finding[]] {
+    let scope = identifier(database)
+    let name = literal(database)
+    let ran = run_checks(index_checks(), scope, name, ask)
+    var found = ran.value ?? return ran
+    let keys = ask(index_keys_query(scope, name))
+    let table = keys.value ?? return core.unanswered_by[Finding[]](checks_failure(keys))
+    for finding in overlapping(table.rows) {
+        found.push(finding)
+    }
+    core.answered(sorted_findings(found))
+}
+
+/// The sample of what is slow now, taken through `ask`.
+pub fn sample_taken(ask: fn(str) -> core.Answer[core.Table]) -> core.Answer[Sample] {
+    let answer = ask(sample_query())
+    let table = answer.value ?? return core.unanswered_by[Sample](checks_failure(answer))
+    core.answered(sample_from_rows(table.rows))
+}
+
+/// The deadlocks the system_health session recorded, as a table, read through `ask`.
+pub fn deadlocks_read(ask: fn(str) -> core.Answer[core.Table]) -> core.Answer[core.Table] {
+    let answer = ask(deadlocks_query)
+    let table = answer.value ?? return answer
+    var events: str[] = []
+    for row in table.rows {
+        if row.len == 0 {
+            continue
+        }
+        let event = row[0].value ?? continue
+        events.push(event)
+    }
+    core.answered(deadlock_table(events))
+}

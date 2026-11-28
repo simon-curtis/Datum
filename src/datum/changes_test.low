@@ -1,0 +1,566 @@
+import app
+import git
+import islands = std/ui/islands
+import sql
+import std/file
+import std/filepath
+import std/testing
+import std/text
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+import std/ui/scene
+
+fn chg_side(path: str, note: str?) -> ChangeSide {
+    ChangeSide { title: filepath.base(path), note, path: some(path), source: ChangeSource.Text("") }
+}
+
+fn chg_compared(tabs: Tabs) -> Tabs {
+    changes_shown(tabs, chg_side("C:\\r\\a.sql", some("HEAD")), chg_side("C:\\r\\a.sql", some("Index")), sql.Dialect.TSql)
+}
+
+fn chg_shell(count: i64) -> Shell {
+    with_tabs(initial(), chg_compared(blank_tabs(count)))
+}
+
+fn chg_summary(tabs: Tabs) -> str {
+    let held = tabs.changes.open ?? return ""
+    changes_summary(held.load)
+}
+
+fn chg_empty() -> ChangesDiff {
+    ChangesDiff { left: [], right: [], left_starts: [], right_starts: [], rows: [], hunks: [] }
+}
+
+fn chg_diff(t: *testing.T, pair: ChangePair) -> ChangesDiff {
+    let load = changes_loaded(pair.left.source, pair.right.source, sql.Dialect.TSql)
+    match load {
+        Ready(found) => found
+        Failed(problem) => {
+            t.fatal("the comparison failed: {problem}")
+            chg_empty()
+        }
+        Loading => chg_empty()
+    }
+}
+
+fn chg_load(r: ScmRig) -> ChangesLoad {
+    let held = ui.get(r.state).tabs.changes.open ?? return ChangesLoad.Loading
+    held.load
+}
+
+fn chg_await(t: *testing.T, r: ScmRig) -> ChangesDiff {
+    for _ in 0..400 {
+        scm_shot(r)
+        match chg_load(r) {
+            Ready(found) => return found
+            Failed(problem) => t.fatal("the comparison failed: {problem}")
+            Loading => {}
+        }
+        sleep(20)
+    }
+    t.fatal("the comparison did not finish")
+    chg_empty()
+}
+
+fn chg_fixture(t: *testing.T) -> ScmFixture {
+    let fixture = scm_fixture(t)
+    scm_write(t, fixture.repository, "a.sql", "one\n")
+    scm_write(t, fixture.repository, "gone.sql", "bye\n")
+    git.commit(fixture.repository, "First", true) catch { e => t.error(git.describe(e)) }
+    scm_write(t, fixture.repository, "a.sql", "two\n")
+    scm_staged(t, fixture.repository, ["a.sql"])
+    scm_write(t, fixture.repository, "a.sql", "three\n")
+    fixture
+}
+
+fn chg_change(area: git.Area, status: git.Status, path: str) -> git.Change {
+    git.Change { area, status, path }
+}
+
+fn chg_rows(rows: ChangeRow[]) -> ChangesLoad {
+    ChangesLoad.Ready(ChangesDiff { left: [], right: [], left_starts: [], right_starts: [], rows, hunks: changes_hunks(rows) })
+}
+
+fn chg_row(kind: ChangeKind) -> ChangeRow {
+    ChangeRow { kind }
+}
+
+fn chg_chip_selected(r: Rig) -> bool {
+    let look = islands.default_theme()
+    let sc = shot(r)
+    let place = ui.bounds_of(r.cx, changes_chip_id) ?? return false
+    for q in sc.quads {
+        if is_colour(q.background, look.rail_selected) && near(q.bounds.x, place.x) && near(q.bounds.y, place.y) {
+            return true
+        }
+    }
+    false
+}
+
+fn chg_escape(r: Rig) {
+    shot(r)
+    ui.set_focus(r.cx, changes_view_id)
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(platform.NamedKey.Escape) }))
+    shot(r)
+}
+
+fn chg_active_title(r: Rig) -> str {
+    let tab = tabs_active(ui.get(r.state).tabs) ?? return ""
+    tab.document.title
+}
+
+fn test_a_staged_change_compares_head_with_the_index(t: *testing.T) {
+    let fixture = chg_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let pair = changes_pair(fixture.repository, chg_change(git.Area.Staged, git.Status.Modified, "a.sql"), none)
+    t.equal(pair.left.note ?? "", "HEAD")
+    t.equal(pair.right.note ?? "", "Index")
+    let found = chg_diff(t, pair)
+    t.equal_slice(found.left, ["one"])
+    t.equal_slice(found.right, ["two"])
+}
+
+fn test_an_unstaged_change_compares_the_index_with_the_working_tree(t: *testing.T) {
+    let fixture = chg_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let pair = changes_pair(fixture.repository, chg_change(git.Area.Changes, git.Status.Modified, "a.sql"), none)
+    t.equal(pair.left.note ?? "", "Index")
+    t.equal(pair.right.note ?? "", "Working tree")
+    let found = chg_diff(t, pair)
+    t.equal_slice(found.left, ["two"])
+    t.equal_slice(found.right, ["three"])
+}
+
+fn test_a_new_file_has_an_empty_left_side(t: *testing.T) {
+    let fixture = chg_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    scm_write(t, fixture.repository, "fresh.sql", "new\n")
+    let untracked = changes_pair(fixture.repository, chg_change(git.Area.Changes, git.Status.Untracked, "fresh.sql"), none)
+    t.equal(untracked.left.note ?? "", "New")
+    let loose = chg_diff(t, untracked)
+    t.equal(loose.left.len, 0)
+    t.equal_slice(loose.right, ["new"])
+    scm_staged(t, fixture.repository, ["fresh.sql"])
+    let added = changes_pair(fixture.repository, chg_change(git.Area.Staged, git.Status.Added, "fresh.sql"), none)
+    t.equal(added.left.note ?? "", "New")
+    t.equal(added.right.note ?? "", "Index")
+    let staged = chg_diff(t, added)
+    t.equal(staged.left.len, 0)
+    t.equal_slice(staged.right, ["new"])
+}
+
+fn test_a_deleted_file_has_an_empty_right_side(t: *testing.T) {
+    let fixture = chg_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    file.remove(git.file_path(fixture.repository, "gone.sql")) catch { e => t.error("gone.sql was not removed: {e}") }
+    let unstaged = changes_pair(fixture.repository, chg_change(git.Area.Changes, git.Status.Deleted, "gone.sql"), none)
+    t.equal(unstaged.left.note ?? "", "Index")
+    t.equal(unstaged.right.note ?? "", "Deleted")
+    let working = chg_diff(t, unstaged)
+    t.equal_slice(working.left, ["bye"])
+    t.equal(working.right.len, 0)
+    scm_staged(t, fixture.repository, ["gone.sql"])
+    let removed = changes_pair(fixture.repository, chg_change(git.Area.Staged, git.Status.Deleted, "gone.sql"), none)
+    t.equal(removed.left.note ?? "", "HEAD")
+    t.equal(removed.right.note ?? "", "Deleted")
+    let staged = chg_diff(t, removed)
+    t.equal_slice(staged.left, ["bye"])
+    t.equal(staged.right.len, 0)
+}
+
+fn test_a_staged_rename_reads_the_old_path_from_head(t: *testing.T) {
+    let fixture = chg_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let renamed = git.Change { area: git.Area.Staged, status: git.Status.Renamed, path: "b.sql", original: some("gone.sql") }
+    let pair = changes_pair(fixture.repository, renamed, none)
+    t.equal(pair.left.path ?? "", git.file_path(fixture.repository, "gone.sql"))
+    t.equal(pair.right.path ?? "", git.file_path(fixture.repository, "b.sql"))
+    t.equal(pair.left.note ?? "", "HEAD")
+    t.equal(changes_title(pair.left, pair.right), "gone.sql ↔ b.sql")
+}
+
+fn test_the_open_tabs_unsaved_text_is_the_working_side(t: *testing.T) {
+    let fixture = chg_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(none)
+    scm_hosted(r)
+    var document = app.untitled_document("a.sql", "").document
+    app.place_document(mut document, git.file_path(fixture.repository, "a.sql"))
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, tabs_added(s.tabs, document, "unsaved\n", none)) })
+    changes_open(r.state, fixture.repository, chg_change(git.Area.Changes, git.Status.Modified, "a.sql"))
+    let found = chg_await(t, r)
+    t.equal_slice(found.left, ["two"])
+    t.equal_slice(found.right, ["unsaved"])
+}
+
+fn test_without_an_open_tab_the_working_side_is_read_from_disk(t: *testing.T) {
+    let fixture = chg_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(none)
+    scm_hosted(r)
+    changes_open(r.state, fixture.repository, chg_change(git.Area.Changes, git.Status.Modified, "a.sql"))
+    let found = chg_await(t, r)
+    t.equal_slice(found.right, ["three"])
+    let held = ui.get(r.state).tabs.changes.open ?? ChangesState { left: chg_side("", none), right: chg_side("", none), title: "" }
+    t.equal(held.title, "a.sql · Index ↔ Working tree")
+}
+
+fn test_a_path_that_cannot_be_read_fails_the_comparison_with_the_reason(t: *testing.T) {
+    let folder = scm_temporary(t)
+    defer file.remove_all(folder) or {}
+    let load = changes_loaded(ChangeSource.Disk("{folder}/missing.sql"), ChangeSource.Text(""), sql.Dialect.TSql)
+    match load {
+        Failed(problem) => t.is_true(problem.len > 0)
+        _ => t.fatal("the comparison should have failed")
+    }
+}
+
+fn test_a_title_names_the_file_once_and_only_what_tells_the_sides_apart(t: *testing.T) {
+    let folder = "D:\\work\\shop\\Source\\Databases\\Billing\\Seed Files\\Reports"
+    let older = chg_side("{folder}\\Version 1.0.2\\Deploy.sql", none)
+    let newer = chg_side("{folder}\\Version 1.0.3\\Deploy.sql", none)
+    t.equal(changes_title(older, newer), "Deploy.sql · …\\Version 1.0.2 ↔ …\\Version 1.0.3")
+    let saved = chg_side("{folder}\\Version 1.0.2\\Deploy.sql", some("Saved"))
+    let open = chg_side("{folder}\\Version 1.0.2\\Deploy.sql", some("In the tab"))
+    t.equal(changes_title(saved, open), "Deploy.sql · Saved ↔ In the tab")
+    t.equal(changes_title(older, chg_side("C:\\Other.sql", none)), "Deploy.sql ↔ Other.sql")
+    let deep = chg_side("{folder}\\A very long version folder name indeed\\Deploy.sql", none)
+    t.equal(changes_title(deep, newer), "Deploy.sql · …long version folder name indeed ↔ …\\Version 1.0.3")
+}
+
+fn test_the_title_bar_names_the_comparison_while_it_shows_and_the_tab_after_it_closes(t: *testing.T) {
+    let r = rig(chg_shell(2))
+    shot(r)
+    t.equal_slice(title_parts(ui.get(r.state)), ["a.sql · HEAD ↔ Index"])
+    chg_escape(r)
+    t.equal_slice(title_parts(ui.get(r.state)), ["SQLQuery2.sql"])
+}
+
+fn test_the_changes_chip_is_selected_while_it_shows_and_its_tab_is_not(t: *testing.T) {
+    let r = rig(chg_shell(2))
+    t.is_true(chg_chip_selected(r))
+    t.is_some(ui.bounds_of(r.cx, "tab-changes-close"))
+    press(r, "tab-0")
+    t.is_false(chg_chip_selected(r))
+    t.is_true(tabs_active(ui.get(r.state).tabs) != none)
+    t.is_true(ui.get(r.state).tabs.changes.open != none)
+    let at = chrome_centre(r, changes_chip_id)
+    click(r, at.x - 20.0, at.y)
+    t.is_true(chg_chip_selected(r))
+    t.is_true(tabs_active(ui.get(r.state).tabs) == none)
+}
+
+fn test_the_close_button_closes_the_changes_tab_and_returns_to_the_previous_tab(t: *testing.T) {
+    let r = rig(chg_shell(3))
+    press(r, "tab-changes-close")
+    shot(r)
+    t.is_none(ui.get(r.state).tabs.changes.open)
+    t.is_false(ui.get(r.state).tabs.changes.shown)
+    t.equal(chg_active_title(r), "SQLQuery3.sql")
+    t.is_none(ui.bounds_of(r.cx, changes_chip_id))
+}
+
+fn test_a_middle_click_closes_the_changes_tab(t: *testing.T) {
+    let r = rig(chg_shell(2))
+    shot(r)
+    let at = chrome_centre(r, changes_chip_id)
+    click_with(r, platform.Button.Middle, at.x - 20.0, at.y, 1)
+    shot(r)
+    t.is_none(ui.get(r.state).tabs.changes.open)
+    t.equal(chg_active_title(r), "SQLQuery2.sql")
+    t.equal(ui.get(r.state).tabs.items.len, 2)
+}
+
+fn test_escape_closes_the_changes_tab(t: *testing.T) {
+    let r = rig(chg_shell(2))
+    chg_escape(r)
+    t.is_none(ui.get(r.state).tabs.changes.open)
+    t.equal(chg_active_title(r), "SQLQuery2.sql")
+}
+
+fn test_a_late_answer_for_a_closed_changes_tab_is_ignored(t: *testing.T) {
+    let shown = chg_compared(blank_tabs(1))
+    let serial = shown.changes.serial
+    let closed = changes_closed(shown)
+    let late = changes_settled(closed, serial, ChangesLoad.Failed("late"))
+    t.is_none(late.changes.open)
+    let again = chg_compared(closed)
+    t.equal(again.changes.serial, serial + 1)
+    let stale = changes_settled(again, serial, ChangesLoad.Failed("late"))
+    t.equal(chg_summary(stale), "Comparing…")
+    let current = changes_settled(again, serial + 1, ChangesLoad.Failed("now"))
+    t.equal(chg_summary(current), "now")
+}
+
+fn test_showing_changes_leaves_no_tab_active_and_choosing_a_tab_hides_it_without_closing_it(t: *testing.T) {
+    let shown = chg_compared(blank_tabs(2))
+    t.is_none(tabs_active(shown))
+    t.is_some(changes_on_show(shown))
+    let chosen = tabs_selected(shown, 0)
+    t.is_none(changes_on_show(chosen))
+    t.is_some(chosen.changes.open)
+    t.is_some(tabs_active(chosen))
+    let back = changes_selected(chosen)
+    t.is_some(changes_on_show(back))
+    t.is_none(tabs_active(back))
+    t.is_none(changes_on_show(tabs_new_query(back)))
+    t.is_none(changes_on_show(changes_selected(Tabs {})))
+}
+
+fn test_closing_the_changes_tab_keeps_the_count_so_the_next_comparison_is_newer(t: *testing.T) {
+    let first = chg_compared(blank_tabs(1))
+    let closed = changes_closed(first)
+    t.is_none(closed.changes.open)
+    t.equal(closed.changes.serial, first.changes.serial)
+    t.equal(chg_compared(closed).changes.serial, first.changes.serial + 1)
+}
+
+fn test_the_summary_words_match_the_rust_toolbar(t: *testing.T) {
+    t.equal(changes_summary(ChangesLoad.Loading), "Comparing…")
+    t.equal(changes_summary(ChangesLoad.Failed("no access")), "no access")
+    t.equal(changes_summary(ChangesLoad.Ready(changes_diffed("a\nb\n", "a\nb\n", sql.Dialect.TSql))), "The files are identical")
+    let mixed = [chg_row(ChangeKind.Changed), chg_row(ChangeKind.Same), chg_row(ChangeKind.Removed), chg_row(ChangeKind.Removed), chg_row(ChangeKind.Removed), chg_row(ChangeKind.Same), chg_row(ChangeKind.Added), chg_row(ChangeKind.Added)]
+    t.equal(changes_summary(chg_rows(mixed)), "3 changes · 1 line changed, 3 removed, 2 added")
+    let singles = [chg_row(ChangeKind.Removed), chg_row(ChangeKind.Same), chg_row(ChangeKind.Added)]
+    t.equal(changes_summary(chg_rows(singles)), "2 changes · 0 lines changed, 1 removed, 1 added")
+    let pair = [chg_row(ChangeKind.Changed), chg_row(ChangeKind.Changed)]
+    t.equal(changes_summary(chg_rows(pair)), "1 change · 2 lines changed, 0 removed, 0 added")
+    t.equal(changes_summary(ChangesLoad.Ready(changes_diffed("a\n", "a\nb\n", sql.Dialect.TSql))), "1 change · 0 lines changed, 0 removed, 1 added")
+}
+
+fn test_the_view_uses_the_rust_element_ids(t: *testing.T) {
+    let r = rig(chg_shell(1))
+    shot(r)
+    t.is_some(ui.bounds_of(r.cx, "compare"))
+    t.is_some(ui.bounds_of(r.cx, "compare-open-left"))
+    t.is_some(ui.bounds_of(r.cx, "compare-open-right"))
+    t.is_some(ui.bounds_of(r.cx, "compare-previous"))
+    t.is_some(ui.bounds_of(r.cx, "compare-next"))
+}
+
+fn chg_ready(left: str, right: str, size: i64) -> Rig {
+    let tabs = chg_compared(blank_tabs(1))
+    let ready = changes_settled(tabs, tabs.changes.serial, ChangesLoad.Ready(changes_diffed(left, right, sql.Dialect.TSql)))
+    let r = ed_rig(with_code_size(with_tabs(initial(), ready), size))
+    shot(r)
+    shot(r)
+    r
+}
+
+fn chg_unfolded(r: Rig) -> Rig {
+    press(r, changes_fold_id)
+    shot(r)
+    shot(r)
+    r
+}
+
+fn chg_copied(r: Rig, key: str, rows: i64) -> str {
+    ui.set_focus(r.cx, key)
+    ui.set_text_area_selection(r.cx, key, ui.TextPosition { line: 0, column: 0 }, ui.TextPosition { line: rows - 1, column: 1000 })
+    shot(r)
+    ui.dispatch_action(r.cx, copy_action)
+    ui.clipboard(r.cx) ?? ""
+}
+
+fn chg_numbered(count: i64, changed: i64) -> str {
+    var lines: str[] = []
+    for at in 0..count {
+        lines.push(if at == changed { "select {at} as changed" } else { "select {at}" })
+    }
+    "{text.join(lines, "\n")}\n"
+}
+
+fn chg_topmost(sc: scene.Scene, colour: geometry.Color, from: f32, to: f32, below: f32) -> f32 {
+    var top: f32 = 100000.0
+    for sprite in sc.sprites {
+        if sprite.bounds.x >= from && sprite.bounds.x < to && sprite.bounds.y >= below && sprite.bounds.y < top && is_colour(sprite.color, colour) {
+            top = sprite.bounds.y
+        }
+    }
+    top
+}
+
+fn chg_row_count(r: Rig) -> i64 {
+    let found = changes_found(r.state) ?? return 0
+    found.rows.len
+}
+
+fn chg_bounds(t: *testing.T, r: Rig, key: str) -> geometry.Rect {
+    ui.bounds_of(r.cx, key) ?? {
+        t.fatal("{key} was not drawn")
+        geometry.Rect {}
+    }
+}
+
+fn test_both_sides_draw_lines_at_the_editor_text_size(t: *testing.T) {
+    for size in [13, 20] {
+        let r = chg_unfolded(chg_ready(chg_numbered(300, 150), chg_numbered(300, 151), size))
+        let rows = f32(chg_row_count(r))
+        t.is_true(rows > 0.0)
+        for key in [changes_left_id, changes_right_id] {
+            let metrics = ui.scroll_metrics(r.cx, key) ?? {
+                t.fatal("{key} was not drawn")
+                return
+            }
+            t.equal(metrics.content.height, rows * row_height(f32(size)))
+        }
+    }
+}
+
+fn test_copying_a_side_leaves_out_the_blank_rows_facing_the_other_sides_lines(t: *testing.T) {
+    let r = chg_ready("keep\nold\nshared\n", "keep\nshared\nnew\nmore\n", 13)
+    let rows = chg_row_count(r)
+    t.equal(chg_copied(r, changes_left_id, rows), "keep\r\nold\r\nshared")
+    t.equal(chg_copied(r, changes_right_id, rows), "keep\r\nshared\r\nnew\r\nmore")
+}
+
+fn test_scrolling_one_side_scrolls_the_other_to_the_same_pixel(t: *testing.T) {
+    let r = chg_unfolded(chg_ready(chg_numbered(300, 150), chg_numbered(300, 151), 13))
+    let left = chg_bounds(t, r, changes_left_id)
+    wheel_over(r, left.x + left.width / 2.0, left.y + left.height / 2.0, 0.0, 407.0)
+    shot(r)
+    shot(r)
+    let moved = ui.text_area_top_line(r.cx, changes_left_id)
+    let shift = ui.text_area_top_shift(r.cx, changes_left_id)
+    t.is_true(moved > 0)
+    t.is_true(shift > 0.0)
+    t.equal(ui.text_area_top_line(r.cx, changes_right_id), moved)
+    t.equal(ui.text_area_top_shift(r.cx, changes_right_id), shift)
+    let look = islands.default_theme()
+    let sc = shot(r)
+    let number = chg_topmost(sc, geometry.with_alpha(look.faint, islands.code_number_opacity), 0.0, left.x, left.y + 1.0)
+    let word = chg_topmost(sc, look.syntax_keyword, left.x, left.x + left.width, left.y + 1.0)
+    t.is_true(word < left.y + left.height)
+    t.is_true(number > word - 6.0 && number < word + 6.0)
+    let right = chg_bounds(t, r, changes_right_id)
+    wheel_over(r, right.x + right.width / 2.0, right.y + right.height / 2.0, 0.0, -400.0)
+    shot(r)
+    shot(r)
+    t.equal(ui.text_area_top_line(r.cx, changes_right_id), 0)
+    t.equal(ui.text_area_top_line(r.cx, changes_left_id), 0)
+}
+fn chg_marked(count: i64, first: i64, second: i64) -> str {
+    var lines: str[] = []
+    for at in 0..count {
+        lines.push(if at == first || at == second { "select {at} as changed" } else { "select {at}" })
+    }
+    "{text.join(lines, "\n")}\n"
+}
+
+fn chg_f7(r: Rig, shift: bool) {
+    chg_f7_in(r, changes_view_id, shift)
+}
+
+fn chg_f7_in(r: Rig, focus: str, shift: bool) {
+    ui.set_focus(r.cx, focus)
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(platform.NamedKey.Function(7)), modifiers: platform.Modifiers { shift } }))
+    shot(r)
+    shot(r)
+}
+
+fn chg_tops(t: *testing.T, r: Rig, line: i64) {
+    t.equal(ui.text_area_top_line(r.cx, changes_left_id), line)
+    t.equal(ui.text_area_top_line(r.cx, changes_right_id), line)
+}
+
+fn test_f7_steps_to_each_change_three_lines_down_and_wraps_and_shift_f7_steps_back(t: *testing.T) {
+    let r = chg_unfolded(chg_ready(chg_marked(300, -1, -1), chg_marked(300, 50, 200), 13))
+    chg_f7(r, false)
+    chg_tops(t, r, 47)
+    chg_f7(r, false)
+    chg_tops(t, r, 197)
+    chg_f7(r, false)
+    chg_tops(t, r, 47)
+    chg_f7(r, true)
+    chg_tops(t, r, 197)
+}
+
+fn test_the_step_buttons_start_from_the_first_and_the_last_change(t: *testing.T) {
+    let r = chg_unfolded(chg_ready(chg_marked(300, -1, -1), chg_marked(300, 50, 200), 13))
+    press(r, changes_previous_id)
+    shot(r)
+    shot(r)
+    chg_tops(t, r, 197)
+    let r2 = chg_unfolded(chg_ready(chg_marked(300, -1, -1), chg_marked(300, 50, 200), 13))
+    press(r2, changes_next_id)
+    shot(r2)
+    shot(r2)
+    chg_tops(t, r2, 47)
+}
+
+fn test_stepping_without_changes_leaves_the_view_where_it_is(t: *testing.T) {
+    let r = chg_ready(chg_marked(300, -1, -1), chg_marked(300, -1, -1), 13)
+    chg_f7(r, false)
+    chg_tops(t, r, 0)
+    t.is_none((ui.get(r.state).tabs.changes.open ?? return).current)
+}
+
+fn test_unchanged_runs_fold_but_for_three_rows_beside_each_change(t: *testing.T) {
+    let found = changes_diffed(chg_marked(300, -1, -1), chg_marked(300, 50, 200), sql.Dialect.TSql)
+    t.equal(found.folds.len, 3)
+    t.equal(found.folds[0].start, 0)
+    t.equal(found.folds[0].stop, 47)
+    t.equal(found.folds[1].start, 54)
+    t.equal(found.folds[1].stop, 197)
+    t.equal(found.folds[2].start, 204)
+    t.equal(found.folds[2].stop, 300)
+}
+
+fn test_identical_files_and_short_runs_do_not_fold(t: *testing.T) {
+    t.equal(changes_diffed(chg_marked(30, -1, -1), chg_marked(30, -1, -1), sql.Dialect.TSql).folds.len, 0)
+    t.equal(changes_diffed(chg_marked(12, -1, -1), chg_marked(12, 3, 9), sql.Dialect.TSql).folds.len, 0)
+}
+
+fn test_the_changes_tab_opens_folded_with_a_separator_for_each_unchanged_run(t: *testing.T) {
+    let r = chg_ready(chg_marked(300, -1, -1), chg_marked(300, 50, 200), 13)
+    t.equal(ui.text_area_visible_row(r.cx, changes_left_id, 47) ?? -1, 1)
+    t.equal(ui.text_area_visible_row(r.cx, changes_right_id, 197) ?? -1, 9)
+    t.is_none(ui.text_area_visible_row(r.cx, changes_left_id, 20))
+    t.equal(changes_hidden_before((ui.get(r.state).tabs.changes.open ?? return).folds, 300), 46 + 142 + 95)
+}
+
+fn test_a_click_on_a_separator_opens_its_run_on_both_sides(t: *testing.T) {
+    let r = chg_ready(chg_marked(300, -1, -1), chg_marked(300, 50, 200), 13)
+    let left = chg_bounds(t, r, changes_left_id)
+    click(r, left.x + left.width / 2.0, left.y + 4.0)
+    shot(r)
+    shot(r)
+    t.equal(ui.text_area_visible_row(r.cx, changes_left_id, 20) ?? -1, 20)
+    t.equal(ui.text_area_visible_row(r.cx, changes_right_id, 20) ?? -1, 20)
+    t.equal(changes_hidden_before((ui.get(r.state).tabs.changes.open ?? return).folds, 300), 142 + 95)
+}
+
+fn test_the_fold_toggle_shows_every_row_and_folds_them_again(t: *testing.T) {
+    let r = chg_unfolded(chg_ready(chg_marked(300, -1, -1), chg_marked(300, 50, 200), 13))
+    t.equal(ui.text_area_visible_row(r.cx, changes_left_id, 20) ?? -1, 20)
+    chg_unfolded(r)
+    t.is_none(ui.text_area_visible_row(r.cx, changes_left_id, 20))
+}
+
+fn chg_outside(count: i64, from: i64, until: i64) -> str {
+    var lines: str[] = []
+    for at in 0..count {
+        lines.push(if at < from || at >= until { "select {at} as changed" } else { "select {at}" })
+    }
+    "{text.join(lines, "\n")}\n"
+}
+
+fn test_the_sides_stay_level_to_the_pixel_past_a_fold(t: *testing.T) {
+    let r = chg_ready(chg_marked(300, -1, -1), chg_outside(300, 100, 200), 13)
+    let left = chg_bounds(t, r, changes_left_id)
+    wheel_over(r, left.x + left.width / 2.0, left.y + left.height / 2.0, 0.0, 2207.0)
+    shot(r)
+    let line = ui.text_area_top_line(r.cx, changes_left_id)
+    let shift = ui.text_area_top_shift(r.cx, changes_left_id)
+    t.is_true(line > 196)
+    t.is_true(shift > 0.0)
+    t.equal(ui.text_area_top_line(r.cx, changes_right_id), line)
+    t.equal(ui.text_area_top_shift(r.cx, changes_right_id), shift)
+}
+
+fn test_f7_steps_while_a_side_has_the_focus(t: *testing.T) {
+    let r = chg_unfolded(chg_ready(chg_marked(300, -1, -1), chg_marked(300, 50, 200), 13))
+    chg_f7_in(r, changes_right_id, false)
+    chg_tops(t, r, 47)
+}

@@ -1,0 +1,125 @@
+import app
+import std/file
+import std/io
+import std/json
+import std/testing
+
+struct Source {
+    data: u8[]
+    at: i64
+    step: i64
+}
+
+struct Sink {
+    text: str
+    broken: bool
+}
+
+fn scratch_directory(t: *testing.T) -> str {
+    file.temp_dir("datum-mcp-") catch { e => t.unexpected(e, "") }
+}
+
+fn write_file(t: *testing.T, location: str, content: str) {
+    file.write_text(location, content) catch { e => t.fatal("{location} was not written: {app.describe_io(e)}") }
+}
+
+fn stream_of(content: str, step: i64) -> io.Stream {
+    let source = new(Source { data: bytes(content), at: 0, step })
+    let read = fn(into: u8[]) -> i64 ! io.Error {
+        var count = source.data.len - source.at
+        if count > into.len {
+            count = into.len
+        }
+        if count > source.step {
+            count = source.step
+        }
+        io.copy(into, source.data[source.at..source.at + count])
+        source.at += count
+        count
+    }
+    let write = fn(data: u8[]) -> i64 ! io.Error {
+        0
+    }
+    io.Stream { read, write, close: fn() {} }
+}
+
+fn unreadable_stream() -> io.Stream {
+    let read = fn(into: u8[]) -> i64 ! io.Error {
+        fail io.Error.Reset
+    }
+    let write = fn(data: u8[]) -> i64 ! io.Error {
+        0
+    }
+    io.Stream { read, write, close: fn() {} }
+}
+
+fn sink_new() -> *Sink {
+    new(Sink { text: "", broken: false })
+}
+
+fn sink_stream(sink: *Sink) -> io.Stream {
+    let read = fn(into: u8[]) -> i64 ! io.Error {
+        0
+    }
+    let write = fn(data: u8[]) -> i64 ! io.Error {
+        if sink.broken {
+            fail io.Error.BrokenPipe
+        }
+        sink.text = "{sink.text}{str(data)}"
+        data.len
+    }
+    io.Stream { read, write, close: fn() {} }
+}
+
+fn parsed(t: *testing.T, content: str) -> json.Value {
+    json.parse(bytes(content)) catch { e => t.unexpected(app.describe_serde(e), json.Value.Null) }
+}
+
+fn echo_tool() -> Tool {
+    let input = json.object_value([json.text_member("type", "object")])
+    let run = fn(arguments: json.Value) -> str ! ToolError {
+        json.text_of(arguments, "text")
+    }
+    Tool { name: "echo", description: "Gives back its text.", input, run }
+}
+
+fn value_kind(value: json.Value) -> str {
+    match value {
+        Null => "null"
+        Bool(_) => "boolean"
+        Int(_) => "integer"
+        Float(_) => "number"
+        Str(_) => "string"
+        Array(_) => "array"
+        Object(_) => "object"
+    }
+}
+
+fn kind_tool() -> Tool {
+    let input = json.object_value([])
+    let run = fn(arguments: json.Value) -> str ! ToolError {
+        value_kind(arguments)
+    }
+    Tool { name: "kind", description: "Gives back the kind of its arguments.", input, run }
+}
+
+fn refusing_tool() -> Tool {
+    let input = json.object_value([])
+    let run = fn(arguments: json.Value) -> str ! ToolError {
+        fail ToolError.Refused("not today")
+    }
+    Tool { name: "refuse", description: "Always refuses.", input, run }
+}
+
+fn server_of(tools: Tool[]) -> Server {
+    Server { name: "datum", version: "9.9.9", instructions: "Read only.", tools }
+}
+
+fn echo_server() -> Server {
+    server_of([echo_tool(), refusing_tool(), kind_tool()])
+}
+
+fn reply_of(t: *testing.T, server: Server, line: str) -> json.Value {
+    let content = server_handle(server, line) ?? t.unexpected("no reply to {line}", "")
+    parsed(t, content)
+}

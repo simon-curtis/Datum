@@ -1,0 +1,238 @@
+import std/slices
+import std/text
+import std/unicode
+
+const fuzzy_from: i64 = 3
+
+struct Ranked {
+    tier: i64
+    index: i64
+    item: Item
+    key: str
+}
+
+fn is_ascii_letter(code: u32) -> bool {
+    (code >= 'a' && code <= 'z') || (code >= 'A' && code <= 'Z')
+}
+
+fn is_ascii_digit(code: u32) -> bool {
+    code >= '0' && code <= '9'
+}
+
+fn is_alphanumeric_rune(code: u32) -> bool {
+    if code < 0x80 {
+        return is_ascii_letter(code) || is_ascii_digit(code)
+    }
+    unicode.is_alphanumeric(code)
+}
+
+fn is_lower_rune(code: u32) -> bool {
+    if code < 0x80 {
+        return code >= 'a' && code <= 'z'
+    }
+    unicode.is_lower(code)
+}
+
+fn is_upper_rune(code: u32) -> bool {
+    if code < 0x80 {
+        return code >= 'A' && code <= 'Z'
+    }
+    unicode.is_upper(code)
+}
+
+fn is_letter_rune(code: u32) -> bool {
+    if code < 0x80 {
+        return is_ascii_letter(code)
+    }
+    unicode.is_letter(code)
+}
+
+fn is_number_rune(code: u32) -> bool {
+    if code < 0x80 {
+        return is_ascii_digit(code)
+    }
+    unicode.is_number(code)
+}
+
+fn rune_at(label: str, index: i64) -> u32 {
+    let byte = label[index]
+    if byte < 0x80 {
+        return u32(byte)
+    }
+    unicode.decode_rune(label, index).code
+}
+
+fn rune_ahead_of(label: str, index: i64) -> u32 {
+    var at = index - 1
+    for at > 0 && label[at] >= 0x80 && label[at] < 0xC0 {
+        at -= 1
+    }
+    rune_at(label, at)
+}
+
+fn starts_part(label: str, index: i64) -> bool {
+    if index == 0 {
+        return true
+    }
+    let previous = rune_ahead_of(label, index)
+    let current = rune_at(label, index)
+    if !is_alphanumeric_rune(previous) {
+        return true
+    }
+    if is_lower_rune(previous) && is_upper_rune(current) {
+        return true
+    }
+    is_letter_rune(previous) && is_number_rune(current)
+}
+
+fn matches_at(folded: str, lowered: str, index: i64) -> bool {
+    for at in 0..lowered.len {
+        if folded[index + at] != lowered[at] {
+            return false
+        }
+    }
+    true
+}
+
+fn matches_at_ascii(label: str, lowered: str, index: i64) -> bool {
+    for at in 0..lowered.len {
+        if text.lower_byte(label[index + at]) != lowered[at] {
+            return false
+        }
+    }
+    true
+}
+
+fn is_subsequence(folded: str, lowered: str) -> bool {
+    var at = 0
+    var wanted = 0
+    for at < folded.len && wanted < lowered.len {
+        let have = unicode.decode_rune(folded, at)
+        let want = unicode.decode_rune(lowered, wanted)
+        if have.code == want.code {
+            wanted += want.size
+        }
+        at += have.size
+    }
+    wanted == lowered.len
+}
+
+fn is_subsequence_ascii(label: str, lowered: str) -> bool {
+    var wanted = 0
+    for at in 0..label.len {
+        if wanted < lowered.len && text.lower_byte(label[at]) == lowered[wanted] {
+            wanted += 1
+        }
+    }
+    wanted == lowered.len
+}
+
+fn ranked_ascii(label: str, lowered: str) -> i64? {
+    if label.len >= lowered.len && matches_at_ascii(label, lowered, 0) {
+        return 0
+    }
+    var anywhere = false
+    if label.len > lowered.len {
+        for index in 1..label.len - lowered.len + 1 {
+            if matches_at_ascii(label, lowered, index) {
+                if starts_part(label, index) {
+                    return 1
+                }
+                anywhere = true
+            }
+        }
+    }
+    if anywhere {
+        return 2
+    }
+    if lowered.len >= fuzzy_from && is_subsequence_ascii(label, lowered) {
+        return 3
+    }
+    none
+}
+
+fn ranked_folded(label: str, lowered: str) -> i64? {
+    let folded = unicode.lower(label)
+    if folded.len >= lowered.len && matches_at(folded, lowered, 0) {
+        return 0
+    }
+    let boundaries = if folded.len == label.len { label } else { folded }
+    var anywhere = false
+    if folded.len > lowered.len {
+        for index in 1..folded.len - lowered.len + 1 {
+            if matches_at(folded, lowered, index) {
+                if starts_part(boundaries, index) {
+                    return 1
+                }
+                anywhere = true
+            }
+        }
+    }
+    if anywhere {
+        return 2
+    }
+    if text.char_count(lowered) >= fuzzy_from && is_subsequence(folded, lowered) {
+        return 3
+    }
+    none
+}
+
+fn ranked_by(label: str, lowered: str, plain: bool) -> i64? {
+    if lowered.len == 0 {
+        return 0
+    }
+    if plain && text.is_ascii(label) {
+        return ranked_ascii(label, lowered)
+    }
+    ranked_folded(label, lowered)
+}
+
+fn dedupe_key(item: Item) -> str {
+    let detail = item.detail ?? ""
+    "{item.label}|{kind_rank(item.kind)}|{detail}"
+}
+
+fn ranked_before(left: Ranked, ranked: Ranked) -> bool {
+    if left.tier != ranked.tier {
+        return left.tier < ranked.tier
+    }
+    let kinds = kind_rank(left.item.kind)
+    let others = kind_rank(ranked.item.kind)
+    if kinds != others {
+        return kinds < others
+    }
+    if left.item.kind == Kind.Column {
+        return left.index < ranked.index
+    }
+    left.key < ranked.key
+}
+
+/// Keeps the items that answer `prefix`, drops repeats, and orders them by rank, then kind, then position for columns and name for anything else. A label answers when it starts with `prefix`, when a word of it does, when it holds it, or when it holds its characters in order, and letter case is ignored in any script.
+pub fn filter(items: Item[], prefix: str) -> Item[] {
+    let lowered = unicode.lower(prefix)
+    let plain = text.is_ascii(lowered)
+    let firsts: [str: i64] = [:]
+    let seen: [str: bool] = [:]
+    var kept: Ranked[] = []
+    for index, item in items {
+        let tier = ranked_by(item.label, lowered, plain) ?? continue
+        let first = firsts[item.label] ?? -1
+        if first < 0 {
+            firsts[item.label] = index
+        } else {
+            seen[dedupe_key(items[first])] = true
+            let key = dedupe_key(item)
+            if seen[key] ?? false {
+                continue
+            }
+            seen[key] = true
+        }
+        kept.push(Ranked { tier, index, item, key: unicode.lower(item.label) })
+    }
+    slices.sort_stable_by(mut kept, ranked_before)
+    var found: Item[] = []
+    for entry in kept {
+        found.push(entry.item)
+    }
+    found
+}

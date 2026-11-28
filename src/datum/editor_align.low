@@ -1,0 +1,171 @@
+import editor
+import rope
+import sql
+import std/slices
+import std/ui
+
+pub const no_rows_notice: str = "Put the caret on a row of values, or select the lines to align"
+pub const aligning_notice: str = "Aligning columns…"
+pub const already_aligned_notice: str = "The columns are already aligned"
+pub const align_changed_notice: str = "The script changed while its columns were being aligned, so it was left as it is"
+
+struct AlignPlan {
+    blocks: i64
+    lines: i64
+    map: SpliceMap
+    edits: editor.Edit[]
+    applied: Tab
+}
+
+fn aligned_notice(lines: i64) -> str {
+    if lines == 1 { "Aligned 1 line" } else { "Aligned {lines} lines" }
+}
+
+fn line_columns(tab: Tab, line: i64) -> i64 {
+    sql.columns_in(rope_line(tab.text, line), start_state(tab, line), tab_dialect(tab))
+}
+
+fn line_holds_code(tab: Tab, line: i64) -> bool {
+    sql.holds_code(rope_line(tab.text, line), start_state(tab, line), tab_dialect(tab))
+}
+
+fn block_edge(tab: Tab, from: i64, step: i64, count: i64) -> i64 {
+    var edge = from
+    var probe = from + step
+    for probe >= 0 && probe < rope.len_lines(tab.text) {
+        let found = line_columns(tab, probe)
+        if found == count {
+            edge = probe
+        } else if found != 0 || line_holds_code(tab, probe) {
+            break
+        }
+        probe += step
+    }
+    edge
+}
+
+fn row_block(tab: Tab, line: i64) -> LineSpan? {
+    let count = line_columns(tab, line)
+    if count == 0 {
+        return none
+    }
+    LineSpan { first: block_edge(tab, line, -1, count), end: block_edge(tab, line, 1, count) + 1 }
+}
+
+fn selection_block(tab: Tab, chosen: editor.Selection) -> LineSpan? {
+    let touched = lines_touched_by(tab.text, [chosen])
+    if touched.len == 0 {
+        return none
+    }
+    let span = touched[0]
+    if span.end - span.first > 1 {
+        return span
+    }
+    row_block(tab, span.first)
+}
+
+fn align_scope(tab: Tab, all: editor.Selection[]) -> LineSpan[] {
+    var blocks: LineSpan[] = []
+    for chosen in all {
+        let block = selection_block(tab, chosen) ?? continue
+        blocks.push(block)
+    }
+    slices.sort_by(mut blocks, fn(line_span: LineSpan, span: LineSpan) -> bool { line_span.first < span.first })
+    var joined: LineSpan[] = []
+    for span in blocks {
+        let last = joined.len - 1
+        if last >= 0 && span.first <= joined[last].end {
+            if span.end > joined[last].end {
+                joined[last].end = span.end
+            }
+        } else {
+            joined.push(span)
+        }
+    }
+    joined
+}
+
+fn block_aligned(mut planned: Splice[], tab: Tab, span: LineSpan, size: i64, forced: sql.Forced?) {
+    var lines: str[] = []
+    for line in span.first..span.end {
+        lines.push(rope_line(tab.text, line))
+    }
+    let aligned = sql.columns_aligned(lines, start_state(tab, span.first), tab_dialect(tab), size, forced)
+    for at in 0..lines.len {
+        if aligned[at] != lines[at] {
+            let line = span.first + at
+            planned.push(Splice { start: rope.line_to_char(tab.text, line), end: content_end(tab.text, line), text: aligned[at] })
+        }
+    }
+}
+
+fn align_planned_for(tab: Tab, spans: LineSpan[], size: i64, forced: sql.Forced?) -> AlignPlan {
+    var planned: Splice[] = []
+    for span in spans {
+        planned.block_aligned(tab, span, size, forced)
+    }
+    let edits = edits_of(tab, splices_coalesced(tab.text, planned, coalesce_gap, coalesce_reach))
+    AlignPlan { blocks: spans.len, lines: planned.len, map: splices_mapped(planned), edits, applied: tab_applied(tab, edits) }
+}
+
+fn caret_forced(tab: Tab, caret: i64, side: sql.Side?) -> sql.Forced? {
+    let chosen = side ?? return none
+    let line = rope.char_to_line(tab.text, caret)
+    let column = sql.column_at(rope_line(tab.text, line), start_state(tab, line), tab_dialect(tab), caret - rope.line_to_char(tab.text, line))
+    if column < 0 {
+        return none
+    }
+    sql.Forced { column, side: chosen }
+}
+
+fn align_job(post: ui.Handle, state: ui.Signal[Shell], tab: Tab, selections: editor.Selection[], caret: i64, side: sql.Side?, size: i64) {
+    let forced = caret_forced(tab, caret, side)
+    let none_found: LineSpan[] = []
+    let spans = if side != none && forced == none { none_found } else { align_scope(tab, selections) }
+    let plan = align_planned_for(tab, spans, size, forced)
+    ui.post(post, fn() { align_planned(state, tab.id, tab.revision, plan) })
+}
+
+fn align_planned(state: ui.Signal[Shell], id: i64, revision: u64, plan: AlignPlan) {
+    let site = find_site(state, id) ?? return
+    if site.tab.revision != revision {
+        noticed(state, align_changed_notice)
+        return
+    }
+    if plan.blocks == 0 {
+        noticed(state, no_rows_notice)
+        return
+    }
+    if plan.lines == 0 {
+        noticed(state, already_aligned_notice)
+        return
+    }
+    let before = site_selections(site)
+    let after = selections_landed_through(plan.map, before)
+    editor.record_replacement(mut *site.tab.history, plan.edits, before, after)
+    tab_swapped(state, id, fn(current: Tab) -> Tab { tab_marked(tab_transplanted(current, plan.applied)) })
+    site_selected_all(state, site, after)
+    noticed(state, aligned_notice(plan.lines))
+}
+
+fn align_requested(state: ui.Signal[Shell], side: sql.Side?) {
+    let site = editor_site(state) ?? return
+    let post = ui.get(state).host.post ?? return
+    noticed(state, aligning_notice)
+    spawn align_job(post, state, site.tab, site_selections(site), site_selection(site).head, side, ui.get(state).tab_size)
+}
+
+/// Lines up the values of the selected lines on the tab stops of the Tab size setting, as `sql.columns_aligned` does. A caret, or a selection within one line, takes the rows around its line that split into as many values, across blank and commented lines. The edits are one undo step planned off the window thread and applied only if the script has not changed meanwhile.
+pub fn columns_aligned(state: ui.Signal[Shell]) {
+    align_requested(state, none)
+}
+
+/// Aligns as `columns_aligned` does, with the numbers of the column under the caret starting together.
+pub fn column_aligned_left(state: ui.Signal[Shell]) {
+    align_requested(state, some(sql.Side.Left))
+}
+
+/// Aligns as `columns_aligned` does, with the numbers of the column under the caret ending together.
+pub fn column_aligned_right(state: ui.Signal[Shell]) {
+    align_requested(state, some(sql.Side.Right))
+}

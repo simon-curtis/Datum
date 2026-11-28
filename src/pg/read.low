@@ -1,0 +1,203 @@
+import core
+import std/sql
+import std/sql/pool
+import std/text
+import std/time/duration
+import std/unicode
+
+const cursor_name = "datum_agent"
+const cancelled_reason = "it was cancelled"
+const read_reason = "Only a SELECT, VALUES, TABLE or WITH query can run: agents only read."
+
+/// The sessions a login can see running, for a tool that lists them.
+pub const sessions: str = "SELECT pid, usename AS login, datname AS database, application_name, state, wait_event_type, wait_event, date_trunc('second', now() - query_start)::text AS running_for FROM pg_stat_activity WHERE backend_type = 'client backend' ORDER BY query_start"
+
+struct Scan {
+    sql: str
+    at: i64
+}
+
+fn scan_peek(scan: *Scan, ahead: i64) -> u8 {
+    let place = scan.at + ahead
+    if place >= scan.sql.len {
+        return 0
+    }
+    scan.sql[place]
+}
+
+fn scan_past_line(scan: *Scan) {
+    for scan.at < scan.sql.len && scan.sql[scan.at] != '\n' {
+        scan.at += 1
+    }
+}
+
+fn scan_past_comment(scan: *Scan) {
+    scan.at += 2
+    var depth = 1
+    for depth > 0 && scan.at < scan.sql.len {
+        if scan_peek(scan, 0) == '/' && scan_peek(scan, 1) == '*' {
+            depth += 1
+            scan.at += 2
+        } else if scan_peek(scan, 0) == '*' && scan_peek(scan, 1) == '/' {
+            depth -= 1
+            scan.at += 2
+        } else {
+            scan.at += 1
+        }
+    }
+}
+
+fn statement_of(sql_text: str) -> str {
+    var end = sql_text.len
+    for end > 0 && (sql_text[end - 1] == ';' || unicode.is_space(u32(sql_text[end - 1]))) {
+        end -= 1
+    }
+    text.trim(sql_text[..end])
+}
+
+fn first_word(sql_text: str) -> str {
+    let scan = new(Scan { sql: sql_text, at: 0 })
+    for scan.at < sql_text.len {
+        let code = sql_text[scan.at]
+        if unicode.is_space(u32(code)) || code == '(' {
+            scan.at += 1
+        } else if code == '-' && scan_peek(scan, 1) == '-' {
+            scan.scan_past_line()
+        } else if code == '/' && scan_peek(scan, 1) == '*' {
+            scan.scan_past_comment()
+        } else {
+            var end = scan.at
+            for end < sql_text.len && ((sql_text[end] >= 'a' && sql_text[end] <= 'z') || (sql_text[end] >= 'A' && sql_text[end] <= 'Z')) {
+                end += 1
+            }
+            return text.upper(sql_text[scan.at..end])
+        }
+    }
+    ""
+}
+
+/// The text of a read query, without its closing semicolon, or why it cannot run. Only SELECT, VALUES, TABLE and WITH queries pass. The server refuses a second statement, as the query travels as one prepared statement.
+pub fn read_query(sql_text: str) -> str ! SessionError {
+    let word = first_word(sql_text)
+    if word != "SELECT" && word != "WITH" && word != "VALUES" && word != "TABLE" {
+        fail SessionError.Failed(read_reason)
+    }
+    statement_of(sql_text)
+}
+
+pub fn failure_text(error: sql.Error) -> str {
+    match error {
+        Server(errors) => {
+            if errors.len == 0 {
+                return core.describe_sql_error(error)
+            }
+            "{errors[0].message} ({errors[0].code})"
+        }
+        _ => core.describe_sql_error(error)
+    }
+}
+
+fn request_failed(error: sql.Error) -> SessionError {
+    SessionError.Failed(failure_text(error))
+}
+
+fn endpoint_failed(error: EndpointError) -> SessionError {
+    SessionError.Failed(describe_endpoint_error(error))
+}
+
+fn ignore_notice(notice: sql.Notice) {
+}
+
+struct Collected {
+    columns: str[]
+    rows: core.Cell[][]
+}
+
+fn collected_event(found: *Collected, event: sql.Event) {
+    match event {
+        Columns(columns) => {
+            found.columns = column_names(columns)
+        }
+        Row(values) => {
+            found.rows.push(cells_of(values))
+        }
+        Done(_) => {}
+    }
+}
+
+/// Runs the text with the parameters and returns every row it produced under the columns of the last result set.
+pub fn query_table_with(handle: sql.ConnectionHandle, sql_text: str, values: sql.Value[]) -> core.Table ! sql.Error {
+    let found = new(Collected { columns: [], rows: [] })
+    handle.stream(sql_text, values, fn(event: sql.Event) -> bool {
+        found.collected_event(event)
+        true
+    })?
+    core.Table { columns: found.columns, rows: found.rows, truncated: false }
+}
+
+/// Runs the text as one prepared statement and returns every row it produced under the columns of the last result set. The server refuses text that holds more than one statement.
+pub fn prepared_table(handle: sql.ConnectionHandle, sql_text: str) -> core.Table ! sql.Error {
+    let found = new(Collected { columns: [], rows: [] })
+    handle.stream_prepared(sql_text, [], fn(event: sql.Event) -> bool {
+        found.collected_event(event)
+        true
+    })?
+    core.Table { columns: found.columns, rows: found.rows, truncated: false }
+}
+
+/// Runs the text with the simple protocol and returns every row it produced under the columns of the last result set.
+pub fn query_table(handle: sql.ConnectionHandle, sql_text: str) -> core.Table ! sql.Error {
+    query_table_with(handle, sql_text, [])
+}
+
+fn read_opened(target: Target, timeout: duration.Duration, cancel: *core.Cancel) -> sql.ConnectionHandle ! SessionError {
+    let endpoint = endpoint_parse(target) catch endpoint_failed
+    using var connection = endpoint_open(endpoint, ignore_notice) catch endpoint_failed
+    let handle = pool.detach(mut connection)
+    core.cancel_attach(cancel, handle)
+    if core.cancel_requested(cancel) {
+        handle.close()
+        fail SessionError.Failed(cancelled_reason)
+    }
+    let begin = "BEGIN READ ONLY; SET LOCAL statement_timeout = {duration.ceil_millis(timeout)}"
+    handle.execute(begin, []) catch {
+        error => {
+            handle.close()
+            fail request_failed(error)
+        }
+    }
+    handle
+}
+
+fn read_closed(handle: sql.ConnectionHandle) {
+    handle.execute("ROLLBACK", []) or 0
+    handle.close()
+}
+
+/// Reads the first `limit` rows of a single read query inside a read only transaction that is always rolled back, on a connection of its own. `truncated` is set when there were more. The server stops the query after `timeout`, and cancelling stops it sooner.
+pub fn read(target: Target, sql_text: str, limit: i64, timeout: duration.Duration, cancel: *core.Cancel) -> core.Table ! SessionError {
+    let statement = read_query(sql_text)?
+    let handle = read_opened(target, timeout, cancel)?
+    defer read_closed(handle)
+    prepared_table(handle, "DECLARE {cursor_name} NO SCROLL CURSOR FOR {statement}") catch request_failed
+    let fetched = query_table(handle, "FETCH {limit + 1} FROM {cursor_name}") catch request_failed
+    core.capped_table(fetched.columns, fetched.rows, limit)
+}
+
+/// Asks the server for the plan of a single read query without running it, one line per row of the plan.
+pub fn explain(target: Target, sql_text: str, timeout: duration.Duration, cancel: *core.Cancel) -> str ! SessionError {
+    let statement = read_query(sql_text)?
+    let handle = read_opened(target, timeout, cancel)?
+    defer read_closed(handle)
+    let plan = prepared_table(handle, "EXPLAIN {statement}") catch request_failed
+    var lines: str[] = []
+    for row in plan.rows {
+        if row.len > 0 {
+            match row[0].value {
+                some(line) => lines.push(line)
+                none => {}
+            }
+        }
+    }
+    text.join(lines, "\n")
+}

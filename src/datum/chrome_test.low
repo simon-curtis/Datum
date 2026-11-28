@@ -1,0 +1,462 @@
+import app
+import islands = std/ui/islands
+import profiles
+import std/image
+import std/testing
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+import std/ui/scene
+
+fn chrome_tabs(count: i64) -> Tabs {
+    var tabs = Tabs {}
+    for _ in 0..count {
+        tabs = tabs_new_query(tabs)
+    }
+    tabs
+}
+
+fn chrome_shell(count: i64) -> Shell {
+    with_tabs(initial(), chrome_tabs(count))
+}
+
+fn chrome_titles(tabs: Tabs) -> str[] {
+    var found: str[] = []
+    for tab in tabs.items {
+        found.push(tab.document.title)
+    }
+    found
+}
+
+fn chrome_profile(id: str) -> profiles.Profile {
+    profiles.Profile { id, name: id, kind: profiles.Kind.SqlServer, server: "host-{id}", port: none, database: "sales", user: "reader" }
+}
+
+fn chrome_connected(count: i64) -> Shell {
+    var list = list_initial()
+    list.loaded = true
+    list.items = [chrome_profile("a"), chrome_profile("b")]
+    with_servers(chrome_shell(count), list)
+}
+
+fn chrome_alt() -> platform.Modifiers {
+    platform.Modifiers { alt: true }
+}
+
+fn chrome_ctrl() -> platform.Modifiers {
+    platform.Modifiers { control: true }
+}
+
+fn chrome_ctrl_shift() -> platform.Modifiers {
+    platform.Modifiers { control: true, shift: true }
+}
+
+fn chrome_press(r: Rig, key: platform.Key, modifiers: platform.Modifiers) {
+    shot(r)
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key, modifiers }))
+}
+
+fn chrome_char(r: Rig, letter: str, modifiers: platform.Modifiers) {
+    chrome_press(r, platform.Key.Character(letter), modifiers)
+}
+
+fn chrome_named(r: Rig, named: platform.NamedKey, modifiers: platform.Modifiers) {
+    chrome_press(r, platform.Key.Named(named), modifiers)
+}
+
+fn chrome_centre(r: Rig, id: str) -> geometry.Point {
+    let bounds = ui.bounds_of(r.cx, id) ?? geometry.Rect {}
+    geometry.point(bounds.x + bounds.width / 2.0, bounds.y + bounds.height / 2.0)
+}
+
+fn chrome_move(r: Rig, x: f32, y: f32) {
+    ui.dispatch(r.cx, platform.Event.PointerMoved(x, y))
+}
+
+fn chrome_area(r: Rig, x: f32, y: f32) -> str {
+    let found = ui.window_control_area_at(r.cx, x, y)
+    match found {
+        some(area) => match area {
+            Drag => "drag"
+            Close => "close"
+            Max => "max"
+            Min => "min"
+        }
+        none => "none"
+    }
+}
+
+fn chrome_area_at(r: Rig, id: str) -> str {
+    let p = chrome_centre(r, id)
+    chrome_area(r, p.x, p.y)
+}
+
+fn chrome_tooltips(sc: scene.Scene) -> i64 {
+    let look = islands.default_theme()
+    var found = 0
+    for q in sc.quads {
+        if is_colour(q.background, look.raised) && q.corner_radii.top_left == 6.0 {
+            found += 1
+        }
+    }
+    found
+}
+
+fn chrome_tip_appears(r: Rig, id: str) -> bool {
+    chrome_move(r, 1.0, 1.0)
+    let resting = chrome_tooltips(shot(r))
+    let p = chrome_centre(r, id)
+    chrome_move(r, p.x, p.y)
+    ui.advance_clock(r.cx, 499)
+    let early = chrome_tooltips(shot(r))
+    ui.advance_clock(r.cx, 101)
+    let late = chrome_tooltips(shot(r))
+    chrome_move(r, 1.0, 1.0)
+    early == resting && late == resting + 1
+}
+
+fn chrome_untipped(r: Rig, ids: str[]) -> str[] {
+    var missing: str[] = []
+    for id in ids {
+        if !chrome_tip_appears(r, id) {
+            missing.push(id)
+        }
+    }
+    missing
+}
+
+fn chrome_menu(r: Rig) -> islands.OpenMenu {
+    match ui.get(r.state).connection_menu {
+        some(menu) => menu
+        none => panic("the shell made no connection menu")
+    }
+}
+
+fn chrome_target_id(r: Rig) -> str {
+    let tab = tabs_active(ui.get(r.state).tabs) ?? return ""
+    let target = tab.target ?? return ""
+    target.id
+}
+
+fn test_the_panel_shortcuts_switch_and_toggle_their_panels(t: *testing.T) {
+    let r = rig(initial())
+    chrome_char(r, "2", chrome_alt())
+    t.equal(ui.get(r.state).panel, Panel.Files)
+    t.is_true(ui.get(r.state).panel_open)
+    chrome_char(r, "1", chrome_alt())
+    t.equal(ui.get(r.state).panel, Panel.Servers)
+    t.is_true(ui.get(r.state).panel_open)
+    chrome_char(r, "1", chrome_alt())
+    t.is_false(ui.get(r.state).panel_open)
+    chrome_char(r, "e", chrome_ctrl_shift())
+    t.equal(ui.get(r.state).panel, Panel.Files)
+    t.is_true(ui.get(r.state).panel_open)
+    chrome_char(r, "e", chrome_ctrl_shift())
+    t.is_false(ui.get(r.state).panel_open)
+}
+
+fn test_the_search_shortcuts_show_the_panel_and_focus_the_query(t: *testing.T) {
+    for stroke in [chrome_alt(), chrome_ctrl_shift()] {
+        let hidden = toggled(initial(), Panel.Servers)
+        let r = rig(hidden)
+        let letter = if stroke.alt { "3" } else { "f" }
+        chrome_char(r, letter, stroke)
+        t.equal(ui.get(r.state).panel, Panel.Search)
+        t.is_true(ui.get(r.state).panel_open)
+        t.equal(ui.focused(r.cx), "search-query")
+        chrome_char(r, letter, stroke)
+        t.is_true(ui.get(r.state).panel_open)
+        t.equal(ui.get(r.state).panel, Panel.Search)
+    }
+}
+
+fn test_the_source_control_shortcuts_show_the_panel_and_focus_the_message(t: *testing.T) {
+    for stroke in [chrome_alt(), chrome_ctrl_shift()] {
+        let r = rig(initial())
+        let letter = if stroke.alt { "4" } else { "g" }
+        chrome_char(r, letter, stroke)
+        t.equal(ui.get(r.state).panel, Panel.SourceControl)
+        t.is_true(ui.get(r.state).panel_open)
+        t.equal(ui.focused(r.cx), "git-message-text-0")
+        chrome_char(r, letter, stroke)
+        t.is_true(ui.get(r.state).panel_open)
+    }
+}
+
+fn test_ctrl_comma_opens_settings_and_leaves_an_open_one_on_its_page(t: *testing.T) {
+    let r = rig(initial())
+    chrome_char(r, ",", chrome_ctrl())
+    t.is_true(settings_shown(r))
+    t.equal(ui.get(r.state).settings.page, settings_appearance_page)
+    ui.update(r.state, fn(s: Shell) -> Shell { settings_page_shown(s, settings_macros_page) })
+    chrome_char(r, ",", chrome_ctrl())
+    t.is_true(settings_shown(r))
+    t.equal(ui.get(r.state).settings.page, settings_macros_page)
+}
+
+fn test_ctrl_n_opens_a_numbered_untitled_tab_and_selects_it(t: *testing.T) {
+    let r = rig(initial())
+    chrome_char(r, "n", chrome_ctrl())
+    chrome_char(r, "n", chrome_ctrl())
+    let tabs = ui.get(r.state).tabs
+    t.equal_slice(chrome_titles(tabs), ["SQLQuery1.sql", "SQLQuery2.sql"])
+    t.equal(tabs.active, 1)
+}
+
+fn test_the_home_page_new_query_button_opens_the_tab_ctrl_n_opens(t: *testing.T) {
+    let clicked = rig(initial())
+    shot(clicked)
+    let at = chrome_centre(clicked, "start-new-query")
+    click(clicked, at.x, at.y)
+    let typed = rig(initial())
+    chrome_char(typed, "n", chrome_ctrl())
+    let opened = ui.get(clicked.state).tabs
+    t.equal_slice(chrome_titles(opened), ["SQLQuery1.sql"])
+    t.equal_slice(chrome_titles(opened), chrome_titles(ui.get(typed.state).tabs))
+    t.equal(opened.active, ui.get(typed.state).tabs.active)
+}
+
+fn test_the_move_tab_shortcuts_carry_the_active_tab_and_stop_at_the_ends(t: *testing.T) {
+    let r = rig(chrome_shell(3))
+    chrome_named(r, platform.NamedKey.PageDown, chrome_ctrl_shift())
+    t.equal_slice(chrome_titles(ui.get(r.state).tabs), ["SQLQuery1.sql", "SQLQuery2.sql", "SQLQuery3.sql"])
+    chrome_named(r, platform.NamedKey.PageUp, chrome_ctrl_shift())
+    t.equal_slice(chrome_titles(ui.get(r.state).tabs), ["SQLQuery1.sql", "SQLQuery3.sql", "SQLQuery2.sql"])
+    t.equal(ui.get(r.state).tabs.active, 1)
+    chrome_named(r, platform.NamedKey.PageUp, chrome_ctrl_shift())
+    t.equal_slice(chrome_titles(ui.get(r.state).tabs), ["SQLQuery3.sql", "SQLQuery1.sql", "SQLQuery2.sql"])
+    t.equal(ui.get(r.state).tabs.active, 0)
+    chrome_named(r, platform.NamedKey.PageUp, chrome_ctrl_shift())
+    t.equal(ui.get(r.state).tabs.active, 0)
+    t.equal(chrome_titles(ui.get(r.state).tabs)[0], "SQLQuery3.sql")
+}
+
+fn test_moving_a_tab_keeps_the_same_tab_active(t: *testing.T) {
+    let tabs = tabs_selected(chrome_tabs(4), 1)
+    let moved = tabs_moved(tabs, 3, 0)
+    t.equal_slice(chrome_titles(moved), ["SQLQuery4.sql", "SQLQuery1.sql", "SQLQuery2.sql", "SQLQuery3.sql"])
+    t.equal(moved.items[moved.active].document.title, "SQLQuery2.sql")
+    t.equal_slice(chrome_titles(tabs_moved(tabs, 1, 9)), chrome_titles(tabs))
+    t.equal_slice(chrome_titles(tabs_moved(tabs, 2, 2)), chrome_titles(tabs))
+    t.equal(tabs_shifted(Tabs {}, 1).items.len, 0)
+}
+
+fn test_f5_runs_from_inside_the_query_pane_and_reports_the_missing_engine(t: *testing.T) {
+    let r = rig(chrome_shell(1))
+    shot(r)
+    ui.set_focus(r.cx, "query-pane")
+    chrome_named(r, platform.NamedKey.Function(5), platform.Modifiers {})
+    let tab = tabs_active(ui.get(r.state).tabs) ?? panic("no tab")
+    t.equal(tab.notice ?? "", no_engine_notice)
+    t.is_none(tab.run)
+}
+
+fn test_f5_outside_the_query_pane_runs_nothing(t: *testing.T) {
+    let r = rig(chrome_shell(1))
+    chrome_named(r, platform.NamedKey.Function(5), platform.Modifiers {})
+    let tab = tabs_active(ui.get(r.state).tabs) ?? panic("no tab")
+    t.is_none(tab.notice)
+}
+
+fn test_the_caption_buttons_and_the_empty_title_bar_answer_their_window_areas(t: *testing.T) {
+    let r = rig(initial())
+    shot(r)
+    t.equal(chrome_area_at(r, "caption-min"), "min")
+    t.equal(chrome_area_at(r, "caption-max"), "max")
+    t.equal(chrome_area_at(r, "caption-close"), "close")
+    let close = ui.bounds_of(r.cx, "caption-close") ?? geometry.Rect {}
+    let minimise = ui.bounds_of(r.cx, "caption-min") ?? geometry.Rect {}
+    same_number(t, close.x + close.width, window_w)
+    same_number(t, close.width, 46.0)
+    same_number(t, close.height, islands.title_height)
+    t.equal(chrome_area(r, minimise.x - islands.step(2.0) - 1.0, 20.0), "drag")
+    t.equal(chrome_area(r, 700.0, 20.0), "drag")
+    t.equal(chrome_area(r, 24.0, 20.0), "none")
+    t.equal(chrome_area(r, 700.0, islands.title_height + 20.0), "none")
+}
+
+fn test_the_menu_bar_labels_stay_clickable_on_the_draggable_bar(t: *testing.T) {
+    let r = rig(initial())
+    shot(r)
+    t.equal(chrome_area_at(r, "menu-File"), "none")
+}
+
+fn caption_tile(sc: scene.Scene, area: geometry.Rect) -> geometry.Rect {
+    for sprite in sc.sprites {
+        let x = sprite.bounds.x + sprite.bounds.width / 2.0
+        let y = sprite.bounds.y + sprite.bounds.height / 2.0
+        if geometry.contains(area, geometry.point(x, y)) {
+            return sprite.tile
+        }
+    }
+    geometry.Rect {}
+}
+
+fn test_the_maximise_glyph_becomes_restore_while_the_window_is_maximised(t: *testing.T) {
+    let r = rig(initial())
+    let normal = shot(r)
+    let area = ui.bounds_of(r.cx, "caption-max") ?? geometry.Rect {}
+    let before = caption_tile(normal, area)
+    ui.dispatch(r.cx, platform.Event.Maximized(true))
+    t.is_true(ui.frame_due(r.cx))
+    let zoomed = caption_tile(shot(r), area)
+    t.is_true(zoomed.x != before.x || zoomed.y != before.y)
+    ui.dispatch(r.cx, platform.Event.Maximized(false))
+    let restored = caption_tile(shot(r), area)
+    t.is_true(restored.x == before.x && restored.y == before.y)
+}
+
+fn rail_face_tile(r: Rig) -> geometry.Rect? {
+    let sc = shot(r)
+    let area = ui.bounds_of(r.cx, "rail-profile") ?? return none
+    for sprite in sc.polychrome_sprites {
+        if geometry.contains(area, geometry.point(sprite.bounds.x + sprite.bounds.width / 2.0, sprite.bounds.y + sprite.bounds.height / 2.0)) {
+            return some(sprite.tile)
+        }
+    }
+    none
+}
+
+fn test_the_rail_shows_the_profile_picture_in_place_of_the_marble(t: *testing.T) {
+    let identity = app.Identity { device_id: "0123456789abcdef0123456789abcdef", name: "Sam", colour: "#46a758", picture: [] }
+    let r = rig(initial())
+    ui.update(r.state, fn(s: Shell) -> Shell { art_refreshed(with_face(with_host(s, Host { context: some(r.cx) }), some(identity))) })
+    let marble = rail_face_tile(r) ?? return t.fatal("the rail drew no marble")
+    let square = image.create(8, 8, image.Format.Rgba8)
+    image.fill_rect(square, 0, 0, 8, 8, image.Rgba { r: 20, g: 120, b: 220, a: 255 })
+    let png = image.encode_png(square)
+    ui.update(r.state, fn(s: Shell) -> Shell { art_refreshed(with_face(s, some(app.identity_with_picture(identity, png)))) })
+    t.is_some(islands.picture(ui.get(r.state).art, png, islands.mark_size))
+    let picture = rail_face_tile(r) ?? return t.fatal("the rail drew no picture")
+    t.is_false(picture.x == marble.x && picture.y == marble.y && picture.width == marble.width && picture.height == marble.height)
+}
+
+fn test_the_rail_picture_is_remade_at_the_window_scale_so_each_pixel_lands_on_one_device_pixel(t: *testing.T) {
+    let square = image.create(8, 8, image.Format.Rgba8)
+    image.fill_rect(square, 0, 0, 8, 8, image.Rgba { r: 20, g: 120, b: 220, a: 255 })
+    let identity = app.Identity { device_id: "0123456789abcdef0123456789abcdef", name: "Sam", colour: "#46a758", picture: image.encode_png(square) }
+    let r = rig(initial())
+    art_follows_scale(r.cx, r.state)
+    ui.update(r.state, fn(s: Shell) -> Shell { art_refreshed(with_face(with_host(s, Host { context: some(r.cx) }), some(identity))) })
+    for scale in [1.5, 2.0] {
+        ui.frame(r.cx, r.paint, geometry.size(window_w, window_h), f32(scale))
+        t.equal(ui.get(r.state).art.scale, f32(scale))
+        let sc = ui.frame(r.cx, r.paint, geometry.size(window_w, window_h), f32(scale))
+        let area = ui.bounds_of(r.cx, "rail-profile") ?? return t.fatal("the rail drew no profile")
+        var drawn: f32[] = []
+        for sprite in sc.polychrome_sprites {
+            if geometry.contains(area, geometry.point((sprite.bounds.x + sprite.bounds.width / 2.0) / f32(scale), (sprite.bounds.y + sprite.bounds.height / 2.0) / f32(scale))) {
+                drawn.push(sprite.bounds.width)
+            }
+        }
+        t.equal_slice(drawn, [islands.mark_size * f32(scale)])
+        t.is_some(islands.picture(ui.get(r.state).art, identity.picture, islands.mark_size))
+    }
+}
+
+fn test_hovering_the_profile_on_the_rail_draws_nothing_behind_it(t: *testing.T) {
+    let look = islands.default_theme()
+    let identity = app.Identity { device_id: "0123456789abcdef0123456789abcdef", name: "Sam", colour: "#46a758", picture: [] }
+    let r = rig(with_face(initial(), some(identity)))
+    shot(r)
+    let area = ui.bounds_of(r.cx, "rail-profile") ?? return t.fatal("the rail drew no profile")
+    let centre = chrome_centre(r, "rail-profile")
+    chrome_move(r, centre.x, centre.y)
+    var behind = 0
+    for q in shot(r).quads {
+        if is_colour(q.background, look.hover) && geometry.contains(q.bounds, centre) && q.bounds.width <= area.width {
+            behind += 1
+        }
+    }
+    t.equal(behind, 0)
+}
+
+fn test_the_rail_and_tab_band_show_their_tooltips(t: *testing.T) {
+    let tabbed = chrome_shell(1)
+    let identity = app.Identity { device_id: "0123456789abcdef0123456789abcdef", name: "Sam", colour: "#46a758", picture: [] }
+    let faced = with_face(tabbed, some(identity))
+    let r = rig(faced)
+    let ids = ["rail-profile", "rail-servers", "rail-files", "rail-search", "rail-git", "rail-settings", "inspect-properties", "inspect-sql", "inspect-statistics", "inspect-dependencies", "inspect-dependents", "tab-0-close", "new-query", "join-share"]
+    t.equal_slice(chrome_untipped(r, ids), [])
+}
+
+fn test_the_toolbar_buttons_show_their_tooltips(t: *testing.T) {
+    let target = target_of(chrome_profile("a"))
+    let targeted = tabs_targeted(chrome_tabs(1), target)
+    let shell = with_tabs(initial(), targeted)
+    let r = rig(shell)
+    let ids = ["connection", "database", "run", "toolbar-run-statement", "toolbar-explain", "toolbar-explain-options", "toolbar-transactions", "toolbar-history", "toolbar-macros", "toolbar-scratch", "toolbar-ai", "toolbar-share"]
+    t.equal_slice(chrome_untipped(r, ids), [])
+}
+
+fn test_the_panel_header_buttons_show_their_tooltips(t: *testing.T) {
+    let ids = [
+        ids_of(Panel.Servers, ["show-jobs", "toggle-system", "refresh-objects", "add-connection"]),
+        ids_of(Panel.Files, ["files-add-folder", "files-refresh", "files-collapse"]),
+        ids_of(Panel.Search, ["search-collapse", "search-case", "search-word", "search-regex"]),
+        ids_of(Panel.SourceControl, ["git-view", "git-refresh", "git-collapse"]),
+    ]
+    for group in ids {
+        let opened = panel_opened(initial(), group.panel)
+        let r = rig(opened)
+        t.equal_slice(chrome_untipped(r, group.ids), [])
+    }
+}
+
+struct HeaderIds {
+    panel: Panel
+    ids: str[]
+}
+
+fn ids_of(panel: Panel, ids: str[]) -> HeaderIds {
+    HeaderIds { panel, ids }
+}
+
+fn test_the_rail_tips_carry_the_shortcut_of_each_panel(t: *testing.T) {
+    t.equal(panel_tip(Panel.Servers), "Servers (Alt+1)")
+    t.equal(panel_tip(Panel.Files), "Files (Alt+2)")
+    t.equal(panel_tip(Panel.Search), "Search (Ctrl+Shift+F)")
+    t.equal(panel_tip(Panel.SourceControl), "Source control (Ctrl+Shift+G)")
+}
+
+fn test_the_connection_dropdown_lists_the_connections_and_retargets_the_tab(t: *testing.T) {
+    let r = rig(chrome_connected(1))
+    shot(r)
+    t.is_false(islands.menu_is_open(chrome_menu(r)))
+    let at = chrome_centre(r, "connection")
+    click(r, at.x, at.y)
+    t.is_true(islands.menu_is_open(chrome_menu(r)))
+    shot(r)
+    t.is_true(ui.bounds_of(r.cx, "connection-menu-0") != none)
+    t.is_true(ui.bounds_of(r.cx, "connection-menu-1") != none)
+    t.is_none(ui.bounds_of(r.cx, "connection-menu-2"))
+    let second = chrome_centre(r, "connection-menu-1")
+    click(r, second.x, second.y)
+    t.is_false(islands.menu_is_open(chrome_menu(r)))
+    t.equal(chrome_target_id(r), "b")
+    t.equal(ui.get(r.state).tabs.recent != none, true)
+}
+
+fn test_pressing_the_connection_dropdown_again_closes_its_menu(t: *testing.T) {
+    let r = rig(chrome_connected(1))
+    shot(r)
+    let at = chrome_centre(r, "connection")
+    click(r, at.x, at.y)
+    shot(r)
+    click(r, at.x, at.y)
+    t.is_false(islands.menu_is_open(chrome_menu(r)))
+    t.equal(chrome_target_id(r), "")
+}
+
+fn test_the_connection_dropdown_opens_servers_when_there_are_no_connections(t: *testing.T) {
+    let tabbed = chrome_shell(1)
+    let hidden = toggled(tabbed, Panel.Servers)
+    let r = rig(hidden)
+    shot(r)
+    t.is_false(ui.get(r.state).panel_open)
+    let at = chrome_centre(r, "connection")
+    click(r, at.x, at.y)
+    t.is_true(ui.get(r.state).panel_open)
+    t.equal(ui.get(r.state).panel, Panel.Servers)
+    t.is_false(islands.menu_is_open(chrome_menu(r)))
+}

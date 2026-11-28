@@ -1,0 +1,337 @@
+import std/testing
+import std/text
+
+fn loud_bodies(bodies: str[], dialect: Dialect) -> str[] {
+    var loud: str[] = []
+    for body in bodies {
+        let found = shown(problems(source_of(body), dialect))
+        if found.len > 0 {
+            loud.push("{body} => {found[0]}")
+        }
+    }
+    loud
+}
+
+fn test_tsql_comma_before_a_clause_keyword_or_close_paren_is_reported_at_the_comma(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT a, FROM t"), ["0:8-9 Comma before FROM"])
+    t.equal_slice(tsql_problems("SELECT a FROM t WHERE b = 1,\nORDER BY a"), none_found())
+    t.equal_slice(tsql_problems("SELECT 1 FROM t GROUP BY a, HAVING 1 = 1"), ["0:26-27 Comma before HAVING"])
+    t.equal_slice(tsql_problems("SELECT a FROM t,\nWHERE a = 1"), ["0:15-16 Comma before WHERE"])
+    t.equal_slice(tsql_problems("SELECT f(a, ) FROM t"), ["0:10-11 Comma before )"])
+    t.equal_slice(tsql_problems("SELECT * FROM t WHERE a IN (1, 2, )"), ["0:32-33 Comma before )"])
+    t.equal_slice(tsql_problems("INSERT INTO t (a, b,) VALUES (1, 2)"), ["0:19-20 Comma before )"])
+    t.equal_slice(tsql_problems("SELECT 1\nSELECT a,\nFROM t"), ["1:8-9 Comma before FROM"])
+}
+
+fn test_tsql_two_commas_in_a_row_are_reported_at_the_second_comma(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT a,, b FROM t"), ["0:9-10 Expected an expression between the commas"])
+    t.equal_slice(tsql_problems("SELECT f(1,, 2)"), ["0:11-12 Expected an expression between the commas"])
+    t.equal_slice(tsql_problems("INSERT INTO t VALUES (1,\n  , 2)"), ["1:2-3 Expected an expression between the commas"])
+}
+
+fn test_tsql_a_binary_operator_without_a_right_operand_is_reported_at_the_operator(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT 1 + FROM t"), ["0:9-10 Expected an expression after +"])
+    t.equal_slice(tsql_problems("SELECT a FROM t WHERE a = "), ["0:24-25 Expected an expression after ="])
+    t.equal_slice(tsql_problems("SELECT (1 +)"), ["0:10-11 Expected an expression after +"])
+    t.equal_slice(tsql_problems("SELECT a FROM t WHERE a = 1 AND\nORDER BY a"), ["0:28-31 Expected an expression after AND"])
+    t.equal_slice(tsql_problems("UPDATE t SET a += 1 -"), ["0:20-21 Expected an expression after -"])
+    t.equal_slice(tsql_problems("SELECT a <> , b"), ["0:9-11 Expected an expression after <>"])
+}
+
+fn test_tsql_a_clause_keyword_where_an_expression_belongs_is_reported_at_the_keyword(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT FROM t"), ["0:7-11 Expected an expression before FROM"])
+    t.equal_slice(tsql_problems("SELECT TOP 5 FROM t"), ["0:13-17 Expected an expression before FROM"])
+    t.equal_slice(tsql_problems("SELECT a FROM t WHERE AND b = 1"), ["0:22-25 Expected an expression before AND"])
+    t.equal_slice(tsql_problems("SELECT a FROM t WHERE\nGROUP BY a"), ["1:0-5 Expected an expression before GROUP"])
+    t.equal_slice(tsql_problems("SELECT * FROM a JOIN b ON WHERE a.x = 1"), ["0:26-31 Expected an expression before WHERE"])
+}
+
+fn test_tsql_a_join_without_on_is_reported_at_its_join_keyword(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT * FROM a JOIN b WHERE 1 = 1"), ["0:16-20 JOIN needs ON"])
+    t.equal_slice(tsql_problems("SELECT * FROM a LEFT OUTER JOIN b"), ["0:27-31 JOIN needs ON"])
+    t.equal_slice(tsql_problems("SELECT * FROM a INNER JOIN b AS x\nSELECT 2"), ["0:22-26 JOIN needs ON"])
+    t.equal_slice(tsql_problems("SELECT * FROM a JOIN (SELECT 1 AS n) AS b ORDER BY 1"), ["0:16-20 JOIN needs ON"])
+    t.equal_slice(tsql_problems("SELECT * FROM a JOIN b ON a.x = b.x JOIN c"), ["0:36-40 JOIN needs ON"])
+    t.equal_slice(tsql_problems("SELECT * FROM a JOIN b JOIN c ON b.x = c.x"), ["0:16-20 JOIN needs ON"])
+}
+
+fn test_tsql_joins_that_need_no_on_or_nest_their_on_are_accepted(t: *testing.T) {
+    let bodies = [
+        "SELECT * FROM a CROSS JOIN b",
+        "SELECT * FROM a CROSS APPLY f(a.x) AS x OUTER APPLY (SELECT 1 AS n) AS y",
+        "SELECT * FROM a JOIN b JOIN c ON b.x = c.x ON a.y = b.y",
+        "SELECT * FROM a LEFT JOIN b ON a.x = b.x AND (a.y = b.y OR b.z IS NULL) RIGHT JOIN c ON c.x = a.x",
+        "SELECT * FROM a LEFT OUTER MERGE JOIN b ON a.x = b.x",
+        "SELECT * FROM a JOIN b WITH (NOLOCK) ON a.x = b.x",
+        "SELECT * FROM a LEFT JOIN b FOR SYSTEM_TIME AS OF @d x ON x.k = a.k",
+    ]
+    t.equal_slice(loud_bodies(bodies, Dialect.TSql), none_found())
+}
+
+fn test_tsql_an_empty_in_list_is_reported_at_in(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT 1 WHERE 1 IN ()"), ["0:17-19 IN needs at least one value"])
+    t.equal_slice(tsql_problems("SELECT 1 WHERE 1 NOT IN ( )"), ["0:21-23 IN needs at least one value"])
+}
+
+fn test_tsql_insert_values_rows_must_match_the_column_list_or_each_other(t: *testing.T) {
+    t.equal_slice(tsql_problems("INSERT INTO t (a, b, c) VALUES (1, 2)"), ["0:31-32 INSERT lists 3 columns but this row has 2 values"])
+    t.equal_slice(tsql_problems("INSERT t (a) VALUES (1), (2, 3)"), ["0:25-26 INSERT lists 1 columns but this row has 2 values"])
+    t.equal_slice(tsql_problems("INSERT INTO t VALUES (1, 2, 3), (4, 5)"), ["0:32-33 This row has 2 values but the first has 3"])
+    t.equal_slice(tsql_problems("INSERT INTO t VALUES (1, 2)\nINSERT INTO t VALUES (1)"), none_found())
+    t.equal_slice(tsql_problems("INSERT INTO t (a, b) VALUES (1, 2), (3, 4)"), none_found())
+    t.equal_slice(tsql_problems("INSERT INTO t VALUES (f(1, 2), (SELECT 1, 2 FROM u)), (3, 4)"), none_found())
+    t.equal_slice(tsql_problems("MERGE t USING s ON t.a = s.a WHEN NOT MATCHED THEN INSERT (a, b) VALUES (s.a);"), ["0:72-73 INSERT lists 2 columns but this row has 1 values"])
+}
+
+fn test_tsql_a_statement_after_an_unmodelled_one_is_still_checked(t: *testing.T) {
+    t.equal_slice(tsql_problems("DECLARE @a int\nSET @a = 1\nEXEC p @a\nSELECT a, FROM t"), ["3:8-9 Comma before FROM"])
+    t.equal_slice(tsql_problems("IF @a = 1\n  UPDATE t SET a = 1 +\nWHERE b = 1\nELSE\n  DELETE FROM t WHERE AND b"), ["1:21-22 Expected an expression after +", "4:22-25 Expected an expression before AND"])
+    t.equal_slice(tsql_problems("CREATE VIEW v AS SELECT a, FROM t"), ["0:25-26 Comma before FROM"])
+}
+
+fn test_tsql_a_statement_reports_only_its_first_problem(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT a,, b, FROM t"), ["0:9-10 Expected an expression between the commas"])
+}
+
+fn test_tsql_a_unit_with_a_lexical_problem_is_not_given_to_the_grammar(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT (a, FROM t"), ["0:7-8 ( is never closed"])
+    t.equal_slice(tsql_problems("SELECT a, FROM t\nSELECT 'x"), ["1:7-8 String is never closed"])
+}
+
+fn test_tsql_unmodelled_input_before_a_mistake_hides_the_mistake(t: *testing.T) {
+    let bodies = [
+        "SELECT a FROM t PIVOT (SUM(x) FOR y IN ([a])) AS p WHERE AND b",
+        "SELECT a FROM t WHERE x = 1 GROUP BY a WITH ROLLUP HAVING AND b",
+        "SELECT {{fn NOW()}} + FROM t",
+        "SELECT NEXT VALUE FOR s +",
+        "UPDATE t SET a = 1 OUTPUT inserted.a WHERE AND b",
+        "SELECT a FROM t TABLESAMPLE (10 PERCENT) WHERE AND b",
+    ]
+    t.equal_slice(loud_bodies(bodies, Dialect.TSql), none_found())
+}
+
+fn test_tsql_valid_statements_the_grammar_does_not_fully_model_are_accepted(t: *testing.T) {
+    let bodies = [
+        "MERGE t AS tgt USING (SELECT 1 AS id, 2 AS a) AS src ON tgt.id = src.id WHEN MATCHED AND tgt.a <> src.a THEN UPDATE SET a = src.a WHEN NOT MATCHED BY TARGET THEN INSERT (id, a) VALUES (src.id, src.a) WHEN NOT MATCHED BY SOURCE THEN DELETE OUTPUT $action, inserted.id;",
+        "MERGE t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = s.a, b = s.b;",
+        "INSERT INTO t EXEC p @a = 1",
+        "INSERT INTO t (a, b) SELECT 1, 2 UNION ALL SELECT 3, 4",
+        "INSERT INTO t DEFAULT VALUES",
+        "INSERT INTO t (a) OUTPUT inserted.a INTO @x VALUES (1)",
+        "INSERT INTO t WITH (TABLOCK) (a, b) SELECT 1, 2",
+        "INSERT INTO t SELECT * FROM u",
+        "INSERT INTO t (a) VALUES (DEFAULT), (NULL)",
+        "UPDATE t SET a = 1 FROM t JOIN u ON t.id = u.id WHERE u.x = 2",
+        "UPDATE t SET a = 1, b = a + 2, @c = d WHERE CURRENT OF c",
+        "UPDATE t SET a += 1, b -= 2, c *= 3, d /= 4, e %= 5, f &= 6, g ^= 7, h |= 8",
+        "UPDATE TOP (10) t SET a = (SELECT MAX(b) FROM u WHERE u.id = t.id) OPTION (MAXDOP 1)",
+        "DELETE t FROM t JOIN u ON t.id = u.id",
+        "DELETE FROM t OUTPUT deleted.a WHERE a = 1",
+        "DELETE TOP (10) FROM t WHERE a IN (SELECT a FROM u)",
+        "SELECT * FROM t WITH (NOLOCK) JOIN u WITH (NOLOCK, INDEX(ix)) ON t.a = u.a",
+        "SELECT * FROM t PIVOT (SUM(a) FOR b IN ([x], [y])) AS p",
+        "SELECT * FROM t UNPIVOT (a FOR b IN (x, y)) AS u",
+        "SELECT * FROM t TABLESAMPLE (10 PERCENT) REPEATABLE (1)",
+        "SELECT c.value('(/a)[1]', 'int'), c.query('x').value('.', 'nvarchar(max)'), @x.exist('/a') FROM t CROSS APPLY t.c.nodes('/a') AS n(c)",
+        "SELECT NEXT VALUE FOR dbo.s",
+        "SELECT * FROM $(db).dbo.t",
+        "USE $(db)\nSELECT 1",
+        "SELECT {{fn CONVERT(a, SQL_INTEGER)}} FROM t",
+        "SELECT @a = 1, @b = 2",
+        "SELECT @a = a, b = c, 'x' alias, d AS 'y' FROM t",
+        "IF EXISTS (SELECT 1 FROM t WHERE a = 1) SELECT 2 ELSE SELECT 3",
+        "IF NOT EXISTS (SELECT * FROM t) BEGIN INSERT INTO t (a) VALUES (1) END",
+        "WHILE EXISTS (SELECT 1 FROM t) BEGIN DELETE TOP (10) FROM t END",
+        "SELECT DISTINCT TOP (5) PERCENT WITH TIES a FROM t ORDER BY a DESC OFFSET 1 ROWS FETCH NEXT 5 ROWS ONLY OPTION (MAXDOP 1, RECOMPILE)",
+        "SELECT TOP 10 * INTO #tmp FROM t",
+        "SELECT a FROM t FOR XML PATH(''), TYPE, ROOT('r')",
+        "SELECT STUFF((SELECT ',' + a FROM t FOR XML PATH('')), 1, 1, '')",
+        "SELECT a FROM t FOR JSON AUTO, WITHOUT_ARRAY_WRAPPER",
+        "WITH c AS (SELECT 1 AS a), d (x) AS (SELECT 2) SELECT * FROM c CROSS JOIN d",
+        ";WITH c AS (SELECT 1 AS a) UPDATE c SET a = 2",
+        "SELECT * FROM t1 a, t2 b, (SELECT 1 AS n) AS c WHERE a.id = b.id",
+        "SELECT CASE WHEN a = 1 THEN 'x' WHEN a = 2 THEN 'y' ELSE 'z' END, CASE a WHEN 1 THEN 2 END, CAST(a AS decimal(18, 2)), CONVERT(varchar(10), a, 101), TRY_CONVERT(int, a) FROM t",
+        "SELECT a FROM t WHERE a BETWEEN 1 AND 2 AND b LIKE 'x%' ESCAPE '\\' AND c IS NOT NULL AND d NOT IN (1, 2) AND e COLLATE Latin1_General_CI_AS = 'x' AND f AT TIME ZONE 'UTC' = 1 AND NOT EXISTS (SELECT 1)",
+        "SELECT COUNT(*) OVER (PARTITION BY a ORDER BY b ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), STRING_AGG(a, ',') WITHIN GROUP (ORDER BY a), COUNT(DISTINCT a), LEFT(a, 2), RIGHT(a, 2) FROM t",
+        "SELECT -a, +b, ~c, a * -b, a - -b, x.* , t.a.b.c, db..t.a, [a b].[c], \"d\" FROM [x]..[y]",
+        "SELECT a = 1 FROM t WHERE b <> 2 AND c != 3 AND d !< 4 AND e % 2 = 0 AND f & 1 = 1 AND g | 1 = 1 AND h ^ 1 = 1",
+        "SELECT geography::Point(1, 2, 4326).STAsText(), hierarchyid::GetRoot()",
+        "SELECT ISNULL(a, 0) + 1.5e3 + 0x1F + $5 FROM t",
+        "SELECT a FROM t UNION SELECT b FROM u EXCEPT SELECT c FROM v INTERSECT (SELECT d FROM w) ORDER BY 1",
+        "CREATE TRIGGER x ON t AFTER INSERT, UPDATE, DELETE AS SELECT 1",
+        "CREATE TRIGGER x ON t FOR INSERT AS UPDATE u SET a = 1",
+        "ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES u (b) ON DELETE CASCADE ON UPDATE SET NULL",
+        "DECLARE c CURSOR FOR SELECT a FROM t FOR UPDATE OF a",
+        "GRANT SELECT, INSERT, UPDATE ON t TO u",
+        "IF UPDATE(a) SELECT 1",
+        "UPDATE STATISTICS t",
+        "SELECT * FROM OPENJSON(@j) WITH (a int '$.a') AS x",
+        "SELECT * FROM OPENROWSET(BULK 'f', SINGLE_BLOB) AS x",
+        "INSERT INTO t (a) SELECT a FROM u FOR XML PATH('')",
+        "SELECT a FROM t WHERE a = ALL (SELECT b FROM u) OR a > ANY (SELECT b FROM u) OR a = SOME (SELECT 1)",
+        "SELECT (SELECT COUNT(*) FROM u WHERE u.x = t.x) AS c, (a) FROM t",
+        "SELECT a FROM t WHERE (a, b) IN (SELECT 1, 2)",
+    ]
+    t.equal_slice(loud_bodies(bodies, Dialect.TSql), none_found())
+}
+
+fn test_postgres_comma_before_a_clause_keyword_or_close_paren_is_reported_at_the_comma(t: *testing.T) {
+    t.equal_slice(postgres_problems("SELECT a, FROM t;"), ["0:8-9 Comma before FROM"])
+    t.equal_slice(postgres_problems("SELECT 1 FROM t GROUP BY a, HAVING 1 = 1"), ["0:26-27 Comma before HAVING"])
+    t.equal_slice(postgres_problems("SELECT 1;\nSELECT f(a, ) FROM t;"), ["1:10-11 Comma before )"])
+    t.equal_slice(postgres_problems("INSERT INTO t (a, b,) VALUES (1, 2);"), ["0:19-20 Comma before )"])
+    t.equal_slice(postgres_problems("SELECT 1; SELECT a, FROM t"), ["0:18-19 Comma before FROM"])
+}
+
+fn test_postgres_two_commas_in_a_row_are_reported_at_the_second_comma(t: *testing.T) {
+    t.equal_slice(postgres_problems("SELECT a,, b FROM t"), ["0:9-10 Expected an expression between the commas"])
+    t.equal_slice(postgres_problems("SELECT ARRAY[1,, 2]"), ["0:15-16 Expected an expression between the commas"])
+}
+
+fn test_postgres_a_binary_operator_without_a_right_operand_is_reported_at_the_operator(t: *testing.T) {
+    t.equal_slice(postgres_problems("SELECT 1 + FROM t"), ["0:9-10 Expected an expression after +"])
+    t.equal_slice(postgres_problems("SELECT a FROM t WHERE a ||"), ["0:24-26 Expected an expression after ||"])
+    t.equal_slice(postgres_problems("SELECT a FROM t WHERE b ->> ;"), ["0:24-27 Expected an expression after ->>"])
+    t.equal_slice(postgres_problems("SELECT a::int + )"), ["0:16-17 ) has no matching ("])
+    t.equal_slice(postgres_problems("SELECT (a::int +)"), ["0:15-16 Expected an expression after +"])
+}
+
+fn test_postgres_a_clause_keyword_where_an_expression_belongs_is_reported_at_the_keyword(t: *testing.T) {
+    t.equal_slice(postgres_problems("SELECT a FROM t WHERE AND b = 1"), ["0:22-25 Expected an expression before AND"])
+    t.equal_slice(postgres_problems("SELECT a FROM t WHERE\nORDER BY a"), ["1:0-5 Expected an expression before ORDER"])
+    t.equal_slice(postgres_problems("SELECT a FROM t JOIN u ON GROUP BY a"), ["0:26-31 Expected an expression before GROUP"])
+}
+
+fn test_postgres_a_select_with_no_list_is_valid(t: *testing.T) {
+    t.equal_slice(postgres_problems("SELECT FROM t"), none_found())
+    t.equal_slice(postgres_problems("SELECT WHERE true"), none_found())
+}
+
+fn test_postgres_a_join_without_on_or_using_is_reported_at_its_join_keyword(t: *testing.T) {
+    t.equal_slice(postgres_problems("SELECT * FROM a JOIN b WHERE 1 = 1"), ["0:16-20 JOIN needs ON"])
+    t.equal_slice(postgres_problems("SELECT * FROM a LEFT JOIN LATERAL (SELECT 1) l ORDER BY 1"), ["0:21-25 JOIN needs ON"])
+    t.equal_slice(postgres_problems("SELECT * FROM a FULL OUTER JOIN b;"), ["0:27-31 JOIN needs ON"])
+}
+
+fn test_postgres_joins_that_need_no_on_are_accepted(t: *testing.T) {
+    let bodies = [
+        "SELECT * FROM a NATURAL JOIN b",
+        "SELECT * FROM a NATURAL LEFT JOIN b",
+        "SELECT * FROM a JOIN b USING (id, kind)",
+        "SELECT * FROM a CROSS JOIN b",
+        "SELECT * FROM a JOIN b JOIN c ON b.x = c.x ON a.y = b.y",
+        "SELECT * FROM a, LATERAL (SELECT 1 AS n) l, generate_series(1, 3) AS g(i)",
+    ]
+    t.equal_slice(loud_bodies(bodies, Dialect.Postgres), none_found())
+}
+
+fn test_postgres_an_empty_in_list_is_reported_at_in(t: *testing.T) {
+    t.equal_slice(postgres_problems("SELECT 1 WHERE 1 IN ();"), ["0:17-19 IN needs at least one value"])
+    t.equal_slice(postgres_problems("SELECT 1 WHERE a NOT IN ()"), ["0:21-23 IN needs at least one value"])
+}
+
+fn test_postgres_insert_values_rows_must_match_the_column_list_or_each_other(t: *testing.T) {
+    t.equal_slice(postgres_problems("INSERT INTO t (a, b, c) VALUES (1, 2);"), ["0:31-32 INSERT lists 3 columns but this row has 2 values"])
+    t.equal_slice(postgres_problems("INSERT INTO t VALUES (1, 2, 3), (4, 5);"), ["0:32-33 This row has 2 values but the first has 3"])
+    t.equal_slice(postgres_problems("INSERT INTO t (a, b) VALUES (1, 2), (3, 4) ON CONFLICT (a) DO NOTHING;"), none_found())
+    t.equal_slice(postgres_problems("INSERT INTO t AS x (a) VALUES (ARRAY[1, 2]), ('{{1,2}}'::int[])"), none_found())
+}
+
+fn test_postgres_a_statement_is_checked_only_when_it_is_a_modelled_kind(t: *testing.T) {
+    t.equal_slice(postgres_problems("CREATE TABLE t AS SELECT a, FROM u;"), none_found())
+    t.equal_slice(postgres_problems("EXPLAIN SELECT a, FROM u;"), none_found())
+    t.equal_slice(postgres_problems("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ SELECT a, FROM t $$;\nSELECT b, FROM u;"), ["1:8-9 Comma before FROM"])
+}
+
+fn test_postgres_unmodelled_input_before_a_mistake_hides_the_mistake(t: *testing.T) {
+    let bodies = [
+        "SELECT DISTINCT ON (a) a + FROM t",
+        "SELECT a FROM t TABLESAMPLE BERNOULLI (10) WHERE AND b",
+        "SELECT a FROM t WINDOW w AS (PARTITION BY a) WHERE AND b",
+        "SELECT a FROM t FOR UPDATE SKIP LOCKED +",
+        "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET b = 1 +",
+        "UPDATE t SET a = 1 RETURNING a, ",
+        "SELECT a ? 'k' FROM t WHERE x %% y AND",
+    ]
+    t.equal_slice(loud_bodies(bodies, Dialect.Postgres), none_found())
+}
+
+fn test_postgres_valid_statements_the_grammar_does_not_fully_model_are_accepted(t: *testing.T) {
+    let bodies = [
+        "INSERT INTO t (a, b) VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = EXCLUDED.b WHERE t.b < 2 RETURNING *",
+        "INSERT INTO t (a) SELECT a FROM u ON CONFLICT DO NOTHING RETURNING a",
+        "UPDATE t SET a = 1, (b, c) = (2, 3) FROM u WHERE t.id = u.id RETURNING t.a AS x",
+        "UPDATE ONLY t AS x SET a = DEFAULT",
+        "DELETE FROM t USING u WHERE t.id = u.id RETURNING *",
+        "DELETE FROM ONLY t WHERE a = 1",
+        "SELECT DISTINCT ON (a) a, b FROM t ORDER BY a, b DESC NULLS LAST LIMIT 5 OFFSET 2",
+        "SELECT * FROM t LIMIT ALL OFFSET 3 ROWS",
+        "SELECT * FROM t OFFSET 1 FETCH FIRST 5 ROWS ONLY",
+        "SELECT * FROM t FETCH NEXT ROW WITH TIES",
+        "VALUES (1, 2), (3, 4)",
+        "TABLE t",
+        "SELECT 1",
+        "SELECT a::int, b::text[], c::double precision, d::timestamp with time zone, e::varchar(10), f::numeric(10, 2)[], g::pg_catalog.int4, h::interval day to second FROM t",
+        "SELECT e -> 'x' ->> 'y', f @> g, h || i, j ~ 'x', k !~* 'y', l #> '{{a}}', m <@ n, o && p, q <-> r, s ? 't' FROM t",
+        "SELECT k[1], k[1][2], ARRAY[1, 2], ARRAY[[1], [2]], ARRAY(SELECT 1), (l).m, (l).*, ROW(1, 2), (1, 2) FROM t",
+        "SELECT count(*) FILTER (WHERE a), array_agg(a ORDER BY b), string_agg(a, ',' ORDER BY b DESC), x IS DISTINCT FROM y, z IS NOT DISTINCT FROM w FROM t",
+        "SELECT count(*) OVER (PARTITION BY a ORDER BY b RANGE BETWEEN 1 PRECEDING AND CURRENT ROW), sum(a) OVER w, percentile_cont(0.5) WITHIN GROUP (ORDER BY a) FROM t",
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT * FROM r",
+        "WITH a AS MATERIALIZED (SELECT 1), b AS NOT MATERIALIZED (SELECT 2) SELECT * FROM a, b",
+        "WITH d AS (DELETE FROM t WHERE a = 1 RETURNING *) INSERT INTO u SELECT * FROM d",
+        "SELECT $1, $2::int WHERE a = ANY($3) AND b <> ALL (SELECT 1)",
+        "SELECT * FROM t FOR UPDATE OF t SKIP LOCKED",
+        "SELECT interval '1 day', date '2020-01-01', E'a\\'b', B'101', x'1F', $$a$$ FROM t",
+        "SELECT a FROM t WHERE b BETWEEN SYMMETRIC 1 AND 2 AND c SIMILAR TO 'x' AND d ILIKE 'y' AND e NOT LIKE 'z' ESCAPE '!' AND f IS NOT NULL AND g IS TRUE",
+        "SELECT EXTRACT(year FROM d), SUBSTRING(s FROM 1 FOR 2), POSITION('a' IN s), TRIM(BOTH ' ' FROM s), OVERLAY(s PLACING 'x' FROM 2), CAST(a AS integer), COALESCE(a, b) FROM t",
+        "SELECT a AT TIME ZONE 'UTC', b COLLATE \"C\", c COLLATE pg_catalog.\"default\" FROM t",
+        "SELECT a FROM t1 AS x(c1, c2) JOIN LATERAL f(x.c1) AS y ON true",
+        "SELECT a FROM t1 WHERE a IN (1, 2) UNION ALL (SELECT b FROM t2) ORDER BY 1",
+        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = s.a WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id) WHEN NOT MATCHED BY SOURCE THEN DO NOTHING",
+        "SELECT a FROM t WHERE x = 1 GROUP BY ROLLUP (a, b), CUBE (c), GROUPING SETS ((a), (b)) HAVING count(*) > 1",
+        "SELECT * FROM ROWS FROM (f(1), g(2)) AS r(a, b)",
+        "SELECT +a, -b, ~c, a * -b, @ a, |/ b FROM t",
+    ]
+    t.equal_slice(loud_bodies(bodies, Dialect.Postgres), none_found())
+}
+
+fn test_a_cached_unit_keeps_its_grammar_problems_and_moves_with_the_unit(t: *testing.T) {
+    let cache = checker()
+    t.equal_slice(shown(checked(cache, source_of("SELECT a, FROM t\nGO\nSELECT 1"), Dialect.TSql)), ["0:8-9 Comma before FROM"])
+    t.equal(cache.units_checked, 2)
+    t.equal_slice(shown(checked(cache, source_of("SELECT 0\nGO\nSELECT a, FROM t\nGO\nSELECT 1"), Dialect.TSql)), ["2:8-9 Comma before FROM"])
+    t.equal(cache.units_checked, 3)
+}
+
+fn long_batch(statements: i64, broken: i64[]) -> str {
+    var rows: str[] = []
+    for n in 0..statements {
+        var is_broken = false
+        for at in broken {
+            if at == n {
+                is_broken = true
+            }
+        }
+        if is_broken {
+            rows.push("SELECT a, FROM t WHERE x = {n}")
+        } else {
+            rows.push("SELECT a, b FROM t WHERE x = {n} AND y = 'z'")
+        }
+    }
+    text.join(rows, "\n")
+}
+
+fn test_a_batch_of_thousands_of_statements_reports_each_problem_where_it_is(t: *testing.T) {
+    let body = long_batch(3000, [0, 1499, 2999])
+    t.equal_slice(tsql_problems(body), ["0:8-9 Comma before FROM", "1499:8-9 Comma before FROM", "2999:8-9 Comma before FROM"])
+}
+
+fn test_a_single_statement_longer_than_the_checking_window_still_sees_its_end(t: *testing.T) {
+    var rows: str[] = []
+    for n in 0..3000 {
+        rows.push("    ({n}, 'a', 1),")
+    }
+    rows.push("    (3000, 'a')")
+    let body = "INSERT INTO t (a, b, c) VALUES\n{text.join(rows, "\n")}"
+    t.equal_slice(tsql_problems(body), ["3001:4-5 INSERT lists 3 columns but this row has 2 values"])
+}

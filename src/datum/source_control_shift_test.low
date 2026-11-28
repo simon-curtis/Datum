@@ -1,0 +1,126 @@
+import git
+import std/file
+import std/testing
+import std/ui
+
+fn shift_fixture(t: *testing.T) -> ScmFixture {
+    let fixture = scm_fixture(t)
+    scm_write(t, fixture.repository, "a.sql", "select 1\n")
+    git.commit(fixture.repository, "First", true) catch { e => t.error(git.describe(e)) }
+    scm_write(t, fixture.repository, "a.sql", "select 2\n")
+    scm_write(t, fixture.repository, "b.sql", "select 3\n")
+    fixture
+}
+
+fn shift_message(r: ScmRig, message: str) {
+    ui.update(r.state, fn(s: Shell) -> Shell {
+        var next = s
+        next.source_control.message = [message]
+        next
+    })
+}
+
+fn shift_reverse(r: ScmRig) {
+    ui.update(r.state, fn(s: Shell) -> Shell {
+        var next = s
+        var reversed: ScmTracked[] = []
+        let count = s.source_control.tracked.len
+        for i in 0..count {
+            reversed.push(s.source_control.tracked[count - 1 - i])
+        }
+        next.source_control.tracked = reversed
+        next
+    })
+}
+
+fn shift_drop_first(r: ScmRig) {
+    ui.update(r.state, fn(s: Shell) -> Shell {
+        var next = s
+        next.source_control.tracked = [s.source_control.tracked[1]]
+        next
+    })
+}
+
+fn shift_read(t: *testing.T, fixture: ScmFixture, relative: str) -> str {
+    file.read_text(git.file_path(fixture.repository, relative)) catch { e => t.unexpected(e, "") }
+}
+
+fn test_a_stage_and_commit_confirmed_after_the_list_shifts_commits_in_the_repository_it_asked_about(t: *testing.T) {
+    let one = shift_fixture(t)
+    defer file.remove_all(one.folder) or {}
+    let two = shift_fixture(t)
+    defer file.remove_all(two.folder) or {}
+    let r = scm_rig_in([one.folder, two.folder])
+    scm_settle(t, r)
+    t.equal(scm_root_of(scm_panel_state(r), 0), one.repository.root)
+    shift_message(r, "Wanted")
+    scm_press(r, "git-commit")
+    scm_shot(r)
+    t.is_true(ui.overlay_open(r.cx, scm_commit_dialog_id))
+    shift_reverse(r)
+    t.equal(scm_root_of(scm_panel_state(r), 0), two.repository.root)
+    scm_press(r, "dialog-confirm")
+    scm_settle(t, r)
+    t.equal(msg_count(t, one.folder), "2")
+    t.equal(msg_subject(t, one.folder), "Wanted")
+    t.equal(msg_count(t, two.folder), "1")
+}
+
+fn test_a_stage_and_commit_confirmed_after_its_repository_left_the_list_refuses_with_a_notice(t: *testing.T) {
+    let one = shift_fixture(t)
+    defer file.remove_all(one.folder) or {}
+    let two = shift_fixture(t)
+    defer file.remove_all(two.folder) or {}
+    let r = scm_rig_in([one.folder, two.folder])
+    scm_settle(t, r)
+    shift_message(r, "Wanted")
+    scm_press(r, "git-commit")
+    scm_shot(r)
+    t.is_true(ui.overlay_open(r.cx, scm_commit_dialog_id))
+    shift_drop_first(r)
+    scm_press(r, "dialog-confirm")
+    scm_shot(r)
+    t.equal(scm_panel_state(r).problem ?? "", scm_repository_gone_text)
+    t.is_false(scm_panel_state(r).busy)
+    t.equal(msg_count(t, one.folder), "1")
+    t.equal(msg_count(t, two.folder), "1")
+    t.equal_slice(scm_panel_state(r).message, ["Wanted"])
+}
+
+fn test_a_discard_confirmed_after_the_list_shifts_discards_in_the_repository_it_asked_about(t: *testing.T) {
+    let one = shift_fixture(t)
+    defer file.remove_all(one.folder) or {}
+    let two = shift_fixture(t)
+    defer file.remove_all(two.folder) or {}
+    let r = scm_rig_in([one.folder, two.folder])
+    scm_settle(t, r)
+    t.equal(scm_root_of(scm_panel_state(r), 0), one.repository.root)
+    scm_act(r.state, ScmAct.Discard, ScmScope { repository: 0, area: git.Area.Changes })
+    scm_shot(r)
+    t.is_true(ui.overlay_open(r.cx, scm_discard_dialog_id))
+    shift_reverse(r)
+    scm_press(r, "dialog-confirm")
+    scm_settle(t, r)
+    t.equal(shift_read(t, one, "a.sql"), "select 1\n")
+    t.is_false(file.exists(git.file_path(one.repository, "b.sql")))
+    t.equal(shift_read(t, two, "a.sql"), "select 2\n")
+    t.is_true(file.exists(git.file_path(two.repository, "b.sql")))
+}
+
+fn test_a_discard_confirmed_after_its_repository_left_the_list_refuses_with_a_notice(t: *testing.T) {
+    let one = shift_fixture(t)
+    defer file.remove_all(one.folder) or {}
+    let two = shift_fixture(t)
+    defer file.remove_all(two.folder) or {}
+    let r = scm_rig_in([one.folder, two.folder])
+    scm_settle(t, r)
+    scm_act(r.state, ScmAct.Discard, ScmScope { repository: 0, area: git.Area.Changes })
+    scm_shot(r)
+    t.is_true(ui.overlay_open(r.cx, scm_discard_dialog_id))
+    shift_drop_first(r)
+    scm_press(r, "dialog-confirm")
+    scm_shot(r)
+    t.equal(scm_panel_state(r).problem ?? "", scm_repository_gone_text)
+    t.equal(shift_read(t, one, "a.sql"), "select 2\n")
+    t.equal(shift_read(t, two, "a.sql"), "select 2\n")
+}

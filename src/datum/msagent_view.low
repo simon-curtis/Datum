@@ -1,0 +1,194 @@
+import islands = std/ui/islands
+import mssql
+import std/ui
+import std/ui/geometry
+
+const msagent_name_least: f32 = 220.0
+const msagent_enabled_width: f32 = 80.0
+const msagent_status_width: f32 = 200.0
+const msagent_last_width: f32 = 220.0
+const msagent_next_width: f32 = 150.0
+const msagent_category_width: f32 = 160.0
+const msagent_owner_width: f32 = 140.0
+const msagent_job_height: f32 = 32.0
+
+fn msagent_cell(look: islands.Theme, shown: str, width: f32, colour: geometry.Color) -> ui.Element {
+    ui.row(ui.div()).width(width).shrink(0.0).min_width(0.0).overflow_hidden().child(ui.text(shown).text_color(colour).nowrap().ellipsis())
+}
+
+fn msagent_name_cell(look: islands.Theme, shown: str, colour: geometry.Color) -> ui.Element {
+    ui.row(ui.div()).grow(1.0).basis(0.0).min_width(msagent_name_least).overflow_hidden().child(ui.text(shown).text_color(colour).nowrap().ellipsis())
+}
+
+fn msagent_outcome_colour(look: islands.Theme, outcome: mssql.AgentOutcome) -> geometry.Color {
+    match outcome {
+        Succeeded => look.ok
+        Failed => look.danger
+        Retry => look.warn
+        Cancelled => look.warn
+        InProgress => look.accent
+        NotRun => look.faint
+    }
+}
+
+fn msagent_last_run_text(job: mssql.AgentJob) -> str {
+    let outcome = mssql.agent_outcome_of(job.outcome)
+    let label = mssql.agent_outcome_label(outcome)
+    if job.last_run == "" {
+        return label
+    }
+    "{label}, {job.last_run}"
+}
+
+fn msagent_enabled_text(job: mssql.AgentJob) -> str {
+    if job.enabled {
+        return "Yes"
+    }
+    "No"
+}
+
+fn msagent_job_row(pane: MsAgentPane, look: islands.Theme, job: mssql.AgentJob, selected: bool) -> ui.Element {
+    let outcome = mssql.agent_outcome_of(job.outcome)
+    let status_colour = if job.running { look.accent } else { look.muted }
+    let last_colour = msagent_outcome_colour(look, outcome)
+    let chosen = fn(event: ui.ClickEvent) { msagent_chosen(pane, job.id) }
+    let name_colour = if job.enabled { look.text } else { look.faint }
+    islands.row_with_clicks(look, "msagent-job-{job.id}", selected, chosen).height(msagent_job_height).gap(islands.step(2.0)).child(msagent_name_cell(look, job.name, name_colour)).child(msagent_cell(look, msagent_enabled_text(job), msagent_enabled_width, look.muted)).child(msagent_cell(look, mssql.agent_status_label(job), msagent_status_width, status_colour)).child(msagent_cell(look, msagent_last_run_text(job), msagent_last_width, last_colour)).child(msagent_cell(look, job.next_run, msagent_next_width, look.muted)).child(msagent_cell(look, job.category, msagent_category_width, look.muted)).child(msagent_cell(look, job.owner, msagent_owner_width, look.muted))
+}
+
+fn msagent_head_cell(look: islands.Theme, shown: str, width: f32) -> ui.Element {
+    ui.row(ui.div()).width(width).shrink(0.0).child(islands.field_label(look, shown))
+}
+
+fn msagent_list_head(look: islands.Theme) -> ui.Element {
+    let name = ui.row(ui.div()).grow(1.0).basis(0.0).min_width(msagent_name_least).child(islands.field_label(look, "Name"))
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(2.0)).padding_xy(islands.step(2.0), 0.0).height(msagent_job_height).child(name).child(msagent_head_cell(look, "Enabled", msagent_enabled_width)).child(msagent_head_cell(look, "Status", msagent_status_width)).child(msagent_head_cell(look, "Last run", msagent_last_width)).child(msagent_head_cell(look, "Next run", msagent_next_width)).child(msagent_head_cell(look, "Category", msagent_category_width)).child(msagent_head_cell(look, "Owner", msagent_owner_width))
+}
+
+fn msagent_list_rows(pane: MsAgentPane, look: islands.Theme) -> ui.Element {
+    let jobs = ui.get(pane.jobs)
+    let selected = ui.get(pane.selected)
+    var rows: ui.Element[] = []
+    for job in jobs {
+        rows.push(msagent_job_row(pane, look, job, job.id == selected))
+    }
+    if rows.len == 0 && ui.get(pane.listed) {
+        rows.push(islands.empty(look, msagent_no_jobs_note))
+    }
+    ui.column(ui.div()).id("msagent-jobs").grow(1.0).min_height(0.0).overflow_y_scroll().padding(islands.step(2.0)).gap(2.0).children(rows).scrollbar(islands.scrollbars(look))
+}
+
+fn msagent_kind(ready: bool) -> islands.ButtonKind {
+    if ready {
+        return islands.ButtonKind.Secondary
+    }
+    islands.ButtonKind.Unavailable
+}
+
+fn msagent_toolbar(cx: ui.Context, look: islands.Theme, pane: MsAgentPane) -> ui.Element {
+    let held = msagent_chosen_job(pane)
+    let there = held != none
+    let job = held ?? mssql.AgentJob { id: "", name: "", enabled: false, category: "", owner: "", description: "", running: false, last_step: 0, last_step_name: "", outcome: "", last_run: "", next_run: "" }
+    let running = there && job.running
+    let idle = there && !running
+    let create = fn() { msagent_created(cx, pane) }
+    let edit = fn() { msagent_edit(pane, job) }
+    let start = fn() { msagent_started(pane, job) }
+    let start_at = fn() { msagent_start_at_asked(cx, look, pane, job) }
+    let stop = fn() { msagent_stopped(pane, job) }
+    let toggle = fn() { msagent_enabled_flipped(pane, job) }
+    let remove = fn() { msagent_delete_asked(cx, look, pane, job) }
+    let history = fn() { msagent_history_opened(pane, job) }
+    let refresh = fn() { msagent_refreshed(pane) }
+    let toggle_label = if job.enabled { "Disable" } else { "Enable" }
+    let buttons = ui.row(ui.div()).items_center().gap(islands.step(1.0)).child(islands.button(look, "msagent-new", "New job", islands.ButtonKind.Primary, create)).child(islands.button(look, "msagent-edit", "Edit", msagent_kind(there), edit)).child(islands.button(look, "msagent-start", "Start", msagent_kind(idle), start)).child(islands.button(look, "msagent-start-at", "Start at step…", msagent_kind(idle), start_at)).child(islands.button(look, "msagent-stop", "Stop", msagent_kind(running), stop)).child(islands.button(look, "msagent-toggle", toggle_label, msagent_kind(there), toggle)).child(islands.button(look, "msagent-history", "History", msagent_kind(there), history)).child(islands.button(look, "msagent-delete", "Delete", msagent_kind(there), remove)).child(islands.button(look, "msagent-refresh", "Refresh", islands.ButtonKind.Secondary, refresh))
+    let content = ui.row(ui.div()).grow(1.0).items_center().padding_xy(islands.step(3.0), 0.0).child(buttons)
+    islands.band(look, content)
+}
+
+fn msagent_banners(pane: MsAgentPane, look: islands.Theme) -> ui.Element {
+    var lines: ui.Element[] = []
+    match ui.get(pane.service) {
+        Stopped(state) => lines.push(ui.text("{mssql.agent_stopped_text} ({state})").text_color(look.warn).nowrap().ellipsis())
+        _ => {}
+    }
+    let problem = ui.get(pane.problem)
+    if problem != "" {
+        lines.push(ui.text(problem).text_color(look.danger).nowrap().ellipsis())
+    }
+    ui.column(ui.div()).id("msagent-banners").shrink(0.0).min_width(0.0).overflow_hidden().padding_xy(islands.step(3.0), 0.0).children(lines)
+}
+
+fn msagent_list(cx: ui.Context, look: islands.Theme, pane: MsAgentPane) -> ui.Element {
+    let table = ui.column(ui.div()).grow(1.0).min_height(120.0).child(msagent_list_head(look)).child(msagent_list_rows(pane, look))
+    ui.column(ui.div()).grow(1.0).min_height(0.0).child(msagent_toolbar(cx, look, pane)).child(msagent_banners(pane, look)).child(table)
+}
+
+fn msagent_status(pane: MsAgentPane, look: islands.Theme) -> ui.Element {
+    let note = ui.get(pane.note)
+    let shown = note ?? return ui.row(ui.div()).id("msagent-status").grow(1.0)
+    let colour = if shown.failed { look.danger } else { look.muted }
+    ui.row(ui.div()).id("msagent-status").grow(1.0).min_width(0.0).overflow_hidden().child(ui.text(shown.text).text_color(colour).nowrap().ellipsis())
+}
+
+fn msagent_area(state: ui.Signal[Shell], cx: ui.Context, look: islands.Theme, pane: MsAgentPane) -> ui.Element {
+    let draft = ui.get(pane.draft)
+    match draft {
+        some(held) => return msagent_editor(cx, look, pane, held)
+        none => {}
+    }
+    let history = ui.get(pane.history)
+    match history {
+        some(held) => return msagent_history_view(look, pane, held)
+        none => {}
+    }
+    ui.div()
+}
+
+fn msagent_has_area(pane: MsAgentPane) -> bool {
+    ui.get(pane.draft) != none || ui.get(pane.history) != none
+}
+
+fn msagent_body(state: ui.Signal[Shell], cx: ui.Context, pane: MsAgentPane, look: islands.Theme) -> ui.Element {
+    var panes: ui.Element[] = [msagent_list(cx, look, pane)]
+    if msagent_has_area(pane) {
+        let area = ui.column(ui.div()).id("msagent-area").grow(1.4).basis(0.0).min_height(0.0).border_top(1.0).border_color(look.border).child(msagent_area(state, cx, look, pane))
+        panes.push(area)
+    }
+    let column = ui.column(ui.div()).grow(1.0).min_height(0.0).overflow_hidden().children(panes)
+    let status = islands.status_strip(look, [msagent_status(pane, look)])
+    ui.column(ui.div()).id(msagent_body_id).grow(1.0).min_width(0.0).overflow_hidden().child(column).child(status)
+}
+
+fn msagent_window(state: ui.Signal[Shell], pane: MsAgentPane, window: ui.Window) -> ui.Element {
+    let shell = ui.get(state)
+    let look = islands.theme(shell.scheme)
+    let cx = ui.window_context(window)
+    let closed = fn() { ui.close_window(window) }
+    let body = msagent_body(state, cx, pane, look).focusable().on_key(islands.escape_key(closed))
+    islands.tool_window(cx, look, shell.art, shell.scheme, pane.title, brand(look, shell), body)
+}
+
+/// The view of an Agent window over `pane`.
+pub fn msagent_view(state: ui.Signal[Shell], pane: MsAgentPane) -> fn(ui.Window) -> ui.Element {
+    fn(window: ui.Window) -> ui.Element { msagent_window(state, pane, window) }
+}
+
+/// A list of `options` as rows, the one equal to `current` selected, that calls `picked` with the one pressed.
+pub fn msagent_choice(look: islands.Theme, id: str, options: str[], current: str, picked: fn(str)) -> ui.Element {
+    var rows: ui.Element[] = []
+    for at, option in options {
+        let chosen = fn(event: ui.ClickEvent) { picked(option) }
+        let label = ui.text(option).text_color(look.text).nowrap().ellipsis()
+        rows.push(islands.row_with_clicks(look, "{id}-{at}", option == current, chosen).height(islands.control_height).child(label))
+    }
+    ui.column(ui.div()).id(id).shrink(0.0).max_height(132.0).overflow_y_scroll().border(1.0, look.border).rounded(islands.radius).children(rows).scrollbar(islands.scrollbars(look))
+}
+
+/// The card that asks which step of `job` to start it at.
+pub fn msagent_start_card(cx: ui.Context, look: islands.Theme, job: mssql.AgentJob, names: str[], chosen: ui.Signal[str], start: fn()) -> ui.Element {
+    let sql = mssql.agent_start_sql(job.id, some(ui.get(chosen))) or ""
+    let card = islands.FormCard { id: msagent_start_dialog_id, title: "Start {job.name} at a step", verb: "Start", verb_id: "dialog-save", ready: sql != "", preview: sql }
+    let list = msagent_choice(look, "msagent-start-step", names, ui.get(chosen), fn(name: str) { ui.set(chosen, name) })
+    islands.form_card(cx, look, card, [list], start, dialog_kept)
+}

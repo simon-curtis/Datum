@@ -1,0 +1,278 @@
+import islands = std/ui/islands
+import mssql
+import std/ui
+
+const msagent_step_name_width: f32 = 220.0
+const msagent_step_database_width: f32 = 180.0
+const msagent_step_number_width: f32 = 70.0
+
+fn msagent_page_chosen(pane: MsAgentPane, page: MsAgentPage) -> fn() {
+    fn() { ui.set(pane.page, page) }
+}
+
+fn msagent_pages(look: islands.Theme, pane: MsAgentPane) -> ui.Element {
+    let page = ui.get(pane.page)
+    let items = [
+        islands.segment(look, "msagent-page-general", "General", page == MsAgentPage.General, msagent_page_chosen(pane, MsAgentPage.General)),
+        islands.segment(look, "msagent-page-steps", "Steps", page == MsAgentPage.Steps, msagent_page_chosen(pane, MsAgentPage.Steps)),
+        islands.segment(look, "msagent-page-schedules", "Schedules", page == MsAgentPage.Schedules, msagent_page_chosen(pane, MsAgentPage.Schedules)),
+        islands.segment(look, "msagent-page-notifications", "Notifications", page == MsAgentPage.Notifications, msagent_page_chosen(pane, MsAgentPage.Notifications)),
+    ]
+    islands.segmented(look, items)
+}
+
+fn msagent_field_edited(pane: MsAgentPane, field: str) -> fn(str) {
+    fn(value: str) {
+        msagent_fields_edited(pane, fn(fields: mssql.AgentFields) -> mssql.AgentFields {
+            var next = fields
+            match field {
+                "name" => { next.name = value }
+                "owner" => { next.owner = value }
+                "category" => { next.category = value }
+                _ => { next.description = value }
+            }
+            next
+        })
+    }
+}
+
+fn msagent_enabled_toggled(pane: MsAgentPane) -> fn() {
+    fn() {
+        msagent_fields_edited(pane, fn(fields: mssql.AgentFields) -> mssql.AgentFields {
+            var next = fields
+            next.enabled = !fields.enabled
+            next
+        })
+    }
+}
+
+fn msagent_categories_of(pane: MsAgentPane, current: str) -> str[] {
+    let known = ui.get(pane.lookups).categories
+    for name in known {
+        if name == current {
+            return known
+        }
+    }
+    if current == "" {
+        return known
+    }
+    mssql.agent_joined(known, [current])
+}
+
+fn msagent_general(look: islands.Theme, pane: MsAgentPane, draft: mssql.AgentDraft) -> ui.Element {
+    let fields = draft.fields
+    let name = islands.form_field(look, "msagent-name", "Name", fields.name, "Job name", msagent_field_edited(pane, "name"))
+    let owner = islands.form_field(look, "msagent-owner", "Owner", fields.owner, "Login that owns the job", msagent_field_edited(pane, "owner"))
+    let description = islands.form_field(look, "msagent-description", "Description", fields.description, "Description (optional)", msagent_field_edited(pane, "description"))
+    let category = msagent_choice(look, "msagent-category", msagent_categories_of(pane, fields.category), fields.category, msagent_field_edited(pane, "category"))
+    let enabled = islands.checkbox(look, "msagent-enabled", "Enabled", fields.enabled, msagent_enabled_toggled(pane))
+    ui.column(ui.div()).shrink(0.0).gap(islands.step(3.0)).child(name).child(owner).child(description).child(islands.field_label(look, "Category")).child(category).child(enabled)
+}
+
+fn msagent_step_field(pane: MsAgentPane, index: i64, field: str) -> fn(str) {
+    fn(value: str) {
+        msagent_step_edited(pane, index, fn(step: mssql.AgentStep) -> mssql.AgentStep {
+            var next = step
+            match field {
+                "name" => { next.name = value }
+                "database" => { next.database = value }
+                "command" => { next.command = value }
+                "retries" => { next.retries = value }
+                "interval" => { next.interval = value }
+                "success_step" => { next.success_step = value }
+                _ => { next.fail_step = value }
+            }
+            next
+        })
+    }
+}
+
+fn msagent_step_subsystem(pane: MsAgentPane, index: i64, subsystem: str) -> fn() {
+    fn() {
+        msagent_step_edited(pane, index, fn(step: mssql.AgentStep) -> mssql.AgentStep {
+            var next = step
+            next.subsystem = subsystem
+            next
+        })
+    }
+}
+
+fn msagent_step_command(pane: MsAgentPane, index: i64) -> fn() -> str {
+    fn() -> str {
+        let draft = ui.get(pane.draft) ?? return ""
+        if index >= draft.steps.len {
+            return ""
+        }
+        draft.steps[index].command
+    }
+}
+
+fn msagent_step_flow_chosen(pane: MsAgentPane, index: i64, success: bool, action: i64) -> fn() {
+    fn() {
+        msagent_step_edited(pane, index, fn(step: mssql.AgentStep) -> mssql.AgentStep {
+            var next = step
+            let target = "{index + 2}"
+            if success {
+                next.on_success = action
+                next.success_step = if action == mssql.agent_goto_step { if step.success_step == "" { target } else { step.success_step } } else { "" }
+            } else {
+                next.on_fail = action
+                next.fail_step = if action == mssql.agent_goto_step { if step.fail_step == "" { target } else { step.fail_step } } else { "" }
+            }
+            next
+        })
+    }
+}
+
+fn msagent_flow(look: islands.Theme, pane: MsAgentPane, index: i64, success: bool, step: mssql.AgentStep) -> ui.Element {
+    let kind = if success { "success" } else { "fail" }
+    let id = "msagent-step-{index}-{kind}"
+    let action = if success { step.on_success } else { step.on_fail }
+    let target = if success { step.success_step } else { step.fail_step }
+    let label = if success { "On success" } else { "On failure" }
+    let field = if success { "success_step" } else { "fail_step" }
+    var parts: ui.Element[] = [ui.text(label).text_size(islands.small_size).text_color(look.muted).shrink(0.0)]
+    let choices = [
+        islands.segment(look, "{id}-next", "Next step", action == mssql.agent_next_step, msagent_step_flow_chosen(pane, index, success, mssql.agent_next_step)),
+        islands.segment(look, "{id}-quit-success", "Quit, success", action == mssql.agent_quit_success, msagent_step_flow_chosen(pane, index, success, mssql.agent_quit_success)),
+        islands.segment(look, "{id}-quit-failure", "Quit, failure", action == mssql.agent_quit_failure, msagent_step_flow_chosen(pane, index, success, mssql.agent_quit_failure)),
+        islands.segment(look, "{id}-goto", "Go to step", action == mssql.agent_goto_step, msagent_step_flow_chosen(pane, index, success, mssql.agent_goto_step)),
+    ]
+    parts.push(islands.segmented(look, choices))
+    if action == mssql.agent_goto_step {
+        parts.push(islands.form_input(look, "{id}-target", target, "Step number", msagent_step_field(pane, index, field)).width(msagent_step_number_width).shrink(0.0))
+    }
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(2.0)).children(parts)
+}
+
+fn msagent_step_head(look: islands.Theme, pane: MsAgentPane, index: i64, count: i64, step: mssql.AgentStep) -> ui.Element {
+    let id = "msagent-step-{index}"
+    let name = islands.form_input(look, "{id}-name", step.name, "Step name", msagent_step_field(pane, index, "name")).width(msagent_step_name_width).shrink(0.0)
+    let kinds = islands.segmented(look, [
+        islands.segment(look, "{id}-tsql", "Transact-SQL", step.subsystem == mssql.agent_tsql, msagent_step_subsystem(pane, index, mssql.agent_tsql)),
+        islands.segment(look, "{id}-cmdexec", "Command", step.subsystem == mssql.agent_cmdexec, msagent_step_subsystem(pane, index, mssql.agent_cmdexec)),
+        islands.segment(look, "{id}-powershell", "PowerShell", step.subsystem == mssql.agent_powershell, msagent_step_subsystem(pane, index, mssql.agent_powershell)),
+    ])
+    var parts: ui.Element[] = [ui.text("{index + 1}").text_color(look.muted).shrink(0.0), name, kinds]
+    if step.subsystem == mssql.agent_tsql {
+        parts.push(islands.form_input(look, "{id}-database", step.database, "Database", msagent_step_field(pane, index, "database")).width(msagent_step_database_width).shrink(0.0))
+    }
+    parts.push(ui.div().grow(1.0))
+    if index > 0 {
+        parts.push(islands.icon_button(look, "{id}-up", "chevron-up", fn() { msagent_step_moved(pane, index, -1) }))
+    }
+    if index + 1 < count {
+        parts.push(islands.icon_button(look, "{id}-down", "chevron-down", fn() { msagent_step_moved(pane, index, 1) }))
+    }
+    parts.push(islands.icon_button(look, "{id}-remove", "x", fn() { msagent_step_removed(pane, index) }))
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(2.0)).children(parts)
+}
+
+fn msagent_step_retries(look: islands.Theme, pane: MsAgentPane, index: i64, step: mssql.AgentStep) -> ui.Element {
+    let id = "msagent-step-{index}"
+    let attempts = islands.form_input(look, "{id}-retries", step.retries, "0", msagent_step_field(pane, index, "retries")).width(msagent_step_number_width).shrink(0.0)
+    let interval = islands.form_input(look, "{id}-interval", step.interval, "0", msagent_step_field(pane, index, "interval")).width(msagent_step_number_width).shrink(0.0)
+    let attempts_label = ui.text("Retry attempts").text_size(islands.small_size).text_color(look.muted).shrink(0.0)
+    let interval_label = ui.text("every (minutes)").text_size(islands.small_size).text_color(look.muted).shrink(0.0)
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(2.0)).child(attempts_label).child(attempts).child(interval_label).child(interval)
+}
+
+fn msagent_step_card(look: islands.Theme, pane: MsAgentPane, index: i64, count: i64, step: mssql.AgentStep) -> ui.Element {
+    let command = islands.form_area(look, "msagent-step-{index}-command", "", "Transact-SQL, a command line or a PowerShell script", msagent_step_command(pane, index), msagent_step_field(pane, index, "command"))
+    ui.column(ui.div()).shrink(0.0).gap(islands.step(2.0)).padding(islands.step(3.0)).rounded(islands.radius).border(1.0, look.border).child(msagent_step_head(look, pane, index, count, step)).child(command).child(msagent_flow(look, pane, index, true, step)).child(msagent_flow(look, pane, index, false, step)).child(msagent_step_retries(look, pane, index, step))
+}
+
+fn msagent_add_kind(draft: mssql.AgentDraft) -> islands.ButtonKind {
+    if mssql.agent_draft_loaded(draft) {
+        return islands.ButtonKind.Secondary
+    }
+    islands.ButtonKind.Unavailable
+}
+
+fn msagent_steps(look: islands.Theme, pane: MsAgentPane, draft: mssql.AgentDraft) -> ui.Element {
+    var cards: ui.Element[] = []
+    for index, step in draft.steps {
+        cards.push(msagent_step_card(look, pane, index, draft.steps.len, step))
+    }
+    let add = fn() { msagent_step_added(pane) }
+    cards.push(ui.row(ui.div()).shrink(0.0).child(islands.button(look, "msagent-step-add", "Add a step", msagent_add_kind(draft), add)))
+    ui.column(ui.div()).shrink(0.0).gap(islands.step(3.0)).children(cards)
+}
+
+fn msagent_notify_chosen(pane: MsAgentPane, level: i64) -> fn() {
+    fn() {
+        msagent_fields_edited(pane, fn(fields: mssql.AgentFields) -> mssql.AgentFields {
+            var next = fields
+            next.notify_level = level
+            next
+        })
+    }
+}
+
+fn msagent_operator_chosen(pane: MsAgentPane) -> fn(str) {
+    fn(name: str) {
+        msagent_fields_edited(pane, fn(fields: mssql.AgentFields) -> mssql.AgentFields {
+            var next = fields
+            next.operator_name = name
+            next
+        })
+    }
+}
+
+fn msagent_notifications(look: islands.Theme, pane: MsAgentPane, draft: mssql.AgentDraft) -> ui.Element {
+    let level = draft.fields.notify_level
+    let levels = islands.segmented(look, [
+        islands.segment(look, "msagent-notify-never", "Never", level == mssql.agent_notify_never, msagent_notify_chosen(pane, mssql.agent_notify_never)),
+        islands.segment(look, "msagent-notify-failure", "When the job fails", level == mssql.agent_notify_failure, msagent_notify_chosen(pane, mssql.agent_notify_failure)),
+        islands.segment(look, "msagent-notify-success", "When the job succeeds", level == mssql.agent_notify_success, msagent_notify_chosen(pane, mssql.agent_notify_success)),
+        islands.segment(look, "msagent-notify-completion", "When the job completes", level == mssql.agent_notify_completion, msagent_notify_chosen(pane, mssql.agent_notify_completion)),
+    ])
+    var parts: ui.Element[] = [islands.field_label(look, "Send an email"), ui.row(ui.div()).shrink(0.0).child(levels)]
+    if level != mssql.agent_notify_never {
+        let operators = ui.get(pane.lookups).operators
+        parts.push(islands.field_label(look, "Operator"))
+        if operators.len == 0 {
+            parts.push(islands.empty(look, "This server has no operators; add one under SQL Server Agent, Operators"))
+        } else {
+            parts.push(msagent_choice(look, "msagent-operator", operators, draft.fields.operator_name, msagent_operator_chosen(pane)))
+        }
+    }
+    ui.column(ui.div()).shrink(0.0).gap(islands.step(3.0)).children(parts)
+}
+
+fn msagent_page_body(look: islands.Theme, pane: MsAgentPane, draft: mssql.AgentDraft) -> ui.Element {
+    match ui.get(pane.page) {
+        General => msagent_general(look, pane, draft)
+        Steps => msagent_steps(look, pane, draft)
+        Schedules => msagent_schedules(look, pane, draft)
+        Notifications => msagent_notifications(look, pane, draft)
+    }
+}
+
+fn msagent_save_kind(pane: MsAgentPane, draft: mssql.AgentDraft) -> islands.ButtonKind {
+    if ui.get(pane.busy) {
+        return islands.ButtonKind.Unavailable
+    }
+    if draft.id != none && draft.base == none {
+        return islands.ButtonKind.Unavailable
+    }
+    islands.ButtonKind.Primary
+}
+
+fn msagent_editor_header(cx: ui.Context, look: islands.Theme, pane: MsAgentPane, draft: mssql.AgentDraft) -> ui.Element {
+    let shown = if draft.fields.name == "" { "New job" } else { draft.fields.name }
+    let title = ui.text(shown).text_size(islands.heading_size).text_color(look.text).font_weight(islands.semibold).nowrap().ellipsis()
+    let heading = ui.row(ui.div()).grow(1.0).min_width(0.0).overflow_hidden().child(title)
+    let label = if draft.id != none { "Save" } else { "Create" }
+    let save = fn() { msagent_saved(pane) }
+    let close = fn() { msagent_area_closed(pane) }
+    let buttons = ui.row(ui.div()).items_center().gap(islands.step(2.0)).child(islands.button(look, "msagent-save", label, msagent_save_kind(pane, draft), save)).child(islands.button(look, "msagent-close", "Close", islands.ButtonKind.Secondary, close))
+    let content = ui.row(ui.div()).grow(1.0).items_center().gap(islands.step(3.0)).padding_xy(islands.step(4.0), 0.0).child(heading).child(msagent_pages(look, pane)).child(buttons)
+    islands.band(look, content)
+}
+
+/// The editor of the job being edited: its header with the pages and the Save and Close buttons, and the page that shows.
+pub fn msagent_editor(cx: ui.Context, look: islands.Theme, pane: MsAgentPane, draft: mssql.AgentDraft) -> ui.Element {
+    let content = ui.column(ui.div()).id("msagent-editor").grow(1.0).min_height(0.0).overflow_y_scroll().padding(islands.step(4.0)).child(msagent_page_body(look, pane, draft)).scrollbar(islands.scrollbars(look))
+    ui.column(ui.div()).grow(1.0).min_height(0.0).min_width(0.0).child(msagent_editor_header(cx, look, pane, draft)).child(content)
+}

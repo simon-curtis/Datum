@@ -1,0 +1,145 @@
+struct LineInfos {
+    source: Source
+    known: *Syntax?
+    computed: LineInfo[]
+    ready: bool
+}
+
+fn info(infos: *LineInfos, line: i64, dialect: Dialect) -> LineInfo {
+    match infos.known {
+        some(syntax) => {
+            match start_state(syntax, line) {
+                some(start) => return LineInfo { start, separator: is_separator(syntax, line) ?? false }
+                none => {}
+            }
+        }
+        none => {}
+    }
+    if !infos.ready {
+        infos.computed = index_lines(infos.source, dialect)
+        infos.ready = true
+    }
+    (infos.computed[line] when line >= 0 && line < infos.computed.len) ?? LineInfo {}
+}
+
+fn terminators_on(infos: *LineInfos, line: i64, dialect: Dialect) -> i64[] {
+    let content = line_text(infos.source, line)
+    let start = infos.info(line, dialect).start
+    let offset = line_start(infos.source, line)
+    var positions: i64[] = []
+    for byte in terminators(content, start, dialect).positions {
+        positions.push(offset + byte)
+    }
+    positions
+}
+
+fn previous_terminator(infos: *LineInfos, before: i64, dialect: Dialect) -> i64? {
+    var line = line_at(infos.source, before)
+    for line >= 0 {
+        let positions = infos.terminators_on(line, dialect)
+        for at in 0..positions.len {
+            let position = positions[positions.len - 1 - at]
+            if position < before {
+                return position
+            }
+        }
+        line -= 1
+    }
+    none
+}
+
+fn next_terminator(infos: *LineInfos, from: i64, dialect: Dialect) -> i64? {
+    for line in line_at(infos.source, from)..line_count(infos.source) {
+        for position in infos.terminators_on(line, dialect) {
+            if position >= from {
+                return position
+            }
+        }
+    }
+    none
+}
+
+fn postgres_statement(infos: *LineInfos, caret: i64) -> Range {
+    let dialect = Dialect.Postgres
+    let found = infos.postgres_around(caret)
+    if !is_blank(infos.source.body, found) {
+        return found
+    }
+    match infos.previous_terminator(caret, dialect) {
+        some(previous) => infos.postgres_around(previous)
+        none => found
+    }
+}
+
+fn postgres_around(infos: *LineInfos, caret: i64) -> Range {
+    let dialect = Dialect.Postgres
+    let start = match infos.previous_terminator(caret, dialect) {
+        some(position) => position + 1
+        none => 0
+    }
+    let end = match infos.next_terminator(caret, dialect) {
+        some(position) => position + 1
+        none => infos.source.body.len
+    }
+    trimmed(infos.source.body, Range { start, end })
+}
+
+fn batch_statement(infos: *LineInfos, caret: i64) -> Range {
+    let dialect = Dialect.TSql
+    let source = infos.source
+    var line = line_at(source, caret)
+    if infos.info(line, dialect).separator && line > 0 {
+        line -= 1
+    }
+    var first = 0
+    var at = line
+    for at >= 0 {
+        if infos.info(at, dialect).separator {
+            first = at + 1
+            break
+        }
+        at -= 1
+    }
+    var last = line_count(source)
+    for candidate in line..line_count(source) {
+        if infos.info(candidate, dialect).separator {
+            last = candidate
+            break
+        }
+    }
+    let end = if last >= line_count(source) { source.body.len } else { line_start(source, last) }
+    let begin = line_start(source, first)
+    if begin > end {
+        return Range { start: end, end }
+    }
+    trimmed(source.body, Range { start: begin, end })
+}
+
+pub fn statements(source: Source, dialect: Dialect) -> Range[] {
+    let infos = new(LineInfos { source, known: none, computed: [], ready: false })
+    var start = 0
+    var found: Range[] = []
+    for line in 0..line_count(source) {
+        for end in infos.terminators_on(line, dialect) {
+            found.push(trimmed(source.body, Range { start, end: end + 1 }))
+            start = end + 1
+        }
+    }
+    found.push(trimmed(source.body, Range { start, end: source.body.len }))
+    var kept: Range[] = []
+    for range in found {
+        if !is_blank(source.body, range) {
+            kept.push(range)
+        }
+    }
+    kept
+}
+
+pub fn around(source: Source, syntax: *Syntax, caret: i64) -> Range {
+    let known: *Syntax? = syntax when start_state(syntax, 0) != none
+    let infos = new(LineInfos { source, known, computed: [], ready: false })
+    match dialect_of(syntax) {
+        Postgres => infos.postgres_statement(caret)
+        TSql => infos.batch_statement(caret)
+    }
+}

@@ -1,0 +1,108 @@
+import islands = std/ui/islands
+import std/ui
+import std/ui/platform
+
+pub const go_to_field_id: str = "go-to-line-entry"
+pub const go_to_close_id: str = "go-to-close"
+const go_to_width: f32 = 160.0
+const go_to_hint: str = "Line"
+const go_to_close_tip: str = "Close (Escape)"
+
+pub struct GoToLine {
+    pub tab: i64 = 0
+    pub entry: str = ""
+}
+
+pub fn with_go_to(shell: Shell, go_to: GoToLine) -> Shell {
+    var next = shell
+    next.go_to = go_to
+    next
+}
+
+pub fn go_to_shown(shell: Shell, tab: Tab) -> bool {
+    shell.go_to.tab == tab.id
+}
+
+pub fn go_to_opened(state: ui.Signal[Shell]) {
+    let current = ui.get(state)
+    let tab = tabs_active(current.tabs) ?? return
+    ui.update(state, fn(shell: Shell) -> Shell { with_go_to(shell, GoToLine { tab: tab.id }) })
+    let cx = current.host.context ?? return
+    ui.set_focus(cx, go_to_field_id)
+}
+
+fn go_to_closed(state: ui.Signal[Shell]) {
+    let current = ui.get(state)
+    let tab = tabs_active(current.tabs) ?? return
+    ui.update(state, fn(shell: Shell) -> Shell { with_go_to(shell, GoToLine {}) })
+    let cx = current.host.context ?? return
+    ui.set_focus(cx, editor_key(tab.id))
+}
+
+fn go_to_typed(state: ui.Signal[Shell]) -> fn(str) {
+    fn(entry: str) {
+        ui.update(state, fn(shell: Shell) -> Shell { with_go_to(shell, GoToLine { tab: shell.go_to.tab, entry }) })
+    }
+}
+
+/// Selects columns `first` to `last` (counted in characters from zero) of the 1-based `line` of the active tab, clamping the line to the last one.
+pub fn editor_span_reached(cx: ui.Context, state: ui.Signal[Shell], line: i64, first: i64, last: i64) {
+    let shell = ui.get(state)
+    let tab = tabs_active(shell.tabs) ?? return
+    let end = tab_line_count(tab) - 1
+    let row = if line - 1 > end { end } else { line - 1 }
+    let content = tab_line_text(tab, row)
+    let from = ui.TextPosition { line: row, column: palette_column_offset(content, first) }
+    let to = ui.TextPosition { line: row, column: palette_column_offset(content, last) }
+    ui.set_text_area_selection(cx, editor_key(tab.id), from, to)
+}
+
+pub fn editor_line_reached(cx: ui.Context, state: ui.Signal[Shell], target: PaletteLine) {
+    editor_span_reached(cx, state, target.line, target.column - 1, target.column - 1)
+}
+
+fn go_to_submitted(state: ui.Signal[Shell]) {
+    let current = ui.get(state)
+    let tab = tabs_active(current.tabs) ?? return
+    let line = palette_positive(current.go_to.entry) ?? {
+        noticed(state, "Enter a line number from 1 to {tab_line_count(tab)}")
+        return
+    }
+    ui.update(state, fn(shell: Shell) -> Shell { with_tabs(with_go_to(shell, GoToLine {}), tabs_noticed(shell.tabs, none)) })
+    let cx = current.host.context ?? return
+    ui.set_focus(cx, editor_key(tab.id))
+    editor_line_reached(cx, state, PaletteLine { line, column: 1 })
+}
+
+fn go_to_key(state: ui.Signal[Shell]) -> fn(platform.KeyEvent) -> bool {
+    fn(event: platform.KeyEvent) -> bool {
+        if !event.pressed {
+            return false
+        }
+        match event.key {
+            Named(named) => {
+                if named != platform.NamedKey.Escape {
+                    return false
+                }
+                go_to_closed(state)
+                true
+            }
+            Character(_) => false
+        }
+    }
+}
+
+fn go_to_entry(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let field = ui.field(shell.go_to.entry).id(go_to_field_id).placeholder(go_to_hint).placeholder_color(look.faint).grow(1.0).on_change(go_to_typed(state)).on_click(islands.click(fn() { go_to_submitted(state) }))
+    ui.row(ui.div()).width(go_to_width).height(islands.control_height).shrink(0.0).items_center().padding_xy(islands.step(2.0), 0.0).rounded(islands.radius).background(look.control).border(1.0, look.border).child(field)
+}
+
+pub fn go_to_bar(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, tab: Tab) -> ui.Element[] {
+    if !go_to_shown(shell, tab) {
+        return []
+    }
+    let close = islands.tooltip(look, islands.icon_button(look, go_to_close_id, "x", fn() { go_to_closed(state) }), go_to_close_tip)
+    let lines = ui.text("of {tab_line_count(tab)} lines").nowrap().text_color(look.muted)
+    let bar = ui.row(ui.div()).height(islands.bar_height - 1.0).shrink(0.0).items_center().gap(islands.step(2.0)).padding_xy(islands.step(3.0), 0.0).text_size(islands.small_size).on_key(go_to_key(state)).child(islands.small_icon_in("hash", look.faint)).child(go_to_entry(state, shell, look)).child(lines).child(ui.div().grow(1.0)).child(close)
+    [ui.column(ui.div()).height(islands.bar_height).shrink(0.0).child(bar).child(islands.line(look))]
+}

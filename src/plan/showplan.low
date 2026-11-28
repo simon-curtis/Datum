@@ -1,0 +1,275 @@
+import mssql
+import std/math
+import std/text
+import std/xml
+
+/// The name of the one column a SQL Server showplan comes back in.
+pub const showplan_column: str = "Microsoft SQL Server 2005 XML Showplan"
+
+fn attribute_number(element: *xml.Element, name: str) -> f64? {
+    let value = xml.attribute(element, name) ?? return none
+    let parsed = text.parse_float(value) or return none
+    parsed
+}
+
+fn descendants_named(element: *xml.Element, name: str, mut into: *xml.Element[]) {
+    if element.name.local == name {
+        into.push(element)
+    }
+    for child in xml.children(element, "*") {
+        descendants_named(child, name, mut into)
+    }
+}
+
+fn collect_operators(element: *xml.Element, mut into: *xml.Element[]) {
+    for child in xml.children(element, "*") {
+        if child.name.local == "RelOp" {
+            into.push(child)
+        } else {
+            collect_operators(child, mut into)
+        }
+    }
+}
+
+fn operator_body(operator: *xml.Element) -> *xml.Element? {
+    for child in xml.children(operator, "*") {
+        let local = child.name.local
+        if local != "RelOp" && local != "OutputList" && local != "RunTimeInformation" {
+            return some(child)
+        }
+    }
+    none
+}
+
+fn bracketless(value: str) -> str {
+    var rest = value
+    for text.starts_with(rest, "[") || text.starts_with(rest, "]") {
+        rest = rest[1..]
+    }
+    for text.ends_with(rest, "[") || text.ends_with(rest, "]") {
+        rest = rest[..rest.len - 1]
+    }
+    rest
+}
+
+fn object_part(object: *xml.Element, name: str) -> str? {
+    let value = xml.attribute(object, name) ?? return none
+    bracketless(value)
+}
+
+fn object_detail(operator: *xml.Element) -> str? {
+    let body = operator_body(operator) ?? return none
+    let object = xml.child(body, "Object") ?? return none
+    var names: str[] = []
+    match object_part(object, "Schema") {
+        some(schema) => names.push(schema)
+        none => {}
+    }
+    match object_part(object, "Table") {
+        some(table) => names.push(table)
+        none => {}
+    }
+    let table = text.join(names, ".")
+    if table.len == 0 {
+        return none
+    }
+    var parts: str[] = ["on {table}"]
+    match object_part(object, "Alias") {
+        some(alias) => {
+            if !text.ends_with(table, alias) {
+                parts.push(alias)
+            }
+        }
+        none => {}
+    }
+    match object_part(object, "Index") {
+        some(index) => parts.push("using {index}")
+        none => {}
+    }
+    text.join(parts, " ")
+}
+
+fn counter_sum(counters: *xml.Element[], name: str) -> f64 {
+    var total = 0.0
+    for counter in counters {
+        total += attribute_number(counter, name) ?? 0.0
+    }
+    total
+}
+
+fn counter_max(counters: *xml.Element[], name: str) -> f64? {
+    var largest: f64? = none
+    for counter in counters {
+        let value = attribute_number(counter, name) ?? continue
+        let current = largest ?? value
+        largest = some(math.max(current, value))
+    }
+    largest
+}
+
+fn operator_node(element: *xml.Element) -> Node {
+    var found: *xml.Element[] = []
+    collect_operators(element, mut found)
+    var children: Node[] = []
+    for inner in found {
+        children.push(operator_node(inner))
+    }
+    let physical = xml.attribute(element, "PhysicalOp") ?? "Operator"
+    var details: str[] = []
+    match xml.attribute(element, "LogicalOp") {
+        some(logical) => {
+            if logical != physical {
+                details.push(logical)
+            }
+        }
+        none => {}
+    }
+    match object_detail(element) {
+        some(object) => details.push(object)
+        none => {}
+    }
+    var counters: *xml.Element[] = []
+    for information in xml.children(element, "RunTimeInformation") {
+        for counter in xml.children(information, "RunTimeCountersPerThread") {
+            counters.push(counter)
+        }
+    }
+    let measured = counters.len > 0
+    var actual_rows: f64? = none
+    var loops = 1.0
+    if measured {
+        actual_rows = some(counter_sum(counters, "ActualRows"))
+        loops = math.max(counter_sum(counters, "ActualExecutions"), 1.0)
+    }
+    let inclusive = counter_max(counters, "ActualElapsedms")
+    var exclusive: f64? = none
+    match inclusive {
+        some(whole) => {
+            let below = inclusive_sum(children) ?? 0.0
+            exclusive = some(math.max(whole - below, 0.0))
+        }
+        none => {}
+    }
+    let total_cost = attribute_number(element, "EstimatedTotalSubtreeCost") ?? 0.0
+    let exclusive_cost = math.max(total_cost - cost_sum(children), 0.0)
+    Node {
+        kind: physical
+        detail: text.join(details, " ")
+        total_cost
+        plan_rows: attribute_number(element, "EstimateRows") ?? 0.0
+        actual_rows
+        loops
+        inclusive
+        exclusive
+        exclusive_cost
+        relation: none
+        children
+    }
+}
+
+fn statement_node(plan: *xml.Element) -> Node? {
+    var roots: *xml.Element[] = []
+    collect_operators(plan, mut roots)
+    if roots.len == 0 {
+        return none
+    }
+    some(operator_node(roots[0]))
+}
+
+fn xml_failure(error: xml.Error) -> str {
+    match error {
+        Malformed(line, column, message) => "{message} at line {line}, column {column}"
+        Limit(line, column, message) => "{message} at line {line}, column {column}"
+        Unsupported(message) => message
+    }
+}
+
+fn plan_attribute_sum(plans: *xml.Element[], name: str, attribute: str) -> f64? {
+    var total: f64? = none
+    for plan in plans {
+        var named: *xml.Element[] = []
+        descendants_named(plan, name, mut named)
+        for element in named {
+            let value = attribute_number(element, attribute) ?? continue
+            total = some((total ?? 0.0) + value)
+        }
+    }
+    total
+}
+
+fn compile_time(plans: *xml.Element[]) -> f64? {
+    var total: f64? = none
+    for plan in plans {
+        let value = attribute_number(plan, "CompileTime") ?? continue
+        total = some((total ?? 0.0) + value)
+    }
+    total
+}
+
+fn gathered(roots: Node[]) -> Node {
+    let inclusive = inclusive_sum(roots)
+    var exclusive: f64? = none
+    if inclusive != none {
+        exclusive = some(0.0)
+    }
+    Node {
+        kind: "Batch"
+        detail: "{roots.len} statements"
+        total_cost: cost_sum(roots)
+        plan_rows: 0.0
+        actual_rows: none
+        loops: 1.0
+        inclusive
+        exclusive
+        exclusive_cost: 0.0
+        relation: none
+        children: roots
+    }
+}
+
+/// The SQL Server setting that returns the estimated plan for `false` and the actual plan for `true`.
+pub fn showplan_option(actual: bool) -> str {
+    if actual {
+        return "STATISTICS XML"
+    }
+    "SHOWPLAN_XML"
+}
+
+/// The batches of a script, surrounded by the settings that make SQL Server return its showplan: the estimated plan for `false`, the actual plan for `true`, and the batches unchanged for none.
+pub fn showplan_wrap(batches: mssql.Batch[], actual: bool?, line: i64) -> mssql.Batch[] {
+    let analyze = actual ?? return batches
+    let option = showplan_option(analyze)
+    var wrapped: mssql.Batch[] = [mssql.Batch { text: "SET {option} ON", line, repeat: 1 }]
+    for batch in batches {
+        wrapped.push(batch)
+    }
+    wrapped.push(mssql.Batch { text: "SET {option} OFF", line, repeat: 1 })
+    wrapped
+}
+
+/// Reads the showplan XML documents a SQL Server run returned, one per statement of the script.
+pub fn parse_showplan(documents: str[]) -> Plan ! PlanError {
+    var plans: *xml.Element[] = []
+    for document in documents {
+        let root = xml.parse(bytes(document)) catch {
+            error => fail PlanError.Invalid("the plan is not XML: {xml_failure(error)}")
+        }
+        descendants_named(root, "QueryPlan", mut plans)
+    }
+    var roots: Node[] = []
+    for plan in plans {
+        match statement_node(plan) {
+            some(node) => roots.push(node)
+            none => {}
+        }
+    }
+    if roots.len == 0 {
+        fail PlanError.Invalid("The server returned no plan for this statement")
+    }
+    var root = roots[0]
+    if roots.len > 1 {
+        root = gathered(roots)
+    }
+    let analyzed = root.inclusive != none
+    Plan { root, planning: compile_time(plans), execution: plan_attribute_sum(plans, "QueryTimeStats", "ElapsedTime"), analyzed }
+}

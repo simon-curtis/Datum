@@ -1,0 +1,310 @@
+import std/file
+import std/filepath
+import std/os
+import std/process
+import std/text
+import std/unicode
+
+const binary_probe = 8000
+const bom = "\xef\xbb\xbf"
+
+pub struct Repository {
+    pub root: str
+    pub git_dir: str = ""
+    pub common_dir: str = ""
+}
+
+fn parent_of(location: str) -> str? {
+    let length = filepath.volume(location).len
+    var end = location.len
+    for end > length && filepath.is_separator(location[end - 1]) {
+        end -= 1
+    }
+    var cut = end
+    for cut > length && !filepath.is_separator(location[cut - 1]) {
+        cut -= 1
+    }
+    if end == length || cut == length {
+        return none
+    }
+    let root_end = length + 1
+    var stem = cut
+    for stem > root_end && filepath.is_separator(location[stem - 1]) {
+        stem -= 1
+    }
+    location[..stem]
+}
+
+fn ancestors(folder: str) -> str[] {
+    var found = [folder]
+    var current = folder
+    for {
+        let parent = parent_of(current) ?? break
+        found.push(parent)
+        current = parent
+    }
+    found
+}
+
+fn segments(location: str) -> str[] {
+    var parts: str[] = []
+    var start = 0
+    for at in 0..location.len + 1 {
+        if at == location.len || filepath.is_separator(location[at]) {
+            if at > start {
+                parts.push(location[start..at])
+            }
+            start = at + 1
+        }
+    }
+    parts
+}
+
+fn components(location: str) -> str[] {
+    var parts: str[] = []
+    for part in segments(location) {
+        parts.push(unicode.lower(part))
+    }
+    parts
+}
+
+fn trim_slashes(relative: str) -> str {
+    var end = relative.len
+    for end > 0 && relative[end - 1] == '/' {
+        end -= 1
+    }
+    relative[..end]
+}
+
+fn command(directory: str, args: str[]) -> process.Command {
+    var arguments = ["-c", "core.quotepath=false", "-c", "color.ui=false", "--literal-pathspecs"]
+    for argument in args {
+        arguments.push(argument)
+    }
+    let environment = os.environment()
+    environment["GIT_TERMINAL_PROMPT"] = "0"
+    process.Command { program: "git", args: arguments, env: environment, dir: directory, windowless: true }
+}
+
+fn execute(directory: str, args: str[], input: u8[]) -> process.Output ! GitError {
+    process.run(command(directory, args), input) catch { error => fail NotStarted(io_reason(error)) }
+}
+
+fn failure_text(output: process.Output) -> str {
+    let message = text.trim(unicode.utf8_to_valid(str(output.stderr)))
+    if message.len == 0 {
+        return "Git failed ({exit_text(output.status)})"
+    }
+    message
+}
+
+pub fn discover(folder: str) -> Repository? ! GitError {
+    var inside = false
+    for ancestor in ancestors(folder) {
+        if file.exists(file.child_path(ancestor, ".git")) {
+            inside = true
+            break
+        }
+    }
+    if !inside {
+        return none
+    }
+    let output = execute(folder, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"], [])?
+    if !process.success(output.status) {
+        fail Discovery(folder, failure_text(output))
+    }
+    let lines = text.split(text.trim(unicode.utf8_to_valid(str(output.stdout))), '\n')
+    if lines.len < 3 {
+        fail Discovery(folder, "git did not name the repository's folders")
+    }
+    Repository { root: filepath.clean(text.trim(lines[0])), git_dir: filepath.clean(text.trim(lines[1])), common_dir: filepath.clean(text.trim(lines[2])) }
+}
+
+pub fn name(repository: Repository) -> str {
+    let last = filepath.base(repository.root)
+    if last.len == 1 && filepath.is_separator(last[0]) {
+        return repository.root
+    }
+    last
+}
+
+pub fn file_path(repository: Repository, relative: str) -> str {
+    var parts = [repository.root]
+    for part in text.split(relative, '/') {
+        parts.push(part)
+    }
+    filepath.join(parts)
+}
+
+pub fn encloses(repository: Repository, location: str) -> bool {
+    let inner = components(location)
+    let outer = components(repository.root)
+    if inner.len < outer.len {
+        return false
+    }
+    for at in 0..outer.len {
+        if inner[at] != outer[at] {
+            return false
+        }
+    }
+    true
+}
+
+fn inside(outer: str, location: str) -> str[]? {
+    if outer.len == 0 {
+        return none
+    }
+    let inner = components(location)
+    let base = components(outer)
+    if inner.len < base.len {
+        return none
+    }
+    for at in 0..base.len {
+        if inner[at] != base[at] {
+            return none
+        }
+    }
+    inner[base.len..]
+}
+
+fn state_entry(first: str) -> bool {
+    first == "head" || first == "index" || first == "merge_head" || first == "cherry_pick_head" || first == "revert_head" || first == "rebase-merge" || first == "rebase-apply"
+}
+
+fn ref_entry(first: str) -> bool {
+    first == "refs" || first == "packed-refs"
+}
+
+/// Whether a change to the file at `location` can change what `status` reports: anything in the working tree, and in the git folders only the branch, the index, the refs and a merge, rebase, cherry-pick or revert in progress.
+pub fn moves_status(repository: Repository, location: str) -> bool {
+    let unlocked = !text.ends_with(unicode.lower(location), ".lock")
+    match inside(repository.git_dir, location) {
+        some(rest) => return unlocked && rest.len > 0 && (state_entry(rest[0]) || (repository.git_dir == repository.common_dir && ref_entry(rest[0])))
+        none => {}
+    }
+    match inside(repository.common_dir, location) {
+        some(rest) => return unlocked && rest.len > 0 && ref_entry(rest[0])
+        none => {}
+    }
+    match inside(repository.root, location) {
+        some(rest) => rest.len == 0 || rest[0] != ".git"
+        none => false
+    }
+}
+
+fn run(repository: Repository, args: str[], input: u8[]) -> u8[] ! GitError {
+    let output = execute(repository.root, args, input)?
+    if !process.success(output.status) {
+        fail Failed(failure_text(output))
+    }
+    output.stdout
+}
+
+fn run_paths(repository: Repository, args: str[], paths: str[]) ! GitError {
+    if paths.len == 0 {
+        return
+    }
+    var arguments = args
+    arguments.push("--pathspec-from-file=-")
+    arguments.push("--pathspec-file-nul")
+    run(repository, arguments, bytes(text.join(paths, "\0")))?
+}
+
+pub fn status(repository: Repository) -> Snapshot ! GitError {
+    let output = run(repository, ["--no-optional-locks", "status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"], [])?
+    parse_status(output)
+}
+
+fn binary(content: u8[]) -> bool {
+    let probe = if content.len < binary_probe { content.len } else { binary_probe }
+    for at in 0..probe {
+        if content[at] == 0 {
+            return true
+        }
+    }
+    false
+}
+
+fn decode(content: u8[], spec: str) -> str ! GitError {
+    if binary(content) {
+        fail Binary(spec)
+    }
+    let body = if content.len >= bom.len && str(content[..bom.len]) == bom { content[bom.len..] } else { content }
+    let decoded = str(body)
+    if !unicode.utf8_valid(decoded) {
+        fail NotUtf8(spec)
+    }
+    decoded
+}
+
+pub fn show(repository: Repository, spec: str) -> str ! GitError {
+    let content = run(repository, ["cat-file", "--filters", spec], [])?
+    decode(content, spec)?
+}
+
+pub fn stage(repository: Repository, paths: str[]) ! GitError {
+    run_paths(repository, ["add", "--all"], paths)?
+}
+
+pub fn unstage(repository: Repository, paths: str[]) ! GitError {
+    run_paths(repository, ["reset", "--quiet"], paths)?
+}
+
+pub fn discard(repository: Repository, tracked: str[], untracked: str[]) ! GitError {
+    run_paths(repository, ["restore", "--worktree"], tracked)?
+    for relative in untracked {
+        let location = file_path(repository, trim_slashes(relative))
+        if text.ends_with(relative, "/") {
+            fail NestedRepository(location)
+        }
+        file.remove(location) catch { error => fail NotDeleted(location, io_reason(error)) }
+    }
+}
+
+pub fn commit(repository: Repository, message: str, everything: bool) ! GitError {
+    if everything {
+        run(repository, ["add", "--all"], [])?
+    }
+    run(repository, ["commit", "--quiet", "--file=-"], bytes(message))?
+}
+
+fn checked_out(branch: Branch) -> str ! GitError {
+    branch.head ?? fail Failed("HEAD is detached, so there is no branch to pull or push")
+}
+
+/// Rebases the checked-out branch onto its upstream after fetching it.
+pub fn pull_rebase(repository: Repository, branch: Branch) ! GitError {
+    let head = checked_out(branch)?
+    if branch.upstream == none {
+        fail Failed("{head} has no upstream branch to pull from")
+    }
+    run(repository, ["pull", "--rebase", "--quiet"], [])?
+}
+
+fn push_remote(repository: Repository, head: str) -> str ! GitError {
+    let listed = text.trim(unicode.utf8_to_valid(str(run(repository, ["remote"], [])?)))
+    if listed.len == 0 {
+        fail Failed("The repository has no remote to push to")
+    }
+    let remotes = text.split(listed, '\n')
+    for remote in remotes {
+        if remote == "origin" {
+            return remote
+        }
+    }
+    if remotes.len > 1 {
+        fail Failed("{head} has no upstream, and with no remote named origin there is no telling which remote to push to")
+    }
+    remotes[0]
+}
+
+/// Pushes the checked-out branch to its upstream, or with no upstream to a branch of the same name on `origin`, or on the only remote, which becomes its upstream.
+pub fn push_branch(repository: Repository, branch: Branch) ! GitError {
+    let head = checked_out(branch)?
+    if branch.upstream != none {
+        let _ = run(repository, ["push", "--quiet"], [])?
+        return
+    }
+    let remote = push_remote(repository, head)?
+    run(repository, ["push", "--quiet", "--set-upstream", remote, head], [])?
+}

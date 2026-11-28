@@ -1,0 +1,92 @@
+import editor
+import rope
+import std/text
+import std/ui
+
+const block_open: str = "/*"
+const block_open_spaced: str = "/* "
+const block_close: str = "*/"
+const block_close_spaced: str = " */"
+
+fn block_slice(document: rope.Rope, from: i64, to: i64) -> str {
+    let low = if from < 0 { 0 } else { from }
+    let last = rope.len_chars(document)
+    let high = if to > last { last } else { to }
+    if high <= low {
+        return ""
+    }
+    rope.slice_to_string(rope.slice(document, low, high))
+}
+
+fn block_marker_width(spaced: str, bare: str, spaced_found: str, bare_found: str) -> i64 {
+    if spaced_found == spaced {
+        return text.char_count(spaced)
+    }
+    if bare_found == bare {
+        return text.char_count(bare)
+    }
+    0
+}
+
+struct BlockPlan {
+    planned: Splice[]
+    from: i64
+    to: i64
+}
+
+fn block_plan_inside(from: i64, inner: str) -> BlockPlan? {
+    let size = text.char_count(inner)
+    if size < 4 || !text.starts_with(inner, block_open) || !text.ends_with(inner, block_close) {
+        return none
+    }
+    let opening = if text.starts_with(inner, block_open_spaced) { 3 } else { 2 }
+    let remaining = size - opening
+    let closing = if remaining >= 3 && text.ends_with(inner, block_close_spaced) { 3 } else { 2 }
+    let planned = [Splice { start: from, end: from + opening, text: "" }, Splice { start: from + size - closing, end: from + size, text: "" }]
+    some(BlockPlan { planned, from, to: from + size - opening - closing })
+}
+
+fn block_plan_around(document: rope.Rope, from: i64, to: i64) -> BlockPlan? {
+    let before = block_slice(document, from - 3, from)
+    let before_bare = block_slice(document, from - 2, from)
+    let after = block_slice(document, to, to + 3)
+    let after_bare = block_slice(document, to, to + 2)
+    let opening = block_marker_width(block_open_spaced, block_open, before, before_bare)
+    let closing = block_marker_width(block_close_spaced, block_close, after, after_bare)
+    if opening == 0 || closing == 0 {
+        return none
+    }
+    let planned = [Splice { start: from - opening, end: from, text: "" }, Splice { start: to, end: to + closing, text: "" }]
+    some(BlockPlan { planned, from: from - opening, to: to - opening })
+}
+
+fn block_plan_wrapped(from: i64, to: i64) -> BlockPlan {
+    if from == to {
+        return BlockPlan { planned: [Splice { start: from, end: from, text: "/*  */" }], from: from + 3, to: from + 3 }
+    }
+    let planned = [Splice { start: from, end: from, text: block_open_spaced }, Splice { start: to, end: to, text: block_close_spaced }]
+    BlockPlan { planned, from: from + 3, to: to + 3 }
+}
+
+fn block_plan_of(document: rope.Rope, from: i64, to: i64) -> BlockPlan {
+    let inside = block_plan_inside(from, block_slice(document, from, to))
+    match inside {
+        some(found) => return found
+        none => {}
+    }
+    let around = block_plan_around(document, from, to)
+    match around {
+        some(found) => return found
+        none => {}
+    }
+    block_plan_wrapped(from, to)
+}
+
+/// Shift+Alt+A. Wraps the selection in a block comment, or takes the markers off when the selection is a block comment or sits inside one, and selects the text between them. With nothing selected it opens an empty comment and puts the caret inside it.
+pub fn block_comment_toggled(state: ui.Signal[Shell]) {
+    let site = editor_site(state) ?? return
+    let chosen = site_selection(site)
+    let plan = block_plan_of(site.tab.text, selection_start(chosen), selection_end(chosen))
+    let reached = editor.Selection { anchor: plan.from, head: plan.to }
+    site_replaced(state, site, plan.planned, fn(applied: Tab) -> editor.Selection { reached })
+}

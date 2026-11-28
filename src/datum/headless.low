@@ -1,0 +1,373 @@
+import app
+import core
+import profiles
+import sql
+import std/file
+import std/io
+import std/os
+import std/os/signal
+import std/stdio
+import std/sync
+import std/text
+import std/unicode
+
+pub const headless_usage: str = "Usage: datum run <file | -> [--profile <name>]. - reads the script from stdin. Without --profile the connection comes from DATUM_CONNECTION."
+const headless_poll_ms: i64 = 50
+const headless_page_rows: i64 = 1024
+const headless_slice_entries: i64 = 4096
+const headless_stdin_name: str = "-"
+const headless_profile_flag: str = "--profile"
+const headless_key: str = "headless"
+const headless_refused: i64 = 2
+const headless_failed: i64 = 1
+const headless_not_utf8: str = "stream did not contain valid UTF-8"
+
+pub enum HeadlessError {
+    Failed(reason: str)
+}
+
+/// The Ctrl+C presses of a run and the call that stops listening for them.
+pub struct HeadlessWatch {
+    pub signals: chan[signal.Signal]
+    pub stop: fn()
+}
+
+/// What a `datum run` needs from its surroundings: the arguments after `run`, the value of `DATUM_CONNECTION`, where the saved connections and their credentials live, the script's standard input, the two output sinks, the call that starts listening for Ctrl+C and the engine's server.
+pub struct HeadlessHost {
+    pub arguments: str[]
+    pub connection: str?
+    pub directory: str
+    pub service: str
+    pub stdin: io.Stream
+    pub out: fn(str)
+    pub err: fn(str)
+    pub watch: fn() -> HeadlessWatch
+    pub serve: fn(profiles.Endpoint, *EngineLink)
+}
+
+struct HeadlessTarget {
+    source: str
+    endpoint: profiles.Endpoint
+}
+
+struct HeadlessRequest {
+    script: str
+    profile: str?
+}
+
+struct HeadlessPlan {
+    target: HeadlessTarget
+    work: EngineWork
+    postgres: bool
+}
+
+struct HeadlessExit {
+    code: i64
+}
+
+struct HeadlessPrinter {
+    entries: i64
+    sets: i64
+    postgres: bool
+}
+
+fn headless_request(arguments: str[]) -> HeadlessRequest ! HeadlessError {
+    if arguments.len == 1 {
+        return HeadlessRequest { script: arguments[0], profile: none }
+    }
+    if arguments.len == 3 && arguments[1] == headless_profile_flag {
+        return HeadlessRequest { script: arguments[0], profile: some(arguments[2]) }
+    }
+    fail HeadlessError.Failed(headless_usage)
+}
+
+fn headless_postgres(endpoint: profiles.Endpoint) -> bool {
+    match endpoint {
+        SqlServer(_) => false
+        Postgres(_, _) => true
+    }
+}
+
+fn headless_script(host: HeadlessHost, name: str) -> str ! HeadlessError {
+    if name != headless_stdin_name {
+        let content = file.read_text(name) catch {
+            error => fail HeadlessError.Failed("{name} could not be read: {app.describe_io(error)}")
+        }
+        if !unicode.utf8_valid(content) {
+            fail HeadlessError.Failed("{name} could not be read: {headless_not_utf8}")
+        }
+        return content
+    }
+    let bytes = io.read_all(host.stdin) catch {
+        error => fail HeadlessError.Failed("the script could not be read from stdin: {app.describe_io(error)}")
+    }
+    let content = str(bytes)
+    if !unicode.utf8_valid(content) {
+        fail HeadlessError.Failed("the script could not be read from stdin: {headless_not_utf8}")
+    }
+    content
+}
+
+fn headless_plan(host: HeadlessHost, request: HeadlessRequest, target: HeadlessTarget) -> HeadlessPlan ! HeadlessError {
+    let script = headless_script(host, request.script)?
+    let postgres = headless_postgres(target.endpoint)
+    var dialect = sql.Dialect.TSql
+    if postgres {
+        dialect = sql.Dialect.Postgres
+    }
+    let work = engine_work(dialect, script, 1)
+    HeadlessPlan { target, work, postgres }
+}
+
+fn headless_link(engine: *Engine, target: HeadlessTarget) -> *EngineLink {
+    let key = "{engine_tab_prefix}{headless_key}"
+    engine.engine_link_for_endpoint(key, target.source, target.endpoint)
+}
+
+fn headless_line(entry: core.Entry, postgres: bool) -> str {
+    match entry {
+        Rows(count) => "({rows_text(count)})"
+        Affected(count) => "({rows_text(count)} affected)"
+        Finished(outcome) => {
+            match outcome {
+                Completed => "Completed"
+                _ => entry_text(entry, postgres, 0)
+            }
+        }
+        _ => entry_text(entry, postgres, 0)
+    }
+}
+
+fn headless_cell(cell: core.Cell) -> str {
+    let value = cell.value ?? return "NULL"
+    flattened(text.replace(value, "\t", " "))
+}
+
+fn headless_row(row: core.Cell[]) -> str {
+    var cells: str[] = []
+    for cell in row {
+        cells.push(headless_cell(cell))
+    }
+    text.join(cells, "\t")
+}
+
+fn headless_flush(host: HeadlessHost, mut pending: str[]) {
+    if pending.len == 0 {
+        return
+    }
+    let block = text.join(pending, "\n")
+    host.out("{block}\n")
+    pending.truncate(0)
+}
+
+fn headless_set(host: HeadlessHost, output: *core.Output, printer: *HeadlessPrinter, mut pending: str[]) {
+    let all = core.results_of(output)
+    if printer.sets >= all.len {
+        return
+    }
+    let results = all[printer.sets]
+    printer.sets += 1
+    sync.lock(results.lock)
+    defer sync.unlock(results.lock)
+    pending.push(text.join(core.result_columns(results.set), "\t"))
+    let length = core.result_len(results.set)
+    var start = 0
+    for start < length {
+        var end = start + headless_page_rows
+        if end > length {
+            end = length
+        }
+        let rows = core.result_read(results.set, start, end) catch {
+            error => return
+        }
+        for row in rows {
+            pending.push(headless_row(row))
+        }
+        headless_flush(host, mut pending)
+        start = end
+    }
+}
+
+fn headless_catch_up(host: HeadlessHost, output: *core.Output, printer: *HeadlessPrinter) {
+    for {
+        let slice = output.log_slice(printer.entries, headless_slice_entries)
+        if slice.failure != none || slice.entries.len == 0 {
+            return
+        }
+        printer.entries += slice.entries.len
+        var pending: str[] = []
+        for entry in slice.entries {
+            match entry {
+                Rows(_) => headless_set(host, output, printer, mut pending)
+                _ => {}
+            }
+            pending.push(headless_line(entry, printer.postgres))
+        }
+        headless_flush(host, mut pending)
+    }
+}
+
+fn headless_stopped(output: *core.Output) -> bool {
+    let summary = core.with_log(output, core.log_summary)
+    match summary.outcome {
+        some(outcome) => {
+            match outcome {
+                Lost(_) => true
+                _ => false
+            }
+        }
+        none => false
+    }
+}
+
+fn headless_wait(host: HeadlessHost, interrupts: chan[signal.Signal], output: *core.Output, cancel: *core.Cancel, done: chan[i64], printer: *HeadlessPrinter) -> i64 {
+    var open = 0
+    var finished = false
+    var signals = interrupts
+    for !finished {
+        select {
+            received = <-signals => {
+                match received {
+                    some(_) => {
+                        spawn core.cancel_request(cancel)
+                    }
+                    none => {
+                        signals = chan[signal.Signal](1)
+                    }
+                }
+            }
+            count = <-done => {
+                open = count ?? 0
+                finished = true
+            }
+            <-core.woken(output) => {}
+            after(headless_poll_ms) => {}
+        }
+        headless_catch_up(host, output, printer)
+        if output.headless_stopped() {
+            finished = true
+        }
+    }
+    open
+}
+
+fn headless_code(summary: core.Summary) -> i64 {
+    let outcome = summary.outcome ?? return headless_failed
+    match outcome {
+        Completed => {
+            if summary.errors == 0 {
+                return 0
+            }
+            headless_failed
+        }
+        _ => headless_failed
+    }
+}
+
+fn headless_execute(host: HeadlessHost, plan: HeadlessPlan) -> i64 {
+    let watch = host.watch()
+    defer watch.stop()
+    let engine = engine_new(host.serve, fn(changed: *Engine) {})
+    let output = core.new_output()
+    let cancel = core.new_cancel()
+    let done = chan[i64](1)
+    let link = engine.headless_link(plan.target)
+    let job = EngineJob { work: plan.work, output, cancel, transactions: some(done) }
+    match engine_submit(link, job) {
+        some(reason) => output.engine_lost(reason)
+        none => {}
+    }
+    let printer = new(HeadlessPrinter { entries: 0, sets: 0, postgres: plan.postgres })
+    let open = headless_wait(host, watch.signals, output, cancel, done, printer)
+    headless_catch_up(host, output, printer)
+    if open > 0 {
+        host.err("The session closed with {open} open transactions; the server rolls them back.\n")
+    }
+    let summary = core.with_log(output, core.log_summary)
+    engine.engine_link_release("{engine_tab_prefix}{headless_key}")
+    core.release_output(output)
+    headless_code(summary)
+}
+
+fn headless_refusal(host: HeadlessHost, reason: str) -> i64 {
+    host.err("{reason}\n")
+    headless_refused
+}
+
+fn headless_planned(host: HeadlessHost, request: HeadlessRequest, target: HeadlessTarget) -> i64 {
+    let plan = headless_plan(host, request, target) catch {
+        Failed(reason) => return headless_refusal(host, reason)
+    }
+    headless_execute(host, plan)
+}
+
+fn headless_environment(host: HeadlessHost, request: HeadlessRequest) -> i64 {
+    let given = host.connection ?? return headless_refusal(host, headless_usage)
+    let connection = profiles.connection_parse(given) catch {
+        error => return headless_refusal(host, "{profiles.connection_variable} is not a usable connection string: {profiles.failure_text(error)}")
+    }
+    headless_planned(host, request, HeadlessTarget { source: environment_id, endpoint: connection.endpoint })
+}
+
+fn headless_profile(items: profiles.Profile[], name: str) -> profiles.Profile? {
+    for profile in items {
+        if profile.name == name {
+            return some(profile)
+        }
+    }
+    none
+}
+
+fn headless_saved(host: HeadlessHost, request: HeadlessRequest, name: str) -> i64 {
+    let loaded = profiles.profiles_load_with(host.directory, host.service)
+    match loaded.error {
+        some(problem) => return headless_refusal(host, problem)
+        none => {}
+    }
+    let profile = headless_profile(loaded.store.items, name) ?? return headless_refusal(host, "No connection profile is named {name}.")
+    let code = new(HeadlessExit { code: headless_refused })
+    engine_route(loaded.store, profile, fn(endpoint: profiles.Endpoint) {
+        code.code = headless_planned(host, request, HeadlessTarget { source: profile.id, endpoint })
+    }) catch {
+        error => return headless_refusal(host, describe_engine_error(error))
+    }
+    code.code
+}
+
+/// Runs the script named by `host.arguments` against the chosen connection and returns the process exit code: 0 when every batch completed without an error, 1 when a batch failed, the connection was lost or the run was cancelled, and 2 when the run could not start.
+pub fn headless_run(host: HeadlessHost) -> i64 {
+    let request = headless_request(host.arguments) catch {
+        Failed(reason) => return headless_refusal(host, reason)
+    }
+    match request.profile {
+        some(name) => headless_saved(host, request, name)
+        none => headless_environment(host, request)
+    }
+}
+
+fn headless_watching() -> HeadlessWatch {
+    let handle = signal.notify_handle([signal.Signal.Interrupt]) catch {
+        error => return HeadlessWatch { signals: chan[signal.Signal](1), stop: fn() {} }
+    }
+    HeadlessWatch { signals: handle.signals, stop: fn() { signal.stop_on(handle) } }
+}
+
+fn headless_standard(arguments: str[]) -> HeadlessHost {
+    let out = fn(block: str) {
+        io.write_str(stdio.stdout(), block) or {}
+    }
+    let err = fn(block: str) {
+        io.write_str(stdio.stderr(), block) or {}
+    }
+    let connection = os.env(profiles.connection_variable)
+    let directory = profiles.data_directory()
+    let stdin = stdio.stdin()
+    HeadlessHost { arguments, connection, directory, service: profiles.credential_service, stdin, out, err, watch: headless_watching, serve: engine_serve_endpoint }
+}
+
+/// Runs `datum run` for the program arguments `arguments`, with Ctrl+C cancelling the run in progress once the script has been read, and returns the exit code.
+pub fn headless_main(arguments: str[]) -> i64 {
+    let after_run = arguments[2..]
+    let host = headless_standard(after_run)
+    headless_run(host)
+}

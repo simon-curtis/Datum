@@ -1,0 +1,589 @@
+import islands = std/ui/islands
+import mssql
+import std/text
+import std/ui
+import std/ui/geometry
+import std/unicode
+
+const mssql_backup_label_width: f32 = 150.0
+const mssql_backup_preview_width: f32 = 440.0
+const mssql_backup_source_default: str = "Shared access signature credential named for the container"
+
+fn mssql_backup_labelled(look: islands.Theme, label: str, body: ui.Element) -> ui.Element {
+    let caption = ui.div().width(mssql_backup_label_width).shrink(0.0).text_color(look.muted).child(ui.text(label))
+    let content = ui.row(ui.div()).grow(1.0).min_width(0.0).items_center().gap(islands.step(2.0)).child(body)
+    ui.row(ui.div()).items_center().gap(islands.step(3.0)).min_height(islands.control_height).child(caption).child(content)
+}
+
+fn mssql_backup_heading(look: islands.Theme, label: str) -> ui.Element {
+    ui.div().padding_top(islands.step(2.0)).child(islands.field_label(look, label))
+}
+
+fn mssql_backup_aside(look: islands.Theme, colour: geometry.Color, words: str) -> ui.Element {
+    ui.div().padding_left(mssql_backup_label_width + 12.0).text_color(colour).child(ui.text(words).wrapping())
+}
+
+fn mssql_backup_indexed(chosen: fn(i64), index: i64) -> fn() {
+    fn() { chosen(index) }
+}
+
+fn mssql_backup_choice(look: islands.Theme, ids: str[], labels: str[], current: i64, chosen: fn(i64)) -> ui.Element {
+    var items: ui.Element[] = []
+    for index, label in labels {
+        items.push(islands.segment(look, ids[index], label, index == current, mssql_backup_indexed(chosen, index)))
+    }
+    islands.segmented(look, items)
+}
+
+fn mssql_backup_flag(look: islands.Theme, pane: MssqlBackupPane, id: str, label: str, on: bool, flip: fn(MssqlBackupDraft) -> MssqlBackupDraft) -> ui.Element {
+    islands.checkbox(look, id, label, on, fn() { mssql_backup_edited(pane, flip) })
+}
+
+fn mssql_backup_field(look: islands.Theme, pane: MssqlBackupPane, id: str, value: str, hint: str, set: fn(MssqlBackupDraft, str) -> MssqlBackupDraft) -> ui.Element {
+    islands.form_input(look, id, value, hint, fn(typed: str) { mssql_backup_edited(pane, fn(draft: MssqlBackupDraft) -> MssqlBackupDraft { set(draft, typed) }) })
+}
+
+fn mssql_backup_menu_pressed(pane: MssqlBackupPane, which: i64) -> fn() {
+    fn() {
+        let menus = ui.get(pane.menus)
+        if which >= menus.len {
+            return
+        }
+        let menu = menus[which]
+        if islands.menu_is_open(menu) {
+            islands.dismiss_menu(menu)
+            return
+        }
+        islands.show_menu(menu, geometry.Point {})
+    }
+}
+
+/// The line under the database: its recovery model and when it was last backed up in full.
+pub fn mssql_backup_facts_line(facts: mssql.BackupDatabase) -> str {
+    let model = unicode.lower(facts.recovery_model)
+    if facts.last_full == "" {
+        return "{model} recovery, never backed up in full"
+    }
+    "{model} recovery, last full backup {facts.last_full}"
+}
+
+fn mssql_backup_kind_index(kind: mssql.BackupKind) -> i64 {
+    match kind {
+        Full => 0
+        Differential => 1
+        Log => 2
+    }
+}
+
+fn mssql_backup_kind_at(index: i64) -> mssql.BackupKind {
+    match index {
+        1 => mssql.BackupKind.Differential
+        2 => mssql.BackupKind.Log
+        _ => mssql.BackupKind.Full
+    }
+}
+
+fn mssql_backup_place_index(place: MssqlBackupPlace) -> i64 {
+    match place {
+        Disk => 0
+        Url => 1
+        Device => 2
+    }
+}
+
+fn mssql_backup_place_at(index: i64) -> MssqlBackupPlace {
+    match index {
+        1 => MssqlBackupPlace.Url
+        2 => MssqlBackupPlace.Device
+        _ => MssqlBackupPlace.Disk
+    }
+}
+
+fn mssql_backup_media_index(choice: MssqlBackupMedia) -> i64 {
+    match choice {
+        Append => 0
+        Overwrite => 1
+        Format => 2
+    }
+}
+
+fn mssql_backup_media_at(index: i64) -> MssqlBackupMedia {
+    match index {
+        1 => MssqlBackupMedia.Overwrite
+        2 => MssqlBackupMedia.Format
+        _ => MssqlBackupMedia.Append
+    }
+}
+
+fn mssql_backup_expiry_index(choice: MssqlBackupExpiry) -> i64 {
+    match choice {
+        Never => 0
+        Days => 1
+        Date => 2
+    }
+}
+
+fn mssql_backup_expiry_at(index: i64) -> MssqlBackupExpiry {
+    match index {
+        1 => MssqlBackupExpiry.Days
+        2 => MssqlBackupExpiry.Date
+        _ => MssqlBackupExpiry.Never
+    }
+}
+
+fn mssql_backup_log_index(end: mssql.LogEnd) -> i64 {
+    match end {
+        Truncate => 0
+        Tail => 1
+        NoTruncate => 2
+    }
+}
+
+fn mssql_backup_log_at(index: i64) -> mssql.LogEnd {
+    match index {
+        1 => mssql.LogEnd.Tail
+        2 => mssql.LogEnd.NoTruncate
+        _ => mssql.LogEnd.Truncate
+    }
+}
+
+fn mssql_backup_compression_ids(draft: MssqlBackupDraft) -> str[] {
+    var ids = ["mssql-backup-compression-default", "mssql-backup-compression-on", "mssql-backup-compression-off"]
+    if draft.server.major >= 16 {
+        ids.push("mssql-backup-compression-qat")
+    }
+    ids
+}
+
+fn mssql_backup_compression_labels(draft: MssqlBackupDraft) -> str[] {
+    let default = if draft.server.compressed { "Server default (compress)" } else { "Server default (do not compress)" }
+    var labels = [default, "Compress", "Do not compress"]
+    if draft.server.major >= 16 {
+        labels.push("Intel QAT")
+    }
+    labels
+}
+
+fn mssql_backup_compression_index(choice: MssqlBackupCompression) -> i64 {
+    match choice {
+        Default => 0
+        On => 1
+        Off => 2
+        Qat => 3
+    }
+}
+
+fn mssql_backup_compression_at(index: i64) -> MssqlBackupCompression {
+    match index {
+        1 => MssqlBackupCompression.On
+        2 => MssqlBackupCompression.Off
+        3 => MssqlBackupCompression.Qat
+        _ => MssqlBackupCompression.Default
+    }
+}
+
+fn mssql_backup_encryptor_label(encryptor: mssql.Encryptor) -> str {
+    match encryptor {
+        Certificate(name) => "Certificate {name}"
+        AsymmetricKey(name) => "Asymmetric key {name}"
+    }
+}
+
+fn mssql_backup_part_label(part: MssqlBackupPart) -> str {
+    match part.piece {
+        Filegroup(name) => "Filegroup {name} ({mssql_backup_lowered_kind(part.detail)})"
+        File(name) => "File {name} in {part.detail}"
+    }
+}
+
+fn mssql_backup_lowered_kind(detail: str) -> str {
+    text.replace(unicode.lower(detail), "_", " ")
+}
+
+fn mssql_backup_part_row(look: islands.Theme, pane: MssqlBackupPane, index: i64, part: MssqlBackupPart) -> ui.Element {
+    islands.checkbox(look, "mssql-backup-part-{index}", mssql_backup_part_label(part), part.chosen, fn() { mssql_backup_edited(pane, fn(draft: MssqlBackupDraft) -> MssqlBackupDraft { mssql_backup_part_flipped(draft, index) }) })
+}
+
+fn mssql_backup_medium_row(look: islands.Theme, pane: MssqlBackupPane, index: i64, medium: mssql.Medium) -> ui.Element {
+    let icon = islands.small_icon_in("hard-drive", look.muted)
+    let place = ui.row(ui.div()).grow(1.0).min_width(0.0).overflow_hidden().font_family(islands.code_font).child(ui.text(mssql.medium_shown(medium)).nowrap().ellipsis())
+    let remove = islands.icon_button(look, "mssql-backup-medium-remove-{index}", "x", fn() { mssql_backup_edited(pane, fn(draft: MssqlBackupDraft) -> MssqlBackupDraft { mssql_backup_medium_removed(draft, index) }) })
+    ui.row(ui.div()).items_center().gap(islands.step(2.0)).child(icon).child(place).child(remove)
+}
+
+fn mssql_backup_component(look: islands.Theme, pane: MssqlBackupPane, draft: MssqlBackupDraft) -> ui.Element {
+    let current = if draft.whole { 0 } else { 1 }
+    let chosen = fn(index: i64) { mssql_backup_edited(pane, fn(draft: MssqlBackupDraft) -> MssqlBackupDraft {
+        var next = draft
+        next.whole = index == 0
+        next
+    }) }
+    mssql_backup_choice(look, ["mssql-backup-component-database", "mssql-backup-component-files"], ["Database", "Files and filegroups"], current, chosen)
+}
+
+fn mssql_backup_source(look: islands.Theme, state: ui.Signal[Shell], pane: MssqlBackupPane, draft: MssqlBackupDraft) -> ui.Element {
+    let database = islands.dropdown(look, "mssql-backup-database", "database", some(draft.database), "Database", mssql_backup_menu_pressed(pane, mssql_backup_database_menu))
+    let facts = ui.text(mssql_backup_facts_line(draft.facts)).text_color(look.muted)
+    let kinds = mssql_backup_choice(look, ["mssql-backup-kind-full", "mssql-backup-kind-differential", "mssql-backup-kind-log"], ["Full", "Differential", "Transaction log"], mssql_backup_kind_index(draft.kind), fn(index: i64) { mssql_backup_kind_picked(pane, mssql_backup_kind_at(index)) })
+    let copy = mssql_backup_flag(look, pane, "mssql-backup-copy-only", "Copy-only backup, leaving the backup sequence as it is", draft.copy_only, fn(mssql_backup_draft: MssqlBackupDraft) -> MssqlBackupDraft {
+        var next = mssql_backup_draft
+        next.copy_only = !mssql_backup_draft.copy_only
+        next
+    })
+    var rows: ui.Element[] = [mssql_backup_heading(look, "Source"), mssql_backup_labelled(look, "Database", database), mssql_backup_labelled(look, "Recovery model", facts), mssql_backup_labelled(look, "Backup type", kinds), mssql_backup_labelled(look, "", copy)]
+    if draft.kind != mssql.BackupKind.Log {
+        rows.push(mssql_backup_labelled(look, "Back up", mssql_backup_component(look, pane, draft)))
+        if !draft.whole {
+            var parts: ui.Element[] = []
+            for index, part in draft.parts {
+                parts.push(mssql_backup_part_row(look, pane, index, part))
+            }
+            rows.push(ui.column(ui.div()).padding_left(mssql_backup_label_width + 12.0).gap(islands.step(1.0)).children(parts))
+        }
+    }
+    ui.column(ui.div()).gap(islands.step(2.0)).children(rows)
+}
+
+fn mssql_backup_credential_row(look: islands.Theme, pane: MssqlBackupPane, draft: MssqlBackupDraft) -> ui.Element {
+    let shown = draft.credential ?? mssql_backup_source_default
+    let picker = islands.dropdown(look, "mssql-backup-credential", "key-round", some(shown), "Credential", mssql_backup_menu_pressed(pane, mssql_backup_credential_menu))
+    mssql_backup_labelled(look, "Credential", picker)
+}
+
+fn mssql_backup_adding(look: islands.Theme, state: ui.Signal[Shell], cx: ui.Context, pane: MssqlBackupPane, draft: MssqlBackupDraft) -> ui.Element {
+    let typed = islands.form_input(look, "mssql-backup-medium", draft.medium, "A file on the server, a URL or a device", fn(value: str) { mssql_backup_edited(pane, fn(mssql_backup_draft: MssqlBackupDraft) -> MssqlBackupDraft {
+        var next = mssql_backup_draft
+        next.medium = value
+        next
+    }) }).grow(1.0).min_width(0.0)
+    let add = islands.button(look, "mssql-backup-medium-add", "Add", islands.ButtonKind.Secondary, fn() { mssql_backup_edited(pane, mssql_backup_medium_added) })
+    var parts: ui.Element[] = [typed, add]
+    if draft.place == MssqlBackupPlace.Disk {
+        parts.push(islands.button(look, "mssql-backup-browse", "Browse…", islands.ButtonKind.Secondary, fn() { mssql_backup_browsed(state, cx, look, pane) }))
+    }
+    if draft.place == MssqlBackupPlace.Device {
+        parts.push(islands.dropdown(look, "mssql-backup-device", "hard-drive", none, "Existing device", mssql_backup_menu_pressed(pane, mssql_backup_device_menu)))
+    }
+    ui.row(ui.div()).items_center().gap(islands.step(2.0)).children(parts)
+}
+
+fn mssql_backup_new_device(look: islands.Theme, state: ui.Signal[Shell], pane: MssqlBackupPane, draft: MssqlBackupDraft) -> ui.Element {
+    let name = islands.form_input(look, "mssql-backup-device-name", draft.device_name, "Device name", fn(value: str) { mssql_backup_edited(pane, fn(mssql_backup_draft: MssqlBackupDraft) -> MssqlBackupDraft {
+        var next = mssql_backup_draft
+        next.device_name = value
+        next
+    }) }).width(180.0).shrink(0.0)
+    let path = islands.form_input(look, "mssql-backup-device-path", draft.device_path, "File or URL the device names", fn(value: str) { mssql_backup_edited(pane, fn(mssql_backup_draft: MssqlBackupDraft) -> MssqlBackupDraft {
+        var next = mssql_backup_draft
+        next.device_path = value
+        next
+    }) }).grow(1.0).min_width(0.0)
+    let create = islands.button(look, "mssql-backup-device-create", "Create device", islands.ButtonKind.Secondary, fn() { mssql_backup_device_created(state, pane) })
+    let row = ui.row(ui.div()).items_center().gap(islands.step(2.0)).child(name).child(path).child(create)
+    ui.column(ui.div()).gap(islands.step(2.0)).child(mssql_backup_heading(look, "New backup device")).child(row)
+}
+
+fn mssql_backup_destination(look: islands.Theme, state: ui.Signal[Shell], cx: ui.Context, pane: MssqlBackupPane, draft: MssqlBackupDraft) -> ui.Element {
+    let places = mssql_backup_choice(look, ["mssql-backup-place-disk", "mssql-backup-place-url", "mssql-backup-place-device"], ["Disk", "URL", "Backup device"], mssql_backup_place_index(draft.place), fn(index: i64) { mssql_backup_edited(pane, fn(mssql_backup_draft: MssqlBackupDraft) -> MssqlBackupDraft { mssql_backup_place_chosen(mssql_backup_draft, mssql_backup_place_at(index)) }) })
+    var rows: ui.Element[] = [mssql_backup_heading(look, "Destination"), mssql_backup_labelled(look, "Back up to", places)]
+    if draft.place == MssqlBackupPlace.Url {
+        rows.push(mssql_backup_credential_row(look, pane, draft))
+    }
+    var media: ui.Element[] = []
+    for index, medium in draft.media {
+        media.push(mssql_backup_medium_row(look, pane, index, medium))
+    }
+    rows.push(ui.column(ui.div()).gap(islands.step(1.0)).children(media))
+    rows.push(mssql_backup_adding(look, state, cx, pane, draft))
+    if draft.media.len > 1 {
+        rows.push(ui.div().text_color(look.faint).child(ui.text("Several destinations stripe one backup across them; a restore needs every one.").wrapping()))
+    }
+    if draft.place == MssqlBackupPlace.Device {
+        rows.push(mssql_backup_new_device(look, state, pane, draft))
+    }
+    ui.column(ui.div()).gap(islands.step(2.0)).children(rows)
+}
+
+fn mssql_backup_general(look: islands.Theme, state: ui.Signal[Shell], cx: ui.Context, pane: MssqlBackupPane, draft: MssqlBackupDraft) -> ui.Element {
+    ui.column(ui.div()).gap(islands.step(2.0)).child(mssql_backup_source(look, state, pane, draft)).child(mssql_backup_destination(look, state, cx, pane, draft))
+}
+
+fn mssql_backup_media_note(choice: MssqlBackupMedia) -> str {
+    match choice {
+        Append => "Add this backup set to the media, keeping the sets already on it."
+        Overwrite => "Replace every backup set on the media, keeping its media header."
+        Format => "Write a new media header, erasing every backup set on the media."
+    }
+}
+
+fn mssql_backup_log_note(end: mssql.LogEnd) -> str {
+    match end {
+        Truncate => "Free the backed-up part of the log for reuse."
+        Tail => "Back up the end of the log and leave the database restoring, ready for a restore."
+        NoTruncate => "Back up a damaged database's log without truncating it."
+    }
+}
+
+fn mssql_backup_media_page(look: islands.Theme, pane: MssqlBackupPane, draft: MssqlBackupDraft) -> ui.Element {
+    let choices = mssql_backup_choice(look, ["mssql-backup-media-append", "mssql-backup-media-overwrite", "mssql-backup-media-format"], ["Append", "Overwrite", "New media set"], mssql_backup_media_index(draft.media_choice), fn(index: i64) { mssql_backup_edited(pane, fn(mssql_backup_draft: MssqlBackupDraft) -> MssqlBackupDraft {
+        var next = mssql_backup_draft
+        next.media_choice = mssql_backup_media_at(index)
+        next
+    }) })
+    var rows: ui.Element[] = [mssql_backup_heading(look, "Media set"), mssql_backup_labelled(look, "Existing media", choices), mssql_backup_aside(look, look.faint, mssql_backup_media_note(draft.media_choice))]
+    if draft.media_choice == MssqlBackupMedia.Format {
+        rows.push(mssql_backup_labelled(look, "Name", mssql_backup_field(look, pane, "mssql-backup-media-name", draft.media_name, "Media set name", fn(mssql_backup_draft: MssqlBackupDraft, value: str) -> MssqlBackupDraft {
+            var next = mssql_backup_draft
+            next.media_name = value
+            next
+        })))
+        rows.push(mssql_backup_labelled(look, "Description", mssql_backup_field(look, pane, "mssql-backup-media-description", draft.media_description, "Media set description", fn(mssql_backup_draft: MssqlBackupDraft, value: str) -> MssqlBackupDraft {
+            var next = mssql_backup_draft
+            next.media_description = value
+            next
+        })))
+    } else {
+        rows.push(mssql_backup_labelled(look, "", mssql_backup_flag(look, pane, "mssql-backup-check-media", "Check the media set name and that backup sets have expired", draft.check_media, fn(mssql_backup_draft: MssqlBackupDraft) -> MssqlBackupDraft {
+            var next = mssql_backup_draft
+            next.check_media = !mssql_backup_draft.check_media
+            next
+        })))
+        if draft.check_media {
+            rows.push(mssql_backup_labelled(look, "Media set name", mssql_backup_field(look, pane, "mssql-backup-media-name", draft.media_name, "Media set name", fn(mssql_backup_draft: MssqlBackupDraft, value: str) -> MssqlBackupDraft {
+                var next = mssql_backup_draft
+                next.media_name = value
+                next
+            })))
+        }
+    }
+    rows.push(mssql_backup_heading(look, "Reliability"))
+    rows.push(mssql_backup_labelled(look, "", mssql_backup_flag(look, pane, "mssql-backup-verify", "Verify the backup when finished", draft.verify, fn(mssql_backup_draft: MssqlBackupDraft) -> MssqlBackupDraft {
+        var next = mssql_backup_draft
+        next.verify = !mssql_backup_draft.verify
+        next
+    })))
+    rows.push(mssql_backup_labelled(look, "", mssql_backup_flag(look, pane, "mssql-backup-checksum", "Perform a checksum before writing to the media", draft.checksum, fn(mssql_backup_draft: MssqlBackupDraft) -> MssqlBackupDraft {
+        var next = mssql_backup_draft
+        next.checksum = !mssql_backup_draft.checksum
+        next
+    })))
+    rows.push(mssql_backup_labelled(look, "", mssql_backup_flag(look, pane, "mssql-backup-continue", "Continue on error", draft.continue_after_error, fn(mssql_backup_draft: MssqlBackupDraft) -> MssqlBackupDraft {
+        var next = mssql_backup_draft
+        next.continue_after_error = !mssql_backup_draft.continue_after_error
+        next
+    })))
+    if draft.kind == mssql.BackupKind.Log {
+        let ends = mssql_backup_choice(look, ["mssql-backup-log-end-truncate", "mssql-backup-log-end-tail", "mssql-backup-log-end-keep"], ["Truncate the log", "Back up the tail", "Keep the log"], mssql_backup_log_index(draft.log_end), fn(index: i64) { mssql_backup_edited(pane, fn(mssql_backup_draft: MssqlBackupDraft) -> MssqlBackupDraft {
+            var next = mssql_backup_draft
+            next.log_end = mssql_backup_log_at(index)
+            next
+        }) })
+        rows.push(mssql_backup_heading(look, "Transaction log"))
+        rows.push(mssql_backup_labelled(look, "After the backup", ends))
+        rows.push(mssql_backup_aside(look, look.faint, mssql_backup_log_note(draft.log_end)))
+    }
+    ui.column(ui.div()).gap(islands.step(2.0)).children(rows)
+}
+
+fn mssql_backup_encryption(look: islands.Theme, pane: MssqlBackupPane, draft: MssqlBackupDraft) -> ui.Element[] {
+    var algorithms: str[] = []
+    var ids: str[] = []
+    for index, name in mssql.algorithms() {
+        algorithms.push(name)
+        ids.push("mssql-backup-algorithm-{index}")
+    }
+    let algorithm = mssql_backup_choice(look, ids, algorithms, draft.algorithm, fn(index: i64) { mssql_backup_edited(pane, fn(mssql_backup_draft: MssqlBackupDraft) -> MssqlBackupDraft {
+        var next = mssql_backup_draft
+        next.algorithm = index
+        next
+    }) })
+    var shown: str? = none
+    if draft.encryptor >= 0 && draft.encryptor < draft.encryptors.len {
+        shown = some(mssql_backup_encryptor_label(draft.encryptors[draft.encryptor].encryptor))
+    }
+    let encryptor = islands.dropdown(look, "mssql-backup-encryptor", "key-round", shown, "Certificate or asymmetric key", mssql_backup_menu_pressed(pane, mssql_backup_encryptor_menu))
+    var rows: ui.Element[] = [mssql_backup_labelled(look, "Algorithm", algorithm), mssql_backup_labelled(look, "Encryptor", encryptor)]
+    if draft.encryptors.len == 0 {
+        rows.push(mssql_backup_aside(look, look.faint, "master holds no certificate or asymmetric key to encrypt with."))
+    }
+    if draft.media_choice != MssqlBackupMedia.Format {
+        rows.push(mssql_backup_aside(look, look.warn, "Encryption writes a new media set; choose New media set under Media."))
+    }
+    rows
+}
+
+fn mssql_backup_options_page(look: islands.Theme, pane: MssqlBackupPane, draft: MssqlBackupDraft) -> ui.Element {
+    let expiries = mssql_backup_choice(look, ["mssql-backup-expiry-never", "mssql-backup-expiry-days", "mssql-backup-expiry-date"], ["Never", "After days", "On a date"], mssql_backup_expiry_index(draft.expiry), fn(index: i64) { mssql_backup_edited(pane, fn(mssql_backup_draft: MssqlBackupDraft) -> MssqlBackupDraft {
+        var next = mssql_backup_draft
+        next.expiry = mssql_backup_expiry_at(index)
+        next
+    }) })
+    let compression = mssql_backup_choice(look, mssql_backup_compression_ids(draft), mssql_backup_compression_labels(draft), mssql_backup_compression_index(draft.compression), fn(index: i64) { mssql_backup_edited(pane, fn(mssql_backup_draft: MssqlBackupDraft) -> MssqlBackupDraft {
+        var next = mssql_backup_draft
+        next.compression = mssql_backup_compression_at(index)
+        next
+    }) })
+    var rows: ui.Element[] = [
+        mssql_backup_heading(look, "Backup set")
+        mssql_backup_labelled(look, "Name", mssql_backup_field(look, pane, "mssql-backup-name", draft.name, "Backup set name", fn(mssql_backup_draft: MssqlBackupDraft, value: str) -> MssqlBackupDraft {
+            var next = mssql_backup_draft
+            next.name = value
+            next
+        }))
+        mssql_backup_labelled(look, "Description", mssql_backup_field(look, pane, "mssql-backup-description", draft.description, "Description", fn(mssql_backup_draft: MssqlBackupDraft, value: str) -> MssqlBackupDraft {
+            var next = mssql_backup_draft
+            next.description = value
+            next
+        }))
+        mssql_backup_labelled(look, "Expires", expiries)
+    ]
+    if draft.expiry != MssqlBackupExpiry.Never {
+        let label = if draft.expiry == MssqlBackupExpiry.Days { "Days" } else { "Date" }
+        rows.push(mssql_backup_labelled(look, label, mssql_backup_field(look, pane, "mssql-backup-expiry-value", draft.expiry_value, "Days, or a date such as 2026-12-31", fn(mssql_backup_draft: MssqlBackupDraft, value: str) -> MssqlBackupDraft {
+            var next = mssql_backup_draft
+            next.expiry_value = value
+            next
+        })))
+    }
+    rows.push(mssql_backup_heading(look, "Compression"))
+    rows.push(mssql_backup_labelled(look, "Compression", compression))
+    rows.push(mssql_backup_heading(look, "Encryption"))
+    rows.push(mssql_backup_labelled(look, "", mssql_backup_flag(look, pane, "mssql-backup-encrypt", "Encrypt the backup", draft.encrypt, fn(mssql_backup_draft: MssqlBackupDraft) -> MssqlBackupDraft {
+        var next = mssql_backup_draft
+        next.encrypt = !mssql_backup_draft.encrypt
+        next
+    })))
+    if draft.encrypt {
+        for row in mssql_backup_encryption(look, pane, draft) {
+            rows.push(row)
+        }
+    }
+    ui.column(ui.div()).gap(islands.step(2.0)).children(rows)
+}
+
+fn mssql_backup_page_body(look: islands.Theme, state: ui.Signal[Shell], cx: ui.Context, pane: MssqlBackupPane, draft: MssqlBackupDraft) -> ui.Element {
+    match draft.page {
+        General => mssql_backup_general(look, state, cx, pane, draft)
+        Media => mssql_backup_media_page(look, pane, draft)
+        Options => mssql_backup_options_page(look, pane, draft)
+    }
+}
+
+fn mssql_backup_page_picked(pane: MssqlBackupPane, index: i64) {
+    mssql_backup_edited(pane, fn(draft: MssqlBackupDraft) -> MssqlBackupDraft {
+        var next = draft
+        match index {
+            1 => { next.page = MssqlBackupPage.Media }
+            2 => { next.page = MssqlBackupPage.Options }
+            _ => { next.page = MssqlBackupPage.General }
+        }
+        next
+    })
+}
+
+fn mssql_backup_page_index(page: MssqlBackupPage) -> i64 {
+    match page {
+        General => 0
+        Media => 1
+        Options => 2
+    }
+}
+
+fn mssql_backup_status(look: islands.Theme, pane: MssqlBackupPane) -> ui.Element {
+    let shown = ui.get(pane.note) ?? return ui.row(ui.div()).id("mssql-backup-status").grow(1.0).min_width(0.0)
+    let colour = if shown.failed { look.danger } else { look.muted }
+    ui.row(ui.div()).id("mssql-backup-status").grow(1.0).min_width(0.0).overflow_hidden().child(ui.text(shown.text).text_color(colour).nowrap().ellipsis())
+}
+
+fn mssql_backup_header(look: islands.Theme, state: ui.Signal[Shell], pane: MssqlBackupPane, draft: MssqlBackupDraft, window: ui.Window) -> ui.Element {
+    let pages = mssql_backup_choice(look, ["mssql-backup-page-general", "mssql-backup-page-media", "mssql-backup-page-options"], ["General", "Media", "Options"], mssql_backup_page_index(draft.page), fn(index: i64) { mssql_backup_page_picked(pane, index) })
+    let script = islands.button(look, "mssql-backup-script", "Script", islands.ButtonKind.Secondary, fn() { mssql_backup_scripted(state, pane) })
+    let run = islands.button(look, "mssql-backup-run", "Back up", islands.ButtonKind.Primary, fn() { mssql_backup_run(state, pane, window) })
+    let content = ui.row(ui.div()).grow(1.0).items_center().gap(islands.step(3.0)).padding_xy(islands.step(4.0), 0.0).child(pages).child(mssql_backup_status(look, pane)).child(script).child(run)
+    islands.band(look, content)
+}
+
+fn mssql_backup_preview(look: islands.Theme, draft: MssqlBackupDraft) -> ui.Element {
+    let built = mssql_backup_built(draft)
+    var shown = ui.text("").text_color(look.warn).wrapping()
+    match built.backup {
+        some(backup) => {
+            shown = ui.text(mssql_backup_script(mssql.backup_statements(backup))).font_family(islands.code_font).wrapping()
+        }
+        none => {
+            shown = ui.text(built.problem ?? "").text_color(look.warn).wrapping()
+        }
+    }
+    ui.column(ui.div()).id("mssql-backup-preview").width(mssql_backup_preview_width).shrink(0.0).overflow_y_scroll().padding(islands.step(4.0)).border_left(1.0).border_color(look.border).background(look.control).child(shown).scrollbar(islands.scrollbars(look))
+}
+
+fn mssql_backup_menu_items(state: ui.Signal[Shell], pane: MssqlBackupPane, draft: MssqlBackupDraft, which: i64) -> islands.MenuItem[] {
+    var items: islands.MenuItem[] = []
+    if which == mssql_backup_database_menu {
+        for name in draft.databases {
+            items.push(islands.plain(name, "database", fn() { mssql_backup_database_picked(state, pane, name) }))
+        }
+    }
+    if which == mssql_backup_device_menu {
+        for device in draft.devices {
+            let pushed = device.name
+            items.push(islands.plain("{device.name} ({device.kind}, {device.physical})", "hard-drive", fn() { mssql_backup_edited(pane, fn(draft: MssqlBackupDraft) -> MssqlBackupDraft { mssql_backup_medium_pushed(draft, mssql.Medium.Device(pushed)) }) }))
+        }
+    }
+    if which == mssql_backup_credential_menu {
+        items.push(islands.plain(mssql_backup_source_default, "key-round", fn() { mssql_backup_edited(pane, fn(draft: MssqlBackupDraft) -> MssqlBackupDraft { mssql_backup_credential_set(draft, none) }) }))
+        for name in draft.credentials {
+            items.push(islands.plain(name, "key-round", fn() { mssql_backup_edited(pane, fn(draft: MssqlBackupDraft) -> MssqlBackupDraft { mssql_backup_credential_set(draft, some(name)) }) }))
+        }
+    }
+    if which == mssql_backup_encryptor_menu {
+        for index, held in draft.encryptors {
+            let label = if held.expires == "" { mssql_backup_encryptor_label(held.encryptor) } else { "{mssql_backup_encryptor_label(held.encryptor)}, expires {held.expires}" }
+            items.push(islands.plain(label, "key-round", fn() { mssql_backup_edited(pane, fn(draft: MssqlBackupDraft) -> MssqlBackupDraft {
+                var next = draft
+                next.encryptor = index
+                next
+            }) }))
+        }
+    }
+    items
+}
+
+fn mssql_backup_credential_set(draft: MssqlBackupDraft, credential: str?) -> MssqlBackupDraft {
+    var next = draft
+    next.credential = credential
+    next
+}
+
+fn mssql_backup_menu_elements(look: islands.Theme, state: ui.Signal[Shell], pane: MssqlBackupPane, draft: MssqlBackupDraft) -> ui.Element[] {
+    var elements: ui.Element[] = []
+    for which, menu in ui.get(pane.menus) {
+        elements.push(islands.menu_element(look, menu, mssql_backup_menu_items(state, pane, draft, which)))
+    }
+    elements
+}
+
+fn mssql_backup_body(state: ui.Signal[Shell], cx: ui.Context, pane: MssqlBackupPane, look: islands.Theme, window: ui.Window) -> ui.Element {
+    let draft = ui.get(pane.draft)
+    let form = ui.column(ui.div()).id("mssql-backup-form").grow(1.0).min_width(0.0).overflow_y_scroll().padding(islands.step(4.0)).child(mssql_backup_page_body(look, state, cx, pane, draft)).scrollbar(islands.scrollbars(look))
+    let panes = ui.row(ui.div()).grow(1.0).min_height(0.0).overflow_hidden().child(form).child(mssql_backup_preview(look, draft))
+    var parts: ui.Element[] = [mssql_backup_header(look, state, pane, draft, window), panes]
+    for menu in mssql_backup_menu_elements(look, state, pane, draft) {
+        parts.push(menu)
+    }
+    ui.column(ui.div()).id(mssql_backup_body_id).relative().grow(1.0).min_width(0.0).overflow_hidden().children(parts)
+}
+
+fn mssql_backup_window(state: ui.Signal[Shell], pane: MssqlBackupPane, window: ui.Window) -> ui.Element {
+    let shell = ui.get(state)
+    let look = islands.theme(shell.scheme)
+    let cx = ui.window_context(window)
+    let closed = fn() { ui.close_window(window) }
+    let body = mssql_backup_body(state, cx, pane, look, window).focusable().on_key(islands.escape_key(closed))
+    islands.tool_window(cx, look, shell.art, shell.scheme, pane.title, brand(look, shell), body)
+}
+
+/// The view of a Back up window over `pane`.
+pub fn mssql_backup_view(state: ui.Signal[Shell], pane: MssqlBackupPane) -> fn(ui.Window) -> ui.Element {
+    fn(window: ui.Window) -> ui.Element { mssql_backup_window(state, pane, window) }
+}

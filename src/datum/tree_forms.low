@@ -1,0 +1,305 @@
+import core
+import forms
+import std/text
+import std/ui
+
+fn tree_kind_word(kind: core.Kind) -> str {
+    text.lower(core.kind_singular(kind))
+}
+
+fn tree_holder_kind(container: core.Path?) -> core.Kind? {
+    let path = container ?? return none
+    let entry = core.path_entry(path) ?? return none
+    some(entry.kind)
+}
+
+fn tree_holds_columns(kind: core.Kind?) -> bool {
+    let held = kind ?? return false
+    match held {
+        Table => true
+        PartitionedTable => true
+        View => true
+        MaterializedView => true
+        ForeignTable => true
+        _ => false
+    }
+}
+
+fn tree_holds_options(kind: core.Kind?) -> bool {
+    let held = kind ?? return false
+    held == core.Kind.ForeignDataWrapper || held == core.Kind.ForeignServer
+}
+
+/// Where an object made or changed on `container` lives: its schema, the table it hangs on, the foreign server or wrapper it belongs to, and whether that table is foreign.
+pub fn tree_place_in(container: core.Path?, schema: str?) -> forms.Place {
+    let holder = tree_holder_kind(container)
+    var table: str? = none
+    var parent: str? = none
+    match container {
+        some(path) => {
+            if tree_holds_columns(holder) {
+                table = some(tree_qualified(path))
+            }
+            if tree_holds_options(holder) {
+                parent = some(core.path_name(path))
+            }
+        }
+        none => {}
+    }
+    forms.Place { schema, table, parent, foreign: holder == some(core.Kind.ForeignTable) }
+}
+
+fn tree_edited_user(path: core.Path) -> str {
+    let name = core.path_name(path)
+    let user = if text.lower(name) == "public" { "PUBLIC" } else { tree_quoted(name) }
+    let server = tree_table_of(path) ?? return "FOR {user} SERVER "
+    let held = tree_quoted(core.path_name(server))
+    "FOR {user} SERVER {held}"
+}
+
+/// The name an object is altered by: quoted on its own for the kinds that hang on something else, qualified by its schema for the rest.
+pub fn tree_edited_name(kind: core.Kind, path: core.Path) -> str {
+    match kind {
+        UserMapping => tree_edited_user(path)
+        Column => tree_quoted(core.path_name(path))
+        Constraint => tree_quoted(core.path_name(path))
+        Tablespace => tree_quoted(core.path_name(path))
+        Policy => tree_quoted(core.path_name(path))
+        Trigger => tree_quoted(core.path_name(path))
+        Rule => tree_quoted(core.path_name(path))
+        Extension => tree_quoted(core.path_name(path))
+        Publication => tree_quoted(core.path_name(path))
+        Subscription => tree_quoted(core.path_name(path))
+        EventTrigger => tree_quoted(core.path_name(path))
+        ForeignServer => tree_quoted(core.path_name(path))
+        ForeignDataWrapper => tree_quoted(core.path_name(path))
+        _ => tree_qualified(path)
+    }
+}
+
+fn tree_schemas_of(shell: Shell, server: str, path: core.Path) -> str[] {
+    let database = core.path_database(path) ?? return []
+    let group = core.path_group(core.Path.Database(database), core.Kind.Schema)
+    let load = tree_load_of(shell.servers.tree, server, group) ?? return []
+    var names: str[] = []
+    match load {
+        Loaded(nodes) => {
+            for node in nodes {
+                names.push(core.path_name(node.path))
+            }
+        }
+        _ => {}
+    }
+    names
+}
+
+fn tree_create_model(shell: Shell, server: str, path: core.Path) -> TreeFormModel? {
+    match path {
+        Group(parent, kind) => {
+            match kind {
+                Role => return some(TreeFormModel.Admin(forms.AdminForm.Role))
+                Schema => return some(TreeFormModel.Admin(forms.AdminForm.Schema))
+                Table => {
+                    let schema = core.path_schema(path) ?? return none
+                    return some(TreeFormModel.Admin(forms.AdminForm.Table(schema)))
+                }
+                _ => {}
+            }
+            if !forms.creatable(kind) {
+                return none
+            }
+            let place = tree_place_in(some(*parent), core.path_schema(path))
+            let schemas = tree_schemas_of(shell, server, path)
+            let form = forms.ObjectForm { kind, place, editing: none, initial: [], schemas }
+            some(TreeFormModel.Object(form))
+        }
+        _ => none
+    }
+}
+
+/// Opens the form that creates what the group at `path` holds, prefilled with where it will live.
+pub fn tree_create_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let model = tree_create_model(ui.get(state), subject.server, path) ?? return
+    tree_form_opened(state, subject.server, path, model)
+}
+
+fn tree_edit_failed(state: ui.Signal[Shell], reason: str) {
+    ui.update(state, fn(shell: Shell) -> Shell { tree_failure_reported(shell, reason) })
+}
+
+fn tree_edit_gone(table: core.Table) -> bool {
+    if table.rows.len == 0 {
+        return true
+    }
+    for cell in table.rows[0] {
+        if cell.value != none {
+            return false
+        }
+    }
+    true
+}
+
+fn tree_edit_initial(table: core.Table) -> forms.Pair[] {
+    var initial: forms.Pair[] = []
+    if table.rows.len == 0 {
+        return initial
+    }
+    let row = table.rows[0]
+    for at, column in table.columns {
+        var value = ""
+        if at < row.len {
+            value = row[at].value ?? ""
+        }
+        initial.push(forms.Pair { key: column, value })
+    }
+    initial
+}
+
+/// Opens the edit form of the object at `path` from what the catalog answered, or reports why it could not be read or that the object is gone. An answer is dropped when another form was asked for or opened since `ticket` was given, so it does not replace the form the person is using.
+pub fn tree_edit_loaded(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path, ticket: i64, answer: core.Answer[core.Table]) {
+    if !tree_form_awaited(state, ticket) {
+        return
+    }
+    match answer.failure {
+        some(reason) => return tree_edit_failed(state, reason)
+        none => {}
+    }
+    let table = answer.value ?? return
+    if tree_edit_gone(table) {
+        return tree_edit_failed(state, "{core.path_name(path)} no longer exists")
+    }
+    let entry = core.path_entry(path) ?? return
+    let holder = tree_table_of(path)
+    let form = forms.ObjectForm { kind: entry.kind, place: tree_place_in(holder, core.path_schema(path)), editing: some(tree_edited_name(entry.kind, path)), initial: tree_edit_initial(table), schemas: [] }
+    tree_form_opened(state, subject.server, path, TreeFormModel.Object(form))
+}
+
+fn tree_catalog_read(state: ui.Signal[Shell], server: str, database: str, sql: str, done: fn(core.Answer[core.Table])) {
+    let work = fn(link: *EngineLink) -> core.Answer[core.Table] { engine_table(link, database, sql) }
+    tree_sql(state, server, work, done)
+}
+
+/// Reads the object at `path` for its edit form, then opens the form on what was read.
+pub fn tree_edit_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let entry = core.path_entry(path) ?? return
+    var owner: u32 = 0
+    match tree_table_of(path) {
+        some(table) => {
+            owner = core.path_owner(table)
+        }
+        none => {}
+    }
+    let sql = forms.edit_query(entry.kind, entry.oid, owner) ?? return
+    let database = core.path_database(path) ?? ""
+    let ticket = tree_form_asked(state)
+    let done = fn(answer: core.Answer[core.Table]) { tree_edit_loaded(state, subject, path, ticket, answer) }
+    tree_catalog_read(state, subject.server, database, sql, done)
+}
+
+/// Opens the edit form of the role at `path` from the row the catalog answered, or reports why it could not be read. An answer is dropped when another form was asked for or opened since `ticket` was given.
+pub fn tree_role_edit_loaded(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path, ticket: i64, answer: core.Answer[core.Table]) {
+    if !tree_form_awaited(state, ticket) {
+        return
+    }
+    match answer.failure {
+        some(reason) => return tree_edit_failed(state, reason)
+        none => {}
+    }
+    let table = answer.value ?? return
+    if table.rows.len == 0 {
+        return tree_edit_failed(state, "The role no longer exists")
+    }
+    let role = forms.admin_role_state(table.rows[0])
+    tree_form_opened(state, subject.server, path, TreeFormModel.Admin(forms.AdminForm.RoleEdit(role)))
+}
+
+/// Reads the role at `path`, then opens the form that edits its flags, limit, validity, memberships and comment.
+pub fn tree_role_edit_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let entry = core.path_entry(path) ?? return
+    let sql = forms.admin_role_query(entry.oid)
+    let ticket = tree_form_asked(state)
+    let done = fn(answer: core.Answer[core.Table]) { tree_role_edit_loaded(state, subject, path, ticket, answer) }
+    tree_catalog_read(state, subject.server, "", sql, done)
+}
+
+/// Opens the form that reassigns or drops what the role at `path` owns.
+pub fn tree_reassign_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let model = TreeFormModel.Admin(forms.AdminForm.Reassign(core.path_name(path)))
+    tree_form_opened(state, subject.server, path, model)
+}
+
+fn tree_partition_form(path: core.Path, attach: bool) -> TreeFormModel {
+    let schema = core.path_schema(path) ?? ""
+    TreeFormModel.Admin(forms.AdminForm.Partition(tree_qualified(path), schema, attach))
+}
+
+/// Opens the form that creates a partition of the partitioned table at `path`.
+pub fn tree_partition_created_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    tree_form_opened(state, subject.server, path, tree_partition_form(path, false))
+}
+
+/// Opens the form that attaches a table to the partitioned table at `path` as a partition.
+pub fn tree_partition_attached_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    tree_form_opened(state, subject.server, path, tree_partition_form(path, true))
+}
+
+/// Opens the form that makes the table at `path` inherit from another table or stop.
+pub fn tree_inherit_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let model = TreeFormModel.Admin(forms.AdminForm.Inherit(tree_qualified(path)))
+    tree_form_opened(state, subject.server, path, model)
+}
+
+fn tree_is_partition(path: core.Path) -> bool {
+    match tree_partition_parent(path) {
+        some(_) => true
+        none => false
+    }
+}
+
+fn tree_creates(path: core.Path, kind: core.Kind) -> bool {
+    match kind {
+        Role => true
+        Schema => true
+        Table => core.path_schema(path) != none
+        _ => forms.creatable(kind)
+    }
+}
+
+/// The item of a group's menu that creates what the group holds, none for a group whose kind has no form.
+pub fn tree_create_entries(path: core.Path, kind: core.Kind) -> TreeMenuEntry[] {
+    if !tree_creates(path, kind) {
+        return []
+    }
+    [tree_entry_tool("Create {tree_kind_word(kind)}…", "plus", tree_create_opened)]
+}
+
+/// The item of an object's menu that edits it, none for a kind that has no edit form.
+pub fn tree_edit_entries(kind: core.Kind) -> TreeMenuEntry[] {
+    if !forms.editable(kind) {
+        return []
+    }
+    [tree_entry_tool("Edit…", "pencil", tree_edit_opened)]
+}
+
+/// The items a role and a partitioned table add to their menus: editing and handing over a role, creating and attaching a partition.
+pub fn tree_admin_entries(kind: core.Kind) -> TreeMenuEntry[] {
+    match kind {
+        Role => [
+            tree_entry_tool("Edit role…", "user-check", tree_role_edit_opened),
+            tree_entry_tool("Reassign/drop owned…", "users", tree_reassign_opened),
+        ]
+        PartitionedTable => [
+            tree_entry_tool("Create partition…", "square-split-vertical", tree_partition_created_opened),
+            tree_entry_tool("Attach partition…", "link", tree_partition_attached_opened),
+        ]
+        _ => []
+    }
+}
+
+/// The item that opens the inheritance form of a plain table, none for any other object and for a partition, which has its parent already.
+pub fn tree_inherit_entries(kind: core.Kind, path: core.Path) -> TreeMenuEntry[] {
+    if kind != core.Kind.Table || tree_is_partition(path) {
+        return []
+    }
+    [tree_entry_tool("Inheritance…", "git-fork", tree_inherit_opened)]
+}

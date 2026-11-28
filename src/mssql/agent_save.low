@@ -1,0 +1,728 @@
+import core
+import std/text
+
+const agent_step_temporary: str = "datum-step-"
+const agent_guard: str = "IF @rc <> 0 THROW 50000, N'SQL Server Agent refused the change', 1;"
+
+/// The statement that reads a job's own row, with its owner, category and failure notification.
+pub fn agent_job_sql(id: str) -> str ! AgentError {
+    let job = agent_job_ref(id)?
+    "SELECT CONVERT(nvarchar(36), j.job_id), j.name, j.enabled, ISNULL(c.name, N''), ISNULL(SUSER_SNAME(j.owner_sid), N''), ISNULL(j.description, N''), j.notify_level_email, ISNULL(o.name, N'') FROM msdb.dbo.sysjobs j LEFT JOIN msdb.dbo.syscategories c ON c.category_id = j.category_id LEFT JOIN msdb.dbo.sysoperators o ON o.id = j.notify_email_operator_id WHERE j.job_id = {job}"
+}
+
+/// The statement that lists a job's steps with every column the form keeps.
+pub fn agent_steps_sql(id: str) -> str ! AgentError {
+    let job = agent_job_ref(id)?
+    "SELECT s.step_id, s.step_name, s.subsystem, s.command, ISNULL(s.database_name, N''), s.on_success_action, s.on_success_step_id, s.on_fail_action, s.on_fail_step_id, s.retry_attempts, s.retry_interval, s.cmdexec_success_code, ISNULL(s.additional_parameters, N''), ISNULL(s.output_file_name, N''), s.flags, ISNULL(p.name, N''), ISNULL(s.server, N''), ISNULL(s.database_user_name, N'') FROM msdb.dbo.sysjobsteps s LEFT JOIN msdb.dbo.sysproxies p ON p.proxy_id = s.proxy_id WHERE s.job_id = {job} ORDER BY s.step_id"
+}
+
+/// The columns of a step the form does not show, which travel with the step so that moving or rewriting it never drops them.
+pub struct AgentStepExtras {
+    pub success_code: i64
+    pub additional: str
+    pub output_file: str
+    pub flags: i64
+    pub proxy: str
+    pub server: str
+    pub user: str
+}
+
+/// A step of a job. Its place in the list is its step number, and what follows it is written as the person sees it.
+pub struct AgentStep {
+    pub name: str
+    pub subsystem: str
+    pub command: str
+    pub database: str
+    pub on_success: i64
+    pub success_step: str
+    pub on_fail: i64
+    pub fail_step: str
+    pub retries: str
+    pub interval: str
+    pub extras: AgentStepExtras
+}
+
+/// The fields of a job that are not steps or schedules.
+pub struct AgentFields {
+    pub name: str
+    pub owner: str
+    pub category: str
+    pub description: str
+    pub enabled: bool
+    pub notify_level: i64
+    pub operator_name: str
+}
+
+/// A job as it was last read from the server: what a save is compared with.
+pub struct AgentBase {
+    pub fields: AgentFields
+    pub steps: AgentStep[]
+    pub schedules: AgentSchedule[]
+}
+
+/// A job being edited. A job that is not yet created has no id, and one that has not yet been read back has no base. `attached` holds each schedule the server already had that this edit attached, as the server held it, so that a change made to it on its card is saved after the attach.
+pub struct AgentDraft {
+    pub id: str?
+    pub fields: AgentFields
+    pub seed: AgentFields
+    pub steps: AgentStep[]
+    pub schedules: AgentSchedule[]
+    pub attached: AgentSchedule[]
+    pub base: AgentBase?
+}
+
+/// What reading a job gave: its fields, steps and schedules.
+pub struct AgentDetail {
+    pub id: str
+    pub fields: AgentFields
+    pub steps: AgentStep[]
+    pub schedules: AgentSchedule[]
+}
+
+fn agent_plain_extras() -> AgentStepExtras {
+    AgentStepExtras { success_code: 0, additional: "", output_file: "", flags: 0, proxy: "", server: "", user: "" }
+}
+
+/// A step a person adds: a Transact-SQL step named for its place that quits reporting success or failure.
+pub fn agent_new_step(number: i64) -> AgentStep {
+    AgentStep { name: "Step {number}", subsystem: agent_tsql, command: "", database: "master", on_success: agent_quit_success, success_step: "", on_fail: agent_quit_failure, fail_step: "", retries: "0", interval: "0", extras: agent_plain_extras() }
+}
+
+/// A job a person starts: owned by the connection's login, uncategorized, enabled and with one empty step.
+pub fn agent_new_draft(login: str) -> AgentDraft {
+    let fields = AgentFields { name: "", owner: login, category: agent_uncategorized, description: "", enabled: true, notify_level: agent_notify_never, operator_name: "" }
+    AgentDraft { id: none, fields, seed: fields, steps: [agent_new_step(1)], schedules: [], attached: [], base: none }
+}
+
+/// The draft of an existing job from its row of the list, with its steps and schedules still to be read.
+pub fn agent_draft_of(job: AgentJob) -> AgentDraft {
+    let fields = AgentFields { name: job.name, owner: job.owner, category: job.category, description: job.description, enabled: job.enabled, notify_level: agent_notify_never, operator_name: "" }
+    AgentDraft { id: some(job.id), fields, seed: fields, steps: [], schedules: [], attached: [], base: none }
+}
+
+/// The draft of a job that has just been saved, emptied of the steps and schedules it was compared with so that the next read of the job gives it its new base, and a save before that read is refused.
+pub fn agent_draft_unread(draft: AgentDraft) -> AgentDraft {
+    AgentDraft { id: draft.id, fields: draft.fields, seed: draft.fields, steps: [], schedules: [], attached: [], base: none }
+}
+
+fn agent_step_of(row: core.Cell[]) -> AgentStep {
+    let success = agent_number(agent_cell(row, 5))
+    let on_failure = agent_number(agent_cell(row, 7))
+    let extras = AgentStepExtras {
+        success_code: agent_number(agent_cell(row, 11)),
+        additional: agent_cell(row, 12),
+        output_file: agent_cell(row, 13),
+        flags: agent_number(agent_cell(row, 14)),
+        proxy: agent_cell(row, 15),
+        server: agent_cell(row, 16),
+        user: agent_cell(row, 17),
+    }
+    AgentStep {
+        name: agent_cell(row, 1),
+        subsystem: agent_cell(row, 2),
+        command: agent_cell(row, 3),
+        database: agent_cell(row, 4),
+        on_success: success,
+        success_step: if success == agent_goto_step { agent_cell(row, 6) } else { "" },
+        on_fail: on_failure,
+        fail_step: if on_failure == agent_goto_step { agent_cell(row, 8) } else { "" },
+        retries: agent_cell(row, 9),
+        interval: agent_cell(row, 10),
+        extras,
+    }
+}
+
+/// The steps a step statement returned, in step order.
+pub fn agent_steps_of(table: core.Table) -> AgentStep[] {
+    var steps: AgentStep[] = []
+    for row in table.rows {
+        steps.push(agent_step_of(row))
+    }
+    steps
+}
+
+/// A job's fields, steps and schedules from the three statements that read it, or none when the job's own row is gone.
+pub fn agent_detail_of(job: core.Table, steps: core.Table, schedules: core.Table) -> AgentDetail? {
+    if job.rows.len == 0 {
+        return none
+    }
+    let row = job.rows[0]
+    let fields = AgentFields {
+        name: agent_cell(row, 1),
+        owner: agent_cell(row, 4),
+        category: agent_cell(row, 3),
+        description: agent_cell(row, 5),
+        enabled: agent_truth(agent_cell(row, 2)),
+        notify_level: agent_number(agent_cell(row, 6)),
+        operator_name: agent_cell(row, 7),
+    }
+    some(AgentDetail { id: agent_cell(row, 0), fields, steps: agent_steps_of(steps), schedules: agent_schedules_of(schedules) })
+}
+
+fn agent_text_merged(edited: str, seed: str, read: str) -> str {
+    if edited == seed {
+        return read
+    }
+    edited
+}
+
+fn agent_flag_merged(edited: bool, seed: bool, read: bool) -> bool {
+    if edited == seed {
+        return read
+    }
+    edited
+}
+
+fn agent_number_merged(edited: i64, seed: i64, read: i64) -> i64 {
+    if edited == seed {
+        return read
+    }
+    edited
+}
+
+fn agent_fields_merged(edited: AgentFields, seed: AgentFields, read: AgentFields) -> AgentFields {
+    AgentFields {
+        name: agent_text_merged(edited.name, seed.name, read.name),
+        owner: agent_text_merged(edited.owner, seed.owner, read.owner),
+        category: agent_text_merged(edited.category, seed.category, read.category),
+        description: agent_text_merged(edited.description, seed.description, read.description),
+        enabled: agent_flag_merged(edited.enabled, seed.enabled, read.enabled),
+        notify_level: agent_number_merged(edited.notify_level, seed.notify_level, read.notify_level),
+        operator_name: agent_text_merged(edited.operator_name, seed.operator_name, read.operator_name),
+    }
+}
+
+/// `first` followed by `second`.
+pub fn agent_joined[T](first: T[], second: T[]) -> T[] {
+    var all: T[] = []
+    for item in first {
+        all.push(item)
+    }
+    for item in second {
+        all.push(item)
+    }
+    all
+}
+
+/// Whether a draft can be edited past its fields and saved: a job that is not yet created, or one whose steps and schedules have been read.
+pub fn agent_draft_loaded(draft: AgentDraft) -> bool {
+    draft.id == none || draft.base != none
+}
+
+/// The draft once a job has been read. A first read keeps the fields the person edited while it was loading and takes the rest from the server. A read of a job that was read before, such as after a save, replaces everything with what the server holds.
+pub fn agent_detail_applied(draft: AgentDraft, detail: AgentDetail) -> AgentDraft {
+    let base = AgentBase { fields: detail.fields, steps: detail.steps, schedules: detail.schedules }
+    let fields = match draft.base {
+        some(_) => detail.fields
+        none => agent_fields_merged(draft.fields, draft.seed, detail.fields)
+    }
+    AgentDraft { id: some(detail.id), fields, seed: detail.fields, steps: detail.steps, schedules: detail.schedules, attached: [], base: some(base) }
+}
+
+/// `items` with the one at `index` replaced.
+pub fn agent_replaced[T](items: T[], index: i64, item: T) -> T[] {
+    var next: T[] = []
+    for at, held in items {
+        next.push(if at == index { item } else { held })
+    }
+    next
+}
+
+/// `items` without the one at `index`.
+pub fn agent_dropped[T](items: T[], index: i64) -> T[] {
+    var next: T[] = []
+    for at, held in items {
+        if at != index {
+            next.push(held)
+        }
+    }
+    next
+}
+
+fn agent_goto_of(step: str) -> i64 {
+    agent_whole(step) ?? 0
+}
+
+fn agent_step_renumbered(step: AgentStep, change: fn(i64) -> i64) -> AgentStep {
+    var next = step
+    if step.on_success == agent_goto_step {
+        next.success_step = "{change(agent_goto_of(step.success_step))}"
+    }
+    if step.on_fail == agent_goto_step {
+        next.fail_step = "{change(agent_goto_of(step.fail_step))}"
+    }
+    next
+}
+
+/// `steps` with the step at `index` swapped with its neighbour `delta` places away, and every go-to step that named one of the two renumbered with them.
+pub fn agent_steps_moved(steps: AgentStep[], index: i64, delta: i64) -> AgentStep[] {
+    let other = index + delta
+    if index < 0 || index >= steps.len || other < 0 || other >= steps.len || delta == 0 {
+        return steps
+    }
+    let here = index + 1
+    let there = other + 1
+    let swap = fn(number: i64) -> i64 {
+        match number {
+            (here) => there
+            (there) => here
+            _ => number
+        }
+    }
+    var next: AgentStep[] = []
+    for at in 0..steps.len {
+        let source = match at {
+            (index) => other
+            (other) => index
+            _ => at
+        }
+        next.push(agent_step_renumbered(steps[source], swap))
+    }
+    next
+}
+
+/// `steps` without the step at `index`. A go-to step after it is renumbered, and a step that went to it now quits, reporting success on success and failure on failure, as the server does.
+pub fn agent_steps_dropped(steps: AgentStep[], index: i64) -> AgentStep[] {
+    if index < 0 || index >= steps.len {
+        return steps
+    }
+    let gone = index + 1
+    let shift = fn(number: i64) -> i64 {
+        if number > gone {
+            return number - 1
+        }
+        number
+    }
+    var next: AgentStep[] = []
+    for at, step in steps {
+        if at == index {
+            continue
+        }
+        var kept = agent_step_renumbered(step, shift)
+        if step.on_success == agent_goto_step && agent_goto_of(step.success_step) == gone {
+            kept.on_success = agent_quit_success
+            kept.success_step = ""
+        }
+        if step.on_fail == agent_goto_step && agent_goto_of(step.fail_step) == gone {
+            kept.on_fail = agent_quit_failure
+            kept.fail_step = ""
+        }
+        next.push(kept)
+    }
+    next
+}
+
+/// `steps` with a new last step. The step that was last and quit reporting success now goes on to the next step, so a step added after it runs.
+pub fn agent_steps_appended(steps: AgentStep[]) -> AgentStep[] {
+    var next: AgentStep[] = []
+    for at, step in steps {
+        var kept = step
+        if at == steps.len - 1 && step.on_success == agent_quit_success {
+            kept.on_success = agent_next_step
+        }
+        next.push(kept)
+    }
+    next.push(agent_new_step(steps.len + 1))
+    next
+}
+
+fn agent_step_database(step: AgentStep) -> str {
+    let trimmed = text.trim(step.database)
+    if trimmed == "" && step.subsystem == agent_tsql {
+        return "master"
+    }
+    trimmed
+}
+
+fn agent_step_target(action: i64, step: str) -> i64 {
+    if action == agent_goto_step {
+        return agent_goto_of(step)
+    }
+    0
+}
+
+/// Whether two steps would be stored the same.
+pub fn agent_step_same(agent_step: AgentStep, step: AgentStep) -> bool {
+    if text.trim(agent_step.name) != text.trim(step.name) || agent_step.subsystem != step.subsystem || agent_step.command != step.command {
+        return false
+    }
+    if agent_step_database(agent_step) != agent_step_database(step) {
+        return false
+    }
+    if agent_step.on_success != step.on_success || agent_step_target(agent_step.on_success, agent_step.success_step) != agent_step_target(step.on_success, step.success_step) {
+        return false
+    }
+    if agent_step.on_fail != step.on_fail || agent_step_target(agent_step.on_fail, agent_step.fail_step) != agent_step_target(step.on_fail, step.fail_step) {
+        return false
+    }
+    if agent_number(agent_step.retries) != agent_number(step.retries) || agent_number(agent_step.interval) != agent_number(step.interval) {
+        return false
+    }
+    agent_step.extras.success_code == step.extras.success_code && agent_step.extras.additional == step.extras.additional && agent_step.extras.output_file == step.extras.output_file && agent_step.extras.flags == step.extras.flags && agent_step.extras.proxy == step.extras.proxy && agent_step.extras.server == step.extras.server && agent_step.extras.user == step.extras.user
+}
+
+fn agent_step_error(step: AgentStep, number: i64, reason: str) -> AgentError {
+    let name = text.trim(step.name)
+    if name == "" {
+        return AgentError.Invalid("Step {number}: {reason}")
+    }
+    AgentError.Invalid("{name}: {reason}")
+}
+
+fn agent_step_flow(step: AgentStep, number: i64, count: i64, action: i64, target: str, label: str) -> i64 ! AgentError {
+    if action < agent_quit_success || action > agent_goto_step {
+        fail agent_step_error(step, number, "choose what happens {label}")
+    }
+    if action != agent_goto_step {
+        return 0
+    }
+    let held = agent_whole(target) ?? {
+        fail agent_step_error(step, number, "the step to go to {label} must be a number")
+    }
+    if held < 1 || held > count {
+        fail agent_step_error(step, number, "the step to go to {label} is 1 to {count}")
+    }
+    if held == number {
+        fail agent_step_error(step, number, "a step cannot go to itself {label}")
+    }
+    held
+}
+
+fn agent_step_count(step: AgentStep, number: i64, label: str, value: str) -> i64 ! AgentError {
+    agent_whole(value) ?? {
+        fail agent_step_error(step, number, "{label} must be a whole number, 0 or more")
+    }
+}
+
+fn agent_step_params(step: AgentStep, number: i64, count: i64) -> str ! AgentError {
+    let name = text.trim(step.name)
+    if name == "" {
+        fail agent_step_error(step, number, "every step needs a name")
+    }
+    if text.char_count(name) > agent_name_limit {
+        fail agent_step_error(step, number, "a step's name is at most {agent_name_limit} characters")
+    }
+    if text.trim(step.command) == "" {
+        fail agent_step_error(step, number, "it has no command to run")
+    }
+    if text.trim(step.subsystem) == "" {
+        fail agent_step_error(step, number, "choose Transact-SQL, operating system command or PowerShell")
+    }
+    let on_success = agent_step_flow(step, number, count, step.on_success, step.success_step, "on success")?
+    let on_fail = agent_step_flow(step, number, count, step.on_fail, step.fail_step, "on failure")?
+    let retries = agent_step_count(step, number, "the number of retries", step.retries)?
+    let interval = agent_step_count(step, number, "the retry interval", step.interval)?
+    var parts: str[] = []
+    parts.push("@step_name = {literal(name)}")
+    parts.push("@subsystem = {literal(step.subsystem)}")
+    parts.push("@command = {literal(step.command)}")
+    if step.subsystem == agent_tsql {
+        parts.push("@database_name = {literal(agent_step_database(step))}")
+    }
+    parts.push("@on_success_action = {step.on_success}")
+    parts.push("@on_success_step_id = {on_success}")
+    parts.push("@on_fail_action = {step.on_fail}")
+    parts.push("@on_fail_step_id = {on_fail}")
+    parts.push("@retry_attempts = {retries}")
+    parts.push("@retry_interval = {interval}")
+    text.join(parts, ", ")
+}
+
+fn agent_step_extra_params(extras: AgentStepExtras) -> str {
+    var parts: str[] = []
+    parts.push("@cmdexec_success_code = {extras.success_code}")
+    parts.push("@additional_parameters = {literal(extras.additional)}")
+    parts.push("@output_file_name = {literal(extras.output_file)}")
+    parts.push("@flags = {extras.flags}")
+    parts.push("@proxy_name = {literal(extras.proxy)}")
+    parts.push("@server = {literal(extras.server)}")
+    parts.push("@database_user_name = {literal(extras.user)}")
+    text.join(parts, ", ")
+}
+
+fn agent_step_added_extras(extras: AgentStepExtras) -> str {
+    var parts: str[] = []
+    if extras.success_code != 0 {
+        parts.push("@cmdexec_success_code = {extras.success_code}")
+    }
+    if extras.additional != "" {
+        parts.push("@additional_parameters = {literal(extras.additional)}")
+    }
+    if extras.output_file != "" {
+        parts.push("@output_file_name = {literal(extras.output_file)}")
+    }
+    if extras.flags != 0 {
+        parts.push("@flags = {extras.flags}")
+    }
+    if extras.proxy != "" {
+        parts.push("@proxy_name = {literal(extras.proxy)}")
+    }
+    if extras.server != "" {
+        parts.push("@server = {literal(extras.server)}")
+    }
+    if extras.user != "" {
+        parts.push("@database_user_name = {literal(extras.user)}")
+    }
+    if parts.len == 0 {
+        return ""
+    }
+    ", {text.join(parts, ", ")}"
+}
+
+fn agent_step_add_call(step: AgentStep, number: i64, count: i64) -> str ! AgentError {
+    let params = agent_step_params(step, number, count)?
+    "EXEC @rc = msdb.dbo.sp_add_jobstep @job_id = @job_id, @step_id = {number}, {params}{agent_step_added_extras(step.extras)};"
+}
+
+fn agent_step_update_call(step: AgentStep, number: i64, count: i64) -> str ! AgentError {
+    let params = agent_step_params(step, number, count)?
+    "EXEC @rc = msdb.dbo.sp_update_jobstep @job_id = @job_id, @step_id = {number}, {params}, {agent_step_extra_params(step.extras)};"
+}
+
+fn agent_step_delete_call(number: i64) -> str {
+    "EXEC @rc = msdb.dbo.sp_delete_jobstep @job_id = @job_id, @step_id = {number};"
+}
+
+fn agent_checked(call: str) -> str {
+    "{call}\n{agent_guard}"
+}
+
+fn agent_script(declares: str, calls: str[]) -> str {
+    var checked: str[] = []
+    for call in calls {
+        checked.push(agent_checked(call))
+    }
+    let body = text.join(checked, "\n")
+    "SET XACT_ABORT ON;\nBEGIN TRY\nBEGIN TRANSACTION;\n{declares}\n{body}\nCOMMIT TRANSACTION;\nEND TRY\nBEGIN CATCH\nIF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;\nTHROW;\nEND CATCH"
+}
+
+fn agent_fields_checked(fields: AgentFields) -> AgentFields ! AgentError {
+    let name = text.trim(fields.name)
+    if name == "" {
+        fail AgentError.Invalid("The job needs a name")
+    }
+    if text.char_count(name) > agent_name_limit {
+        fail AgentError.Invalid("A job's name is at most {agent_name_limit} characters")
+    }
+    let owner = text.trim(fields.owner)
+    if owner == "" {
+        fail AgentError.Invalid("The job needs an owner")
+    }
+    let category = text.trim(fields.category)
+    if category == "" {
+        fail AgentError.Invalid("The job needs a category")
+    }
+    if fields.notify_level < agent_notify_never || fields.notify_level > agent_notify_completion {
+        fail AgentError.Invalid("Choose when to notify the operator")
+    }
+    let who = text.trim(fields.operator_name)
+    if fields.notify_level != agent_notify_never && who == "" {
+        fail AgentError.Invalid("Choose the operator to notify")
+    }
+    AgentFields { name, owner, category, description: fields.description, enabled: fields.enabled, notify_level: fields.notify_level, operator_name: if fields.notify_level == agent_notify_never { "" } else { who } }
+}
+
+fn agent_flag_number(flag: bool) -> i64 {
+    if flag { 1 } else { 0 }
+}
+
+fn agent_notify_params(fields: AgentFields) -> str {
+    "@notify_level_email = {fields.notify_level}, @notify_email_operator_name = {literal(fields.operator_name)}"
+}
+
+fn agent_steps_checked(steps: AgentStep[]) -> i64 ! AgentError {
+    if steps.len == 0 {
+        fail AgentError.Invalid("The job needs at least one step")
+    }
+    for at, step in steps {
+        for before in 0..at {
+            if text.equal_fold(text.trim(step.name), text.trim(steps[before].name)) {
+                fail AgentError.Invalid("Two steps are called {text.trim(step.name)}")
+            }
+        }
+    }
+    steps.len
+}
+
+fn agent_create_calls(fields: AgentFields, draft: AgentDraft) -> str[] ! AgentError {
+    let count = agent_steps_checked(draft.steps)?
+    var calls: str[] = []
+    var add: str[] = []
+    add.push("@job_name = {literal(fields.name)}")
+    add.push("@enabled = {agent_flag_number(fields.enabled)}")
+    add.push("@description = {literal(fields.description)}")
+    add.push("@category_name = {literal(fields.category)}")
+    add.push("@owner_login_name = {literal(fields.owner)}")
+    if fields.notify_level != agent_notify_never {
+        add.push(agent_notify_params(fields))
+    }
+    add.push("@job_id = @job_id OUTPUT")
+    calls.push("EXEC @rc = msdb.dbo.sp_add_job {text.join(add, ", ")};")
+    for at, step in draft.steps {
+        calls.push(agent_step_add_call(step, at + 1, count)?)
+    }
+    for schedule in draft.schedules {
+        let id = schedule.id ?? {
+            calls.push(agent_schedule_add_call(schedule)?)
+            continue
+        }
+        for call in agent_schedule_attached_calls(draft, id, schedule)? {
+            calls.push(call)
+        }
+    }
+    calls.push("EXEC @rc = msdb.dbo.sp_add_jobserver @job_id = @job_id, @server_name = N'(local)';")
+    calls
+}
+
+fn agent_job_update_call(fields: AgentFields, held: AgentFields) -> str? {
+    var parts: str[] = []
+    if fields.name != held.name {
+        parts.push("@new_name = {literal(fields.name)}")
+    }
+    if fields.enabled != held.enabled {
+        parts.push("@enabled = {agent_flag_number(fields.enabled)}")
+    }
+    if fields.description != held.description {
+        parts.push("@description = {literal(fields.description)}")
+    }
+    if fields.category != held.category {
+        parts.push("@category_name = {literal(fields.category)}")
+    }
+    if fields.owner != held.owner {
+        parts.push("@owner_login_name = {literal(fields.owner)}")
+    }
+    if fields.notify_level != held.notify_level || fields.operator_name != held.operator_name {
+        parts.push(agent_notify_params(fields))
+    }
+    if parts.len == 0 {
+        return none
+    }
+    some("EXEC @rc = msdb.dbo.sp_update_job @job_id = @job_id, {text.join(parts, ", ")};")
+}
+
+fn agent_schedule_in(schedules: AgentSchedule[], id: i64) -> AgentSchedule? {
+    for schedule in schedules {
+        let held = schedule.id ?? continue
+        if held == id {
+            return some(schedule)
+        }
+    }
+    none
+}
+
+fn agent_schedule_present(schedules: AgentSchedule[], id: i64) -> bool {
+    for schedule in schedules {
+        let held = schedule.id ?? continue
+        if held == id {
+            return true
+        }
+    }
+    false
+}
+
+fn agent_schedule_attached_calls(draft: AgentDraft, id: i64, schedule: AgentSchedule) -> str[] ! AgentError {
+    var calls: str[] = [agent_schedule_attach_call(id)]
+    let original = agent_schedule_in(draft.attached, id) ?? return calls
+    if !agent_schedule_same(original, schedule) {
+        calls.push(agent_schedule_update_call(id, text.trim(original.name), schedule)?)
+    }
+    calls
+}
+
+fn agent_step_rename_call(number: i64, name: str) -> str {
+    "EXEC @rc = msdb.dbo.sp_update_jobstep @job_id = @job_id, @step_id = {number}, @step_name = {literal(name)};"
+}
+
+fn agent_step_renamed(held: AgentStep, edited: AgentStep) -> bool {
+    text.trim(held.name) != text.trim(edited.name)
+}
+
+fn agent_step_calls(draft: AgentDraft, base: AgentBase, count: i64) -> str[] ! AgentError {
+    var calls: str[] = []
+    let shared = if base.steps.len < draft.steps.len { base.steps.len } else { draft.steps.len }
+    if base.steps.len > draft.steps.len {
+        for gone in 0..(base.steps.len - draft.steps.len) {
+            calls.push(agent_step_delete_call(base.steps.len - gone))
+        }
+    }
+    for at in 0..shared {
+        if agent_step_renamed(base.steps[at], draft.steps[at]) {
+            calls.push(agent_step_rename_call(at + 1, "{agent_step_temporary}{at + 1}"))
+        }
+    }
+    if draft.steps.len > base.steps.len {
+        for at in base.steps.len..draft.steps.len {
+            calls.push(agent_step_add_call(draft.steps[at], at + 1, count)?)
+        }
+    }
+    for at in 0..shared {
+        if !agent_step_same(base.steps[at], draft.steps[at]) {
+            calls.push(agent_step_update_call(draft.steps[at], at + 1, count)?)
+        }
+    }
+    calls
+}
+
+fn agent_schedule_calls(draft: AgentDraft, base: AgentBase) -> str[] ! AgentError {
+    var calls: str[] = []
+    for schedule in draft.schedules {
+        let id = schedule.id ?? {
+            calls.push(agent_schedule_add_call(schedule)?)
+            continue
+        }
+        let held = agent_schedule_in(base.schedules, id) ?? {
+            for call in agent_schedule_attached_calls(draft, id, schedule)? {
+                calls.push(call)
+            }
+            continue
+        }
+        if !agent_schedule_same(held, schedule) {
+            calls.push(agent_schedule_update_call(id, text.trim(held.name), schedule)?)
+        }
+    }
+    for held in base.schedules {
+        let id = held.id ?? continue
+        if !agent_schedule_present(draft.schedules, id) {
+            calls.push(agent_schedule_detach_call(id))
+        }
+    }
+    calls
+}
+
+fn agent_edit_calls(fields: AgentFields, draft: AgentDraft, base: AgentBase) -> str[] ! AgentError {
+    let count = agent_steps_checked(draft.steps)?
+    var calls: str[] = []
+    match agent_job_update_call(fields, base.fields) {
+        some(call) => calls.push(call)
+        none => {}
+    }
+    for call in agent_step_calls(draft, base, count)? {
+        calls.push(call)
+    }
+    for call in agent_schedule_calls(draft, base)? {
+        calls.push(call)
+    }
+    calls
+}
+
+/// The one script that saves a draft, or an empty text when nothing differs from what was read. A new job adds the job, its steps, its schedules and its server. An edit changes only what differs from the base: the job's own fields, the steps by their place, and the schedules by their id. Steps drop from the end first, a step whose name changes takes a temporary name before any step is added or rewritten so that names swapped between places never meet, and a schedule attached in the edit is rewritten after it is attached when its card was changed. Every call runs inside one transaction that rolls back whole when any call fails or Agent refuses it. Fails with the first thing a person must put right, and for an existing job that has not been read, says so.
+pub fn agent_save_sql(draft: AgentDraft) -> str ! AgentError {
+    let fields = agent_fields_checked(draft.fields)?
+    match draft.id {
+        none => {
+            let calls = agent_create_calls(fields, draft)?
+            agent_script("DECLARE @rc int, @job_id uniqueidentifier;", calls)
+        }
+        some(id) => {
+            let base = draft.base ?? {
+                fail AgentError.Invalid("The job is still being read")
+            }
+            let job = agent_job_ref(id)?
+            let calls = agent_edit_calls(fields, draft, base)?
+            if calls.len == 0 {
+                return ""
+            }
+            agent_script("DECLARE @rc int, @job_id uniqueidentifier = {job};", calls)
+        }
+    }
+}

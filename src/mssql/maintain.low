@@ -1,0 +1,379 @@
+import core
+import std/text
+
+/// Why the options of a maintenance form cannot be turned into a statement.
+pub enum MaintainError {
+    Message(reason: str)
+}
+
+/// How much of the server a maintenance covers: a whole database, one table or indexed view, or one index.
+pub enum MaintainScope {
+    Database
+    Table
+    Index
+}
+
+/// What a maintenance does: DBCC CHECKDB or CHECKTABLE, UPDATE STATISTICS, or ALTER INDEX REBUILD or REORGANIZE.
+pub enum MaintainOperation {
+    Check
+    Statistics
+    Rebuild
+    Reorganize
+}
+
+/// How much of a table UPDATE STATISTICS reads: what the server decides, every row, or a percentage.
+pub enum MaintainScan {
+    Default
+    Full
+    Sample
+}
+
+/// What a maintenance is aimed at: the database, and for a table, view or index its schema, name and, for an index, its own name.
+pub struct MaintainTarget {
+    pub scope: MaintainScope
+    pub database: str
+    pub schema: str = ""
+    pub object: str = ""
+    pub index: str = ""
+}
+
+/// What the server allows for the target: whether ALTER INDEX can run ONLINE on it, whether DBCC takes EXTENDED_LOGICAL_CHECKS, and whether the index is a columnstore index, which takes COLUMNSTORE compression in place of NONE, ROW and PAGE.
+pub struct MaintainServer {
+    pub online_indexes: bool = false
+    pub extended_checks: bool = false
+    pub columnstore: bool = false
+}
+
+/// What reading the server before a maintenance form opens found: its capabilities, whether the object is there and whether it holds an index.
+pub struct MaintainContext {
+    pub server: MaintainServer = MaintainServer {}
+    pub present: bool = false
+    pub indexed: bool = false
+}
+
+/// What the maintenance form's fields hold. Text fields are numbers the person typed; blank leaves the option out.
+pub struct MaintainInput {
+    pub no_info_messages: bool = true
+    pub all_error_messages: bool = false
+    pub physical_only: bool = false
+    pub data_purity: bool = false
+    pub extended_logical: bool = false
+    pub scan: MaintainScan = MaintainScan.Default
+    pub sample_percent: str = "10"
+    pub fill_factor: str = ""
+    pub sort_in_tempdb: bool = false
+    pub max_dop: str = ""
+    pub online: bool = false
+    pub compression: str = ""
+    pub lob_compaction: bool = true
+    pub fragmentation: str = ""
+    pub minimum_pages: str = "1000"
+}
+
+const maintain_rebuild_fragmentation: i64 = 30
+const maintain_reorganize_fragmentation: i64 = 10
+const maintain_largest_dop: i64 = 32767
+
+/// The compression settings an index rebuild can name: COLUMNSTORE and COLUMNSTORE_ARCHIVE for a columnstore index, NONE, ROW and PAGE for any other.
+pub fn maintain_compressions(columnstore: bool) -> str[] {
+    if columnstore {
+        return ["COLUMNSTORE", "COLUMNSTORE_ARCHIVE"]
+    }
+    ["NONE", "ROW", "PAGE"]
+}
+
+fn maintain_whole(source: str, least: i64, most: i64, what: str) -> str ! MaintainError {
+    let typed = text.trim(source)
+    if typed == "" {
+        return ""
+    }
+    let number = text.parse_int(typed) catch {
+        error => fail MaintainError.Message("{what} is a whole number from {least} to {most}")
+    }
+    if number < least || number > most {
+        fail MaintainError.Message("{what} is a whole number from {least} to {most}")
+    }
+    "{number}"
+}
+
+fn maintain_whole_or(source: str, fallback: i64, most: i64, what: str) -> i64 ! MaintainError {
+    let typed = maintain_whole(source, 0, most, what)?
+    if typed == "" {
+        return fallback
+    }
+    text.parse_int(typed) catch {
+        error => fail MaintainError.Message("{what} is a whole number from 0 to {most}")
+    }
+}
+
+fn maintain_with_group(options: str[]) -> str {
+    if options.len == 0 {
+        return ""
+    }
+    " WITH ({text.join(options, ", ")})"
+}
+
+fn maintain_table_name(target: MaintainTarget) -> str {
+    "{identifier(target.schema)}.{identifier(target.object)}"
+}
+
+/// The operations a maintenance form offers for a target of `scope`, in the order it lists them.
+pub fn maintain_operations(scope: MaintainScope) -> MaintainOperation[] {
+    if scope == MaintainScope.Index {
+        return [MaintainOperation.Statistics, MaintainOperation.Rebuild, MaintainOperation.Reorganize]
+    }
+    [MaintainOperation.Check, MaintainOperation.Statistics, MaintainOperation.Rebuild, MaintainOperation.Reorganize]
+}
+
+/// The name a maintenance form shows for an operation.
+pub fn maintain_operation_label(operation: MaintainOperation) -> str {
+    match operation {
+        Check => "Check"
+        Statistics => "Statistics"
+        Rebuild => "Rebuild"
+        Reorganize => "Reorganize"
+    }
+}
+
+fn maintain_check_options(server: MaintainServer, input: MaintainInput) -> str[] {
+    var options: str[] = []
+    if input.no_info_messages {
+        options.push("NO_INFOMSGS")
+    }
+    if input.all_error_messages {
+        options.push("ALL_ERRORMSGS")
+    }
+    if input.physical_only {
+        options.push("PHYSICAL_ONLY")
+        return options
+    }
+    if input.extended_logical && server.extended_checks {
+        options.push("EXTENDED_LOGICAL_CHECKS")
+    }
+    if input.data_purity {
+        options.push("DATA_PURITY")
+    }
+    options
+}
+
+fn maintain_check(server: MaintainServer, target: MaintainTarget, input: MaintainInput) -> str {
+    let options = maintain_with_words(maintain_check_options(server, input))
+    match target.scope {
+        Database => "DBCC CHECKDB ({literal(target.database)}){options};"
+        _ => "DBCC CHECKTABLE ({literal(maintain_table_name(target))}){options};"
+    }
+}
+
+fn maintain_with_words(options: str[]) -> str {
+    if options.len == 0 {
+        return ""
+    }
+    " WITH {text.join(options, ", ")}"
+}
+
+fn maintain_scan_clause(input: MaintainInput) -> str ! MaintainError {
+    match input.scan {
+        Default => ""
+        Full => " WITH FULLSCAN"
+        Sample => {
+            let percent = maintain_whole(input.sample_percent, 1, 99, "The sample")?
+            if percent == "" {
+                fail MaintainError.Message("The sample is a whole number from 1 to 99")
+            }
+            " WITH SAMPLE {percent} PERCENT"
+        }
+    }
+}
+
+fn maintain_loop(source: str) -> str {
+    let lines = [
+        "DECLARE @statement nvarchar(max);"
+        "DECLARE maintenance CURSOR LOCAL FAST_FORWARD FOR"
+        "    {source};"
+        "OPEN maintenance;"
+        "FETCH NEXT FROM maintenance INTO @statement;"
+        "WHILE @@FETCH_STATUS = 0"
+        "BEGIN"
+        "    RAISERROR(N'%s', 0, 1, @statement) WITH NOWAIT;"
+        "    EXEC sys.sp_executesql @statement;"
+        "    FETCH NEXT FROM maintenance INTO @statement;"
+        "END;"
+        "CLOSE maintenance;"
+        "DEALLOCATE maintenance;"
+    ]
+    text.join(lines, "\n")
+}
+
+fn maintain_statistics(target: MaintainTarget, input: MaintainInput) -> str ! MaintainError {
+    let clause = maintain_scan_clause(input)?
+    match target.scope {
+        Database => {
+            if input.scan == MaintainScan.Default {
+                return "EXEC sys.sp_updatestats;"
+            }
+            var memory = ""
+            if input.scan == MaintainScan.Sample {
+                memory = " AND t.is_memory_optimized = 0"
+            }
+            let source = "SELECT N'UPDATE STATISTICS ' + QUOTENAME(s.name) + N'.' + QUOTENAME(t.name) + N'{clause}' FROM sys.tables t JOIN sys.schemas s ON s.schema_id = t.schema_id WHERE t.is_ms_shipped = 0 AND t.is_external = 0{memory} ORDER BY s.name, t.name"
+            maintain_loop(source)
+        }
+        Table => "UPDATE STATISTICS {maintain_table_name(target)}{clause};"
+        Index => "UPDATE STATISTICS {maintain_table_name(target)} {identifier(target.index)}{clause};"
+    }
+}
+
+fn maintain_rebuild_options(server: MaintainServer, target: MaintainTarget, input: MaintainInput) -> str[] ! MaintainError {
+    var options: str[] = []
+    let fill = maintain_whole(input.fill_factor, 1, 100, "The fill factor")?
+    if fill != "" {
+        options.push("FILLFACTOR = {fill}")
+    }
+    if input.sort_in_tempdb {
+        options.push("SORT_IN_TEMPDB = ON")
+    }
+    let dop = maintain_whole(input.max_dop, 0, maintain_largest_dop, "The maximum degree of parallelism")?
+    if dop != "" {
+        options.push("MAXDOP = {dop}")
+    }
+    if target.scope != MaintainScope.Database && server.online_indexes && input.online {
+        options.push("ONLINE = ON")
+    }
+    if target.scope == MaintainScope.Index && input.compression != "" {
+        for known in maintain_compressions(server.columnstore) {
+            if known == input.compression {
+                options.push("DATA_COMPRESSION = {known}")
+            }
+        }
+    }
+    options
+}
+
+fn maintain_index_source(operation: MaintainOperation, options: str, fragmentation: i64, pages: i64, within: str) -> str {
+    let verb = if operation == MaintainOperation.Rebuild { "REBUILD" } else { "REORGANIZE" }
+    let statement = "N'ALTER INDEX ' + QUOTENAME(i.name) + N' ON ' + QUOTENAME(s.name) + N'.' + QUOTENAME(o.name) + N' {verb}{options}'"
+    let pages_locked = if operation == MaintainOperation.Reorganize { " AND i.allow_page_locks = 1" } else { "" }
+    let usable = "o.is_ms_shipped = 0 AND o.type IN ('U', 'V') AND i.index_id > 0 AND i.is_disabled = 0 AND i.is_hypothetical = 0{pages_locked}{within}"
+    let joins = "JOIN sys.indexes i ON i.object_id = ps.object_id AND i.index_id = ps.index_id JOIN sys.objects o ON o.object_id = i.object_id JOIN sys.schemas s ON s.schema_id = o.schema_id"
+    if fragmentation == 0 && pages == 0 {
+        return "SELECT {statement} FROM sys.indexes i JOIN sys.objects o ON o.object_id = i.object_id JOIN sys.schemas s ON s.schema_id = o.schema_id WHERE {usable} ORDER BY s.name, o.name, i.index_id"
+    }
+    "SELECT {statement} FROM sys.dm_db_index_physical_stats(DB_ID(), NULL, NULL, NULL, N'LIMITED') ps {joins} WHERE {usable} GROUP BY s.name, o.name, i.name HAVING MAX(ps.avg_fragmentation_in_percent) >= {fragmentation} AND SUM(ps.page_count) >= {pages} ORDER BY s.name, o.name, i.name"
+}
+
+fn maintain_table_indexes(target: MaintainTarget, operation: MaintainOperation, options: str) -> str {
+    let table = maintain_table_name(target)
+    if operation == MaintainOperation.Rebuild {
+        return "ALTER INDEX ALL ON {table} REBUILD{options};"
+    }
+    let within = " AND o.object_id = OBJECT_ID({literal(table)})"
+    maintain_loop(maintain_index_source(operation, options, 0, 0, within))
+}
+
+fn maintain_indexes(server: MaintainServer, target: MaintainTarget, operation: MaintainOperation, input: MaintainInput) -> str ! MaintainError {
+    var options = ""
+    if operation == MaintainOperation.Rebuild {
+        options = maintain_with_group(maintain_rebuild_options(server, target, input)?)
+    } else {
+        let compaction = if input.lob_compaction { "ON" } else { "OFF" }
+        options = maintain_with_group(["LOB_COMPACTION = {compaction}"])
+    }
+    let verb = if operation == MaintainOperation.Rebuild { "REBUILD" } else { "REORGANIZE" }
+    match target.scope {
+        Database => {
+            let fallback = if operation == MaintainOperation.Rebuild { maintain_rebuild_fragmentation } else { maintain_reorganize_fragmentation }
+            let fragmentation = maintain_whole_or(input.fragmentation, fallback, 100, "The fragmentation")?
+            let pages = maintain_whole_or(input.minimum_pages, 0, 2147483647, "The minimum page count")?
+            maintain_loop(maintain_index_source(operation, options, fragmentation, pages, ""))
+        }
+        Table => maintain_table_indexes(target, operation, options)
+        Index => "ALTER INDEX {identifier(target.index)} ON {maintain_table_name(target)} {verb}{options};"
+    }
+}
+
+/// The text a maintenance runs in a query tab on the target's database. A database-wide statistics or index maintenance is a script that finds its objects when it runs and prints each statement before executing it; everything else is one statement. Fails with the reason a number typed in `input` cannot be used.
+pub fn maintain_statement(server: MaintainServer, target: MaintainTarget, operation: MaintainOperation, input: MaintainInput) -> str ! MaintainError {
+    match operation {
+        Check => maintain_check(server, target, input)
+        Statistics => maintain_statistics(target, input)?
+        Rebuild => maintain_indexes(server, target, operation, input)?
+        Reorganize => maintain_indexes(server, target, operation, input)?
+    }
+}
+
+fn maintain_presence(target: MaintainTarget) -> str {
+    let scope = identifier(target.database)
+    let object = literal("{scope}.{maintain_table_name(target)}")
+    match target.scope {
+        Database => "DB_ID({literal(target.database)}) IS NOT NULL"
+        Table => "OBJECT_ID({object}) IS NOT NULL"
+        Index => "EXISTS (SELECT 1 FROM {scope}.sys.indexes x WHERE x.object_id = OBJECT_ID({object}) AND x.name = {literal(target.index)})"
+    }
+}
+
+fn maintain_has_index(target: MaintainTarget) -> str {
+    if target.scope == MaintainScope.Database {
+        return "1 = 1"
+    }
+    let scope = identifier(target.database)
+    let object = literal("{scope}.{maintain_table_name(target)}")
+    "EXISTS (SELECT 1 FROM {scope}.sys.indexes x WHERE x.object_id = OBJECT_ID({object}) AND x.type > 0)"
+}
+
+const maintain_major_version: str = "CASE WHEN CAST(SERVERPROPERTY('EngineEdition') AS int) IN (5, 8) THEN 99 ELSE ISNULL(CAST(SERVERPROPERTY('ProductMajorVersion') AS int), 0) END"
+
+fn maintain_blocks_online(target: MaintainTarget) -> str {
+    if target.scope == MaintainScope.Database {
+        return "1 = 0"
+    }
+    let scope = identifier(target.database)
+    let object = literal("{scope}.{maintain_table_name(target)}")
+    var narrow = ""
+    if target.scope == MaintainScope.Index {
+        narrow = " AND x.name = {literal(target.index)}"
+    }
+    let lob = "EXISTS (SELECT 1 FROM {scope}.sys.columns c WHERE c.object_id = x.object_id AND c.system_type_id IN (34, 35, 99))"
+    let kinds = "x.type IN (3, 4) OR (x.type = 5 AND {maintain_major_version} <= 14) OR (x.type = 6 AND {maintain_major_version} <= 13) OR (x.type = 1 AND (x.is_disabled = 1 OR {lob}))"
+    "EXISTS (SELECT 1 FROM {scope}.sys.indexes x WHERE x.object_id = OBJECT_ID({object}){narrow} AND ({kinds}))"
+}
+
+fn maintain_is_columnstore(target: MaintainTarget) -> str {
+    if target.scope != MaintainScope.Index {
+        return "1 = 0"
+    }
+    let scope = identifier(target.database)
+    let object = literal("{scope}.{maintain_table_name(target)}")
+    "EXISTS (SELECT 1 FROM {scope}.sys.indexes x WHERE x.object_id = OBJECT_ID({object}) AND x.name = {literal(target.index)} AND x.type IN (5, 6))"
+}
+
+/// The query that reads what a maintenance form needs from the server before it opens: the engine edition, the major version, whether the target exists, whether it holds an index, whether an online rebuild of it would fail and whether it is a columnstore index. An online rebuild fails on an XML or spatial index, on a columnstore index before the release that supports it (2017 for a clustered one and 2016 for a nonclustered one), on a disabled clustered index and on a clustered index of a table with an image, ntext or text column; at table scope any one such index fails the whole statement.
+pub fn maintain_context_query(target: MaintainTarget) -> str {
+    "SELECT CAST(SERVERPROPERTY('EngineEdition') AS int), ISNULL(CAST(SERVERPROPERTY('ProductMajorVersion') AS int), 0), CASE WHEN {maintain_presence(target)} THEN 1 ELSE 0 END, CASE WHEN {maintain_has_index(target)} THEN 1 ELSE 0 END, CASE WHEN {maintain_blocks_online(target)} THEN 1 ELSE 0 END, CASE WHEN {maintain_is_columnstore(target)} THEN 1 ELSE 0 END"
+}
+
+fn maintain_cell(row: core.Cell[], at: i64) -> i64 {
+    if at >= row.len {
+        return 0
+    }
+    let shown = row[at].value ?? return 0
+    text.parse_int(shown) catch {
+        error => return 0
+    }
+}
+
+fn maintain_edition_is_online(edition: i64) -> bool {
+    edition == 3 || edition == 5 || edition == 8
+}
+
+/// What the context query answered, or none for an answer with no row. ONLINE needs Enterprise (and Developer, Evaluation), Azure SQL Database or Managed Instance, and an object none of whose indexes forbid it; EXTENDED_LOGICAL_CHECKS needs SQL Server 2016 or later.
+pub fn maintain_context_read(table: core.Table) -> MaintainContext? {
+    if table.rows.len == 0 {
+        return none
+    }
+    let row = table.rows[0]
+    let edition = maintain_cell(row, 0)
+    let extended = maintain_cell(row, 1) >= 13 || edition == 5 || edition == 8
+    let online = maintain_edition_is_online(edition) && maintain_cell(row, 4) == 0
+    let server = MaintainServer { online_indexes: online, extended_checks: extended, columnstore: maintain_cell(row, 5) == 1 }
+    some(MaintainContext { server, present: maintain_cell(row, 2) == 1, indexed: maintain_cell(row, 3) == 1 })
+}

@@ -1,0 +1,376 @@
+import core
+import forms
+import islands = std/ui/islands
+import std/maps
+import std/text
+import std/ui
+import std/ui/geometry
+
+pub const tree_form_dialog_id: str = "tree-object-dialog"
+pub const tree_form_schema_id: str = "object-schema"
+const tree_form_schema_menu_id: str = "tree-object-schema-menu"
+const tree_form_column_name_width: f32 = 130.0
+const tree_form_column_default_width: f32 = 110.0
+const tree_form_help_indent: f32 = 20.0
+
+struct TreeFormPane {
+    server: str
+    path: core.Path
+    model: TreeFormModel
+    values: ui.Signal[forms.Values]
+    columns: ui.Signal[forms.TableColumn[]]
+    touched: ui.Signal[bool]
+    menu: islands.OpenMenu
+}
+
+fn tree_pane_value(pane: TreeFormPane, key: str) -> str {
+    ui.get(pane.values).entries[key] ?? ""
+}
+
+fn tree_pane_set(pane: TreeFormPane, key: str, value: str) {
+    ui.update(pane.values, fn(values: forms.Values) -> forms.Values {
+        let entries = maps.clone(values.entries)
+        entries[key] = value
+        forms.Values { entries }
+    })
+    ui.set(pane.touched, true)
+}
+
+fn tree_pane_current(pane: TreeFormPane, key: str) -> fn() -> str {
+    fn() -> str { tree_pane_value(pane, key) }
+}
+
+fn tree_pane_edited(pane: TreeFormPane, key: str) -> fn(str) {
+    fn(value: str) { tree_pane_set(pane, key, value) }
+}
+
+fn tree_pane_chosen(pane: TreeFormPane, key: str, value: str) -> fn() {
+    fn() { tree_pane_set(pane, key, value) }
+}
+
+fn tree_pane_toggled(pane: TreeFormPane, key: str, on: bool) -> fn() {
+    let next = if on { "false" } else { "true" }
+    fn() { tree_pane_set(pane, key, next) }
+}
+
+fn tree_form_labelled(look: islands.Theme, label: str, control: ui.Element) -> ui.Element {
+    if label == "" {
+        return ui.row(ui.div()).child(control)
+    }
+    ui.column(ui.div()).gap(6.0).child(islands.field_label(look, label)).child(ui.row(ui.div()).child(control))
+}
+
+fn tree_form_menu_pressed(pane: TreeFormPane) -> fn() {
+    fn() {
+        if islands.menu_is_open(pane.menu) {
+            islands.dismiss_menu(pane.menu)
+            return
+        }
+        islands.show_menu(pane.menu, geometry.Point {})
+    }
+}
+
+fn tree_form_pick_menu(look: islands.Theme, pane: TreeFormPane, field: forms.Field, id: str, value: str) -> ui.Element {
+    let picker = islands.dropdown(look, id, "layers", some(value), "Schema", tree_form_menu_pressed(pane))
+    tree_form_labelled(look, field.label, picker)
+}
+
+fn tree_form_pick_row(look: islands.Theme, pane: TreeFormPane, field: forms.Field, id: str, value: str, options: str[]) -> ui.Element {
+    var segments: ui.Element[] = []
+    for option in options {
+        segments.push(islands.segment(look, "{id}-{option}", option, option == value, tree_pane_chosen(pane, field.key, option)))
+    }
+    tree_form_labelled(look, field.label, islands.segmented(look, segments))
+}
+
+fn tree_form_pick(look: islands.Theme, pane: TreeFormPane, field: forms.Field, id: str, value: str, options: str[]) -> ui.Element {
+    if tree_form_pick_is_menu(options.len) {
+        return tree_form_pick_menu(look, pane, field, id, value)
+    }
+    tree_form_pick_row(look, pane, field, id, value, options)
+}
+
+fn tree_form_pick_items(pane: TreeFormPane, options: str[]) -> islands.MenuItem[] {
+    var items: islands.MenuItem[] = []
+    for option in options {
+        items.push(islands.plain(option, "layers", tree_pane_chosen(pane, "schema", option)))
+    }
+    items
+}
+
+fn tree_form_choice_id(id: str, option: str) -> str {
+    let lowered = text.lower(option)
+    let dashed = text.replace(lowered, " ", "-")
+    "{id}-{dashed}"
+}
+
+fn tree_form_choice(look: islands.Theme, pane: TreeFormPane, field: forms.Field, id: str, value: str, options: str[]) -> ui.Element {
+    let mixed = tree_form_options_mixed(options)
+    var segments: ui.Element[] = []
+    for option in options {
+        let shown = if mixed { tree_form_sentence(option) } else { option }
+        segments.push(islands.segment(look, tree_form_choice_id(id, option), shown, option == value, tree_pane_chosen(pane, field.key, option)))
+    }
+    tree_form_labelled(look, field.label, islands.segmented(look, segments))
+}
+
+fn tree_form_line(look: islands.Theme, pane: TreeFormPane, field: forms.Field, id: str, value: str, hint: str) -> ui.Element {
+    let picks = tree_form_schemas_picked(pane.model, field, value)
+    if picks.len > 0 {
+        return tree_form_pick(look, pane, field, id, value, picks)
+    }
+    islands.form_field(look, id, field.label, value, hint, tree_pane_edited(pane, field.key))
+}
+
+fn tree_form_control(cx: ui.Context, look: islands.Theme, pane: TreeFormPane, field: forms.Field) -> ui.Element {
+    let id = "object-{field.key}"
+    let value = tree_pane_value(pane, field.key)
+    let hint = tree_form_placeholder(pane.model, field)
+    match field.input {
+        Line => tree_form_line(look, pane, field, id, value, hint)
+        Code => islands.form_area(look, id, field.label, hint, tree_pane_current(pane, field.key), tree_pane_edited(pane, field.key))
+        Check => islands.checkbox(look, id, field.label, value == "true", tree_pane_toggled(pane, field.key, value == "true"))
+        Choice(options) => tree_form_choice(look, pane, field, id, value, options)
+        Secret => islands.form_secret(look, cx, id, field.label, hint, tree_pane_current(pane, field.key), tree_pane_edited(pane, field.key))
+    }
+}
+
+fn tree_form_is_check(field: forms.Field) -> bool {
+    match field.input {
+        Check => true
+        _ => false
+    }
+}
+
+fn tree_form_field(cx: ui.Context, look: islands.Theme, pane: TreeFormPane, field: forms.Field) -> ui.Element {
+    let control = tree_form_control(cx, look, pane, field)
+    let help = tree_form_help(field.key) ?? return control
+    let indent = if tree_form_is_check(field) { tree_form_help_indent } else { 0.0 }
+    let caption = ui.div().padding_left(indent).child(islands.form_note(look, help))
+    ui.column(ui.div()).gap(islands.step(1.0)).child(control).child(caption)
+}
+
+fn tree_column_changed(pane: TreeFormPane, index: i64, change: fn(forms.TableColumn) -> forms.TableColumn) {
+    ui.update(pane.columns, fn(rows: forms.TableColumn[]) -> forms.TableColumn[] {
+        var next: forms.TableColumn[] = []
+        for at, row in rows {
+            let kept = if at == index { change(row) } else { row }
+            next.push(kept)
+        }
+        next
+    })
+    ui.set(pane.touched, true)
+}
+
+fn tree_column_named(pane: TreeFormPane, index: i64) -> fn(str) {
+    fn(value: str) {
+        tree_column_changed(pane, index, fn(column: forms.TableColumn) -> forms.TableColumn {
+            forms.TableColumn { name: value, kind: column.kind, default: column.default, required: column.required, key: column.key }
+        })
+    }
+}
+
+fn tree_column_typed(pane: TreeFormPane, index: i64) -> fn(str) {
+    fn(value: str) {
+        tree_column_changed(pane, index, fn(column: forms.TableColumn) -> forms.TableColumn {
+            forms.TableColumn { name: column.name, kind: value, default: column.default, required: column.required, key: column.key }
+        })
+    }
+}
+
+fn tree_column_defaulted(pane: TreeFormPane, index: i64) -> fn(str) {
+    fn(value: str) {
+        tree_column_changed(pane, index, fn(column: forms.TableColumn) -> forms.TableColumn {
+            forms.TableColumn { name: column.name, kind: column.kind, default: value, required: column.required, key: column.key }
+        })
+    }
+}
+
+fn tree_column_required(pane: TreeFormPane, index: i64) -> fn() {
+    fn() {
+        tree_column_changed(pane, index, fn(column: forms.TableColumn) -> forms.TableColumn {
+            forms.TableColumn { name: column.name, kind: column.kind, default: column.default, required: !column.required, key: column.key }
+        })
+    }
+}
+
+fn tree_column_keyed(pane: TreeFormPane, index: i64) -> fn() {
+    fn() {
+        tree_column_changed(pane, index, fn(column: forms.TableColumn) -> forms.TableColumn {
+            forms.TableColumn { name: column.name, kind: column.kind, default: column.default, required: column.required, key: !column.key }
+        })
+    }
+}
+
+fn tree_column_removed(pane: TreeFormPane, index: i64) -> fn() {
+    fn() {
+        ui.update(pane.columns, fn(rows: forms.TableColumn[]) -> forms.TableColumn[] {
+            var next: forms.TableColumn[] = []
+            for at, row in rows {
+                if at != index {
+                    next.push(row)
+                }
+            }
+            next
+        })
+        ui.set(pane.touched, true)
+    }
+}
+
+fn tree_column_added(pane: TreeFormPane) -> fn() {
+    fn() {
+        ui.update(pane.columns, fn(rows: forms.TableColumn[]) -> forms.TableColumn[] {
+            var next = rows
+            next.push(forms.TableColumn { name: "", kind: "text", default: "", required: false, key: false })
+            next
+        })
+    }
+}
+
+fn tree_column_row(look: islands.Theme, pane: TreeFormPane, index: i64, column: forms.TableColumn) -> ui.Element {
+    let name = islands.form_input(look, "column-name-{index}", column.name, "column", tree_column_named(pane, index))
+    let kind = islands.form_input(look, "column-kind-{index}", column.kind, "type", tree_column_typed(pane, index))
+    let default = islands.form_input(look, "column-default-{index}", column.default, "default", tree_column_defaulted(pane, index))
+    let required = islands.checkbox(look, "column-required-{index}", "Not null", column.required, tree_column_required(pane, index))
+    let key = islands.checkbox(look, "column-key-{index}", "Key", column.key, tree_column_keyed(pane, index))
+    let remove = islands.icon_button(look, "column-remove-{index}", "x", tree_column_removed(pane, index))
+    let narrow = ui.div().width(tree_form_column_name_width).shrink(0.0).child(name)
+    let wide = ui.div().grow(1.0).min_width(0.0).child(kind)
+    let short = ui.div().width(tree_form_column_default_width).shrink(0.0).child(default)
+    ui.row(ui.div()).items_center().gap(islands.step(2.0)).child(narrow).child(wide).child(short).child(required).child(key).child(remove)
+}
+
+fn tree_column_rows(look: islands.Theme, pane: TreeFormPane) -> ui.Element {
+    var rows: ui.Element[] = [islands.field_label(look, "Columns")]
+    for index, column in ui.get(pane.columns) {
+        rows.push(tree_column_row(look, pane, index, column))
+    }
+    let add = islands.button(look, "column-add", "Add a column", islands.ButtonKind.Secondary, tree_column_added(pane))
+    rows.push(ui.row(ui.div()).child(add))
+    ui.column(ui.div()).gap(islands.step(2.0)).children(rows)
+}
+
+fn tree_form_controls(cx: ui.Context, look: islands.Theme, pane: TreeFormPane) -> ui.Element[] {
+    var controls: ui.Element[] = []
+    for field in tree_form_fields(pane.model) {
+        if tree_form_has_columns(pane.model) && field.key == forms.admin_columns_before {
+            controls.push(tree_column_rows(look, pane))
+        }
+        controls.push(tree_form_field(cx, look, pane, field))
+    }
+    let picks = tree_form_menu_items(pane)
+    controls.push(islands.menu_element(look, pane.menu, picks))
+    controls
+}
+
+fn tree_form_menu_items(pane: TreeFormPane) -> islands.MenuItem[] {
+    match pane.model {
+        Object(form) => tree_form_pick_items(pane, form.schemas)
+        Admin(_) => []
+    }
+}
+
+fn tree_form_hint(model: TreeFormModel) -> str {
+    let verb = text.lower(tree_form_verb(model))
+    "Ctrl+Enter to {verb}"
+}
+
+fn tree_form_refused(pane: TreeFormPane) -> fn() {
+    fn() { ui.set(pane.touched, true) }
+}
+
+fn tree_form_card(cx: ui.Context, look: islands.Theme, pane: TreeFormPane, save: fn()) -> ui.Element {
+    let preview = tree_form_preview(pane.model, ui.get(pane.values), ui.get(pane.columns))
+    let touched = ui.get(pane.touched)
+    var failure: str? = none
+    var note: str? = some(tree_form_hint(pane.model))
+    match preview.problem {
+        some(problem) => {
+            if touched {
+                failure = some(problem)
+            } else {
+                note = some(problem)
+            }
+        }
+        none => {}
+    }
+    let card = islands.FormCard {
+        id: tree_form_dialog_id
+        title: tree_form_title(pane.model)
+        width: tree_form_width(pane.model)
+        verb: tree_form_verb(pane.model)
+        verb_id: "dialog-save"
+        ready: preview.problem == none
+        preview: preview.text
+        draft: preview.draft
+        note
+        failure
+        refused: some(tree_form_refused(pane))
+    }
+    islands.form_card(cx, look, card, tree_form_controls(cx, look, pane), save, dialog_kept)
+}
+
+fn tree_form_saved(state: ui.Signal[Shell], cx: ui.Context, pane: TreeFormPane) -> fn() {
+    fn() {
+        ui.set(pane.touched, true)
+        let request = tree_form_request(pane.server, pane.path, pane.model, ui.get(pane.values), ui.get(pane.columns)) catch {
+            Message(reason) => return
+        }
+        ui.close_overlay(cx, tree_form_dialog_id)
+        tree_statement_run(state, request)
+    }
+}
+
+fn tree_form_first_input(model: TreeFormModel) -> str? {
+    for field in tree_form_fields(model) {
+        let value = tree_form_initial(model, field)
+        let picked = tree_form_schemas_picked(model, field, value)
+        if picked.len > 0 {
+            continue
+        }
+        match field.input {
+            Line => return some("object-{field.key}-entry")
+            Code => return some("object-{field.key}-entry")
+            _ => {}
+        }
+    }
+    none
+}
+
+/// Counts a form as asked for and returns the count that belongs to this ask. A reply that was waited for is only still wanted while the count it was given is the current one, so asking for or opening another form drops it.
+pub fn tree_form_asked(state: ui.Signal[Shell]) -> i64 {
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var tree = shell.servers.tree
+        tree.forms += 1
+        tree_with(shell, tree)
+    })
+    ui.get(state).servers.tree.forms
+}
+
+/// Whether the form asked for with `ticket` is still the latest one asked for or opened.
+pub fn tree_form_awaited(state: ui.Signal[Shell], ticket: i64) -> bool {
+    ui.get(state).servers.tree.forms == ticket
+}
+
+/// Opens the form for `model` on the connection under `server`. Saving runs its statements, then reloads `path` for a form that adds something or the group above it for one that changes something.
+pub fn tree_form_opened(state: ui.Signal[Shell], server: str, path: core.Path, model: TreeFormModel) {
+    let shell = ui.get(state)
+    let cx = shell.host.context ?? return
+    let _ = tree_form_asked(state)
+    let look = islands.theme(shell.scheme)
+    let pane = TreeFormPane {
+        server
+        path
+        model
+        values: ui.signal(cx, tree_form_values(model))
+        columns: ui.signal(cx, tree_form_columns(model))
+        touched: ui.signal(cx, false)
+        menu: islands.open_menu_below(cx, tree_form_schema_menu_id, tree_form_schema_id)
+    }
+    let save = tree_form_saved(state, cx, pane)
+    ui.open_dialog(cx, tree_form_dialog_id, fn() -> ui.Element { tree_form_card(cx, look, pane, save) })
+    match tree_form_first_input(model) {
+        some(target) => ui.set_focus(cx, target)
+        none => {}
+    }
+}

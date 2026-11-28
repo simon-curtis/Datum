@@ -1,0 +1,375 @@
+import editor
+import rope
+import std/text
+import std/ui
+import std/unicode
+
+struct EditorSite {
+    cx: ui.Context
+    tab: Tab
+}
+
+fn editor_site(state: ui.Signal[Shell]) -> EditorSite? {
+    let shell = ui.get(state)
+    let cx = shell.host.context ?? return none
+    let tab = tabs_active(shell.tabs) ?? return none
+    EditorSite { cx, tab }
+}
+
+fn site_selection(site: EditorSite) -> editor.Selection {
+    tab_offsets_of(site.tab, ui.text_area_selection(site.cx, editor_key(site.tab.id)))
+}
+
+fn selection_start(chosen: editor.Selection) -> i64 {
+    if chosen.anchor < chosen.head { chosen.anchor } else { chosen.head }
+}
+
+fn selection_end(chosen: editor.Selection) -> i64 {
+    if chosen.anchor < chosen.head { chosen.head } else { chosen.anchor }
+}
+
+fn selection_normal(chosen: editor.Selection) -> editor.Selection {
+    editor.Selection { anchor: selection_start(chosen), head: selection_end(chosen) }
+}
+
+fn tab_swapped(state: ui.Signal[Shell], id: i64, apply: fn(Tab) -> Tab) {
+    ui.update(state, fn(shell: Shell) -> Shell {
+        let index = tabs_index_of(shell.tabs, id) ?? return shell
+        with_tabs(shell, tabs_replaced(shell.tabs, index, apply(shell.tabs.items[index])))
+    })
+}
+
+fn site_selected(state: ui.Signal[Shell], site: EditorSite, chosen: editor.Selection) {
+    let fresh = tabs_find(ui.get(state).tabs, site.tab.id) ?? return
+    let at = tab_selection_at(fresh, chosen)
+    ui.set_text_area_selection(site.cx, editor_key(site.tab.id), at.anchor, at.caret)
+}
+
+fn site_selections(site: EditorSite) -> editor.Selection[] {
+    var all: editor.Selection[] = []
+    for area in ui.text_area_selections(site.cx, editor_key(site.tab.id)) {
+        all.push(tab_offsets_of(site.tab, area))
+    }
+    if all.len == 0 {
+        all.push(site_selection(site))
+    }
+    all
+}
+
+fn site_selected_all(state: ui.Signal[Shell], site: EditorSite, chosen: editor.Selection[]) {
+    if chosen.len == 1 {
+        site_selected(state, site, chosen[0])
+        return
+    }
+    let fresh = tabs_find(ui.get(state).tabs, site.tab.id) ?? return
+    var areas: ui.TextSelection[] = []
+    for one in chosen {
+        areas.push(tab_selection_at(fresh, one))
+    }
+    ui.set_text_area_selections(site.cx, editor_key(site.tab.id), areas)
+}
+
+fn site_reselected(state: ui.Signal[Shell], site: EditorSite, chosen: editor.Selection) {
+    let all = site_selections(site)
+    var next: editor.Selection[] = [chosen]
+    for at in 1..all.len {
+        next.push(all[at])
+    }
+    site_selected_all(state, site, next)
+}
+
+fn edits_of(tab: Tab, planned: Splice[]) -> editor.Edit[] {
+    var edits: editor.Edit[] = []
+    var at = planned.len - 1
+    for at >= 0 {
+        let splice = planned[at]
+        edits.push(tab_edit_of(tab, splice.start, splice.end, splice.text))
+        at -= 1
+    }
+    edits
+}
+
+fn edits_changing(tab: Tab, planned: Splice[]) -> editor.Edit[] {
+    var edits: editor.Edit[] = []
+    for edit in edits_of(tab, planned) {
+        if edit.removed.len > 0 || edit.inserted.len > 0 {
+            edits.push(edit)
+        }
+    }
+    edits
+}
+
+fn site_edited_each(state: ui.Signal[Shell], site: EditorSite, all: editor.Selection[], inserted: fn(editor.Selection) -> str) {
+    var planned: Splice[] = []
+    for chosen in all {
+        planned.push(Splice { start: selection_start(chosen), end: selection_end(chosen), text: inserted(chosen) })
+    }
+    let edits = edits_changing(site.tab, planned)
+    if edits.len == 0 {
+        return
+    }
+    let after = editor.selections_landed(all, edits)
+    let applied = tab_applied(site.tab, edits)
+    editor.record_step(mut *site.tab.history, edits, all, after)
+    tab_swapped(state, site.tab.id, fn(current: Tab) -> Tab { tab_marked(applied) })
+    site_selected_all(state, site, after)
+}
+
+fn site_replaced(state: ui.Signal[Shell], site: EditorSite, planned: Splice[], after: fn(Tab) -> editor.Selection) {
+    let before = site_selections(site)
+    let edits = edits_of(site.tab, planned)
+    let applied = tab_applied(site.tab, edits)
+    let chosen = after(applied)
+    editor.record_replacement(mut *site.tab.history, edits, before, [chosen])
+    tab_swapped(state, site.tab.id, fn(current: Tab) -> Tab { tab_marked(applied) })
+    site_selected(state, site, chosen)
+}
+
+fn line_end_selection(document: rope.Rope, lines: LineSpan) -> editor.Selection {
+    editor.Selection { anchor: rope.line_to_char(document, lines.first), head: content_end(document, lines.end - 1) }
+}
+
+fn site_lines(site: EditorSite) -> LineSpan {
+    let chosen = site_selection(site)
+    lines_selected(site.tab.text, selection_start(chosen), selection_end(chosen))
+}
+
+fn comments_applied(state: ui.Signal[Shell], mode: CommentMode) {
+    let site = editor_site(state) ?? return
+    let lines = site_lines(site)
+    let planned = lines_commenting(site.tab.text, lines, mode)
+    if planned.len == 0 {
+        site_reselected(state, site, line_end_selection(site.tab.text, lines))
+        return
+    }
+    site_replaced(state, site, planned, fn(applied: Tab) -> editor.Selection { line_end_selection(applied.text, lines) })
+}
+
+/// Comments the selected lines, or uncomments them when each already is, and selects them whole.
+pub fn comment_toggled(state: ui.Signal[Shell]) {
+    comments_applied(state, CommentMode.Toggle)
+}
+
+/// Puts a line comment marker on every filled selected line and selects the lines whole.
+pub fn comment_added(state: ui.Signal[Shell]) {
+    comments_applied(state, CommentMode.Add)
+}
+
+/// Takes the line comment marker off each selected line that has one and selects the lines whole.
+pub fn comment_removed(state: ui.Signal[Shell]) {
+    comments_applied(state, CommentMode.Remove)
+}
+
+fn lines_shifted(state: ui.Signal[Shell], outdent: bool) {
+    let site = editor_site(state) ?? return
+    let chosen = site_selection(site)
+    let planned = lines_indented(site.tab.text, site_lines(site), outdent, ui.get(state).tab_size)
+    let moved = editor.Selection { anchor: splices_moved(planned, chosen.anchor), head: splices_moved(planned, chosen.head) }
+    if planned.len == 0 {
+        site_reselected(state, site, moved)
+        return
+    }
+    site_replaced(state, site, planned, fn(applied: Tab) -> editor.Selection { moved })
+}
+
+/// Indents every filled line the selection touches one level.
+pub fn lines_indented_active(state: ui.Signal[Shell]) {
+    lines_shifted(state, false)
+}
+
+/// Takes one level of indent off every line the selection touches.
+pub fn lines_outdented_active(state: ui.Signal[Shell]) {
+    lines_shifted(state, true)
+}
+
+fn site_spliced_among(state: ui.Signal[Shell], site: EditorSite, all: editor.Selection[], from: i64, to: i64, inserted: str, caret: i64) {
+    let edit = tab_edit_of(site.tab, from, to, inserted)
+    var others: editor.Selection[] = []
+    for at in 1..all.len {
+        others.push(all[at])
+    }
+    let kept = editor.selections_spliced(others, from, to, text.char_count(inserted))
+    var after: editor.Selection[] = [editor.Selection { anchor: caret, head: caret }]
+    for one in kept {
+        after.push(one)
+    }
+    let ordered = editor.selections_sorted(after)
+    let applied = tab_applied(site.tab, [edit])
+    editor.record_replacement(mut *site.tab.history, [edit], all, ordered)
+    tab_swapped(state, site.tab.id, fn(current: Tab) -> Tab { tab_marked(applied) })
+    site_selected_all(state, site, ordered)
+}
+
+fn site_spliced(state: ui.Signal[Shell], site: EditorSite, from: i64, to: i64, inserted: str, caret: i64) {
+    let all = site_selections(site)
+    if all.len > 1 {
+        site_spliced_among(state, site, all, from, to, inserted, caret)
+        return
+    }
+    site_spliced_single(state, site, all[0], from, to, inserted, caret)
+}
+
+fn site_spliced_single(state: ui.Signal[Shell], site: EditorSite, chosen: editor.Selection, from: i64, to: i64, inserted: str, caret: i64) {
+    tab_swapped(state, site.tab.id, fn(current: Tab) -> Tab { current.tab_replaced(from, to, inserted, chosen) })
+    site_selected(state, site, editor.Selection { anchor: caret, head: caret })
+}
+
+fn site_typed(state: ui.Signal[Shell], site: EditorSite, inserted: str) {
+    let all = site_selections(site)
+    if all.len > 1 {
+        site_edited_each(state, site, all, fn(each: editor.Selection) -> str { inserted })
+        return
+    }
+    let chosen = all[0]
+    let from = selection_start(chosen)
+    let to = selection_end(chosen)
+    let caret = from + text.char_count(inserted)
+    site_spliced_single(state, site, chosen, from, to, inserted, caret)
+}
+
+/// Replaces the selection of the active tab with `inserted`, or inserts it at the caret, as one undo step.
+pub fn text_inserted(state: ui.Signal[Shell], inserted: str) {
+    let site = editor_site(state) ?? return
+    site_typed(state, site, inserted)
+}
+
+/// Indents what Tab is pressed over: a selection moves its lines to their next tab stops, and a caret takes the spaces up to the next one.
+pub fn tab_pressed(state: ui.Signal[Shell]) {
+    if completion_accepted(state, none) || star_expanded(state) {
+        return
+    }
+    let site = editor_site(state) ?? return
+    let size = ui.get(state).tab_size
+    let all = site_selections(site)
+    if all.len > 1 {
+        site_edited_each(state, site, all, fn(each: editor.Selection) -> str { caret_tab_spaces(site.tab.text, selection_start(each), size) })
+        return
+    }
+    let chosen = all[0]
+    if chosen.anchor == chosen.head {
+        let spaces = caret_tab_spaces(site.tab.text, chosen.head, size)
+        site_typed(state, site, spaces)
+        return
+    }
+    lines_shifted(state, false)
+}
+
+fn leading_blanks(document: rope.Rope, at: i64) -> str {
+    let start = rope.line_to_char(document, rope.char_to_line(document, at))
+    var blanks = ""
+    for place in start..at {
+        let code = rope.char(document, place)
+        if code != ' ' && code != '\t' {
+            break
+        }
+        blanks = "{blanks}{text.from_char(code)}"
+    }
+    blanks
+}
+
+/// Breaks the line at the selection with the line ending of the document and the blanks the line starts with.
+pub fn newline_pressed(state: ui.Signal[Shell]) {
+    if completion_accepted(state, none) {
+        return
+    }
+    let site = editor_site(state) ?? return
+    let ending = site.tab.document.line_ending
+    let all = site_selections(site)
+    if all.len > 1 {
+        site_edited_each(state, site, all, fn(each: editor.Selection) -> str { "{ending}{leading_blanks(site.tab.text, selection_start(each))}" })
+        return
+    }
+    let blanks = leading_blanks(site.tab.text, selection_start(all[0]))
+    site_typed(state, site, "{ending}{blanks}")
+}
+
+fn case_changed(state: ui.Signal[Shell], upper: bool) {
+    let site = editor_site(state) ?? return
+    let chosen = site_selection(site)
+    var from = selection_start(chosen)
+    var to = selection_end(chosen)
+    if from == to {
+        to = word_after(site.tab.text, from)
+        from = word_before(site.tab.text, from)
+    }
+    let original = rope.slice_to_string(rope.slice(site.tab.text, from, to))
+    let changed = if upper { unicode.upper(original) } else { unicode.lower(original) }
+    if changed == original {
+        return
+    }
+    let planned = [Splice { start: from, end: to, text: changed }]
+    let reach = from + text.char_count(changed)
+    site_replaced(state, site, planned, fn(applied: Tab) -> editor.Selection { editor.Selection { anchor: from, head: reach } })
+}
+
+/// Turns the selected text, or the word at the caret, to upper case.
+pub fn upper_cased(state: ui.Signal[Shell]) {
+    case_changed(state, true)
+}
+
+/// Turns the selected text, or the word at the caret, to lower case.
+pub fn lower_cased(state: ui.Signal[Shell]) {
+    case_changed(state, false)
+}
+
+fn line_shifted(state: ui.Signal[Shell], site: EditorSite, shift: LineShift) {
+    let chosen = site_selection(site)
+    let moved = editor.Selection { anchor: offset_moved(chosen.anchor, shift.by), head: offset_moved(chosen.head, shift.by) }
+    site_replaced(state, site, [shift.splice], fn(applied: Tab) -> editor.Selection { moved })
+}
+
+fn offset_moved(at: i64, by: i64) -> i64 {
+    let moved = at + by
+    if moved < 0 { 0 } else { moved }
+}
+
+fn lines_moved(state: ui.Signal[Shell], down: bool) {
+    let site = editor_site(state) ?? return
+    let shift = lines_moving(site.tab.text, site_lines(site), down) ?? return
+    line_shifted(state, site, shift)
+}
+
+fn lines_copied(state: ui.Signal[Shell], down: bool) {
+    let site = editor_site(state) ?? return
+    let shift = lines_copying(site.tab.text, site_lines(site), down, site.tab.document.line_ending)
+    line_shifted(state, site, shift)
+}
+
+/// Swaps the selected lines with the line above them.
+pub fn lines_moved_up(state: ui.Signal[Shell]) {
+    lines_moved(state, false)
+}
+
+/// Swaps the selected lines with the line below them.
+pub fn lines_moved_down(state: ui.Signal[Shell]) {
+    lines_moved(state, true)
+}
+
+/// Copies the selected lines above them.
+pub fn lines_copied_up(state: ui.Signal[Shell]) {
+    lines_copied(state, false)
+}
+
+/// Copies the selected lines below them, and moves the selection onto the copy.
+pub fn lines_copied_down(state: ui.Signal[Shell]) {
+    lines_copied(state, true)
+}
+
+fn change_applied(state: ui.Signal[Shell], site: EditorSite, change: editor.Change) {
+    tab_swapped(state, site.tab.id, fn(current: Tab) -> Tab { tab_marked(tab_applied(current, change.edits)) })
+    site_selected_all(state, site, change.selections)
+}
+
+/// Undoes the last step of the history of the active tab.
+pub fn edit_undone(state: ui.Signal[Shell]) {
+    let site = editor_site(state) ?? return
+    let change = editor.undo(mut *site.tab.history) ?? return
+    change_applied(state, site, change)
+}
+
+/// Redoes the last step undone in the history of the active tab.
+pub fn edit_redone(state: ui.Signal[Shell]) {
+    let site = editor_site(state) ?? return
+    let change = editor.redo(mut *site.tab.history) ?? return
+    change_applied(state, site, change)
+}

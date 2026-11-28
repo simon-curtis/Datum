@@ -1,0 +1,132 @@
+import islands = std/ui/islands
+import profiles
+import std/text
+import std/ui
+
+pub const group_form_dialog_id: str = "rename-group-dialog"
+pub const group_form_name_id: str = "group-form-name"
+pub const group_form_rename_label: str = "Rename"
+pub const group_form_unnamed: str = "A group needs a name."
+const group_form_title: str = "Rename group"
+const group_form_hint: str = "Such as Production"
+const group_form_width: f32 = 360.0
+
+pub fn group_form_named(list: ServerList, key: str) -> str? {
+    for group in list.groups {
+        if group_key(group) == key {
+            return group
+        }
+    }
+    none
+}
+
+pub fn group_form_refusal(list: ServerList, group: str, entered: str) -> str? {
+    if entered.len == 0 {
+        return group_form_unnamed
+    }
+    for other in list.groups {
+        if other != group && text.lower(other) == text.lower(entered) {
+            return "A group called {entered} already exists."
+        }
+    }
+    none
+}
+
+fn group_form_collapsed(list: ServerList, group: str, name: str) -> str[] {
+    var renamed: str[] = []
+    for collapsed in list.collapsed {
+        if collapsed == group {
+            renamed.push(name)
+        } else {
+            renamed.push(collapsed)
+        }
+    }
+    renamed
+}
+
+fn group_form_moved(items: profiles.Profile[], group: str, name: str) -> profiles.Profile[] {
+    var moved: profiles.Profile[] = []
+    for profile in items {
+        var member = profile
+        if member.group == group {
+            member.group = name
+        }
+        moved.push(member)
+    }
+    moved
+}
+
+pub fn group_form_list_renamed(list: ServerList, group: str, name: str) -> ServerList {
+    var store = list.store ?? return list
+    store.items = group_form_moved(store.items, group, name)
+    var kept: str[] = []
+    for existing in store.groups {
+        if existing != group {
+            kept.push(existing)
+        }
+    }
+    store.groups = kept
+    profiles.profiles_include(mut store, name)
+    var failure: str? = none
+    profiles.profiles_save(store) catch {
+        error => {
+            failure = profiles.failure_text(error)
+        }
+    }
+    var next = list_stored(list, store, failure)
+    next.collapsed = group_form_collapsed(list, group, name)
+    if list.selected == group_key(group) {
+        next.selected = group_key(name)
+    }
+    next
+}
+
+fn group_form_saved(state: ui.Signal[Shell], chrome: RowChrome, group: str, name: ui.Signal[str], error: ui.Signal[str]) {
+    let entered = text.trim(ui.get(name))
+    if entered == group {
+        ui.close_overlay(chrome.cx, group_form_dialog_id)
+        return
+    }
+    let refusal = group_form_refusal(ui.get(state).servers, group, entered)
+    match refusal {
+        some(reason) => {
+            ui.set(error, reason)
+            return
+        }
+        none => {}
+    }
+    ui.update(state, fn(shell: Shell) -> Shell { with_servers(shell, group_form_list_renamed(shell.servers, group, entered)) })
+    ui.close_overlay(chrome.cx, group_form_dialog_id)
+}
+
+fn group_form_card(chrome: RowChrome, look: islands.Theme, name: ui.Signal[str], error: ui.Signal[str], save: fn()) -> ui.Element {
+    let cancel = fn() { ui.close_overlay(chrome.cx, group_form_dialog_id) }
+    let heading = ui.text(group_form_title).text_size(islands.heading_size).font_weight(islands.semibold)
+    let entry = islands.form_field(look, group_form_name_id, "Name", ui.get(name), group_form_hint, fn(value: str) {
+        ui.set(name, value)
+        ui.set(error, "")
+    })
+    var parts: ui.Element[] = [heading, entry]
+    let failure = ui.get(error)
+    if failure.len > 0 {
+        parts.push(islands.form_failure(look, failure))
+    }
+    let actions = ui.row(ui.div()).justify_end().gap(islands.step(2.0)).child(islands.button(look, "dialog-cancel", "Cancel", islands.ButtonKind.Secondary, cancel)).child(islands.button(look, "dialog-save", "Save", islands.ButtonKind.Primary, save))
+    parts.push(actions)
+    ui.column(islands.popover(look)).id("{group_form_dialog_id}-card").width(group_form_width).padding(islands.step(5.0)).gap(islands.step(3.0)).text_color(look.text).text_size(islands.body_size).font_family(islands.ui_font).on_key(islands.enter_key(save)).children(parts)
+}
+
+pub fn group_form_opened(state: ui.Signal[Shell], chrome: RowChrome, group: str) -> fn() {
+    fn() {
+        let look = islands.theme(ui.get(state).scheme)
+        let name = ui.signal(chrome.cx, group)
+        let error = ui.signal(chrome.cx, "")
+        let save = fn() { group_form_saved(state, chrome, group, name, error) }
+        ui.open_dialog(chrome.cx, group_form_dialog_id, fn() -> ui.Element { group_form_card(chrome, look, name, error, save) })
+        ui.set_focus(chrome.cx, "{group_form_name_id}-entry")
+    }
+}
+
+pub fn group_form_rename_item(state: ui.Signal[Shell], chrome: RowChrome, group: str) -> islands.MenuItem {
+    islands.plain(group_form_rename_label, "pencil", group_form_opened(state, chrome, group))
+}

@@ -1,0 +1,140 @@
+import editor
+import std/ui
+
+const cursor_trail_depth: i64 = 200
+const cursor_trail_weight: i64 = 50000
+
+/// The corners of a box selection made from the keyboard, in display columns from the start of their lines, with a tab filling to the next tab stop, and the selections it produced, which tell whether the box still describes the selection.
+pub struct BoxSelect {
+    pub anchor_line: i64
+    pub anchor_column: i64
+    pub head_line: i64
+    pub head_column: i64
+    pub chosen: editor.Selection[]
+}
+
+/// The selections a tab has held since its text last changed, newest last, for Ctrl+U, the box the last box-select key made, and the line a selection command wants shown, or centred, once the text area has settled. The window thread alone reads and writes it.
+pub struct CursorTrail {
+    pub past: ui.TextSelection[][] = []
+    pub present: ui.TextSelection[] = []
+    pub weight: i64 = 0
+    pub revision: u64 = 0
+    pub box: BoxSelect? = none
+    pub reveal: i64? = none
+    pub reveal_waits: i64 = 0
+    pub reveal_centred: bool = false
+}
+
+fn cursor_places_same(text_position: ui.TextPosition, position: ui.TextPosition) -> bool {
+    text_position.line == position.line && text_position.column == position.column
+}
+
+fn cursor_selections_same(text_selection: ui.TextSelection[], selection: ui.TextSelection[]) -> bool {
+    if text_selection.len != selection.len {
+        return false
+    }
+    for at in 0..text_selection.len {
+        if !cursor_places_same(text_selection[at].anchor, selection[at].anchor) || !cursor_places_same(text_selection[at].caret, selection[at].caret) {
+            return false
+        }
+    }
+    true
+}
+
+fn cursor_trail_trimmed(trail: *CursorTrail) {
+    var dropped = 0
+    var weight = trail.weight
+    for dropped < trail.past.len && (trail.past.len - dropped > cursor_trail_depth || weight > cursor_trail_weight) {
+        weight -= trail.past[dropped].len
+        dropped += 1
+    }
+    if dropped == 0 {
+        return
+    }
+    var kept: ui.TextSelection[][] = []
+    for at in dropped..trail.past.len {
+        kept.push(trail.past[at])
+    }
+    trail.past = kept
+    trail.weight = weight
+}
+
+/// Notes the selections the text area of `tab` holds as of the last event, keeping the ones it held before, and forgets them all once the text has changed. The trail keeps at most 200 earlier sets and 50000 selections between them, dropping the oldest first.
+pub fn cursor_trail_observed(shell: Shell, tab: Tab) {
+    let cx = shell.host.context ?? return
+    let now = ui.text_area_selections(cx, editor_key(tab.id))
+    let trail = tab.trail
+    if trail.revision != tab.revision {
+        trail.past = []
+        trail.weight = 0
+        trail.present = now
+        trail.revision = tab.revision
+        trail.box = none
+        return
+    }
+    if cursor_selections_same(trail.present, now) {
+        return
+    }
+    if trail.present.len > 0 {
+        trail.past.push(trail.present)
+        trail.weight += trail.present.len
+        trail.cursor_trail_trimmed()
+    }
+    trail.present = now
+}
+
+/// Starts a trail for a tab whose text has just changed, or that has none yet. It does nothing otherwise, so drawing a frame costs no copy of the selections.
+pub fn cursor_trail_started(shell: Shell, tab: Tab) {
+    if tab.trail.revision == tab.revision && tab.trail.present.len > 0 {
+        return
+    }
+    cursor_trail_observed(shell, tab)
+}
+
+fn cursor_trail_noted(state: ui.Signal[Shell]) -> fn() {
+    fn() {
+        let post = ui.get(state).host.post ?? return
+        ui.post(post, fn() {
+            let shell = ui.get(state)
+            let tab = tabs_active(shell.tabs) ?? return
+            cursor_trail_observed(shell, tab)
+        })
+    }
+}
+
+/// Notes the selections once a pointer press in the text area has been handled.
+pub fn cursor_trail_clicked(state: ui.Signal[Shell]) -> fn(ui.MouseDownEvent) {
+    let noted = cursor_trail_noted(state)
+    fn(event: ui.MouseDownEvent) { noted() }
+}
+
+/// Notes the selections once the handlers of every action of the text area and of the editor commands have run, which are the key events that move them. A set is copied once per event and never per frame.
+pub fn cursor_trail_watched(state: ui.Signal[Shell], editor: ui.Element) -> ui.Element {
+    let noted = cursor_trail_noted(state)
+    var watched = editor
+    for binding in ui.text_area_bindings() {
+        watched = watched.capture_action(binding.action, noted)
+    }
+    for command in ui.get(state).commands {
+        if command.ported && command.context == editor_context {
+            watched = watched.capture_action(command.action, noted)
+        }
+    }
+    watched
+}
+
+/// Ctrl+U. Returns the selections to the ones held before the last move, as far back as the text has not changed.
+pub fn cursor_undone(state: ui.Signal[Shell]) {
+    let site = editor_site(state) ?? return
+    cursor_trail_observed(ui.get(state), site.tab)
+    let trail = site.tab.trail
+    if trail.revision != site.tab.revision || trail.past.len == 0 {
+        return
+    }
+    let earlier = trail.past[trail.past.len - 1]
+    let _ = trail.past.pop()
+    trail.weight -= earlier.len
+    trail.present = earlier
+    trail.box = none
+    ui.set_text_area_selections(site.cx, editor_key(site.tab.id), earlier)
+}

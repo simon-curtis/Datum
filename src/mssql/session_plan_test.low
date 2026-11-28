@@ -1,0 +1,198 @@
+import core
+import std/sql
+import std/testing
+
+const plan_on = "SET SHOWPLAN_XML ON"
+const plan_off = "SET SHOWPLAN_XML OFF"
+
+fn plan_dialect() -> sql.Dialect {
+    let types = sql.ColumnTypes { boolean: "", small: "", medium: "", large: "", unsigned_large: "", single: "", double: "", text: "", short_text: "", binary: "", enumeration: "", document: "", identity: "" }
+    let lock = sql.Lock { key: sql.LockKey.Absent, acquire: "", release: "" }
+    sql.Dialect { system: "fake", default_port: 0, placeholder_prefix: "@", numbered_placeholders: true, open_quote: 34, close_quote: 34, key_return: sql.KeyReturn.Skipped, paging: sql.Paging.Limit, types, upsert: sql.Upsert.Absent, table_guard: sql.TableGuard.IfNotExists, lock, begin_write: "" }
+}
+
+fn plan_column() -> sql.Column {
+    sql.Column { name: "", kind: "nvarchar", precision: 0, scale: 0, length: 0, table: 0, number: 0 }
+}
+
+fn plan_recorded(sent: chan[str], statement: str) {
+    select {
+        sent <- statement => {}
+        else => {}
+    }
+}
+
+fn plan_drained(sent: chan[str]) -> str[] {
+    var statements: str[] = []
+    for {
+        select {
+            statement = <-sent => {
+                statements.push(statement ?? "")
+            }
+            else => return statements
+        }
+    }
+}
+
+fn plan_connection(sent: chan[str], on_sent: fn(str) -> bool) -> sql.Connection {
+    let query = fn(statement: str, parameters: sql.Value[]) -> sql.Rows ! sql.Error {
+        sql.Rows { columns: [plan_column()], rows: [[sql.Value.Text("master")]], count: 1 }
+    }
+    let each = fn(statement: str, parameters: sql.Value[], visit: fn(sql.Column[], sql.Value[]) -> bool) ! sql.Error {
+    }
+    let stream = fn(statement: str, parameters: sql.Value[], visit: fn(sql.Event) -> bool) ! sql.Error {
+        plan_recorded(sent, statement)
+        if !on_sent(statement) {
+            fail sql.Error.Server([sql.Diagnostic { level: sql.Level.Failure, code: "50000", message: "refused" }])
+        }
+        visit(sql.Event.Done(none))
+    }
+    let execute = fn(statement: str, parameters: sql.Value[]) -> i64 ! sql.Error {
+        plan_recorded(sent, statement)
+        if !on_sent(statement) {
+            fail sql.Error.Server([sql.Diagnostic { level: sql.Level.Failure, code: "50000", message: "refused" }])
+        }
+        0
+    }
+    let describe = fn(statement: str) -> sql.Description ! sql.Error {
+        sql.Description { columns: [], parameters: [] }
+    }
+    let on_notice = fn(receive: fn(sql.Notice)) {
+    }
+    let transaction = fn() ! sql.Error {
+    }
+    let nothing = fn() {
+    }
+    let handle = sql.ConnectionHandle { dialect: plan_dialect(), query, each, stream, execute, describe, stream_prepared: stream, cancel: nothing, on_notice, begin: transaction, commit: transaction, rollback: transaction, close: nothing }
+    sql.Connection { handle }
+}
+
+fn plan_session(sent: chan[str], on_sent: fn(str) -> bool) -> Session ! SessionError {
+    session_through(fn() -> sql.Connection ! SessionError {
+        plan_connection(sent, on_sent)
+    }, false)
+}
+
+fn plan_script() -> Batch[] {
+    [batch_of(plan_on, 1), batch_of("SELECT 1", 1), batch_of("SELECT 2", 1), batch_of(plan_off, 1)]
+}
+
+fn test_a_planned_run_cancelled_before_its_closing_batch_does_not_leave_the_session_planning(t: *testing.T) {
+    let sent = chan[str](32)
+    let cancel = core.new_cancel()
+    let hook = fn(statement: str) -> bool {
+        if statement == "SELECT 1" {
+            core.cancel_request(cancel)
+        }
+        true
+    }
+    using session = plan_session(sent, hook) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    let output = core.new_output()
+    defer core.release_output(output)
+    let outcome = session_run_planned(session, "SHOWPLAN_XML", plan_script(), output, cancel)
+    t.equal(outcome, core.Outcome.Cancelled(1))
+    t.equal_slice(plan_drained(sent), [plan_on, "SELECT 1", plan_off])
+    let next = core.new_output()
+    defer core.release_output(next)
+    session_run(session, [batch_of("SELECT 3", 1)], next, core.new_cancel())
+    t.equal_slice(plan_drained(sent), ["SELECT 3"])
+}
+
+fn plan_off_refused_once(cancel: *core.Cancel) -> fn(str) -> bool {
+    let refusals = chan[bool](1)
+    refusals <- true
+    fn(statement: str) -> bool {
+        if statement == "SELECT 1" {
+            core.cancel_request(cancel)
+        }
+        if statement == plan_off {
+            select {
+                <-refusals => return false
+                else => {}
+            }
+        }
+        true
+    }
+}
+
+fn test_a_setting_that_could_not_be_switched_off_is_switched_off_before_a_transaction_ends(t: *testing.T) {
+    let sent = chan[str](32)
+    let cancel = core.new_cancel()
+    using session = plan_session(sent, plan_off_refused_once(cancel)) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    let output = core.new_output()
+    defer core.release_output(output)
+    session_run_planned(session, "SHOWPLAN_XML", plan_script(), output, cancel)
+    plan_drained(sent)
+    session_end_transaction(session, false) catch {
+        e => t.fatal(describe_session_error(e))
+    }
+    t.equal_slice(plan_drained(sent), [plan_off, "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION"])
+}
+fn test_a_setting_that_could_not_be_switched_off_is_switched_off_before_the_next_run(t: *testing.T) {
+    let sent = chan[str](32)
+    let cancel = core.new_cancel()
+    using session = plan_session(sent, plan_off_refused_once(cancel)) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    let output = core.new_output()
+    defer core.release_output(output)
+    session_run_planned(session, "SHOWPLAN_XML", plan_script(), output, cancel)
+    t.equal_slice(plan_drained(sent), [plan_on, "SELECT 1", plan_off])
+    let next = core.new_output()
+    defer core.release_output(next)
+    session_run(session, [batch_of("SELECT 3", 1)], next, core.new_cancel())
+    t.equal_slice(plan_drained(sent), [plan_off, "SELECT 3"])
+}
+
+fn test_a_planned_run_that_completes_sends_nothing_after_its_own_batches(t: *testing.T) {
+    let sent = chan[str](32)
+    let hook = fn(statement: str) -> bool { true }
+    using session = plan_session(sent, hook) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    let output = core.new_output()
+    defer core.release_output(output)
+    let outcome = session_run_planned(session, "SHOWPLAN_XML", plan_script(), output, core.new_cancel())
+    t.equal(outcome, core.Outcome.Completed)
+    t.equal_slice(plan_drained(sent), [plan_on, "SELECT 1", "SELECT 2", plan_off])
+    let next = core.new_output()
+    defer core.release_output(next)
+    session_run(session, [batch_of("SELECT 3", 1)], next, core.new_cancel())
+    t.equal_slice(plan_drained(sent), ["SELECT 3"])
+}
+
+fn test_a_planned_run_whose_batch_fails_still_switches_the_setting_off_and_the_next_run_sends_only_its_own_batches(t: *testing.T) {
+    let sent = chan[str](32)
+    let hook = fn(statement: str) -> bool { statement != "SELECT 1" }
+    using session = plan_session(sent, hook) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    let output = core.new_output()
+    defer core.release_output(output)
+    let outcome = session_run_planned(session, "SHOWPLAN_XML", plan_script(), output, core.new_cancel())
+    t.equal(outcome, core.Outcome.Completed)
+    t.equal_slice(plan_drained(sent), [plan_on, "SELECT 1", "SELECT 2", plan_off])
+    let next = core.new_output()
+    defer core.release_output(next)
+    session_run(session, [batch_of("SELECT 3", 1)], next, core.new_cancel())
+    t.equal_slice(plan_drained(sent), ["SELECT 3"])
+}

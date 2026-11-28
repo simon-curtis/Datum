@@ -1,0 +1,453 @@
+import std/file
+import std/os
+import std/path
+import std/testing
+import std/text
+import std/time
+import std/unicode
+
+fn shown(found: Problem[]) -> str[] {
+    var lines: str[] = []
+    for problem in found {
+        lines.push("{problem.line}:{problem.start}-{problem.end} {problem.message}")
+    }
+    lines
+}
+
+fn tsql_problems(body: str) -> str[] {
+    shown(problems(source_of(body), Dialect.TSql))
+}
+
+fn postgres_problems(body: str) -> str[] {
+    shown(problems(source_of(body), Dialect.Postgres))
+}
+
+fn none_found() -> str[] {
+    []
+}
+
+fn test_tsql_string_never_closed_is_reported_at_its_quote(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT 'abc\nFROM t"), ["0:7-8 String is never closed"])
+    t.equal_slice(tsql_problems("SELECT 1\nSELECT 'a''b\nGO\nSELECT 2"), ["1:7-8 String is never closed"])
+}
+
+fn test_tsql_national_string_never_closed_is_reported_at_n_and_quote(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT n'abc"), ["0:7-9 String is never closed"])
+}
+
+fn test_tsql_bracketed_name_never_closed_is_reported_at_its_bracket(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT [abc\nFROM t"), ["0:7-8 [ is never closed"])
+}
+
+fn test_tsql_quoted_name_never_closed_is_reported_at_its_quote(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT \"abc"), ["0:7-8 \" is never closed"])
+}
+
+fn test_tsql_block_comment_never_closed_is_reported_at_its_opening(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT 1\n  /* a\nb\nc"), ["1:2-4 Comment is never closed"])
+    t.equal_slice(tsql_problems("/* a /* b */ c"), ["0:0-2 Comment is never closed"])
+}
+
+fn test_an_unclosed_token_hides_the_pairing_it_swallowed(t: *testing.T) {
+    t.equal_slice(tsql_problems("BEGIN\nSELECT (1\n/* END"), ["2:0-2 Comment is never closed"])
+}
+
+fn test_tsql_close_paren_without_open_is_reported(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT 1)"), ["0:8-9 ) has no matching ("])
+    t.equal_slice(tsql_problems("SELECT (1))\nSELECT 2)"), ["0:10-11 ) has no matching (", "1:8-9 ) has no matching ("])
+}
+
+fn test_tsql_open_paren_never_closed_is_reported(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT (1\nFROM t"), ["0:7-8 ( is never closed"])
+    t.equal_slice(tsql_problems("SELECT ((1)"), ["0:7-8 ( is never closed"])
+}
+
+fn test_tsql_parens_balance_within_each_batch(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT (1\nGO\nSELECT 2)"), ["0:7-8 ( is never closed", "2:8-9 ) has no matching ("])
+}
+
+fn test_tsql_parens_in_strings_comments_and_names_do_not_count(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT '(', ')', [a(], \"b)\" -- (\n/* ) */ FROM t"), none_found())
+}
+
+fn test_tsql_begin_without_end_is_reported_at_begin(t: *testing.T) {
+    t.equal_slice(tsql_problems("IF 1 = 1\nBEGIN\n  SELECT 1"), ["1:0-5 BEGIN has no END"])
+    t.equal_slice(tsql_problems("BEGIN\nBEGIN\nEND"), ["0:0-5 BEGIN has no END"])
+}
+
+fn test_tsql_case_without_end_is_reported_at_case(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT CASE WHEN 1 = 1 THEN 2\nFROM t"), ["0:7-11 CASE has no END"])
+}
+
+fn test_tsql_end_without_open_block_is_reported(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT 1\nEND"), ["1:0-3 END has no BEGIN or CASE"])
+    t.equal_slice(tsql_problems("BEGIN\nEND\nEND"), ["2:0-3 END has no BEGIN or CASE"])
+}
+
+fn test_tsql_end_try_and_end_catch_without_open_block_are_reported(t: *testing.T) {
+    t.equal_slice(tsql_problems("END TRY"), ["0:0-3 END TRY has no BEGIN TRY"])
+    t.equal_slice(tsql_problems("END CATCH"), ["0:0-3 END CATCH has no BEGIN CATCH"])
+}
+
+fn test_tsql_end_try_closing_the_wrong_kind_is_reported(t: *testing.T) {
+    t.equal_slice(tsql_problems("BEGIN\nSELECT 1\nEND TRY"), ["2:0-3 END TRY does not close BEGIN"])
+    t.equal_slice(tsql_problems("BEGIN CATCH\nSELECT 1\nEND TRY"), ["2:0-3 END TRY does not close BEGIN CATCH"])
+}
+
+fn test_tsql_end_catch_closing_the_wrong_kind_is_reported(t: *testing.T) {
+    t.equal_slice(tsql_problems("BEGIN TRY\nSELECT 1\nEND CATCH"), ["2:0-3 END CATCH does not close BEGIN TRY"])
+}
+
+fn test_tsql_try_and_catch_blocks_left_open_are_reported(t: *testing.T) {
+    t.equal_slice(tsql_problems("BEGIN TRY\nSELECT 1"), ["0:0-5 BEGIN TRY has no END TRY"])
+    t.equal_slice(tsql_problems("BEGIN TRY\nEND TRY\nBEGIN CATCH\nSELECT 1"), ["2:0-5 BEGIN CATCH has no END CATCH"])
+}
+
+fn test_tsql_blocks_pair_within_a_batch_only(t: *testing.T) {
+    t.equal_slice(tsql_problems("BEGIN\nGO\nEND"), ["0:0-5 BEGIN has no END", "2:0-3 END has no BEGIN or CASE"])
+}
+
+fn test_tsql_nested_blocks_with_case_inside_begin_are_accepted(t: *testing.T) {
+    let body = "IF 1 = 1\nBEGIN\n  SELECT CASE WHEN a = 1 THEN CASE WHEN b = 2 THEN 3 END ELSE 4 END AS x\n  IF 2 = 2 BEGIN SELECT 1 END ELSE BEGIN SELECT 2 END\nEND"
+    t.equal_slice(tsql_problems(body), none_found())
+}
+
+fn test_tsql_try_catch_is_accepted(t: *testing.T) {
+    let body = "BEGIN TRY\n  BEGIN\n    SELECT 1\n  END\nEND TRY\nBEGIN CATCH\n  SELECT ERROR_NUMBER()\nEND CATCH"
+    t.equal_slice(tsql_problems(body), none_found())
+}
+
+fn test_tsql_begin_forms_without_a_partner_are_accepted(t: *testing.T) {
+    t.equal_slice(tsql_problems("BEGIN TRAN\nSELECT 1"), none_found())
+    t.equal_slice(tsql_problems("begin transaction t1\nSELECT 1"), none_found())
+    t.equal_slice(tsql_problems("BEGIN DISTRIBUTED TRANSACTION"), none_found())
+    t.equal_slice(tsql_problems("BEGIN DIALOG @h FROM SERVICE a TO SERVICE 'b'"), none_found())
+    t.equal_slice(tsql_problems("BEGIN CONVERSATION TIMER (@h) TIMEOUT = 5"), none_found())
+    t.equal_slice(tsql_problems("END CONVERSATION @h"), none_found())
+    t.equal_slice(tsql_problems("BEGIN -- go\n  /* now */ TRAN"), none_found())
+}
+
+fn test_tsql_begin_atomic_opens_a_block(t: *testing.T) {
+    t.equal_slice(tsql_problems("BEGIN ATOMIC WITH (LANGUAGE = N'English')\nEND"), none_found())
+    t.equal_slice(tsql_problems("BEGIN ATOMIC WITH (LANGUAGE = N'English')\nSELECT 1"), ["0:0-5 BEGIN has no END"])
+}
+
+fn test_tsql_case_end_followed_by_an_alias_that_names_a_block_word_is_accepted(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT CASE WHEN 1 = 1 THEN 2 END Conversation, 1"), none_found())
+    t.equal_slice(tsql_problems("BEGIN\nSELECT CASE WHEN 1 = 1 THEN 2 END try\nEND"), none_found())
+}
+
+fn test_tsql_generated_always_columns_that_end_with_end_are_not_block_closers(t: *testing.T) {
+    let body = "IF 1 = 1\nBEGIN\nCREATE TABLE t (a int, f datetime2 GENERATED ALWAYS AS ROW START NOT NULL, e datetime2 GENERATED ALWAYS AS ROW END NOT NULL, i bigint GENERATED ALWAYS AS TRANSACTION_ID END HIDDEN)\nEND"
+    t.equal_slice(tsql_problems(body), none_found())
+    t.equal_slice(tsql_problems("BEGIN\nSELECT 1 AS Row\nEND"), none_found())
+}
+
+fn test_tsql_plain_end_over_an_open_try_is_accepted(t: *testing.T) {
+    t.equal_slice(tsql_problems("BEGIN TRY\nEND"), none_found())
+}
+
+fn test_tsql_block_words_after_a_dot_or_in_names_are_ignored(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT t.End, t.Begin, [End], \"Case\", @end, #begin FROM t"), none_found())
+}
+
+fn test_tsql_go_inside_a_string_or_comment_does_not_split_a_batch(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT 'a\nGO\nb'\nGO\nSELECT (1)"), none_found())
+    t.equal_slice(tsql_problems("BEGIN\n/*\nGO\n*/\nEND"), none_found())
+}
+
+fn test_tsql_strings_spanning_lines_are_accepted(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT 'one (\ntwo ) BEGIN\nthree'\nSELECT [a\nb]"), none_found())
+}
+
+fn test_tsql_sqlcmd_lines_are_ignored(t: *testing.T) {
+    let body = ":setvar Name 'it's (\n  :r \"c:\\a (b.sql\"\nSELECT (1)\n:on error exit\nBEGIN\nEND\n   :ONERROR IGNORE"
+    t.equal_slice(tsql_problems(body), none_found())
+}
+
+fn test_tsql_a_line_starting_with_two_colons_is_not_sqlcmd(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT\n::fn_virtualfilestats(1, 1)\n)"), ["2:0-1 ) has no matching ("])
+}
+
+fn test_tsql_sqlcmd_lookalikes_inside_a_string_are_content(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT '\n:r (\n'"), none_found())
+    t.equal_slice(tsql_problems("SELECT '\n:r ("), ["0:7-8 String is never closed"])
+}
+
+fn test_tsql_problems_report_the_line_in_the_whole_source_for_each_batch(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT 1\n\nGO\n\n\nSELECT (\nGO\nSELECT 2\nGO 5\nBEGIN"), ["5:7-8 ( is never closed", "9:0-5 BEGIN has no END"])
+}
+
+fn test_tsql_crlf_and_non_ascii_text_keep_byte_columns(t: *testing.T) {
+    t.equal_slice(tsql_problems("SELECT 'é', (\r\nFROM t"), ["0:13-14 ( is never closed"])
+}
+
+fn test_tsql_empty_and_blank_sources_have_no_problems(t: *testing.T) {
+    t.equal_slice(tsql_problems(""), none_found())
+    t.equal_slice(tsql_problems("\n  \nGO\n\n"), none_found())
+}
+
+fn test_postgres_string_never_closed_is_reported_at_its_quote(t: *testing.T) {
+    t.equal_slice(postgres_problems("SELECT 'abc;\nSELECT 1;"), ["0:7-8 String is never closed"])
+}
+
+fn test_postgres_escape_string_never_closed_is_reported_at_e_and_quote(t: *testing.T) {
+    t.equal_slice(postgres_problems("SELECT E'abc\\'"), ["0:7-9 String is never closed"])
+}
+
+fn test_postgres_quoted_name_never_closed_is_reported_at_its_quote(t: *testing.T) {
+    t.equal_slice(postgres_problems("SELECT \"abc"), ["0:7-8 \" is never closed"])
+}
+
+fn test_postgres_dollar_quoted_body_never_closed_is_reported_at_its_tag(t: *testing.T) {
+    t.equal_slice(postgres_problems("SELECT 1;\nDO $body$ BEGIN\nEND"), ["1:3-9 Dollar-quoted string is never closed"])
+    t.equal_slice(postgres_problems("SELECT $$abc"), ["0:7-9 Dollar-quoted string is never closed"])
+}
+
+fn test_postgres_block_comment_never_closed_is_reported_at_its_opening(t: *testing.T) {
+    t.equal_slice(postgres_problems("SELECT 1; /* a\nb"), ["0:10-12 Comment is never closed"])
+}
+
+fn test_postgres_close_paren_without_open_is_reported(t: *testing.T) {
+    t.equal_slice(postgres_problems("SELECT 1);\nSELECT (2));"), ["0:8-9 ) has no matching (", "1:10-11 ) has no matching ("])
+}
+
+fn test_postgres_open_paren_never_closed_is_reported(t: *testing.T) {
+    t.equal_slice(postgres_problems("SELECT (1;\nSELECT 2"), ["0:7-8 ( is never closed"])
+}
+
+fn test_postgres_columns_on_a_statements_first_line_count_from_the_line_start(t: *testing.T) {
+    t.equal_slice(postgres_problems("SELECT 1; SELECT (\nFROM t; SELECT 2)"), ["0:17-18 ( is never closed", "1:16-17 ) has no matching ("])
+}
+
+fn test_postgres_case_without_end_is_reported_at_case(t: *testing.T) {
+    t.equal_slice(postgres_problems("SELECT 1;\nSELECT CASE WHEN a THEN 1\nFROM t;"), ["1:7-11 CASE has no END"])
+}
+
+fn test_postgres_end_without_case_is_reported(t: *testing.T) {
+    t.equal_slice(postgres_problems("SELECT 1 END;"), ["0:9-12 END has no CASE"])
+}
+
+fn test_postgres_a_statement_that_starts_with_end_is_a_commit(t: *testing.T) {
+    t.equal_slice(postgres_problems("BEGIN;\nSELECT 1;\nEND;"), none_found())
+    t.equal_slice(postgres_problems("BEGIN;\nSELECT 1;\n-- done\nend transaction;"), none_found())
+    t.equal_slice(postgres_problems("END"), none_found())
+}
+
+fn test_postgres_case_end_pairs_are_accepted(t: *testing.T) {
+    t.equal_slice(postgres_problems("SELECT CASE WHEN a THEN CASE WHEN b THEN 1 END ELSE 2 END FROM t;\nSELECT 2;"), none_found())
+}
+
+fn test_postgres_begin_is_not_checked(t: *testing.T) {
+    t.equal_slice(postgres_problems("BEGIN;\nBEGIN ISOLATION LEVEL SERIALIZABLE;\nSELECT 1"), none_found())
+    t.equal_slice(postgres_problems("CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC END;"), none_found())
+}
+
+fn test_postgres_dollar_bodies_with_semicolons_and_parens_are_accepted(t: *testing.T) {
+    let body = "CREATE FUNCTION f() RETURNS void AS $fn$\nBEGIN\n  PERFORM (1;\n  IF x THEN END IF;\n  RAISE NOTICE ')';\nEND;\n$fn$ LANGUAGE plpgsql;\nSELECT $$ ( ; END $$;"
+    t.equal_slice(postgres_problems(body), none_found())
+}
+
+fn test_postgres_semicolons_in_strings_and_comments_do_not_split_statements(t: *testing.T) {
+    t.equal_slice(postgres_problems("SELECT ';', E'\\';', \";\" -- ;\n, (1 /* ; */ + 2);"), none_found())
+}
+
+fn test_postgres_a_rule_with_a_parenthesised_action_list_is_accepted(t: *testing.T) {
+    t.equal_slice(postgres_problems("CREATE RULE r AS ON INSERT TO t DO ALSO (INSERT INTO a VALUES (1); INSERT INTO b VALUES (2));"), none_found())
+}
+
+fn test_postgres_a_replaced_rule_keeps_its_unit_while_a_parenthesis_is_open(t: *testing.T) {
+    t.equal_slice(postgres_problems("create or replace rule r as on insert to t do (select 1;\nselect 2;"), ["0:46-47 ( is never closed"])
+}
+
+fn test_postgres_a_parenthesis_left_open_outside_a_rule_ends_at_the_semicolon(t: *testing.T) {
+    t.equal_slice(postgres_problems("SELECT (1;\nSELECT 2)"), ["0:7-8 ( is never closed", "1:8-9 ) has no matching ("])
+}
+
+fn test_postgres_psql_meta_command_lines_are_ignored(t: *testing.T) {
+    let body = "\\set name 'it's (\n  \\echo ) ; BEGIN\nSELECT (1);\n\\connect db\nSELECT 2; \\gset"
+    t.equal_slice(postgres_problems(body), none_found())
+}
+
+fn test_postgres_copy_data_up_to_the_terminator_line_is_not_checked(t: *testing.T) {
+    let body = "COPY t (a, b) FROM stdin;\n1\tit's (\n$$\n2\t) END\n\\.\nSELECT (1;\n"
+    t.equal_slice(postgres_problems(body), ["5:7-8 ( is never closed"])
+}
+
+fn test_postgres_a_copy_to_stdout_statement_still_splits_normally(t: *testing.T) {
+    t.equal_slice(postgres_problems("COPY t TO stdout;\nSELECT (1;"), ["1:7-8 ( is never closed"])
+}
+
+fn test_a_cached_unit_is_checked_once_and_an_edit_checks_only_the_changed_batch(t: *testing.T) {
+    let cache = checker()
+    let first = source_of("SELECT (1\nGO\nSELECT 2\nGO\nBEGIN\nSELECT 3")
+    t.equal_slice(shown(checked(cache, first, Dialect.TSql)), ["0:7-8 ( is never closed", "4:0-5 BEGIN has no END"])
+    t.equal(cache.units_checked, 3)
+
+    t.equal_slice(shown(checked(cache, first, Dialect.TSql)), ["0:7-8 ( is never closed", "4:0-5 BEGIN has no END"])
+    t.equal(cache.units_checked, 3)
+
+    let edited = source_of("SELECT (1\nGO\nSELECT 22\nGO\nBEGIN\nSELECT 3")
+    t.equal_slice(shown(checked(cache, edited, Dialect.TSql)), ["0:7-8 ( is never closed", "4:0-5 BEGIN has no END"])
+    t.equal(cache.units_checked, 4)
+}
+
+fn test_a_cached_unit_that_moves_is_reported_on_its_new_line(t: *testing.T) {
+    let cache = checker()
+    t.equal_slice(shown(checked(cache, source_of("SELECT 1\nGO\nSELECT (1"), Dialect.TSql)), ["2:7-8 ( is never closed"])
+    t.equal(cache.units_checked, 2)
+    let moved = source_of("SELECT 0\nGO\nSELECT 1\nGO\nSELECT (1")
+    t.equal_slice(shown(checked(cache, moved, Dialect.TSql)), ["4:7-8 ( is never closed"])
+    t.equal(cache.units_checked, 3)
+}
+
+fn test_a_cached_unit_that_moves_to_the_middle_of_a_line_is_reported_at_its_new_column(t: *testing.T) {
+    let cache = checker()
+    t.equal_slice(shown(checked(cache, source_of("SELECT (1;"), Dialect.Postgres)), ["0:7-8 ( is never closed"])
+    t.equal_slice(shown(checked(cache, source_of("SELECT 1;\nSELECT 2; SELECT (1;"), Dialect.Postgres)), ["1:17-18 ( is never closed"])
+}
+
+fn test_a_unit_not_seen_in_the_latest_call_is_dropped_from_the_cache(t: *testing.T) {
+    let cache = checker()
+    let both = source_of("SELECT (1\nGO\nSELECT 2)")
+    let one = source_of("SELECT (1\nGO\n")
+    checked(cache, both, Dialect.TSql)
+    t.equal(cache.units_checked, 2)
+    checked(cache, one, Dialect.TSql)
+    t.equal(cache.units_checked, 2)
+    checked(cache, both, Dialect.TSql)
+    t.equal(cache.units_checked, 3)
+}
+
+fn test_the_same_text_in_two_dialects_is_cached_separately(t: *testing.T) {
+    let cache = checker()
+    let body = source_of("SELECT 1)")
+    checked(cache, body, Dialect.TSql)
+    checked(cache, body, Dialect.Postgres)
+    t.equal(cache.units_checked, 2)
+}
+
+fn test_repeated_batches_share_one_cache_entry(t: *testing.T) {
+    let cache = checker()
+    let repeated = source_of("SET NOCOUNT ON\nGO\nSET NOCOUNT ON\nGO\nSET NOCOUNT ON\n")
+    t.equal_slice(shown(checked(cache, repeated, Dialect.TSql)), none_found())
+    t.equal(cache.units_checked, 1)
+}
+
+fn stopping_after(checks: i64) -> fn() -> bool {
+    var left = checks
+    fn() -> bool {
+        left -= 1
+        left > 0
+    }
+}
+
+fn test_a_check_that_is_told_to_stop_returns_nothing_and_keeps_the_units_it_checked(t: *testing.T) {
+    let cache = checker()
+    let source = source_of("SELECT 1\nGO\nSELECT 2\nGO\nSELECT 3\nGO\nSELECT 4\n")
+    let lines = lines_of(source, Dialect.TSql)
+    t.is_true(checked_lines(cache, lines, Dialect.TSql, stopping_after(4)) == none)
+    let stopped_at = cache.units_checked
+    t.is_true(stopped_at >= 1 && stopped_at < 4)
+    t.equal_slice(shown(checked(cache, source, Dialect.TSql)), none_found())
+    t.equal(cache.units_checked, 4)
+}
+
+fn is_sql_file(name: str) -> bool {
+    text.lower(path.ext(name)) == ".sql"
+}
+
+fn sql_files_under(root: str) -> str[] {
+    if file.is_file(root) {
+        return [root]
+    }
+    var found: str[] = []
+    file.walk(root, fn(visit: file.Visit) -> file.Step {
+        if visit.regular && is_sql_file(visit.name) {
+            found.push(visit.path)
+        }
+        file.Step.Continue
+    }) catch {
+        e => return found
+    }
+    found
+}
+
+fn utf8_text_of(location: str) -> str? {
+    let data = file.read_file(location) catch {
+        e => return none
+    }
+    var body = data
+    if data.len >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+        body = data[3..]
+    }
+    let content = str(body)
+    if !unicode.utf8_valid(content) {
+        return none
+    }
+    if body.len >= 2 && (body[0] == 0xFF && body[1] == 0xFE || body[0] == 0xFE && body[1] == 0xFF) {
+        return none
+    }
+    some(content)
+}
+
+fn test_every_sql_file_under_the_corpus_has_no_tsql_problems(t: *testing.T) {
+    let root = os.env("DATUM_CHECK_CORPUS") ?? ""
+    if root.len == 0 {
+        t.skip("needs DATUM_CHECK_CORPUS, a folder or a .sql file to check as T-SQL")
+    }
+    var reports: str[] = []
+    var checked_files = 0
+    var skipped_files = 0
+    var lines_checked = 0
+    for location in sql_files_under(root) {
+        match utf8_text_of(location) {
+            some(content) => {
+                let source = source_of(content)
+                checked_files += 1
+                lines_checked += line_count(source)
+                for problem in problems(source, Dialect.TSql) {
+                    reports.push("{location}:{problem.line + 1}:{problem.start + 1} {problem.message}")
+                }
+            }
+            none => {
+                skipped_files += 1
+            }
+        }
+    }
+    t.log("checked {checked_files} files, {lines_checked} lines; skipped {skipped_files} that are not UTF-8 text")
+    t.fatal_if(reports.len > 0, "{reports.len} problems:\n{text.join(reports, "\n")}")
+}
+
+fn test_the_timing_file_checks_cold_within_two_seconds_and_an_edit_rechecks_one_batch(t: *testing.T) {
+    let location = os.env("DATUM_CHECK_TIMING") ?? ""
+    if location.len == 0 {
+        t.skip("needs DATUM_CHECK_TIMING, the path of a large T-SQL file")
+    }
+    let content = utf8_text_of(location) ?? ""
+    t.fatal_if(content.len == 0, "{location} cannot be read as UTF-8 text")
+    let source = source_of(content)
+    let middle = line_start(source, line_count(source) / 2)
+    let edited = source_of("{content[..middle]}-- edited\n{content[middle..]}")
+
+    let cold_started = time.monotonic()
+    let cold = problems(source, Dialect.TSql)
+    let cold_ms = (time.monotonic() - cold_started) / 1_000_000
+    t.log("cold check of {line_count(source)} lines: {cold_ms} ms, {cold.len} problems")
+    t.is_true(cold_ms <= 2000)
+
+    let cache = checker()
+    checked(cache, source, Dialect.TSql)
+    let primed = cache.units_checked
+    let again_started = time.monotonic()
+    checked(cache, source, Dialect.TSql)
+    let again_ms = (time.monotonic() - again_started) / 1_000_000
+    t.log("unchanged re-check: {again_ms} ms, {cache.units_checked - primed} units re-checked")
+
+    let edit_started = time.monotonic()
+    checked(cache, edited, Dialect.TSql)
+    let edit_ms = (time.monotonic() - edit_started) / 1_000_000
+    t.log("re-check after a one-line edit: {edit_ms} ms, {cache.units_checked - primed} units re-checked of {primed}")
+    t.equal(cache.units_checked - primed, 1)
+    t.is_true(edit_ms < cold_ms)
+}

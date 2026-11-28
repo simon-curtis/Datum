@@ -1,0 +1,94 @@
+import std/file
+import std/filepath
+import std/io
+import std/os
+import std/ssh/key
+import std/text
+import std/time
+
+struct Probe {
+    refusal: str?
+    keyed: bool
+}
+
+fn new_probe() -> *Probe {
+    new(Probe { refusal: none, keyed: false })
+}
+
+fn host_verifier(jump: Jump, probe: *Probe) -> fn(key.PublicKey) -> bool {
+    fn(offered) {
+        probe.keyed = true
+        match refusal_for(jump, offered) {
+            some(reason) => {
+                probe.refusal = some(reason)
+                false
+            }
+            none => true
+        }
+    }
+}
+
+fn known_hosts_path(jump: Jump) -> str? {
+    if jump.known_hosts.len > 0 {
+        return jump.known_hosts
+    }
+    let home = os.home_dir() ?? return none
+    filepath.join([home, ".ssh", "known_hosts"])
+}
+
+fn read_known_hosts(location: str) -> str ! io.Error {
+    if !file.exists(location) {
+        return ""
+    }
+    file.read_text(location)?
+}
+
+fn refusal_for(jump: Jump, offered: key.PublicKey) -> str? {
+    if offered.certificate != none {
+        return some("{jump.host} offered a host certificate, which Datum does not check; it needs a plain host key")
+    }
+    let location = known_hosts_path(jump) ?? return some("known_hosts could not be read: the home directory is not known")
+    let data = read_known_hosts(location) catch {
+        error => return some("known_hosts could not be read: {io_reason(error)}")
+    }
+    let entries = key.parse_known_hosts(data) catch {
+        error => return some("known_hosts could not be read: {key_reason(error)}")
+    }
+    match key.check_host_key(entries, jump.host, jump.port, offered, time.now()) {
+        Trusted => none
+        Unknown => record_host_key(jump, location, data, offered)
+        Mismatch => {
+            let line = conflicting_line(jump, data, offered)
+            some("{jump.host}'s host key differs from the one on line {line} of known_hosts, so the connection was refused")
+        }
+        Revoked => some("{jump.host}'s host key is revoked in known_hosts, so the connection was refused")
+    }
+}
+
+fn conflicting_line(jump: Jump, data: str, offered: key.PublicKey) -> i64 {
+    let lines = text.lines(data)
+    for at in 0..lines.len {
+        let entries = key.parse_known_hosts(lines[at]) catch {
+            error => continue
+        }
+        if key.check_host_key(entries, jump.host, jump.port, offered, time.now()) == key.HostStatus.Mismatch {
+            return at + 1
+        }
+    }
+    0
+}
+
+fn append_line(location: str, existing: str, line: str) ! io.Error {
+    let separator = if existing.len > 0 && existing[existing.len - 1] != '\n' { "\n" } else { "" }
+    file.mkdir_all(filepath.dir(location))?
+    using out = file.append(location)?
+    file.write_str(out, "{separator}{line}\n")?
+}
+
+fn record_host_key(jump: Jump, location: str, existing: str, offered: key.PublicKey) -> str? {
+    let line = key.known_hosts_line(jump.host, jump.port, offered, [])
+    append_line(location, existing, line) catch {
+        error => return some("{jump.host}'s host key could not be recorded in known_hosts: {io_reason(error)}")
+    }
+    none
+}

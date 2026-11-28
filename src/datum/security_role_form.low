@@ -1,0 +1,273 @@
+import core
+import islands = std/ui/islands
+import mssql
+import std/slices
+import std/text
+import std/ui
+
+pub const security_role_dialog_id: str = "security-role-dialog"
+pub const security_role_name_id: str = "security-role-name"
+pub const security_role_owner_id: str = "security-role-owner"
+pub const security_role_drop_dialog_id: str = "security-role-drop-dialog"
+
+/// A server role, when `database` is blank, or a database role of `database`. `fixed` roles take member changes only.
+pub struct SecurityRoleModel {
+    pub database: str
+    pub creating: bool
+    pub fixed: bool
+    pub name: str
+    pub owner: str
+    pub members: str[]
+    pub candidates: str[]
+}
+
+pub struct SecurityRoleValues {
+    pub name: str
+    pub owner: str
+    pub members: bool[]
+}
+
+/// What the form for a server role needs from its reads: for a new role the logins and the server roles, and for an existing one the role, its members, the logins and the server roles. None for a role that is gone.
+pub fn security_server_role_model(creating: bool, name: str, tables: core.Table[]) -> SecurityRoleModel? {
+    let shift = if creating { 0 } else { 2 }
+    var owner = ""
+    var fixed = false
+    var members: str[] = []
+    if !creating {
+        if tables[0].rows.len == 0 {
+            return none
+        }
+        owner = security_cell(tables[0].rows[0], 1)
+        fixed = security_flag(tables[0].rows[0], 2)
+        members = security_column(tables[1], 0)
+    }
+    var candidates: str[] = []
+    var sa: str[] = []
+    for row in tables[shift].rows {
+        if security_flag(row, 2) {
+            sa.push(security_cell(row, 0))
+        } else {
+            candidates.push(security_cell(row, 0))
+        }
+    }
+    for row in tables[shift + 1].rows {
+        if !security_flag(row, 1) && security_cell(row, 0) != name {
+            candidates.push(security_cell(row, 0))
+        }
+    }
+    var kept: str[] = []
+    for member in members {
+        if !slices.contains(sa, member) {
+            kept.push(member)
+        }
+    }
+    some(SecurityRoleModel { database: "", creating, fixed, name, owner, members: kept, candidates: security_with(candidates, kept) })
+}
+
+/// What the form for a database role of `database` needs from its reads: for a new role the principals that can join it, and for an existing one the role, its members and those principals. None for a role that is gone.
+pub fn security_database_role_model(creating: bool, database: str, name: str, tables: core.Table[]) -> SecurityRoleModel? {
+    var owner = ""
+    var fixed = false
+    var members: str[] = []
+    var shift = 0
+    if !creating {
+        if tables[0].rows.len == 0 {
+            return none
+        }
+        owner = security_cell(tables[0].rows[0], 1)
+        fixed = security_flag(tables[0].rows[0], 2)
+        members = security_without(security_column(tables[1], 0), mssql.security_database_owner)
+        shift = 2
+    }
+    let candidates = security_without(security_column(tables[shift], 0), name)
+    some(SecurityRoleModel { database, creating, fixed, name, owner, members, candidates: security_with(candidates, members) })
+}
+
+/// The values a role form starts with.
+pub fn security_role_values(model: SecurityRoleModel) -> SecurityRoleValues {
+    SecurityRoleValues { name: model.name, owner: model.owner, members: security_flags_of(model.candidates, model.members) }
+}
+
+/// The role the values describe, as a server role.
+pub fn security_role_server_spec(model: SecurityRoleModel, values: SecurityRoleValues) -> mssql.ServerRoleSpec {
+    let name = if model.creating { text.trim(values.name) } else { model.name }
+    mssql.ServerRoleSpec { name, owner: text.trim(values.owner), members: security_chosen(model.candidates, values.members) }
+}
+
+fn security_role_database_spec(model: SecurityRoleModel, values: SecurityRoleValues) -> mssql.DatabaseRoleSpec {
+    let name = if model.creating { text.trim(values.name) } else { model.name }
+    mssql.DatabaseRoleSpec { database: model.database, name, owner: text.trim(values.owner), members: security_chosen(model.candidates, values.members) }
+}
+
+/// The steps the values save and the reason they cannot save yet.
+pub fn security_role_plan(model: SecurityRoleModel, values: SecurityRoleValues) -> SecurityPlan {
+    var problem: str? = none
+    if model.creating {
+        problem = mssql.security_name_error(values.name, "role")
+    }
+    let server = model.database == ""
+    var steps: mssql.SecurityStep[] = []
+    if server {
+        let spec = security_role_server_spec(model, values)
+        let before = mssql.ServerRoleSpec { name: model.name, owner: model.owner, members: model.members }
+        steps = if model.creating { mssql.security_server_role_create(spec) } else { mssql.security_server_role_alter(before, spec) }
+    } else {
+        let spec = security_role_database_spec(model, values)
+        let before = mssql.DatabaseRoleSpec { database: model.database, name: model.name, owner: model.owner, members: model.members }
+        steps = if model.creating { mssql.security_role_create(spec) } else { mssql.security_role_alter(before, spec) }
+    }
+    SecurityPlan { steps, problem }
+}
+
+fn security_role_with_name(values: SecurityRoleValues, name: str) -> SecurityRoleValues {
+    var next = values
+    next.name = name
+    next
+}
+
+fn security_role_with_owner(values: SecurityRoleValues, owner: str) -> SecurityRoleValues {
+    var next = values
+    next.owner = owner
+    next
+}
+
+fn security_role_with_member(values: SecurityRoleValues, at: i64) -> SecurityRoleValues {
+    var next = values
+    next.members = tree_admin_flipped(values.members, at)
+    next
+}
+
+fn security_role_fields(look: islands.Theme, model: SecurityRoleModel, values: ui.Signal[SecurityRoleValues]) -> ui.Element[] {
+    let current = ui.get(values)
+    var fields: ui.Element[] = []
+    let what = if model.database == "" { "Server role" } else { "Database role" }
+    if model.creating {
+        let edited = fn(entered: str) { ui.update(values, fn(security_role_values: SecurityRoleValues) -> SecurityRoleValues { security_role_with_name(security_role_values, entered) }) }
+        fields.push(islands.form_field(look, security_role_name_id, "{what} name", current.name, "Role name", edited))
+    } else {
+        fields.push(islands.form_caption(look, "{what} {model.name}"))
+    }
+    if !model.fixed {
+        let edited = fn(entered: str) { ui.update(values, fn(security_role_values: SecurityRoleValues) -> SecurityRoleValues { security_role_with_owner(security_role_values, entered) }) }
+        fields.push(islands.form_field(look, security_role_owner_id, "Owner", current.owner, "Owner", edited))
+    }
+    let toggled = fn(at: i64) { ui.update(values, fn(security_role_values: SecurityRoleValues) -> SecurityRoleValues { security_role_with_member(security_role_values, at) }) }
+    fields.push(security_heading(look, "Members"))
+    fields.push(islands.check_group(look, "security-role-members", model.candidates, current.members, toggled))
+    fields
+}
+
+fn security_role_saved(cx: ui.Context, run: fn(TreeStatement), server: str, path: core.Path, model: SecurityRoleModel, values: ui.Signal[SecurityRoleValues]) -> fn() {
+    fn() {
+        let plan = security_role_plan(model, ui.get(values))
+        let after = if model.creating { TreeAfter.Added } else { TreeAfter.Changed }
+        let name = if model.creating { text.trim(ui.get(values).name) } else { model.name }
+        security_saved(cx, run, security_role_dialog_id, server, path, plan.steps, after, "Saved role {mssql.identifier(name)}")
+    }
+}
+
+fn security_role_card(cx: ui.Context, look: islands.Theme, run: fn(TreeStatement), server: str, path: core.Path, model: SecurityRoleModel, values: ui.Signal[SecurityRoleValues]) -> ui.Element {
+    let plan = security_role_plan(model, ui.get(values))
+    let kind = if model.database == "" { "server role" } else { "database role" }
+    let title = if model.creating { "New {kind}" } else { "Properties of the {kind}" }
+    let save = security_role_saved(cx, run, server, path, model, values)
+    security_card(cx, look, security_role_dialog_id, title, "Save", plan, security_role_fields(look, model, values), save)
+}
+
+/// Opens the role form on `model`, saving through `run`.
+pub fn security_role_shown(state: ui.Signal[Shell], run: fn(TreeStatement), server: str, path: core.Path, model: SecurityRoleModel) {
+    let cx = ui.get(state).host.context ?? return
+    let values = ui.signal(cx, security_role_values(model))
+    let card = fn(context: ui.Context, look: islands.Theme) -> ui.Element { security_role_card(context, look, run, server, path, model, values) }
+    let focus = if model.creating { security_role_name_id } else { "" }
+    security_shown(state, security_role_dialog_id, focus, card)
+}
+
+fn security_server_role_read_shown(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path, creating: bool, tables: core.Table[]) {
+    let name = if creating { "" } else { core.path_name(path) }
+    let model = security_server_role_model(creating, name, tables) ?? return security_refused(state, "{name} no longer exists")
+    security_role_shown(state, security_run(state), subject.server, path, model)
+}
+
+fn security_database_role_read_shown(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path, database: str, creating: bool, tables: core.Table[]) {
+    let name = if creating { "" } else { core.path_name(path) }
+    let model = security_database_role_model(creating, database, name, tables) ?? return security_refused(state, "{name} no longer exists")
+    security_role_shown(state, security_run(state), subject.server, path, model)
+}
+
+fn security_server_role_shared_reads() -> str[] {
+    [mssql.security_logins_statement(), mssql.security_server_roles_statement]
+}
+
+/// Opens the form that creates a server role.
+pub fn security_server_role_new_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let shown = fn(tables: core.Table[]) { security_server_role_read_shown(state, subject, path, true, tables) }
+    security_read_opened(state, subject.server, security_server_role_shared_reads(), shown)
+}
+
+/// Opens the form that edits the server role at `path`.
+pub fn security_server_role_edit_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let name = core.path_name(path)
+    let own = [mssql.security_server_role_statement(name), mssql.security_server_role_members_statement(name)]
+    let shown = fn(tables: core.Table[]) { security_server_role_read_shown(state, subject, path, false, tables) }
+    security_read_opened(state, subject.server, slices.concat(own, security_server_role_shared_reads()), shown)
+}
+
+/// Opens the form that creates a database role in the database `path` is in.
+pub fn security_database_role_new_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let database = core.path_database(path) ?? return
+    let shown = fn(tables: core.Table[]) { security_database_role_read_shown(state, subject, path, database, true, tables) }
+    security_read_opened(state, subject.server, [mssql.security_role_candidates_statement(database)], shown)
+}
+
+/// Opens the form that edits the database role at `path`.
+pub fn security_database_role_edit_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let database = core.path_database(path) ?? return
+    let name = core.path_name(path)
+    let reads = [mssql.security_role_statement(database, name), mssql.security_role_members_statement(database, name), mssql.security_role_candidates_statement(database)]
+    let shown = fn(tables: core.Table[]) { security_database_role_read_shown(state, subject, path, database, false, tables) }
+    security_read_opened(state, subject.server, reads, shown)
+}
+
+/// Why the role cannot be dropped, or none: a fixed role cannot, and a role with members cannot until they are removed.
+pub fn security_role_drop_refusal(name: str, fixed: bool, members: str[]) -> str? {
+    if fixed || name == "public" {
+        return some("{name} is a fixed role and cannot be dropped")
+    }
+    if members.len > 0 {
+        return some("{name} still has members: {text.join(members, ", ")}. Remove them in its properties first")
+    }
+    none
+}
+
+fn security_role_drop_shown(state: ui.Signal[Shell], run: fn(TreeStatement), server: str, path: core.Path, tables: core.Table[]) {
+    let name = core.path_name(path)
+    if tables[0].rows.len == 0 {
+        return security_refused(state, "{name} no longer exists")
+    }
+    match security_role_drop_refusal(name, security_flag(tables[0].rows[0], 2), security_column(tables[1], 0)) {
+        some(reason) => return security_refused(state, reason)
+        none => {}
+    }
+    let database = core.path_database(path)
+    var step = mssql.security_server_role_drop(name)
+    if database != none {
+        step = mssql.security_role_drop(database ?? "", name)
+    }
+    security_confirm_opened(state, run, security_role_drop_dialog_id, "Drop role {name}", "Drop", "The server refuses the drop while the role owns a securable", server, path, [step], TreeAfter.Removed, step.shown)
+}
+
+/// Opens the confirm that drops the user-defined server role at `path`.
+pub fn security_server_role_drop_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let name = core.path_name(path)
+    let shown = fn(tables: core.Table[]) { security_role_drop_shown(state, security_run(state), subject.server, path, tables) }
+    security_read_opened(state, subject.server, [mssql.security_server_role_statement(name), mssql.security_server_role_members_statement(name)], shown)
+}
+
+/// Opens the confirm that drops the user-defined database role at `path`.
+pub fn security_database_role_drop_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let database = core.path_database(path) ?? return
+    let name = core.path_name(path)
+    let shown = fn(tables: core.Table[]) { security_role_drop_shown(state, security_run(state), subject.server, path, tables) }
+    security_read_opened(state, subject.server, [mssql.security_role_statement(database, name), mssql.security_role_members_statement(database, name)], shown)
+}

@@ -1,0 +1,419 @@
+import std/math
+
+const max_cost_min: i64 = 256
+const heuristic_min_cost: i64 = 256
+const snake: i64 = 20
+const k_heuristic: i64 = 4
+const max_equal_limit: i64 = 1024
+const scan_window: i64 = 100
+const keep_discard_run: i64 = 4
+const line_max: i64 = 0x7FFF_FFFF_FFFF_FFFF
+
+enum Action {
+    Discard
+    Keep
+    Investigate
+}
+
+struct Split {
+    i1: i64
+    i2: i64
+    minimal_low: bool
+    minimal_high: bool
+}
+
+struct Frame {
+    off1: i64
+    lim1: i64
+    off2: i64
+    lim2: i64
+    minimal: bool
+}
+
+struct Reduced {
+    index: i64[] = []
+    hashes: i64[] = []
+}
+
+struct Myers {
+    counts_before: i64[]
+    counts_after: i64[]
+    actions: Action[] = []
+    first: Reduced = Reduced {}
+    second: Reduced = Reduced {}
+    forward: i64[] = []
+    backward: i64[] = []
+    frames: Frame[] = []
+}
+
+fn new_myers(classes: i64) -> *Myers {
+    new(Myers { counts_before: zeros(classes), counts_after: zeros(classes) })
+}
+
+fn zeros(count: i64) -> i64[] {
+    var out: i64[] = []
+    for _ in 0..count {
+        out.push(0)
+    }
+    out
+}
+
+fn reset(mut xs: i64[], count: i64, value: i64) {
+    xs.truncate(0)
+    for _ in 0..count {
+        xs.push(value)
+    }
+}
+
+fn bogo_sqrt(number: i64) -> i64 {
+    var rest = number
+    var root = 1
+    for rest > 0 {
+        root <<= 1
+        rest >>= 2
+    }
+    root
+}
+
+fn reduce(mut reduced: Reduced, own: i64[], start: i64, end: i64, other_counts: i64[], mut actions: Action[], changed: bool[]) {
+    reduced.index.truncate(0)
+    reduced.hashes.truncate(0)
+    if start >= end {
+        return
+    }
+    var limit = bogo_sqrt(own.len)
+    if limit > max_equal_limit {
+        limit = max_equal_limit
+    }
+    actions.truncate(0)
+    for _ in 0..own.len {
+        actions.push(Discard)
+    }
+    for at in start..end {
+        let count = other_counts[own[at]]
+        actions[at] = match count {
+            0 => Action.Discard
+            >= limit => Action.Investigate
+            _ => Action.Keep
+        }
+    }
+    for at in start..end {
+        let keep = match actions[at] {
+            Keep => true
+            Investigate => worth_keeping(actions, at, start, end - 1)
+            Discard => false
+        }
+        if keep {
+            reduced.index.push(at)
+            reduced.hashes.push(own[at])
+        } else {
+            changed[at] = true
+        }
+    }
+}
+
+fn worth_keeping(actions: Action[], at: i64, start: i64, end: i64) -> bool {
+    var first = at - scan_window
+    if first < start {
+        first = start
+    }
+    var last = at + scan_window
+    if last > end {
+        last = end
+    }
+    var discards_before = 0
+    var many_before = 1
+    var behind = at - 1
+    before: for behind >= first {
+        match actions[behind] {
+            Discard => { discards_before += 1 }
+            Investigate => { many_before += 1 }
+            Keep => break before
+        }
+        behind -= 1
+    }
+    if discards_before == 0 {
+        return true
+    }
+    var discards_after = 0
+    var many_after = 1
+    after: for ahead in at + 1..last + 1 {
+        match actions[ahead] {
+            Discard => { discards_after += 1 }
+            Investigate => { many_after += 1 }
+            Keep => break after
+        }
+    }
+    if discards_after == 0 {
+        return true
+    }
+    let discards = discards_before + discards_after
+    let many = many_before + many_after
+    many * keep_discard_run >= many + discards
+}
+
+fn myers_diff(myers: *Myers, before: i64[], after: i64[], removed: bool[], added: bool[]) {
+    removed.fill(false)
+    added.fill(false)
+    for token in before {
+        myers.counts_before[token] += 1
+    }
+    for token in after {
+        myers.counts_after[token] += 1
+    }
+    var shortest = before.len
+    if after.len < shortest {
+        shortest = after.len
+    }
+    var prefix = 0
+    for prefix < shortest && before[prefix] == after[prefix] {
+        prefix += 1
+    }
+    var suffix = 0
+    for suffix < shortest - prefix && before[before.len - 1 - suffix] == after[after.len - 1 - suffix] {
+        suffix += 1
+    }
+    myers.first.reduce(before, prefix, before.len - suffix, myers.counts_after, mut myers.actions, removed)
+    myers.second.reduce(after, prefix, after.len - suffix, myers.counts_before, mut myers.actions, added)
+    for token in before {
+        myers.counts_before[token] = 0
+        myers.counts_after[token] = 0
+    }
+    for token in after {
+        myers.counts_before[token] = 0
+        myers.counts_after[token] = 0
+    }
+    myers.compare(removed, added)
+}
+
+fn compare(myers: *Myers, removed: bool[], added: bool[]) {
+    let count1 = myers.first.hashes.len
+    let count2 = myers.second.hashes.len
+    let diagonals = count1 + count2 + 3
+    myers.forward.reset(diagonals, 0)
+    myers.backward.reset(diagonals, 0)
+    var max_cost = bogo_sqrt(diagonals)
+    if max_cost < max_cost_min {
+        max_cost = max_cost_min
+    }
+    myers.frames.push(Frame { off1: 0, lim1: count1, off2: 0, lim2: count2, minimal: false })
+    for {
+        let frame = myers.frames.pop() ?? break
+        var { off1, lim1, off2, lim2 } = frame
+        let h1 = myers.first.hashes
+        let h2 = myers.second.hashes
+        for off1 < lim1 && off2 < lim2 && h1[off1] == h2[off2] {
+            off1 += 1
+            off2 += 1
+        }
+        for off1 < lim1 && off2 < lim2 && h1[lim1 - 1] == h2[lim2 - 1] {
+            lim1 -= 1
+            lim2 -= 1
+        }
+        if off1 == lim1 {
+            for at in off2..lim2 {
+                added[myers.second.index[at]] = true
+            }
+        } else if off2 == lim2 {
+            for at in off1..lim1 {
+                removed[myers.first.index[at]] = true
+            }
+        } else {
+            let cut = split(myers, off1, lim1, off2, lim2, frame.minimal, count2 + 1, max_cost)
+            myers.frames.push(Frame { off1: cut.i1, lim1, off2: cut.i2, lim2, minimal: cut.minimal_high })
+            myers.frames.push(Frame { off1, lim1: cut.i1, off2, lim2: cut.i2, minimal: cut.minimal_low })
+        }
+    }
+}
+
+fn snake_before(h1: i64[], h2: i64[], i1: i64, i2: i64) -> bool {
+    for at in 1..snake + 1 {
+        if h1[i1 - at] != h2[i2 - at] {
+            return false
+        }
+    }
+    true
+}
+
+fn snake_after(h1: i64[], h2: i64[], i1: i64, i2: i64) -> bool {
+    for at in 0..snake {
+        if h1[i1 + at] != h2[i2 + at] {
+            return false
+        }
+    }
+    true
+}
+
+fn split(myers: *Myers, off1: i64, lim1: i64, off2: i64, lim2: i64, minimal: bool, base: i64, max_cost: i64) -> Split {
+    let h1 = myers.first.hashes
+    let h2 = myers.second.hashes
+    let kf = myers.forward
+    let kb = myers.backward
+    let dmin = off1 - lim2
+    let dmax = lim1 - off2
+    let fmid = off1 - off2
+    let bmid = lim1 - lim2
+    let odd = (fmid - bmid) & 1 != 0
+    var fmin = fmid
+    var fmax = fmid
+    var bmin = bmid
+    var bmax = bmid
+    kf[base + fmid] = off1
+    kb[base + bmid] = lim1
+    var cost = 1
+    for {
+        var got_snake = false
+        if fmin > dmin {
+            fmin -= 1
+            kf[base + fmin - 1] = -1
+        } else {
+            fmin += 1
+        }
+        if fmax < dmax {
+            fmax += 1
+            kf[base + fmax + 1] = -1
+        } else {
+            fmax -= 1
+        }
+        var diagonal = fmax
+        for diagonal >= fmin {
+            var i1 = if kf[base + diagonal - 1] >= kf[base + diagonal + 1] { kf[base + diagonal - 1] + 1 } else { kf[base + diagonal + 1] }
+            let start = i1
+            var i2 = i1 - diagonal
+            for i1 < lim1 && i2 < lim2 && h1[i1] == h2[i2] {
+                i1 += 1
+                i2 += 1
+            }
+            if i1 - start > snake {
+                got_snake = true
+            }
+            kf[base + diagonal] = i1
+            if odd && bmin <= diagonal && diagonal <= bmax && kb[base + diagonal] <= i1 {
+                return Split { i1, i2, minimal_low: true, minimal_high: true }
+            }
+            diagonal -= 2
+        }
+        if bmin > dmin {
+            bmin -= 1
+            kb[base + bmin - 1] = line_max
+        } else {
+            bmin += 1
+        }
+        if bmax < dmax {
+            bmax += 1
+            kb[base + bmax + 1] = line_max
+        } else {
+            bmax -= 1
+        }
+        diagonal = bmax
+        for diagonal >= bmin {
+            var i1 = if kb[base + diagonal - 1] < kb[base + diagonal + 1] { kb[base + diagonal - 1] } else { kb[base + diagonal + 1] - 1 }
+            let start = i1
+            var i2 = i1 - diagonal
+            for i1 > off1 && i2 > off2 && h1[i1 - 1] == h2[i2 - 1] {
+                i1 -= 1
+                i2 -= 1
+            }
+            if start - i1 > snake {
+                got_snake = true
+            }
+            kb[base + diagonal] = i1
+            if !odd && fmin <= diagonal && diagonal <= fmax && i1 <= kf[base + diagonal] {
+                return Split { i1, i2, minimal_low: true, minimal_high: true }
+            }
+            diagonal -= 2
+        }
+        if minimal {
+            cost += 1
+            continue
+        }
+        if got_snake && cost > heuristic_min_cost {
+            var best = 0
+            var found1 = 0
+            var found2 = 0
+            diagonal = fmax
+            for diagonal >= fmin {
+                let distance = math.abs(diagonal - fmid)
+                let i1 = kf[base + diagonal]
+                let i2 = i1 - diagonal
+                let value = (i1 - off1) + (i2 - off2) - distance
+                if value > k_heuristic * cost && value > best && off1 + snake <= i1 && i1 < lim1 && off2 + snake <= i2 && i2 < lim2 && snake_before(h1, h2, i1, i2) {
+                    best = value
+                    found1 = i1
+                    found2 = i2
+                }
+                diagonal -= 2
+            }
+            if best > 0 {
+                return Split { i1: found1, i2: found2, minimal_low: true, minimal_high: false }
+            }
+            diagonal = bmax
+            for diagonal >= bmin {
+                let distance = math.abs(diagonal - bmid)
+                let i1 = kb[base + diagonal]
+                let i2 = i1 - diagonal
+                let value = (lim1 - i1) + (lim2 - i2) - distance
+                if value > k_heuristic * cost && value > best && off1 < i1 && i1 <= lim1 - snake && off2 < i2 && i2 <= lim2 - snake && snake_after(h1, h2, i1, i2) {
+                    best = value
+                    found1 = i1
+                    found2 = i2
+                }
+                diagonal -= 2
+            }
+            if best > 0 {
+                return Split { i1: found1, i2: found2, minimal_low: false, minimal_high: true }
+            }
+        }
+        if cost >= max_cost {
+            return give_up(kf, kb, base, off1, lim1, off2, lim2, fmin, fmax, bmin, bmax)
+        }
+        cost += 1
+    }
+}
+
+fn give_up(kf: i64[], kb: i64[], base: i64, off1: i64, lim1: i64, off2: i64, lim2: i64, fmin: i64, fmax: i64, bmin: i64, bmax: i64) -> Split {
+    var fbest = -1
+    var fbest1 = -1
+    var diagonal = fmax
+    for diagonal >= fmin {
+        var i1 = kf[base + diagonal]
+        if i1 > lim1 {
+            i1 = lim1
+        }
+        var i2 = i1 - diagonal
+        if lim2 < i2 {
+            i1 = lim2 + diagonal
+            i2 = lim2
+        }
+        if fbest < i1 + i2 {
+            fbest = i1 + i2
+            fbest1 = i1
+        }
+        diagonal -= 2
+    }
+    var bbest = line_max
+    var bbest1 = line_max
+    diagonal = bmax
+    for diagonal >= bmin {
+        var i1 = kb[base + diagonal]
+        if i1 < off1 {
+            i1 = off1
+        }
+        var i2 = i1 - diagonal
+        if i2 < off2 {
+            i1 = off2 + diagonal
+            i2 = off2
+        }
+        if i1 + i2 < bbest {
+            bbest = i1 + i2
+            bbest1 = i1
+        }
+        diagonal -= 2
+    }
+    if (lim1 + lim2) - bbest < fbest - (off1 + off2) {
+        Split { i1: fbest1, i2: fbest - fbest1, minimal_low: true, minimal_high: false }
+    } else {
+        Split { i1: bbest1, i2: bbest - bbest1, minimal_low: false, minimal_high: true }
+    }
+}
+

@@ -1,0 +1,543 @@
+import core
+import std/testing
+import std/text
+
+fn pt_data() -> PropertiesFile {
+    PropertiesFile { name: "Sa'les", kind: "ROWS", filegroup: "PRIMARY", size: "100", growth: "64", percent: false, max_size: "UNLIMITED" }
+}
+
+fn pt_log() -> PropertiesFile {
+    PropertiesFile { name: "Sales]_log", kind: "LOG", filegroup: "", size: "50", growth: "10", percent: true, max_size: "2048" }
+}
+
+fn pt_options() -> PropertiesOptions {
+    PropertiesOptions { owner: "sa", recovery: "FULL", compatibility: "150", containment: "NONE", access: "MULTI_USER", page_verify: "CHECKSUM", target_recovery_time: "60", auto_create_statistics: true, auto_update_statistics: true }
+}
+
+fn pt_before() -> PropertiesValues {
+    PropertiesValues { options: pt_options(), files: [pt_data(), pt_log()] }
+}
+
+fn pt_levels() -> i64[] {
+    [100, 110, 120, 130, 140, 150]
+}
+
+fn pt_run(t: *testing.T, now: PropertiesValues, rollback: bool) -> str[] {
+    properties_statements("Sa]les'db", pt_before(), now, pt_levels(), rollback) catch {
+        Message(reason) => {
+            t.fatal("expected statements, got: {reason}")
+            return []
+        }
+    }
+}
+
+fn pt_reason(now: PropertiesValues) -> str {
+    properties_statements("Sa]les'db", pt_before(), now, pt_levels(), false) catch {
+        Message(reason) => return reason
+    }
+    ""
+}
+
+fn pt_with(options: PropertiesOptions) -> PropertiesValues {
+    PropertiesValues { options, files: [pt_data(), pt_log()] }
+}
+
+fn pt_with_files(files: PropertiesFile[]) -> PropertiesValues {
+    PropertiesValues { options: pt_options(), files }
+}
+
+const pt_target: str = "ALTER DATABASE [Sa]]les'db]"
+
+fn test_a_form_left_alone_makes_no_statement_even_for_a_file_under_a_megabyte(t: *testing.T) {
+    t.equal_slice(pt_run(t, pt_before(), false), [])
+    let tiny = PropertiesFile { name: "Tiny", kind: "ROWS", filegroup: "PRIMARY", size: "0", growth: "0", percent: false, max_size: "0" }
+    let before = PropertiesValues { options: pt_options(), files: [tiny] }
+    let same = properties_statements("Tiny", before, before, pt_levels(), false) catch {
+        Message(reason) => {
+            t.fatal(reason)
+            return
+        }
+    }
+    t.equal_slice(same, [])
+}
+
+fn test_each_changed_option_is_its_own_alter_database_statement_and_the_name_is_quoted(t: *testing.T) {
+    var now = pt_options()
+    now.recovery = "SIMPLE"
+    now.compatibility = "130"
+    now.auto_close = true
+    now.auto_shrink = true
+    now.auto_create_statistics = false
+    now.auto_update_statistics = false
+    now.auto_update_statistics_async = true
+    now.page_verify = "TORN_PAGE_DETECTION"
+    now.snapshot_isolation = true
+    now.ansi_null_default = true
+    now.ansi_nulls = true
+    now.ansi_padding = true
+    now.ansi_warnings = true
+    now.arith_abort = true
+    now.concat_null_yields_null = true
+    now.numeric_round_abort = true
+    now.quoted_identifier = true
+    now.target_recovery_time = "0"
+    now.query_store = true
+    t.equal_slice(pt_run(t, pt_with(now), false), [
+        "{pt_target} SET RECOVERY SIMPLE;"
+        "{pt_target} SET COMPATIBILITY_LEVEL = 130;"
+        "{pt_target} SET AUTO_CLOSE ON;"
+        "{pt_target} SET AUTO_SHRINK ON;"
+        "{pt_target} SET AUTO_CREATE_STATISTICS OFF;"
+        "{pt_target} SET AUTO_UPDATE_STATISTICS OFF;"
+        "{pt_target} SET AUTO_UPDATE_STATISTICS_ASYNC ON;"
+        "{pt_target} SET PAGE_VERIFY TORN_PAGE_DETECTION;"
+        "{pt_target} SET ALLOW_SNAPSHOT_ISOLATION ON;"
+        "{pt_target} SET ANSI_NULL_DEFAULT ON;"
+        "{pt_target} SET ANSI_NULLS ON;"
+        "{pt_target} SET ANSI_PADDING ON;"
+        "{pt_target} SET ANSI_WARNINGS ON;"
+        "{pt_target} SET ARITHABORT ON;"
+        "{pt_target} SET CONCAT_NULL_YIELDS_NULL ON;"
+        "{pt_target} SET NUMERIC_ROUNDABORT ON;"
+        "{pt_target} SET QUOTED_IDENTIFIER ON;"
+        "{pt_target} SET TARGET_RECOVERY_TIME = 0 SECONDS;"
+        "{pt_target} SET QUERY_STORE = ON;"
+    ])
+}
+
+fn test_query_store_is_switched_off_with_the_equals_form_the_server_documents(t: *testing.T) {
+    var before = pt_before()
+    before.options.query_store = true
+    var now = before
+    now.options.query_store = false
+    let statements = properties_statements("Sa]les'db", before, now, pt_levels(), false) catch {
+        Message(reason) => {
+            t.fatal(reason)
+            return
+        }
+    }
+    t.equal_slice(statements, ["{pt_target} SET QUERY_STORE = OFF;"])
+}
+
+fn test_allow_snapshot_isolation_takes_no_termination_clause_and_is_the_one_change_that_waits(t: *testing.T) {
+    var now = pt_options()
+    now.snapshot_isolation = true
+    t.equal_slice(pt_run(t, pt_with(now), true), ["{pt_target} SET ALLOW_SNAPSHOT_ISOLATION ON;"])
+    t.is_true(properties_waits(pt_options(), now))
+    t.is_false(properties_waits(now, now))
+    var other = pt_options()
+    other.access = "SINGLE_USER"
+    other.auto_close = true
+    t.is_false(properties_waits(pt_options(), other))
+}
+
+fn test_a_change_that_needs_the_database_to_itself_fails_at_once_unless_rollback_immediate_is_asked_for(t: *testing.T) {
+    var now = pt_options()
+    now.access = "SINGLE_USER"
+    now.read_committed_snapshot = true
+    now.containment = "PARTIAL"
+    t.equal_slice(pt_run(t, pt_with(now), false), [
+        "{pt_target} SET CONTAINMENT = PARTIAL WITH NO_WAIT;"
+        "{pt_target} SET READ_COMMITTED_SNAPSHOT ON WITH NO_WAIT;"
+        "{pt_target} SET SINGLE_USER WITH NO_WAIT;"
+    ])
+    t.equal_slice(pt_run(t, pt_with(now), true), [
+        "{pt_target} SET CONTAINMENT = PARTIAL WITH ROLLBACK IMMEDIATE;"
+        "{pt_target} SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE;"
+        "{pt_target} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;"
+    ])
+}
+
+fn test_going_back_to_multi_user_and_changing_options_that_need_no_exclusive_access_carry_no_termination(t: *testing.T) {
+    var before = pt_options()
+    before.access = "SINGLE_USER"
+    var now = before
+    now.access = "MULTI_USER"
+    now.auto_close = true
+    let statements = properties_statements("x", PropertiesValues { options: before }, PropertiesValues { options: now }, pt_levels(), true) catch {
+        Message(reason) => {
+            t.fatal(reason)
+            return
+        }
+    }
+    t.equal_slice(statements, ["ALTER DATABASE [x] SET AUTO_CLOSE ON;", "ALTER DATABASE [x] SET MULTI_USER;"])
+}
+
+fn test_read_only_goes_last_and_writable_goes_first_so_no_other_statement_is_refused(t: *testing.T) {
+    var now = pt_options()
+    now.read_only = true
+    now.auto_close = true
+    now.access = "RESTRICTED_USER"
+    t.equal_slice(pt_run(t, pt_with(now), false), [
+        "{pt_target} SET AUTO_CLOSE ON;"
+        "{pt_target} SET RESTRICTED_USER WITH NO_WAIT;"
+        "{pt_target} SET READ_ONLY WITH NO_WAIT;"
+    ])
+    var locked = pt_options()
+    locked.read_only = true
+    var open = locked
+    open.read_only = false
+    open.auto_close = true
+    open.owner = "dbo2"
+    let statements = properties_statements("x", PropertiesValues { options: locked }, PropertiesValues { options: open }, pt_levels(), false) catch {
+        Message(reason) => {
+            t.fatal(reason)
+            return
+        }
+    }
+    t.equal_slice(statements, ["ALTER DATABASE [x] SET READ_WRITE WITH NO_WAIT;", "ALTER AUTHORIZATION ON DATABASE::[x] TO [dbo2];", "ALTER DATABASE [x] SET AUTO_CLOSE ON;"])
+}
+
+fn test_the_owner_changes_through_alter_authorization_and_a_blank_owner_changes_nothing(t: *testing.T) {
+    var now = pt_options()
+    now.owner = " d]omain\\ann "
+    t.equal_slice(pt_run(t, pt_with(now), false), ["ALTER AUTHORIZATION ON DATABASE::[Sa]]les'db] TO [d]]omain\\ann];"])
+    now.owner = "  "
+    t.equal_slice(pt_run(t, pt_with(now), false), [])
+}
+
+fn test_exclusive_access_is_needed_for_single_and_restricted_access_read_only_snapshot_and_containment_only(t: *testing.T) {
+    var now = pt_options()
+    t.is_false(properties_exclusive(pt_options(), now))
+    now.access = "MULTI_USER"
+    now.auto_close = true
+    now.recovery = "SIMPLE"
+    t.is_false(properties_exclusive(pt_options(), now))
+    now.access = "SINGLE_USER"
+    t.is_true(properties_exclusive(pt_options(), now))
+    var restricted = pt_options()
+    restricted.access = "RESTRICTED_USER"
+    t.is_true(properties_exclusive(pt_options(), restricted))
+    var read_only = pt_options()
+    read_only.read_only = true
+    t.is_true(properties_exclusive(pt_options(), read_only))
+    var snapshot = pt_options()
+    snapshot.read_committed_snapshot = true
+    t.is_true(properties_exclusive(pt_options(), snapshot))
+    var contained = pt_options()
+    contained.containment = "PARTIAL"
+    t.is_true(properties_exclusive(pt_options(), contained))
+    var from_single = pt_options()
+    from_single.access = "SINGLE_USER"
+    t.is_false(properties_exclusive(from_single, pt_options()))
+}
+
+fn test_a_value_that_is_not_one_the_server_takes_is_refused_before_any_statement_is_built(t: *testing.T) {
+    var model = pt_options()
+    model.recovery = "FULL; DROP DATABASE x"
+    t.equal(pt_reason(pt_with(model)), "The recovery model FULL; DROP DATABASE x is not one of FULL, BULK_LOGGED, SIMPLE")
+    var access = pt_options()
+    access.access = "OFFLINE"
+    t.equal(pt_reason(pt_with(access)), "The access mode OFFLINE is not one of MULTI_USER, SINGLE_USER, RESTRICTED_USER")
+    var verify = pt_options()
+    verify.page_verify = "ALL"
+    t.equal(pt_reason(pt_with(verify)), "Page verify ALL is not one of CHECKSUM, TORN_PAGE_DETECTION, NONE")
+    var level = pt_options()
+    level.compatibility = "160"
+    t.equal(pt_reason(pt_with(level)), "Compatibility level 160 is not one this server supports")
+    level.compatibility = "x"
+    t.equal(pt_reason(pt_with(level)), "The compatibility level is a whole number from 0 to 2147483647")
+    var target = pt_options()
+    target.target_recovery_time = "-1"
+    t.equal(pt_reason(pt_with(target)), "The target recovery time is a whole number from 0 to 2147483647")
+}
+
+fn test_a_file_changes_one_property_to_a_statement_and_only_the_ones_that_changed(t: *testing.T) {
+    var data = pt_data()
+    data.size = "200"
+    data.growth = "128"
+    data.max_size = "4096"
+    var log = pt_log()
+    log.percent = false
+    log.growth = "25"
+    log.max_size = "unlimited"
+    t.equal_slice(pt_run(t, pt_with_files([data, log]), false), [
+        "{pt_target} MODIFY FILE (NAME = N'Sa''les', SIZE = 200MB);"
+        "{pt_target} MODIFY FILE (NAME = N'Sa''les', FILEGROWTH = 128MB);"
+        "{pt_target} MODIFY FILE (NAME = N'Sa''les', MAXSIZE = 4096MB);"
+        "{pt_target} MODIFY FILE (NAME = N'Sales]_log', MAXSIZE = UNLIMITED);"
+        "{pt_target} MODIFY FILE (NAME = N'Sales]_log', FILEGROWTH = 25MB);"
+    ])
+}
+
+fn test_a_raised_maximum_comes_before_the_larger_size_and_a_lowered_one_after_the_smaller_size(t: *testing.T) {
+    var raised = pt_log()
+    raised.size = "3000"
+    raised.max_size = "4096"
+    t.equal_slice(pt_run(t, pt_with_files([pt_data(), raised]), false), [
+        "{pt_target} MODIFY FILE (NAME = N'Sales]_log', MAXSIZE = 4096MB);"
+        "{pt_target} MODIFY FILE (NAME = N'Sales]_log', SIZE = 3000MB);"
+    ])
+    var lowered = pt_data()
+    lowered.size = "200"
+    lowered.max_size = "4096"
+    t.equal_slice(pt_run(t, pt_with_files([lowered, pt_log()]), false), [
+        "{pt_target} MODIFY FILE (NAME = N'Sa''les', SIZE = 200MB);"
+        "{pt_target} MODIFY FILE (NAME = N'Sa''les', MAXSIZE = 4096MB);"
+    ])
+    var capped = pt_log()
+    capped.max_size = "1024"
+    capped.size = "60"
+    t.equal_slice(pt_run(t, pt_with_files([pt_data(), capped]), false), [
+        "{pt_target} MODIFY FILE (NAME = N'Sales]_log', SIZE = 60MB);"
+        "{pt_target} MODIFY FILE (NAME = N'Sales]_log', MAXSIZE = 1024MB);"
+    ])
+}
+
+fn test_growth_by_percent_and_no_growth_are_written_as_the_server_reads_them(t: *testing.T) {
+    var data = pt_data()
+    data.percent = true
+    data.growth = "20"
+    var log = pt_log()
+    log.growth = "0"
+    t.equal_slice(pt_run(t, pt_with_files([data, log]), false), [
+        "{pt_target} MODIFY FILE (NAME = N'Sa''les', FILEGROWTH = 20%);"
+        "{pt_target} MODIFY FILE (NAME = N'Sales]_log', FILEGROWTH = 0);"
+    ])
+}
+
+fn test_a_size_smaller_than_the_file_is_refused_as_a_shrink_and_a_size_the_same_makes_nothing(t: *testing.T) {
+    var data = pt_data()
+    data.size = "99"
+    t.equal(pt_reason(pt_with_files([data, pt_log()])), "File Sa'les cannot be made smaller than 100 MB, as shrinking is not done here")
+    data.size = " 100 "
+    t.equal_slice(pt_run(t, pt_with_files([data, pt_log()]), false), [])
+}
+
+fn test_a_maximum_below_the_size_and_a_value_that_is_not_a_number_are_refused_with_the_file_named(t: *testing.T) {
+    var log = pt_log()
+    log.max_size = "10"
+    t.equal(pt_reason(pt_with_files([pt_data(), log])), "File Sales]_log maximum size cannot be below its size of 50 MB")
+    log.max_size = "lots"
+    t.equal(pt_reason(pt_with_files([pt_data(), log])), "File Sales]_log maximum size is a whole number from 1 to 2147483647")
+    var data = pt_data()
+    data.growth = "-5"
+    t.equal(pt_reason(pt_with_files([data, pt_log()])), "File Sa'les growth is a whole number from 0 to 2147483647")
+    data.percent = true
+    data.growth = "101"
+    t.equal(pt_reason(pt_with_files([data, pt_log()])), "File Sa'les growth is a whole number from 0 to 100")
+}
+
+fn pt_added(log: bool) -> PropertiesAdded {
+    PropertiesAdded { log, name: "Sa'les_2", path: "D:\\data\\Sa'les_2.ndf", filegroup: "FG ]1", size: "16", growth: "10", percent: true, max_size: "1024" }
+}
+
+fn test_a_data_file_is_added_to_its_filegroup_and_a_log_file_to_the_log(t: *testing.T) {
+    var data = pt_before()
+    data.added = pt_added(false)
+    t.equal_slice(pt_run(t, data, false), ["{pt_target} ADD FILE (NAME = N'Sa''les_2', FILENAME = N'D:\\data\\Sa''les_2.ndf', SIZE = 16MB, FILEGROWTH = 10%, MAXSIZE = 1024MB) TO FILEGROUP [FG ]]1];"])
+    var log = pt_before()
+    log.added = pt_added(true)
+    log.added.filegroup = ""
+    log.added.max_size = "Unlimited"
+    t.equal_slice(pt_run(t, log, false), ["{pt_target} ADD LOG FILE (NAME = N'Sa''les_2', FILENAME = N'D:\\data\\Sa''les_2.ndf', SIZE = 16MB, FILEGROWTH = 10%, MAXSIZE = UNLIMITED);"])
+}
+
+fn test_a_new_file_with_no_name_is_not_added_and_one_with_no_path_or_filegroup_is_refused(t: *testing.T) {
+    var blank = pt_before()
+    blank.added = pt_added(false)
+    blank.added.name = "  "
+    t.equal_slice(pt_run(t, blank, false), [])
+    var pathless = pt_before()
+    pathless.added = pt_added(false)
+    pathless.added.path = ""
+    t.equal(pt_reason(pathless), "Name the file Sa'les_2 will be stored in")
+    var grouped = pt_before()
+    grouped.added = pt_added(false)
+    grouped.added.filegroup = " "
+    t.equal(pt_reason(grouped), "Name the filegroup Sa'les_2 belongs to")
+    var sized = pt_before()
+    sized.added = pt_added(false)
+    sized.added.size = "0"
+    t.equal(pt_reason(sized), "The new file's size is a whole number from 1 to 2147483647")
+}
+
+fn test_the_files_come_after_the_options_and_the_added_file_after_the_changed_ones(t: *testing.T) {
+    var now = pt_before()
+    now.options.auto_close = true
+    now.files[0].size = "300"
+    now.added = pt_added(true)
+    now.options.access = "SINGLE_USER"
+    let statements = pt_run(t, now, false)
+    t.equal(statements.len, 4)
+    t.is_true(text.contains(statements[0], "SET AUTO_CLOSE ON"))
+    t.is_true(text.contains(statements[1], "MODIFY FILE"))
+    t.is_true(text.contains(statements[2], "ADD LOG FILE"))
+    t.is_true(text.contains(statements[3], "SET SINGLE_USER"))
+}
+
+fn test_the_levels_run_from_100_to_the_highest_and_keep_a_level_the_database_is_already_at(t: *testing.T) {
+    t.equal_slice(properties_levels(130, 130), [100, 110, 120, 130])
+    t.equal_slice(properties_levels(120, 90), [100, 110, 120, 90])
+    t.equal_slice(properties_levels(100, 0), [100])
+}
+
+fn pt_row(overrides: str[]) -> core.Cell[] {
+    var values: str[] = [
+        "Sales", "sa", "Latin1_General_CI_AS", "2024-01-02 03:04:05", "ONLINE", "FULL", "150", "NONE", "0", "MULTI_USER"
+        "0", "0", "1", "1", "0", "CHECKSUM", "0", "0", "1", "1"
+        "0", "1", "0", "1", "0", "1", "60", "0", "2", "15"
+        "0", "150", "C:\\data\\", "C:\\log\\"
+    ]
+    for change in overrides {
+        let cut = text.cut(change, "=")
+        let at = text.parse_int(cut.before) catch {
+            e => 0
+        }
+        values[at] = cut.after
+    }
+    var row: core.Cell[] = []
+    for value in values {
+        row.push(core.Cell { value: some(value) })
+    }
+    row
+}
+
+fn pt_files_table() -> core.Table {
+    pt_files_maxima("-1", "262144")
+}
+
+fn pt_files_maxima(data_max: str, log_max: str) -> core.Table {
+    let data = ["Sales", "ROWS", "PRIMARY", "12800", "6400", "8192", "0", data_max]
+    let log = ["Sales_log", "LOG", "", "6400", "100", "10", "1", log_max]
+    var rows: core.Cell[][] = []
+    for each in [data, log] {
+        var row: core.Cell[] = []
+        for value in each {
+            row.push(core.Cell { value: some(value) })
+        }
+        rows.push(row)
+    }
+    core.Table { columns: [], rows, truncated: false }
+}
+
+fn pt_general(overrides: str[]) -> core.Table {
+    core.Table { columns: [], rows: [pt_row(overrides)], truncated: false }
+}
+
+fn pt_read(overrides: str[]) -> PropertiesFacts {
+    properties_read("Sales", pt_general(overrides), pt_files_table()) ?? PropertiesFacts { name: "none" }
+}
+
+fn test_a_database_row_reads_as_general_facts_options_and_files_in_megabytes(t: *testing.T) {
+    let facts = pt_read([])
+    t.equal(facts.name, "Sales")
+    t.equal(facts.collation, "Latin1_General_CI_AS")
+    t.equal(facts.created, "2024-01-02 03:04:05")
+    t.equal(facts.state, "ONLINE")
+    t.equal(facts.size, "150 MB")
+    t.equal(facts.free, "50 MB")
+    t.equal(facts.data_folder, "C:\\data\\")
+    t.equal(facts.log_folder, "C:\\log\\")
+    let options = facts.values.options
+    t.equal(options.owner, "sa")
+    t.equal(options.recovery, "FULL")
+    t.equal(options.compatibility, "150")
+    t.equal(options.access, "MULTI_USER")
+    t.equal(options.page_verify, "CHECKSUM")
+    t.equal(options.target_recovery_time, "60")
+    t.is_true(options.auto_create_statistics)
+    t.is_true(options.auto_update_statistics)
+    t.is_false(options.auto_close)
+    t.is_true(options.ansi_null_default)
+    t.is_true(options.ansi_nulls)
+    t.is_false(options.ansi_padding)
+    t.is_true(options.ansi_warnings)
+    t.is_false(options.arith_abort)
+    t.is_true(options.concat_null_yields_null)
+    t.is_false(options.numeric_round_abort)
+    t.is_true(options.quoted_identifier)
+    t.is_false(options.query_store)
+    t.equal(facts.values.files.len, 2)
+}
+
+fn test_files_read_their_growth_in_megabytes_or_percent_and_a_maximum_of_unlimited_or_megabytes(t: *testing.T) {
+    let files = pt_read([]).values.files
+    t.equal(files[0].name, "Sales")
+    t.equal(files[0].kind, "ROWS")
+    t.equal(files[0].filegroup, "PRIMARY")
+    t.equal(files[0].size, "100")
+    t.equal(files[0].growth, "64")
+    t.is_false(files[0].percent)
+    t.equal(files[0].max_size, "UNLIMITED")
+    t.equal(files[1].kind, "LOG")
+    t.equal(files[1].size, "50")
+    t.equal(files[1].growth, "10")
+    t.is_true(files[1].percent)
+    t.equal(files[1].max_size, "2048")
+}
+
+fn test_a_log_file_at_the_largest_page_count_or_below_zero_is_unlimited_but_a_data_file_at_it_is_a_size(t: *testing.T) {
+    let general = pt_general([])
+    let capped = properties_read("Sales", general, pt_files_maxima("268435456", "268435456")) ?? PropertiesFacts { name: "none" }
+    t.equal(capped.values.files[0].max_size, "2097152")
+    t.equal(capped.values.files[1].max_size, "UNLIMITED")
+    let open = properties_read("Sales", general, pt_files_maxima("-1", "-1")) ?? PropertiesFacts { name: "none" }
+    t.equal(open.values.files[0].max_size, "UNLIMITED")
+    t.equal(open.values.files[1].max_size, "UNLIMITED")
+    let below = properties_read("Sales", general, pt_files_maxima("-1", "268435328")) ?? PropertiesFacts { name: "none" }
+    t.equal(below.values.files[1].max_size, "2097151")
+}
+
+fn test_master_and_tempdb_hide_the_options_the_server_refuses_and_a_user_database_hides_none(t: *testing.T) {
+    let user = properties_allowed("Sales")
+    t.is_true(user.owner && user.recovery && user.containment && user.access && user.read_only)
+    t.is_true(user.auto_close && user.auto_shrink && user.read_committed_snapshot && user.query_store && user.add_file)
+    let master = properties_allowed("MASTER")
+    t.is_false(master.owner || master.access || master.read_only || master.auto_close || master.auto_shrink)
+    t.is_false(master.read_committed_snapshot || master.query_store || master.add_file)
+    t.is_true(master.recovery)
+    let model = properties_allowed("model")
+    t.is_false(model.owner || model.add_file)
+    t.is_true(model.recovery && model.access && model.query_store)
+    t.is_false(properties_allowed("msdb").read_committed_snapshot)
+    t.is_true(properties_allowed("msdb").owner)
+    let tempdb = properties_allowed("tempdb")
+    t.is_false(tempdb.owner || tempdb.recovery || tempdb.containment || tempdb.access || tempdb.read_only)
+    t.is_false(tempdb.auto_close || tempdb.auto_shrink || tempdb.read_committed_snapshot || tempdb.query_store)
+    t.is_true(tempdb.add_file)
+}
+
+fn test_the_levels_the_server_supports_follow_its_version_or_the_highest_level_any_database_holds(t: *testing.T) {
+    t.equal_slice(pt_read([]).levels, [100, 110, 120, 130, 140, 150])
+    let azure = pt_read(["6=150", "28=5", "29=12", "31=170"])
+    t.equal_slice(azure.levels, [100, 110, 120, 130, 140, 150, 160, 170])
+    let older = pt_read(["6=100", "28=2", "29=13", "31=130"])
+    t.equal_slice(older.levels, [100, 110, 120, 130])
+}
+
+fn test_query_store_is_offered_from_2016_and_on_azure_and_contained_databases_only_when_the_server_allows_them(t: *testing.T) {
+    let current = pt_read([])
+    t.is_true(current.query_store)
+    t.is_false(current.contained)
+    let old = pt_read(["28=2", "29=12", "30=1"])
+    t.is_false(old.query_store)
+    t.is_true(old.contained)
+    let managed = pt_read(["28=8", "29=12"])
+    t.is_true(managed.query_store)
+    let already = pt_read(["7=PARTIAL"])
+    t.is_true(already.contained)
+}
+
+fn test_a_database_with_no_row_reads_as_nothing(t: *testing.T) {
+    t.is_none(properties_read("Sales", core.Table { columns: [], rows: [], truncated: false }, pt_files_table()))
+}
+
+fn test_the_read_queries_name_the_database_as_a_string_and_run_the_files_query_inside_it(t: *testing.T) {
+    let row = properties_query("Sa]les'db")
+    t.is_true(text.ends_with(row, "FROM sys.databases d WHERE d.name = N'Sa]les''db'"))
+    let files = properties_files_query("Sa]les'db")
+    t.is_true(text.starts_with(files, "EXEC [Sa]]les'db].sys.sp_executesql N'SELECT f.name"))
+    t.is_true(text.contains(files, "FILEPROPERTY(f.name, ''SpaceUsed'')"))
+    t.is_false(text.contains(files, "USE "))
+}
+
+fn test_taking_a_database_offline_fails_at_once_unless_the_rollback_is_asked_for(t: *testing.T) {
+    t.equal(properties_offline("Sa]les'db", false), "ALTER DATABASE [Sa]]les'db] SET OFFLINE WITH NO_WAIT;")
+    t.equal(properties_offline("Sa]les'db", true), "ALTER DATABASE [Sa]]les'db] SET OFFLINE WITH ROLLBACK IMMEDIATE;")
+}
+
+fn test_bringing_a_database_online_and_detaching_it_name_it_as_an_identifier_and_a_string(t: *testing.T) {
+    t.equal(properties_online("Sa]les'db"), "ALTER DATABASE [Sa]]les'db] SET ONLINE;")
+    t.equal(properties_detach("Sa]les'db"), "EXEC master.dbo.sp_detach_db @dbname = N'Sa]les''db';")
+}

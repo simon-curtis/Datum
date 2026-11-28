@@ -1,0 +1,198 @@
+import core
+import pg
+import sql
+import std/ui
+
+const editing_read_only_reason: str = "the connection is read only"
+const editing_dropped_reason: str = "the check was dropped"
+const editing_unreadable_reason: str = "the query could not be described"
+const saving_overtaken_notice: str = "The changes were not saved because another run started"
+const saving_unfocused_notice: str = "The changes were not saved because another query came to the front"
+const saving_retargeted_notice: str = "The changes were not saved because the tab now points at another connection"
+const saving_unchanged_notice: str = "There are no changes to write to the table"
+
+/// Whether the connection a request runs on refuses writes.
+pub fn request_read_only(request: RunRequest) -> bool {
+    match request.endpoint {
+        some(endpoint) => {
+            match endpoint {
+                SqlServer(target) => return target.read_only
+                Postgres(target, _) => return pg.target_read_only(target)
+            }
+        }
+        none => {}
+    }
+    let profile = request.profile ?? return false
+    profile.options.read_only
+}
+
+/// The table a run's rows can be edited through, or none while they cannot be edited, including while a save is being prepared.
+pub fn run_editable(run: Run) -> core.Editable? {
+    if run.saving {
+        return none
+    }
+    let editing = run.editing ?? return none
+    match editing {
+        Editable(editable) => some(editable)
+        _ => none
+    }
+}
+
+/// Whether the active run has edits that can be written, which is what F6 saves instead of moving the focus on.
+pub fn grid_edits_pending(shell: Shell) -> bool {
+    let tab = tabs_active(shell.tabs) ?? return false
+    let run = tab.run ?? return false
+    run_editable(run) != none && !edits_is_empty(run.edits)
+}
+
+fn editing_answer(answer: core.Answer[EngineDescribed]) -> Editing {
+    let described = answer.value ?? return Editing.ReadOnly(answer.failure ?? editing_dropped_reason)
+    match described.editable {
+        some(editable) => Editing.Editable(editable)
+        none => Editing.ReadOnly(described.reason ?? editing_unreadable_reason)
+    }
+}
+
+fn editing_described(post: ui.Handle, state: ui.Signal[Shell], id: i64, output: *core.Output, started: i64, link: *EngineLink, database: str, query: str) {
+    let waited = engine_awaited(link)
+    let editing = match waited {
+        some(reason) => Editing.ReadOnly(reason)
+        none => editing_answer(engine_describe(link, database, query))
+    }
+    ui.post(post, fn() { editing_set(state, id, output, started, editing) })
+}
+
+fn editing_set(state: ui.Signal[Shell], id: i64, output: *core.Output, started: i64, editing: Editing) {
+    ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, tabs_editing_set(shell.tabs, id, output, started, editing)) })
+}
+
+fn editing_database(tab: Tab, output: *core.Output) -> str {
+    let summary = core.with_log(output, core.log_summary)
+    if summary.database.len > 0 {
+        return summary.database
+    }
+    let target = tab.target ?? return ""
+    target.database ?? ""
+}
+
+/// Finds out, off the frame, whether the rows a run has just finished with can be edited, and shows the answer on the run. Only a single statement that returned one result set is asked about, and an answer that arrives after the tab has run something else is dropped.
+pub fn editing_checked(post: ui.Handle, state: ui.Signal[Shell], id: i64, output: *core.Output) {
+    let shell = ui.get(state)
+    let tab = tabs_find(shell.tabs, id) ?? return
+    if tab.output != output {
+        return
+    }
+    let run = tab.run ?? return
+    let written = run.text ?? return
+    if run.explained || core.results_of(output).len != 1 {
+        return
+    }
+    let query = match editable_query(written, run.dialect) {
+        Single(batch) => batch
+        Refused(reason) => {
+            editing_set(state, id, output, run.started, Editing.ReadOnly(reason))
+            return
+        }
+    }
+    if !single_statement(query, run.dialect) {
+        return
+    }
+    if run.read_only {
+        editing_set(state, id, output, run.started, Editing.ReadOnly(editing_read_only_reason))
+        return
+    }
+    let engine = shell.host.engine ?? return
+    let link = engine_link_find(engine, engine_tab_key(id)) ?? return
+    editing_set(state, id, output, run.started, Editing.Checking)
+    spawn editing_described(post, state, id, output, run.started, link, editing_database(tab, output), query)
+}
+
+fn saving_noticed(tabs: Tabs, id: i64, message: str) -> Tabs {
+    tabs_changed(tabs, id, fn(tab: Tab) -> Tab {
+        var next = tab
+        next.notice = some(message)
+        next
+    })
+}
+
+fn saving_set(tabs: Tabs, id: i64, output: *core.Output, started: i64, saving: bool) -> Tabs {
+    tabs_changed(tabs, id, fn(tab: Tab) -> Tab {
+        var run = tab.run ?? return tab
+        if tab.output != output || run.started != started {
+            return tab
+        }
+        run.saving = saving
+        var next = tab
+        next.run = some(run)
+        next
+    })
+}
+
+fn saving_stored(results: *core.Results) -> fn(i64) -> str?[]? {
+    fn(row: i64) -> str?[]? { grid_stored_row(results, row) }
+}
+
+fn saving_prepared(post: ui.Handle, state: ui.Signal[Shell], id: i64, output: *core.Output, started: i64, editable: core.Editable, edits: Edits, results: *core.Results, sql_server: bool, query: str) {
+    let statements = edits_statements(editable, edits, sql_server, saving_stored(results))
+    var script: str? = none
+    if statements.len > 0 {
+        script = some(edits_script(statements, sql_server, query))
+    }
+    ui.post(post, fn() { saving_launched(state, id, output, started, script, query) })
+}
+
+fn saving_launched(state: ui.Signal[Shell], id: i64, output: *core.Output, started: i64, script: str?, query: str) {
+    ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, saving_set(shell.tabs, id, output, started, false)) })
+    let current = ui.get(state)
+    let tab = tabs_find(current.tabs, id) ?? return
+    let run = tab.run ?? return
+    if tab.output != output || run.started != started {
+        ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, saving_noticed(shell.tabs, id, saving_overtaken_notice)) })
+        return
+    }
+    if !target_same(tab.target, run.target) {
+        ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, saving_noticed(shell.tabs, id, saving_retargeted_notice)) })
+        return
+    }
+    let active = tabs_active(current.tabs) ?? return
+    if active.id != id {
+        ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, saving_noticed(shell.tabs, id, saving_unfocused_notice)) })
+        return
+    }
+    let written = script ?? {
+        ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, saving_noticed(shell.tabs, id, saving_unchanged_notice)) })
+        return
+    }
+    run_saving(state, written, query)
+}
+
+/// Writes the active run's edits to the server and runs the query again for the rows to show: the statements are made off the frame from the stored rows, then go through the normal run path as one batch ahead of the query. Does nothing unless the rows are editable and there is an edit to write.
+pub fn grid_edits_saved(state: ui.Signal[Shell]) {
+    let current = ui.get(state)
+    let tab = tabs_active(current.tabs) ?? return
+    let run = tab.run ?? return
+    let editable = run_editable(run) ?? return
+    if edits_is_empty(run.edits) {
+        return
+    }
+    if !target_same(tab.target, run.target) {
+        noticed(state, saving_retargeted_notice)
+        return
+    }
+    let written = run.text ?? return
+    let query = match editable_query(written, run.dialect) {
+        Single(batch) => batch
+        Refused(_) => return
+    }
+    let post = current.host.post ?? return
+    let sets = core.results_of(tab.output)
+    if sets.len == 0 {
+        return
+    }
+    let id = tab.id
+    let output = tab.output
+    let started = run.started
+    let sql_server = run.dialect != sql.Dialect.Postgres
+    ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, saving_set(shell.tabs, id, output, started, true)) })
+    spawn saving_prepared(post, state, id, output, started, editable, run.edits, sets[0], sql_server, query)
+}

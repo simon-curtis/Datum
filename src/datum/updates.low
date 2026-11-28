@@ -1,0 +1,106 @@
+import islands = std/ui/islands
+import profiles
+import std/file
+import std/json
+import std/os
+import std/ui
+import std/ui/geometry
+import update
+
+const updates_first_check_ms: i64 = 30000
+const updates_check_every_ms: i64 = 21600000
+const updates_folder: str = "updates"
+
+/// What the release pipeline stamps into a build through `release.json`; a build from a checkout carries no version, so it never updates.
+struct Stamp {
+    version: str
+    manifest: str
+    downloads: str
+    key: str
+}
+
+/// How Datum's start went for updates: it handed over to a newly installed copy, or it carries on, with what went wrong when an install failed.
+pub enum UpdateStart {
+    Relaunched
+    Kept(notice: str?)
+}
+
+fn stamp() -> Stamp {
+    json.deserialize[Stamp](bytes(embed("release.json"))) or Stamp { version: "", manifest: "", downloads: "", key: "" }
+}
+
+/// The version the release pipeline stamped, or `dev` for a build from a checkout.
+pub fn app_version() -> str {
+    let version = stamp().version
+    if version.len == 0 {
+        return "dev"
+    }
+    version
+}
+
+pub fn updates_config() -> update.Config {
+    let stamped = stamp()
+    let current = os.executable() or ""
+    update.Config { version: stamped.version, manifest: stamped.manifest, downloads: stamped.downloads, key: stamped.key, folder: file.child_path(profiles.data_directory(), updates_folder), current }
+}
+
+/// Installs a downloaded update, starting the new copy with `arguments` when there is one.
+pub fn updates_started(arguments: str[]) -> UpdateStart {
+    let config = updates_config()
+    if !update.enabled(config) {
+        return Kept(none)
+    }
+    let installed = update.install(config) catch { error => return Kept(some(update.describe(error))) }
+    if installed == none {
+        return Kept(none)
+    }
+    update.relaunch(config, arguments) catch { error => return Kept(some(update.describe(error))) }
+    Relaunched
+}
+
+fn with_update_ready(shell: Shell, version: str) -> Shell {
+    var next = shell
+    next.update_ready = some(version)
+    next
+}
+
+/// Removes the program an earlier update set aside, which the copy that installed it has let go of by the time the window opens, then checks the feed half a minute later and every six hours after, offering a downloaded update in the title bar.
+pub fn updates_watched(post: ui.Handle, state: ui.Signal[Shell]) {
+    let config = updates_config()
+    update.tidy(config)
+    if !update.enabled(config) {
+        return
+    }
+    sleep(updates_first_check_ms)
+    for {
+        match update.check(config) or none {
+            some(version) => ui.post(post, fn() { ui.update(state, fn(shell: Shell) -> Shell { with_update_ready(shell, version) }) })
+            none => {}
+        }
+        sleep(updates_check_every_ms)
+    }
+}
+
+fn relaunched(config: update.Config) ! update.UpdateError {
+    let _ = update.install(config)?
+    update.relaunch(config, os.args()[1..])?
+}
+
+fn updates_restarted(cx: ui.Context, state: ui.Signal[Shell]) {
+    relaunched(updates_config()) catch {
+        error => {
+            ui.update(state, fn(shell: Shell) -> Shell { with_notice(shell, some(update.describe(error))) })
+            return
+        }
+    }
+    ui.quit(cx)
+}
+
+/// The title bar's Restart to update button, shown once an update is downloaded.
+pub fn update_buttons(cx: ui.Context, state: ui.Signal[Shell], look: islands.Theme, shell: Shell) -> ui.Element[] {
+    let version = shell.update_ready ?? return []
+    let tint = geometry.with_alpha(look.accent, 0.16)
+    let lit = geometry.with_alpha(look.accent, 0.26)
+    let button = islands.tool_button(look, "title-update", "arrow-down-to-line", look.accent, "Restart to update", fn() { updates_restarted(cx, state) }).padding_right(islands.step(3.0)).background(tint).hover(fn(visual: ui.Visual) -> ui.Visual { visual.with_background(lit) })
+    [islands.tooltip(look, button, "Datum {version} is downloaded and installs the next time Datum starts; you are on {app_version()}")]
+}

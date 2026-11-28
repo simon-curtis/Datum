@@ -1,0 +1,188 @@
+import app
+import islands = std/ui/islands
+import std/file
+import std/filepath
+import std/ui
+
+pub const files_name_dialog_id: str = "files-name-dialog"
+pub const files_delete_dialog_id: str = "files-delete-dialog"
+pub const files_recycler_missing_notice: str = "No Recycle Bin is attached to this build."
+
+fn files_report(state: ui.Signal[Shell], message: str) {
+    files_apply(state, fn(tree: FilesTree) -> FilesTree { files_reported(tree, message) })
+}
+
+fn files_ask_name(state: ui.Signal[Shell], card: islands.NameCard, submitted: fn(str) -> str?) {
+    let shell = ui.get(state)
+    let shown = shell.files.menu ?? return
+    let look = islands.theme(shell.scheme)
+    islands.open_name_dialog(shown.cx, look, card, submitted)
+}
+
+fn files_job(post: ui.Handle, work: fn() -> str?, done: fn(str?)) {
+    let failure = work()
+    ui.post(post, fn() { done(failure) })
+}
+
+fn files_offloaded(state: ui.Signal[Shell], work: fn() -> str?, done: fn(str?)) {
+    match ui.get(state).files.post {
+        some(post) => {
+            spawn files_job(post, work, done)
+        }
+        none => {
+            let failure = work()
+            done(failure)
+        }
+    }
+}
+
+fn files_made_file(state: ui.Signal[Shell], folder: str, name: str) -> str? {
+    let refusal = files_refusal(folder, name, none)
+    if refusal != none {
+        return refusal
+    }
+    let path = filepath.join([folder, name])
+    file.write_text(path, "") catch {
+        error => {
+            files_report(state, "{path} cannot be created: {app.describe_io(error)}")
+            return none
+        }
+    }
+    files_apply(state, fn(tree: FilesTree) -> FilesTree { files_created(tree, folder, path) })
+    open_in_tab(state, path)
+    none
+}
+
+fn files_made_folder(state: ui.Signal[Shell], folder: str, name: str) -> str? {
+    let refusal = files_refusal(folder, name, none)
+    if refusal != none {
+        return refusal
+    }
+    let path = filepath.join([folder, name])
+    file.mkdir(path) catch {
+        error => {
+            files_report(state, "{path} cannot be created: {app.describe_io(error)}")
+            return none
+        }
+    }
+    files_apply(state, fn(tree: FilesTree) -> FilesTree { files_created(tree, folder, path) })
+    none
+}
+
+/// The menu action that asks for the name of a new file in `folder`, creates it empty and opens it in a tab.
+pub fn files_new_file(state: ui.Signal[Shell], folder: str) -> fn() {
+    fn() {
+        let card = islands.NameCard { id: files_name_dialog_id, title: "New file", verb: "Create", name: "" }
+        files_ask_name(state, card, fn(name: str) -> str? { files_made_file(state, folder, name) })
+    }
+}
+
+/// The menu action that asks for the name of a new folder in `folder` and creates it.
+pub fn files_new_folder(state: ui.Signal[Shell], folder: str) -> fn() {
+    fn() {
+        let card = islands.NameCard { id: files_name_dialog_id, title: "New folder", verb: "Create", name: "" }
+        files_ask_name(state, card, fn(name: str) -> str? { files_made_folder(state, folder, name) })
+    }
+}
+
+fn files_copy(entry: FileEntry, target: str) -> str? {
+    if entry.folder {
+        file.copy_dir(entry.path, target) catch {
+            error => return "{entry.path} cannot be copied: {app.describe_io(error)}"
+        }
+        return none
+    }
+    file.copy(entry.path, target) catch {
+        error => return "{entry.path} cannot be copied: {app.describe_io(error)}"
+    }
+    none
+}
+
+fn files_copied(state: ui.Signal[Shell], target: str) -> fn(str?) {
+    fn(failure: str?) {
+        match failure {
+            some(message) => files_report(state, message)
+            none => files_apply(state, fn(tree: FilesTree) -> FilesTree { files_placed(tree, target) })
+        }
+    }
+}
+
+fn files_duplicated(state: ui.Signal[Shell], entry: FileEntry, name: str) -> str? {
+    let parent = filepath.dir(entry.path)
+    let refusal = files_refusal(parent, name, none)
+    if refusal != none {
+        return refusal
+    }
+    let target = filepath.join([parent, name])
+    files_offloaded(state, fn() -> str? { files_copy(entry, target) }, files_copied(state, target))
+    none
+}
+
+/// The menu action that asks for a name and copies `entry` beside itself under it.
+pub fn files_duplicate(state: ui.Signal[Shell], entry: FileEntry) -> fn() {
+    fn() {
+        let name = files_copy_name(entry.name, entry.folder)
+        let card = islands.NameCard { id: files_name_dialog_id, title: "Duplicate {entry.name}", verb: "Duplicate", name, selected: files_name_selected(name, entry.folder) }
+        files_ask_name(state, card, fn(name: str) -> str? { files_duplicated(state, entry, name) })
+    }
+}
+
+/// Renames the file or folder `path` to `name` in its folder, taking the Files tree and the tabs that show it along, or returns why it cannot.
+pub fn files_path_renamed(state: ui.Signal[Shell], path: str, name: str) -> str? {
+    if name == filepath.base(path) {
+        return none
+    }
+    let parent = filepath.dir(path)
+    let refusal = files_refusal(parent, name, some(path))
+    if refusal != none {
+        return refusal
+    }
+    let target = filepath.join([parent, name])
+    file.rename(path, target) catch {
+        error => {
+            return "{path} cannot be renamed: {app.describe_io(error)}"
+        }
+    }
+    files_apply(state, fn(tree: FilesTree) -> FilesTree { files_renamed_where_shown(tree, path, target) })
+    ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, files_retargeted(shell.tabs, path, target)) })
+    none
+}
+
+/// The menu action that asks for a new name for `entry` and renames it, taking the tabs that show it along.
+pub fn files_rename(state: ui.Signal[Shell], entry: FileEntry) -> fn() {
+    fn() {
+        let card = islands.NameCard { id: files_name_dialog_id, title: "Rename {entry.name}", verb: "Rename", name: entry.name, selected: files_name_selected(entry.name, entry.folder) }
+        files_ask_name(state, card, fn(name: str) -> str? { files_path_renamed(state, entry.path, name) })
+    }
+}
+
+fn files_recycled(state: ui.Signal[Shell], path: str) -> fn(str?) {
+    fn(failure: str?) {
+        match failure {
+            some(message) => files_report(state, message)
+            none => files_apply(state, fn(tree: FilesTree) -> FilesTree { files_deleted(tree, path) })
+        }
+    }
+}
+
+fn files_recycle(state: ui.Signal[Shell], entry: FileEntry) {
+    let recycler = ui.get(state).host.recycler ?? {
+        files_report(state, files_recycler_missing_notice)
+        return
+    }
+    let recycle = recycler.recycle
+    files_offloaded(state, fn() -> str? { recycle(entry.path) }, files_recycled(state, entry.path))
+}
+
+/// The menu action that asks before moving `entry` to the Recycle Bin.
+pub fn files_delete(state: ui.Signal[Shell], entry: FileEntry) -> fn() {
+    fn() {
+        let shell = ui.get(state)
+        let shown = shell.files.menu ?? return
+        let look = islands.theme(shell.scheme)
+        let detail = "{entry.path}\n\nIt moves to the Recycle Bin."
+        let confirmed = fn() { files_recycle(state, entry) }
+        let dismissed = fn() {}
+        islands.open_confirm_dialog(shown.cx, look, files_delete_dialog_id, "Delete {entry.name}?", detail, "Delete", confirmed, dismissed)
+    }
+}

@@ -1,0 +1,171 @@
+import std/file
+import std/image
+import std/slices
+import std/testing
+import std/text
+
+fn picture_bytes() -> u8[] {
+    [137, 80, 78, 71]
+}
+
+fn no_bytes() -> u8[] {
+    []
+}
+
+fn blank_identity() -> Identity {
+    Identity { device_id: "", name: "", colour: "", picture: no_bytes() }
+}
+
+fn made_identity(t: *testing.T, folder: str) -> Identity {
+    load_identity(folder) catch { e => t.unexpected(failure_text(e), blank_identity()) }
+}
+
+fn edited_identity(t: *testing.T, identity: Identity, name: str, colour: str) -> Identity {
+    identity_with(identity, name, colour) catch { e => t.unexpected(failure_text(e), blank_identity()) }
+}
+
+fn edit_failure(identity: Identity, name: str, colour: str) -> str {
+    let changed = identity_with(identity, name, colour) catch { e => return failure_text(e) }
+    "accepted {changed.name}"
+}
+
+fn saved_identity(t: *testing.T, identity: Identity, folder: str) {
+    save_identity(identity, folder) catch { e => t.fatal(failure_text(e)) }
+}
+
+fn identity_load_failure(folder: str) -> str {
+    let loaded = load_identity(folder) catch { e => return failure_text(e) }
+    "loaded {loaded.name}"
+}
+
+fn picture_failure(location: str) -> str {
+    let prepared = prepare_picture(location) catch { e => return failure_text(e) }
+    "prepared {prepared.len}"
+}
+
+fn same_identity(a: Identity, b: Identity) -> bool {
+    a.device_id == b.device_id && a.name == b.name && a.colour == b.colour && slices.equal(a.picture, b.picture)
+}
+
+fn test_a_profile_is_made_once_and_keeps_its_device_through_edits(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let first = made_identity(t, folder)
+    t.equal(first.device_id.len, 32)
+    t.is_true(same_identity(made_identity(t, folder), first))
+    let changed = edited_identity(t, first, " Ada Lovelace ", "#0090FF")
+    t.equal(changed.name, "Ada Lovelace")
+    t.equal(changed.colour, "#0090ff")
+    t.equal(changed.device_id, first.device_id)
+    t.equal(edit_failure(first, "", "#0090ff"), "Enter a name for others to see.")
+    t.equal(edit_failure(first, "Ada", "blue"), "The colour must look like #0090ff.")
+}
+
+fn test_a_picture_is_kept_beside_the_profile_until_it_is_removed(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let pictured = identity_with_picture(made_identity(t, folder), picture_bytes())
+    saved_identity(t, pictured, folder)
+    t.equal_slice(made_identity(t, folder).picture, picture_bytes())
+    saved_identity(t, identity_with_picture(pictured, no_bytes()), folder)
+    t.equal(made_identity(t, folder).picture.len, 0)
+    t.is_false(file.exists("{folder}/picture.png"))
+}
+
+fn test_colours_are_a_hash_and_six_hex_digits(t: *testing.T) {
+    t.is_true(is_colour("#0090ff"))
+    t.is_true(is_colour("#0090FF"))
+    t.is_false(is_colour("0090ff"))
+    t.is_false(is_colour("#0090f"))
+    t.is_false(is_colour("#0090fg"))
+    t.is_false(is_colour("#0090ff0"))
+    for colour in palette() {
+        t.is_true(is_colour(colour))
+    }
+    t.equal(palette().len, 8)
+}
+
+fn test_names_lose_the_unicode_spaces_around_them(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let changed = edited_identity(t, made_identity(t, folder), "\xc2\xa0\xe3\x80\x80Ada Lövelace\xe2\x80\x83 ", "  #D6409F ")
+    t.equal(changed.name, "Ada Lövelace")
+    t.equal(changed.colour, "#d6409f")
+    t.equal(edit_failure(changed, "\xc2\xa0 \xe3\x80\x80", "#d6409f"), "Enter a name for others to see.")
+}
+
+fn test_the_profile_shared_with_others_carries_the_device_as_its_seed(t: *testing.T) {
+    let identity = Identity { device_id: "abc", name: "Ada", colour: "#0090ff", picture: picture_bytes() }
+    let profile = identity_profile(identity)
+    t.equal(profile.name, "Ada")
+    t.equal(profile.colour, "#0090ff")
+    t.equal(profile.seed, "abc")
+    t.equal_slice(profile.picture, picture_bytes())
+}
+
+fn test_the_windows_name_is_never_empty(t: *testing.T) {
+    t.is_true(windows_name().len > 0)
+}
+
+fn test_the_account_picture_is_a_file_when_windows_holds_one(t: *testing.T) {
+    let path = account_picture() ?? return
+    t.is_true(file.exists(path))
+}
+
+fn test_a_picture_becomes_a_centred_square_png(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let wide_picture = image.create(300, 200, image.Format.Rgba8)
+    image.fill_rect(wide_picture, 0, 0, 300, 200, image.Rgba { r: 200, g: 30, b: 30, a: 255 })
+    image.fill_rect(wide_picture, 0, 0, 50, 200, image.Rgba { r: 0, g: 0, b: 255, a: 255 })
+    let location = "{folder}/wide.png"
+    file.write_file(location, image.encode_png(wide_picture)) catch { e => t.fatal("not written") }
+    let prepared = prepare_picture(location) catch { e => t.unexpected(failure_text(e), no_bytes()) }
+    let decoded = image.decode(prepared) catch { e => t.unexpected("the prepared picture is not an image", image.create(1, 1, image.Format.Rgba8)) }
+    t.equal(decoded.width, 128)
+    t.equal(decoded.height, 128)
+    let corner = image.get(decoded, 2, 64)
+    t.is_true(corner.r > 150 && corner.b < 80)
+}
+
+fn test_a_file_that_is_not_a_picture_is_refused(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let location = "{folder}/notes.txt"
+    write_file(t, location, "not a picture")
+    let outcome = picture_failure(location)
+    t.equal(outcome, "{location} is not a PNG or JPEG picture.")
+}
+
+fn test_a_missing_picture_is_a_read_failure(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    let location = "{folder}/gone.png"
+    let outcome = picture_failure(location)
+    t.is_true(text.starts_with(outcome, "{location} cannot be read: "))
+}
+
+fn test_a_profile_that_is_not_json_is_an_error_naming_the_file(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    write_file(t, "{folder}/profile.json", "{{\"name\":\"Ada\"}}")
+    t.is_true(text.starts_with(identity_load_failure(folder), "{folder}/profile.json is not a valid profile: "))
+}
+
+fn test_the_profile_the_rust_app_writes_loads_and_is_written_back_byte_for_byte(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    write_file(t, "{folder}/profile.json", read_file(t, "testdata/profile.json"))
+    let picture = file.read_file("testdata/picture.png") catch { e => t.unexpected(describe_io(e), no_bytes()) }
+    file.write_file("{folder}/picture.png", picture) catch { e => t.fatal(describe_io(e)) }
+    let loaded = made_identity(t, folder)
+    t.equal(loaded.device_id, "0123456789abcdef0123456789abcdef")
+    t.equal(loaded.name, "Ada Lövelace \"q\"")
+    t.equal(loaded.colour, "#0090ff")
+    t.equal_slice(loaded.picture, picture_bytes())
+    let copy = "{folder}/copy"
+    saved_identity(t, loaded, copy)
+    t.equal(read_file(t, "{copy}/profile.json"), read_file(t, "testdata/profile.json"))
+    let again = file.read_file("{copy}/picture.png") catch { e => t.unexpected(describe_io(e), no_bytes()) }
+    t.equal_slice(again, picture)
+}

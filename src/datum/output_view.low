@@ -1,0 +1,288 @@
+import app
+import core
+import islands = std/ui/islands
+import std/text
+import std/time
+import sql
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+pub const excerpt_lines: i64 = 12
+const message_inset: f32 = 12.0
+const message_leading: f32 = 22.0
+const icon_box: f32 = 14.0
+
+pub struct LogSlice {
+    pub entries: core.Entry[]
+    pub total: i64
+    pub first: i64
+    pub failure: str?
+}
+
+pub fn log_slice(output: *core.Output, first: i64, count: i64) -> LogSlice {
+    core.with_log(output, fn(log: *core.Log) -> LogSlice {
+        let total = core.log_len(log)
+        let start = if first > total { total } else { first }
+        let end = if start + count < total { start + count } else { total }
+        var failure: str? = none
+        var entries: core.Entry[] = []
+        if start < end {
+            entries = core.log_read(log, start, end) catch {
+                error => {
+                    failure = "The messages could not be read: {app.describe_io(error)}"
+                    []
+                }
+            }
+        }
+        LogSlice { entries, total, first: start, failure }
+    })
+}
+
+pub fn batch_excerpt(tab: Tab, line: i64) -> str {
+    var words: str[] = []
+    let total = tab_line_count(tab)
+    let first = if line > 0 { line - 1 } else { 0 }
+    for at in first..total {
+        if words.len >= excerpt_lines {
+            break
+        }
+        let fields = text.fields(tab_line_text(tab, at))
+        let joined = text.join(fields, " ")
+        if joined.len == 0 || text.equal_fold(joined, "go") {
+            break
+        }
+        words.push(joined)
+    }
+    text.join(words, " ")
+}
+
+fn failure_line(look: islands.Theme, reason: str) -> ui.Element {
+    ui.div().shrink(0.0).padding_xy(message_inset, 4.0).text_size(islands.small_size).text_color(look.danger).child(ui.text(reason))
+}
+
+fn entry_colour(look: islands.Theme, entry: core.Entry) -> geometry.Color {
+    match entry {
+        Batch(_, _) => look.muted
+        Message(_, _, _, _, _) => {
+            if core.entry_is_error(entry) {
+                return look.danger
+            }
+            look.text
+        }
+        Rows(_) => look.muted
+        Affected(_) => look.muted
+        Finished(outcome) => {
+            match outcome {
+                Completed => look.ok
+                _ => look.danger
+            }
+        }
+    }
+}
+
+fn entry_icon(look: islands.Theme, entry: core.Entry) -> ui.Element {
+    let slot = ui.row(ui.div()).width(icon_box).shrink(0.0)
+    match entry {
+        Batch(_, _) => slot
+        Message(_, _, _, _, _) => {
+            if core.entry_is_error(entry) {
+                return slot.child(islands.small_icon_in("circle-x", look.danger))
+            }
+            slot.child(islands.small_icon_in("info", look.muted))
+        }
+        Rows(_) => slot.child(islands.small_icon_in("rows-3", look.faint))
+        Affected(_) => slot.child(islands.small_icon_in("rows-3", look.faint))
+        Finished(outcome) => {
+            match outcome {
+                Completed => slot.child(islands.small_icon_in("circle-check", look.ok))
+                _ => slot.child(islands.small_icon_in("circle-x", look.danger))
+            }
+        }
+    }
+}
+
+fn lit(background: geometry.Color) -> fn(ui.Visual) -> ui.Visual {
+    fn(visual: ui.Visual) -> ui.Visual { visual.with_background(background) }
+}
+
+fn revealed(state: ui.Signal[Shell], entry: core.Entry, line: i64) -> fn() {
+    fn() {
+        editor_flashed(state, entry, line)
+        editor_scrolled_to(state, line)
+    }
+}
+
+fn message_row(state: ui.Signal[Shell], look: islands.Theme, tab: Tab, index: i64, entry: core.Entry, postgres: bool, elapsed: i64) -> ui.Element {
+    var parts: ui.Element[] = []
+    let batch = match entry {
+        Batch(_, _) => true
+        _ => false
+    }
+    if batch {
+        parts.push(islands.small_icon_in("square-terminal", look.faint))
+    } else {
+        parts.push(entry_icon(look, entry))
+    }
+    match entry {
+        Batch(number, line) => {
+            let excerpt = batch_excerpt(tab, line)
+            let place = if excerpt.len == 0 { "line {line}" } else { "line {line} · {excerpt}" }
+            parts.push(ui.text("Batch {number}").text_color(look.text).font_weight(islands.semibold).shrink(0.0))
+            parts.push(ui.row(ui.div()).grow(1.0).min_width(0.0).overflow_hidden().child(ui.text(place).text_color(look.faint).font_weight(400).nowrap().ellipsis()))
+        }
+        _ => parts.push(ui.text(entry_text(entry, postgres, elapsed)).shrink(0.0))
+    }
+    let leading = if batch { 0.0 } else { message_leading }
+    let base = ui.row(ui.div()).id("output-{index}").height(output_row).shrink(0.0).items_center().gap(8.0).padding_xy(message_inset, 0.0).overflow_hidden().text_size(islands.small_size).text_color(entry_colour(look, entry)).child(ui.div().width(leading).shrink(0.0)).children(parts)
+    let linked = match entry_line(entry) {
+        some(line) => base.cursor(platform.Cursor.Pointer).hover(lit(look.hover)).on_click(islands.click(revealed(state, entry, line)))
+        none => base
+    }
+    if batch && index > 0 {
+        return ui.column(ui.div()).height(output_row).shrink(0.0).child(islands.line(look)).child(linked.height(output_row - 1.0))
+    }
+    linked
+}
+
+fn messages_rows_between(state: ui.Signal[Shell], look: islands.Theme, tab: Tab, run: Run, now: i64) -> fn(i64, i64) -> ui.Element[] {
+    let postgres = tab_dialect(tab) == sql.Dialect.Postgres
+    let elapsed = run_elapsed(run, now)
+    fn(start: i64, end: i64) -> ui.Element[] {
+        let slice = tab.output.log_slice(start, end - start)
+        var rows: ui.Element[] = []
+        match slice.failure {
+            some(reason) => {
+                for index in start..end {
+                    let line = if index == start { failure_line(look, reason) } else { ui.div() }
+                    rows.push(line.height(output_row).shrink(0.0))
+                }
+            }
+            none => {
+                for offset, entry in slice.entries {
+                    rows.push(message_row(state, look, tab, slice.first + offset, entry, postgres, elapsed))
+                }
+            }
+        }
+        rows
+    }
+}
+
+pub fn messages_list(state: ui.Signal[Shell], look: islands.Theme, tab: Tab, run: Run, now: i64) -> ui.Element {
+    let total = tab.output.log_slice(0, 0).total
+    let rows = messages_rows_between(state, look, tab, run, now)
+    ui.uniform_list("messages-{tab.id}-{run.started}", total, rows).grow(1.0).scrollbar(islands.scrollbars(look))
+}
+
+fn view_chosen(state: ui.Signal[Shell], view: OutputView) -> fn() {
+    fn() { ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, tabs_viewing(shell.tabs, view)) }) }
+}
+
+fn set_stepped(state: ui.Signal[Shell], step: i64, sets: i64) -> fn() {
+    fn() { ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, tabs_set_stepped(shell.tabs, step, sets)) }) }
+}
+
+pub fn shown_view(run: Run, sets: i64) -> OutputView {
+    if run.view == OutputView.Results && sets == 0 {
+        return OutputView.Messages
+    }
+    run.view
+}
+
+pub fn shown_set(run: Run, sets: i64) -> i64 {
+    if run.set >= sets {
+        return if sets > 0 { sets - 1 } else { 0 }
+    }
+    run.set
+}
+
+fn output_header(state: ui.Signal[Shell], look: islands.Theme, run: Run, sets: i64, bare_exports: bool, copy_all: fn(), export: fn(ExportFormat), bar: ui.Element?) -> ui.Element {
+    let view = shown_view(run, sets)
+    var segments: ui.Element[] = []
+    if sets > 0 {
+        segments.push(islands.tab(look, "tab-results", "Results ({sets})", view == OutputView.Results, view_chosen(state, OutputView.Results)))
+    }
+    segments.push(islands.tab(look, "tab-messages", "Messages", view == OutputView.Messages, view_chosen(state, OutputView.Messages)))
+    if run.explained {
+        segments.push(islands.tab(look, "tab-plan", "Plan", view == OutputView.Plan, view_chosen(state, OutputView.Plan)))
+    }
+    if sets > 0 {
+        segments.push(islands.tab(look, "tab-chart", "Chart", false, unavailable))
+    }
+    var parts: ui.Element[] = [ui.div().width(message_inset).shrink(0.0), islands.tabs(segments)]
+    if view == OutputView.Results && sets > 1 {
+        let position = "{shown_set(run, sets) + 1} of {sets}"
+        let chooser = ui.row(ui.div()).shrink(0.0).items_center().gap(4.0).child(islands.icon_button(look, "result-previous", "chevron-left", set_stepped(state, -1, sets))).child(ui.text(position).text_size(islands.small_size).text_color(look.muted).shrink(0.0)).child(islands.icon_button(look, "result-next", "chevron-right", set_stepped(state, 1, sets)))
+        parts.push(ui.div().width(islands.step(3.0)).shrink(0.0))
+        parts.push(chooser)
+    }
+    match bar {
+        some(shown) => {
+            parts.push(ui.div().width(islands.step(3.0)).shrink(0.0))
+            parts.push(shown)
+        }
+        none => {}
+    }
+    parts.push(ui.div().grow(1.0))
+    if view == OutputView.Results && sets > 0 {
+        parts.push(grid_tools(look, bare_exports, copy_all, export))
+    }
+    if view == OutputView.Messages {
+        parts.push(islands.divider(look))
+        parts.push(islands.icon_button(look, "messages-copy", "clipboard-copy", unavailable))
+    }
+    if run.elapsed != none {
+        parts.push(islands.icon_button(look, "close-output", "x", unavailable))
+    } else if engine_run_waiting(run) {
+        parts.push(engine_header_cancel(state, look))
+    }
+    ui.row(ui.div()).height(islands.info_height).shrink(0.0).items_center().gap(islands.step(2.0)).padding_right(islands.step(1.0)).children(parts)
+}
+
+fn grid_export_button(look: islands.Theme, bare: bool, format: ExportFormat, export: fn(ExportFormat)) -> ui.Element {
+    let button = toolbar_tool(look, bare, export_button_id(format), export_glyph(format), look.muted, export_short_label(format), fn() { export(format) })
+    islands.tooltip(look, button, export_every_row_label(format))
+}
+
+fn grid_tools(look: islands.Theme, bare: bool, copy_all: fn(), export: fn(ExportFormat)) -> ui.Element {
+    var buttons: ui.Element[] = []
+    for format in export_formats() {
+        buttons.push(grid_export_button(look, bare, format, export))
+    }
+    let exports = ui.row(ui.div()).shrink(0.0).items_center().children(buttons)
+    ui.row(ui.div()).shrink(0.0).items_center().child(islands.divider(look)).child(exports).child(islands.divider(look)).child(islands.tool_icon(look, "grid-copy-headers", "clipboard-copy", look.muted, copy_all))
+}
+
+pub fn output_panel(state: ui.Signal[Shell], look: islands.Theme, tab: Tab, run: Run) -> ui.Element {
+    let sets = core.results_of(tab.output)
+    let view = shown_view(run, sets.len)
+    let chrome = ui.get(state).grid
+    var body = ui.div().grow(1.0)
+    var copy_all: fn() = unavailable
+    var export: fn(ExportFormat) = fn(format: ExportFormat) {}
+    var bar: ui.Element? = none
+    match chrome {
+        some(grid) => {
+            if sets.len > 0 {
+                let ruler = islands.ruler()
+                let results = sets[shown_set(run, sets.len)]
+                copy_all = grid_copy_everything(state, grid, ruler, results)
+                export = grid_export_everything(state, grid, results)
+                if view == OutputView.Results {
+                    body = results_grid(state, look, ruler, grid, results, run)
+                    if sets.len == 1 {
+                        bar = edit_bar(state, look, grid, ruler, results, run)
+                    }
+                }
+            }
+        }
+        none => {}
+    }
+    if view == OutputView.Messages {
+        body = messages_list(state, look, tab, run, time.monotonic())
+    }
+    if view == OutputView.Plan {
+        body = plan_body(state, look, tab.id, run)
+    }
+    ui.column(ui.div()).id("output").overflow_hidden().child(islands.line(look)).child(output_header(state, look, run, sets.len, toolbar_modes(ui.get(state).widths.work).bare_exports, copy_all, export, bar)).child(islands.line(look)).children(transactions_banner(state, look, tab, run)).child(body)
+}

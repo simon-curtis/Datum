@@ -1,0 +1,105 @@
+import core
+import std/testing
+
+struct Case {
+    form: ObjectForm
+    entered: Pair[]
+    expected: str[]
+}
+
+fn form(kind: core.Kind, editing: str?, initial: Pair[]) -> ObjectForm {
+    let place = Place { schema: some("shop"), table: some("\"shop\".\"orders\""), parent: some("remote"), foreign: false }
+    ObjectForm { kind, place, editing, initial, schemas: [] }
+}
+
+fn pair(key: str, value: str) -> Pair {
+    Pair { key, value }
+}
+
+fn sql(f: ObjectForm, entered: Pair[]) -> str[] ! FormError {
+    sql_revealing(f, entered, true)
+}
+
+fn sql_masked(f: ObjectForm, entered: Pair[]) -> str[] {
+    sql_revealing(f, entered, false) catch { Message(reason) => return [reason] }
+}
+
+fn sql_revealing(f: ObjectForm, entered: Pair[], reveal: bool) -> str[] ! FormError {
+    var entries: [str: str] = [:]
+    for field in form_fields(f) {
+        entries[field.key] = form_value(f, field)
+    }
+    for entry in entered {
+        entries[entry.key] = entry.value
+    }
+    form_statements(f, Values { entries }, reveal)
+}
+
+fn refusal(f: ObjectForm, entered: Pair[]) -> str {
+    sql(f, entered) catch { Message(reason) => return reason }
+    "no error"
+}
+
+fn no_statements() -> str[] {
+    let items: str[] = []
+    items
+}
+
+fn cases() -> Case[] {
+    [
+        Case {
+            form: form(core.Kind.View, none, []),
+            entered: [pair("name", "big_orders"), pair("definition", "SELECT * FROM shop.orders WHERE total > 50;"), pair("check_option", "LOCAL"), pair("comment", "Large ones")],
+            expected: ["CREATE VIEW \"shop\".\"big_orders\" AS\nSELECT * FROM shop.orders WHERE total > 50\nWITH LOCAL CHECK OPTION;", "COMMENT ON VIEW \"shop\".\"big_orders\" IS 'Large ones';"],
+        },
+        Case {
+            form: form(core.Kind.Sequence, none, []),
+            entered: [pair("name", "tickets"), pair("increment", "5"), pair("start", "100"), pair("cycle", "true")],
+            expected: ["CREATE SEQUENCE \"shop\".\"tickets\"\n    AS bigint\n    INCREMENT BY 5\n    START WITH 100\n    CACHE 1\n    CYCLE;"],
+        },
+        Case {
+            form: form(core.Kind.Function, none, []),
+            entered: [pair("name", "double"), pair("arguments", "n integer"), pair("language", "sql"), pair("volatility", "IMMUTABLE"), pair("body", "SELECT n * 2")],
+            expected: ["CREATE FUNCTION \"shop\".\"double\"(n integer)\n    RETURNS integer\n    LANGUAGE sql\n    IMMUTABLE\nAS $body$\nSELECT n * 2\n$body$;"],
+        },
+        Case {
+            form: form(core.Kind.Constraint, none, []),
+            entered: [pair("name", "orders_customer"), pair("form", "foreign key"), pair("columns", "customer_id"), pair("references", "shop.customers"), pair("referenced", "id"), pair("on_delete", "CASCADE")],
+            expected: ["ALTER TABLE \"shop\".\"orders\" ADD CONSTRAINT \"orders_customer\" FOREIGN KEY (customer_id) REFERENCES shop.customers (id) ON DELETE CASCADE;"],
+        },
+        Case {
+            form: form(core.Kind.Policy, none, []),
+            entered: [pair("name", "own"), pair("command", "SELECT"), pair("roles", "app"), pair("using", "owner = current_user")],
+            expected: ["CREATE POLICY \"own\" ON \"shop\".\"orders\"\n    AS PERMISSIVE\n    FOR SELECT\n    TO app\n    USING (owner = current_user);"],
+        },
+        Case {
+            form: form(core.Kind.Sequence, some("\"shop\".\"tickets\""), [pair("increment", "5"), pair("minimum", "1"), pair("maximum", "100"), pair("cache", "1"), pair("cycle", "true")]),
+            entered: [pair("increment", "10"), pair("cycle", "false"), pair("restart", "200")],
+            expected: ["ALTER SEQUENCE \"shop\".\"tickets\" INCREMENT BY 10 NO CYCLE RESTART WITH 200;"],
+        },
+        Case {
+            form: form(core.Kind.Type, some("\"shop\".\"status\""), [pair("labels", "new, sent")]),
+            entered: [pair("labels", "draft, new, paid, sent")],
+            expected: ["ALTER TYPE \"shop\".\"status\" ADD VALUE 'draft' BEFORE 'new';", "ALTER TYPE \"shop\".\"status\" ADD VALUE 'paid' AFTER 'new';"],
+        },
+        Case {
+            form: form(core.Kind.FtsConfiguration, some("\"shop\".\"words\""), [pair("mappings", "asciiword: english_stem\nword: english_stem\nemail: simple")]),
+            entered: [pair("mappings", "asciiword: simple\nword: english_stem\nurl: simple")],
+            expected: ["ALTER TEXT SEARCH CONFIGURATION \"shop\".\"words\" ALTER MAPPING FOR asciiword WITH simple;", "ALTER TEXT SEARCH CONFIGURATION \"shop\".\"words\" ADD MAPPING FOR url WITH simple;", "ALTER TEXT SEARCH CONFIGURATION \"shop\".\"words\" DROP MAPPING FOR email;"],
+        },
+        Case {
+            form: form(core.Kind.ForeignServer, some("\"remote\""), [pair("options", "host=a, port=5432, dbname=x"), pair("version", "")]),
+            entered: [pair("options", "host = b, dbname = x, fetch_size = 500")],
+            expected: ["ALTER SERVER \"remote\" OPTIONS (SET host 'b', ADD fetch_size '500', DROP port);"],
+        },
+    ]
+}
+
+fn test_forms_write_the_statements_for_their_kind(t: *testing.T) {
+    for item in cases() {
+        let written = sql(item.form, item.entered) catch { e => t.unexpected(e, no_statements()) }
+        t.equal_slice(written, item.expected)
+    }
+    t.equal(refusal(form(core.Kind.Type, some("\"shop\".\"status\""), [pair("labels", "new, sent")]), [pair("labels", "new")]), "Postgres cannot remove the label sent from an enum")
+    t.equal(refusal(form(core.Kind.View, none, []), []), "A name is needed")
+}

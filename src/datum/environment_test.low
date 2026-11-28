@@ -1,0 +1,98 @@
+import app
+import profiles
+import std/testing
+import std/text
+import std/ui
+
+const environment_text: str = "postgres://reader:x@db.example:5433/sales"
+
+fn environment_fixture() -> Environment {
+    let read = environment_read(environment_text)
+    match read.environment {
+        some(environment) => environment
+        none => panic("the fixture connection string was not read")
+    }
+}
+
+fn environment_shell() -> Shell {
+    with_environment(initial(), some(environment_fixture()))
+}
+
+fn test_a_blank_or_missing_variable_is_no_connection_and_no_notice(t: *testing.T) {
+    let missing: str? = none
+    let values: str?[] = [missing, some(""), some("   ")]
+    for value in values {
+        let read = environment_read(value)
+        t.is_none(read.environment)
+        t.is_none(read.notice)
+    }
+}
+
+fn test_a_value_that_is_not_a_connection_string_is_reported_by_variable_name(t: *testing.T) {
+    let read = environment_read("not a connection string")
+    t.is_none(read.environment)
+    let notice = read.notice ?? ""
+    t.is_true(text.starts_with(notice, "{profiles.connection_variable} is not a usable connection string: "))
+}
+
+fn test_a_connection_string_becomes_the_first_row_of_the_servers_list(t: *testing.T) {
+    let s = environment_shell()
+    let rows = list_rows(s.servers)
+    t.equal(rows[0].id, environment_id)
+    t.equal(rows[0].label, "reader@db.example")
+    t.equal(rows[0].detail, environment_detail)
+    t.is_true(row_is_environment(rows[0]))
+    t.equal(rows[0].key, connection_key(environment_id))
+}
+
+fn test_the_environment_connection_is_chosen_like_a_saved_one(t: *testing.T) {
+    let s = environment_shell()
+    let r = rig(s)
+    ui.update(r.state, fn(current: Shell) -> Shell { with_tabs(current, tabs_untitled(current.tabs, "", none)) })
+    let chosen = connection_chosen(r.state, environment_id)
+    chosen()
+    let after = ui.get(r.state)
+    t.equal((tabs_active(after.tabs) ?? panic("no tab")).target ?? panic("no target"), environment_fixture().target)
+    t.equal((after.tabs.recent ?? panic("no recent")).id, environment_id)
+}
+
+fn test_a_file_opened_while_the_environment_connection_exists_links_to_it(t: *testing.T) {
+    let s = environment_shell()
+    let target = environment_target(s)
+    let opened = app.untitled_document("opened.sql", "select 1")
+    let tabs = tabs_opened(tabs_untitled(Tabs {}, "", none), opened.document, "select 1", target)
+    t.equal((tabs_active(tabs) ?? panic("no tab")).target ?? panic("no target"), environment_fixture().target)
+    t.is_none(environment_target(initial()))
+}
+
+fn test_a_run_on_the_environment_target_carries_its_endpoint_with_the_chosen_database(t: *testing.T) {
+    var s = environment_shell()
+    s.tabs = tabs_untitled(Tabs {}, "select 1", none)
+    let tab = tabs_active(s.tabs) ?? panic("no tab")
+    let environment = environment_fixture()
+    var other = environment.target
+    other.database = "other"
+    let request = engine_request(s, tab, other, none)
+    t.is_none(request.profile)
+    let endpoint = request.endpoint ?? panic("no endpoint")
+    match endpoint {
+        Postgres(target, _) => t.is_true(text.contains(target.conninfo, "other"))
+        SqlServer(_) => t.error("the environment connection is Postgres")
+    }
+}
+
+fn test_a_run_on_a_saved_connection_carries_no_environment_endpoint(t: *testing.T) {
+    var s = environment_shell()
+    let profile = profiles.Profile { id: "saved", name: "Saved", kind: profiles.Kind.Postgres, server: "db01", port: none, database: "d", user: "u" }
+    s.servers.items = [profile]
+    s.tabs = tabs_untitled(Tabs {}, "select 1", some(target_of(profile)))
+    let tab = tabs_active(s.tabs) ?? panic("no tab")
+    let request = engine_request(s, tab, target_of(profile), none)
+    t.is_none(request.endpoint)
+    t.is_some(request.profile)
+}
+
+fn test_the_environment_menu_offers_nothing_without_an_engine(t: *testing.T) {
+    let r = rig(environment_shell())
+    t.equal(environment_menu_items(r.state).len, 0)
+}

@@ -1,0 +1,292 @@
+import core
+import islands = std/ui/islands
+import plan
+import profiles
+import std/sync
+import std/text
+import std/ui
+
+pub const explain_menu_id: str = "explain-menu"
+pub const explain_analyze_hint: str = "Shift+F7"
+pub const explain_analyze_label: str = "Explain analyze"
+pub const actual_plan_label: str = "Actual plan"
+
+/// What a finished run needs to know to find its plan: whether the connection is SQL Server, whose plans come back whatever was asked, and whether an explain was asked for.
+pub struct PlanReading {
+    pub sql_server: bool
+    pub requested: bool
+}
+
+/// The plan a finished run returned, written out for display, or why it could not be read.
+pub struct PlanFound {
+    pub report: *plan.Report? = none
+    pub failure: str? = none
+}
+
+fn plan_cells(results: *core.Results) -> str[] {
+    sync.lock(results.lock)
+    defer sync.unlock(results.lock)
+    var cells: str[] = []
+    let length = core.result_len(results.set)
+    let rows = core.result_read(results.set, 0, length) catch {
+        error => return cells
+    }
+    for row in rows {
+        if row.len == 0 {
+            continue
+        }
+        match row[0].value {
+            some(shown) => cells.push(shown)
+            none => {}
+        }
+    }
+    cells
+}
+
+fn plan_is_showplan(results: *core.Results) -> bool {
+    sync.lock(results.lock)
+    defer sync.unlock(results.lock)
+    let columns = core.result_columns(results.set)
+    columns.len > 0 && columns[0] == plan.showplan_column
+}
+
+fn plan_found_failed(error: plan.PlanError) -> PlanFound {
+    let reason = plan.describe_plan_error(error)
+    PlanFound { report: none, failure: some(reason) }
+}
+
+fn plan_found_shown(parsed: plan.Plan) -> PlanFound {
+    let report = plan.report_of(parsed)
+    let kept = new(report)
+    PlanFound { report: kept, failure: none }
+}
+
+fn plan_read_showplan(sets: *core.Results[], requested: bool) -> PlanFound? {
+    var documents: str[] = []
+    var detected = false
+    for results in sets {
+        if !plan_is_showplan(results) {
+            continue
+        }
+        detected = true
+        for cell in results.plan_cells() {
+            documents.push(cell)
+        }
+    }
+    if !detected && !requested {
+        return none
+    }
+    if documents.len == 0 {
+        if detected {
+            return PlanFound {}
+        }
+        return none
+    }
+    let parsed = plan.parse_showplan(documents) catch {
+        error => return plan_found_failed(error)
+    }
+    plan_found_shown(parsed)
+}
+
+fn plan_read_json(sets: *core.Results[]) -> PlanFound? {
+    if sets.len == 0 {
+        return none
+    }
+    let cells = sets[0].plan_cells()
+    let document = text.join(cells, "\n")
+    let parsed = plan.parse_json(document) catch {
+        error => return plan_found_failed(error)
+    }
+    plan_found_shown(parsed)
+}
+
+/// Reads the plan out of a finished run's results, or none when the run holds none. A SQL Server run that returned a showplan counts as explained whatever was asked.
+pub fn plan_read(output: *core.Output, reading: PlanReading) -> PlanFound? {
+    let sets = core.results_of(output)
+    if reading.sql_server {
+        return plan_read_showplan(sets, reading.requested)
+    }
+    if !reading.requested {
+        return none
+    }
+    sets.plan_read_json()
+}
+
+/// Records on the run of the tab that `output` belongs to that it is an explain, and shows its plan when one was read.
+pub fn tabs_planned(tabs: Tabs, id: i64, output: *core.Output, found: PlanFound?) -> Tabs {
+    let result = found ?? return tabs
+    tabs_changed(tabs, id, fn(tab: Tab) -> Tab {
+        if tab.output != output {
+            return tab
+        }
+        var run = tab.run ?? return tab
+        run.explained = true
+        run.report = result.report
+        run.plan_failure = result.failure
+        if result.report != none || result.failure != none {
+            run.view = OutputView.Plan
+            run.plan_pane = PlanPane.Graphical
+        }
+        var next = tab
+        next.run = some(run)
+        next
+    })
+}
+
+/// Marks the run the active tab just started as an explain, so its Plan tab shows while it runs.
+pub fn tabs_explaining(tabs: Tabs) -> Tabs {
+    if tabs.active < 0 || tabs.active >= tabs.items.len {
+        return tabs
+    }
+    let id = tabs.items[tabs.active].id
+    tabs_changed(tabs, id, fn(tab: Tab) -> Tab {
+        var run = tab.run ?? return tab
+        run.explained = true
+        var next = tab
+        next.run = some(run)
+        next
+    })
+}
+
+pub fn tabs_plan_pane_chosen(tabs: Tabs, pane: PlanPane) -> Tabs {
+    if tabs.active < 0 || tabs.active >= tabs.items.len {
+        return tabs
+    }
+    let id = tabs.items[tabs.active].id
+    tabs_changed(tabs, id, fn(tab: Tab) -> Tab {
+        var run = tab.run ?? return tab
+        run.plan_pane = pane
+        var next = tab
+        next.run = some(run)
+        next
+    })
+}
+
+/// Sets the zoom of the active tab's graph, or fits it to the pane when `zoom` is none.
+pub fn tabs_plan_zoomed(tabs: Tabs, zoom: f32?) -> Tabs {
+    if tabs.active < 0 || tabs.active >= tabs.items.len {
+        return tabs
+    }
+    let id = tabs.items[tabs.active].id
+    tabs_changed(tabs, id, fn(tab: Tab) -> Tab {
+        var run = tab.run ?? return tab
+        run.plan_zoom = zoom
+        var next = tab
+        next.run = some(run)
+        next
+    })
+}
+
+/// Records the width the graph of the tab `id` was last drawn in.
+pub fn tabs_plan_width_measured(tabs: Tabs, id: i64, width: f32) -> Tabs {
+    tabs_changed(tabs, id, fn(tab: Tab) -> Tab {
+        var run = tab.run ?? return tab
+        run.plan_width = width
+        var next = tab
+        next.run = some(run)
+        next
+    })
+}
+
+pub fn tabs_plan_options_changed(tabs: Tabs, id: i64, change: fn(plan.Options) -> plan.Options) -> Tabs {
+    tabs_changed(tabs, id, fn(tab: Tab) -> Tab {
+        var next = tab
+        next.plan_options = change(tab.plan_options)
+        next
+    })
+}
+
+/// Whether the tab's connection is SQL Server. A tab with no connection is not.
+pub fn tab_is_sql_server(tab: Tab) -> bool {
+    let target = tab.target ?? return false
+    target.kind == profiles.Kind.SqlServer
+}
+
+pub fn explain_analyze_item_label(tab: Tab) -> str {
+    if tab_is_sql_server(tab) {
+        return actual_plan_label
+    }
+    explain_analyze_label
+}
+
+fn explain_toggle(state: ui.Signal[Shell], id: i64, label: str, on: bool, flip: fn(plan.Options) -> plan.Options) -> islands.MenuItem {
+    islands.plain(label, transactions_check(on), fn() {
+        ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, tabs_plan_options_changed(shell.tabs, id, flip)) })
+    })
+}
+
+/// Lists the items of the menu beside the toolbar's Explain button: the actual plan, and for Postgres the options of the statement it sends.
+pub fn explain_items(state: ui.Signal[Shell], tab: Tab) -> islands.MenuItem[] {
+    let label = "{explain_analyze_item_label(tab)} ({explain_analyze_hint})"
+    let analyze = islands.plain(label, "activity", fn() { explain_analyze_active(state) })
+    if tab_is_sql_server(tab) {
+        return [analyze]
+    }
+    let id = tab.id
+    let options = tab.plan_options
+    [
+        analyze
+        explain_toggle(state, id, "Verbose", options.verbose, fn(current: plan.Options) -> plan.Options {
+            var next = current
+            next.verbose = !current.verbose
+            next
+        })
+        explain_toggle(state, id, "Costs", options.costs, fn(current: plan.Options) -> plan.Options {
+            var next = current
+            next.costs = !current.costs
+            next
+        })
+        explain_toggle(state, id, "Buffers", options.buffers, fn(current: plan.Options) -> plan.Options {
+            var next = current
+            next.buffers = !current.buffers
+            next
+        })
+        explain_toggle(state, id, "Timing (analyze)", options.timing, fn(current: plan.Options) -> plan.Options {
+            var next = current
+            next.timing = !current.timing
+            next
+        })
+        explain_toggle(state, id, "Summary", options.summary, fn(current: plan.Options) -> plan.Options {
+            var next = current
+            next.summary = !current.summary
+            next
+        })
+        explain_toggle(state, id, "Settings", options.settings, fn(current: plan.Options) -> plan.Options {
+            var next = current
+            next.settings = !current.settings
+            next
+        })
+        explain_toggle(state, id, "WAL (analyze)", options.wal, fn(current: plan.Options) -> plan.Options {
+            var next = current
+            next.wal = !current.wal
+            next
+        })
+    ]
+}
+
+pub fn explain_menu_prepared(cx: ui.Context, state: ui.Signal[Shell]) {
+    let menu = panel_menu_new(cx, explain_menu_id)
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var next = shell
+        next.explain_menu = some(menu)
+        next
+    })
+}
+
+/// Returns the click handler that opens the Explain menu at the pointer.
+pub fn explain_options_pressed(state: ui.Signal[Shell]) -> fn(ui.ClickEvent) {
+    fn(event: ui.ClickEvent) {
+        let chosen = ui.get(state).explain_menu ?? return
+        panel_menu_opened(chosen, event.position)
+    }
+}
+
+/// Adds the Explain menu to `root` while it is open.
+pub fn explain_added(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, root: ui.Element) -> ui.Element {
+    let held = shell.explain_menu ?? return root
+    if !islands.menu_is_open(held.menu) {
+        return root
+    }
+    let tab = tabs_active(shell.tabs) ?? return root
+    root.child(islands.menu_element(look, held.menu, explain_items(state, tab)))
+}

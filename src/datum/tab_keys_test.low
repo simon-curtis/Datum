@@ -1,0 +1,275 @@
+import std/file
+import std/testing
+import std/time
+import std/time/duration
+import std/ui
+import std/ui/platform
+
+fn tabkeys_rig(tabs: Tabs) -> Rig {
+    let r = rig(with_tabs(initial(), tabs))
+    shot(r)
+    r
+}
+
+fn tabkeys_visited(tabs: Tabs, order: i64[]) -> Tabs {
+    var next = tabs
+    for index in order {
+        next = tabs_selected(next, index)
+    }
+    next
+}
+
+fn tabkeys_active(r: Rig) -> i64 {
+    ui.get(r.state).tabs.active
+}
+
+fn tabkeys_count(r: Rig) -> i64 {
+    ui.get(r.state).tabs.items.len
+}
+
+fn tabkeys_ids(tabs: Tabs) -> i64[] {
+    var found: i64[] = []
+    for tab in tabs.items {
+        found.push(tab.id)
+    }
+    found
+}
+
+fn tabkeys_last_closed(tabs: Tabs) -> ClosedTab {
+    tabs_last_closed(tabs) ?? ClosedTab { path: none, title: "nothing was remembered", body: "", target: none }
+}
+
+fn tabkeys_chord(r: Rig, first: str, second: str) {
+    chrome_char(r, first, chrome_ctrl())
+    chrome_char(r, second, platform.Modifiers {})
+}
+
+fn tabkeys_dirty_all(tabs: Tabs) -> Tabs {
+    var next = tabs
+    for index in 0..tabs.items.len {
+        next = dirtied(next, index)
+    }
+    next
+}
+
+fn test_keyboard_tabs_ctrl_tab_goes_to_the_tab_used_last_and_keeps_walking_the_order_within_a_run(t: *testing.T) {
+    let r = tabkeys_rig(tabkeys_visited(blank_tabs(3), [0, 1]))
+    t.equal(tabkeys_active(r), 1)
+    chrome_named(r, platform.NamedKey.Tab, chrome_ctrl())
+    t.equal(tabkeys_active(r), 0)
+    chrome_named(r, platform.NamedKey.Tab, chrome_ctrl())
+    t.equal(tabkeys_active(r), 2)
+    chrome_named(r, platform.NamedKey.Tab, chrome_ctrl_shift())
+    t.equal(tabkeys_active(r), 0)
+}
+
+fn test_keyboard_tabs_ctrl_shift_tab_goes_to_the_tab_used_longest_ago(t: *testing.T) {
+    let r = tabkeys_rig(tabkeys_visited(blank_tabs(3), [0, 1]))
+    chrome_named(r, platform.NamedKey.Tab, chrome_ctrl_shift())
+    t.equal(tabkeys_active(r), 2)
+}
+
+fn test_keyboard_tabs_a_run_of_presses_restarts_from_the_tab_in_view_after_a_pause(t: *testing.T) {
+    let tabs = tabkeys_visited(blank_tabs(3), [0, 1])
+    let first = tabs_cycled(tabs, 1, 1000)
+    t.equal(first.active, 0)
+    t.equal(tabs_cycled(first, 1, 1400).active, 2)
+    t.equal(tabs_cycled(first, 1, 3000).active, 1)
+}
+
+fn test_keyboard_tabs_the_tabs_passed_over_in_a_run_do_not_count_as_used(t: *testing.T) {
+    let tabs = tabkeys_visited(blank_tabs(3), [0, 1])
+    let ids = tabkeys_ids(tabs)
+    let walked = tabs_cycled(tabs_cycled(tabs, 1, 1000), 1, 1200)
+    t.equal(walked.active, 2)
+    t.equal_slice(tabs_recent(walked), [ids[2], ids[1], ids[0]])
+}
+
+fn test_keyboard_tabs_ctrl_page_down_and_up_walk_the_strip_and_wrap(t: *testing.T) {
+    let r = tabkeys_rig(tabkeys_visited(blank_tabs(3), [1]))
+    chrome_named(r, platform.NamedKey.PageDown, chrome_ctrl())
+    t.equal(tabkeys_active(r), 2)
+    chrome_named(r, platform.NamedKey.PageDown, chrome_ctrl())
+    t.equal(tabkeys_active(r), 0)
+    chrome_named(r, platform.NamedKey.PageUp, chrome_ctrl())
+    t.equal(tabkeys_active(r), 2)
+}
+
+fn test_keyboard_tabs_ctrl_w_and_ctrl_f4_close_the_tab_in_view(t: *testing.T) {
+    let r = tabkeys_rig(blank_tabs(3))
+    chrome_char(r, "w", chrome_ctrl())
+    t.equal(tabkeys_count(r), 2)
+    chrome_named(r, platform.NamedKey.Function(4), chrome_ctrl())
+    t.equal(tabkeys_count(r), 1)
+}
+
+fn test_keyboard_tabs_ctrl_w_on_a_tab_with_unsaved_changes_asks_and_a_cancel_leaves_nothing_to_reopen(t: *testing.T) {
+    let r = tabkeys_rig(dirtied(blank_tabs(2), 1))
+    chrome_char(r, "w", chrome_ctrl())
+    t.is_true(ui.overlay_open(r.cx, tab_close_dialog_id))
+    t.equal(tabkeys_count(r), 2)
+    click_centre(r, "dialog-cancel")
+    t.equal(tabkeys_count(r), 2)
+    t.equal(ui.get(r.state).tabs.closed.len, 0)
+    chrome_char(r, "t", chrome_ctrl_shift())
+    t.equal(tabkeys_count(r), 2)
+}
+
+fn test_keyboard_tabs_ctrl_shift_t_brings_back_an_untitled_tab_with_its_text_and_name(t: *testing.T) {
+    let r = tabkeys_rig(tabs_untitled(blank_tabs(1), "select 7", none))
+    let title = ui.get(r.state).tabs.items[1].document.title
+    chrome_char(r, "w", chrome_ctrl())
+    t.equal(tabkeys_count(r), 1)
+    chrome_char(r, "t", chrome_ctrl_shift())
+    let tabs = ui.get(r.state).tabs
+    t.equal(tabs.items.len, 2)
+    t.equal(tabs.items[tabs.active].document.title, title)
+    t.equal(tab_body(tabs.items[tabs.active]), "select 7")
+    t.equal(tabs.closed.len, 0)
+}
+
+fn test_keyboard_tabs_ctrl_shift_t_reopens_the_most_recently_closed_tab_first(t: *testing.T) {
+    let r = tabkeys_rig(tabs_untitled(tabs_untitled(Tabs {}, "one", none), "two", none))
+    chrome_char(r, "w", chrome_ctrl())
+    chrome_char(r, "w", chrome_ctrl())
+    t.equal(tabkeys_count(r), 0)
+    chrome_char(r, "t", chrome_ctrl_shift())
+    t.equal(tab_body(ui.get(r.state).tabs.items[0]), "one")
+    chrome_char(r, "t", chrome_ctrl_shift())
+    t.equal(tab_body(ui.get(r.state).tabs.items[1]), "two")
+}
+
+fn test_keyboard_tabs_a_closed_tab_with_a_file_is_remembered_by_its_path_only(t: *testing.T) {
+    let tabs = tabs_closed(pathed_tabs(), 2)
+    let record = tabkeys_last_closed(tabs)
+    t.equal(record.path ?? "", sample_path)
+    t.equal(record.body, "")
+}
+
+fn test_keyboard_tabs_only_the_twenty_most_recently_closed_tabs_are_kept(t: *testing.T) {
+    var tabs = blank_tabs(25)
+    for _ in 0..25 {
+        tabs = tabs_closed(tabs, 0)
+    }
+    t.equal(tabs.closed.len, 20)
+    t.equal(tabs.closed[0].title, "SQLQuery6.sql")
+    t.equal(tabkeys_last_closed(tabs).title, "SQLQuery25.sql")
+}
+
+fn test_keyboard_tabs_ctrl_shift_t_opens_a_closed_file_again_from_disk(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let opened = saving_file(t, directory, "select 1")
+    let path = opened.document.path ?? ""
+    let r = saving_rig(opened, saving_nothing())
+    chrome_char(r, "w", chrome_ctrl())
+    t.equal(tabkeys_count(r), 0)
+    chrome_char(r, "t", chrome_ctrl_shift())
+    for _ in 0..400 {
+        shot(r)
+        if tabkeys_count(r) == 1 {
+            break
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    t.equal(tabkeys_count(r), 1)
+    t.equal(ui.get(r.state).tabs.items[0].document.path ?? "", path)
+}
+
+fn test_keyboard_tabs_ctrl_k_w_closes_every_tab_without_asking_when_none_is_unsaved(t: *testing.T) {
+    let r = tabkeys_rig(blank_tabs(3))
+    tabkeys_chord(r, "k", "w")
+    t.equal(tabkeys_count(r), 0)
+    t.is_false(ui.overlay_open(r.cx, tab_close_dialog_id))
+    t.equal(ui.get(r.state).tabs.closed.len, 3)
+}
+
+fn test_keyboard_tabs_ctrl_k_w_asks_once_when_tabs_have_unsaved_changes(t: *testing.T) {
+    let r = tabkeys_rig(tabkeys_dirty_all(blank_tabs(3)))
+    tabkeys_chord(r, "k", "w")
+    t.is_true(ui.overlay_open(r.cx, tab_close_dialog_id))
+    t.equal(tabkeys_count(r), 3)
+    click_centre(r, "dialog-cancel")
+    t.equal(tabkeys_count(r), 3)
+    tabkeys_chord(r, "k", "w")
+    click_centre(r, "dialog-confirm")
+    t.equal(tabkeys_count(r), 0)
+}
+
+fn test_keyboard_tabs_ctrl_k_s_writes_every_changed_tab_that_has_a_file(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let r = saving_rig(saving_file(t, directory, "select 1"), saving_nothing())
+    ed_type(r, "x")
+    t.is_true(ed_tab(r).dirty)
+    tabkeys_chord(r, "k", "s")
+    saving_awaited(t, r)
+    t.equal(saving_disk(t, directory), "xselect 1")
+    t.is_false(ed_tab(r).dirty)
+}
+
+fn test_keyboard_tabs_ctrl_k_s_leaves_a_tab_with_no_file_alone(t: *testing.T) {
+    let script = saving_nothing()
+    let r = tabkeys_rig(dirtied(blank_tabs(1), 0))
+    dialogs_attached(r.cx, r.state, script, false)
+    tabkeys_chord(r, "k", "s")
+    t.equal(dialogs_asked_to_save(script).len, 0)
+    t.is_true(ui.get(r.state).tabs.items[0].dirty)
+}
+
+fn test_keyboard_tabs_ctrl_shift_s_asks_where_to_save_even_for_a_tab_that_has_a_file(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let script = dialogs_scripted([Prompted {}])
+    let r = saving_rig(saving_file(t, directory, "select 1"), script)
+    chrome_char(r, "s", chrome_ctrl_shift())
+    var asked: NewPathRequest[] = []
+    for _ in 0..400 {
+        shot(r)
+        asked = dialogs_asked_to_save(script)
+        if asked.len > 0 {
+            break
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    t.equal(asked.len, 1)
+    t.equal(asked[0].name, "query.sql")
+}
+
+fn test_keyboard_tabs_ctrl_k_p_copies_the_path_of_a_tab_that_has_a_file(t: *testing.T) {
+    let r = tabkeys_rig(tabs_selected(pathed_tabs(), 2))
+    ui.set_clipboard(r.cx, "")
+    tabkeys_chord(r, "k", "p")
+    t.equal(ui.clipboard(r.cx) ?? "", sample_path)
+}
+
+fn test_keyboard_tabs_ctrl_k_p_leaves_the_clipboard_alone_for_a_tab_with_no_file(t: *testing.T) {
+    let r = tabkeys_rig(blank_tabs(2))
+    ui.set_clipboard(r.cx, "kept")
+    tabkeys_chord(r, "k", "p")
+    t.equal(ui.clipboard(r.cx) ?? "", "kept")
+}
+
+fn test_keyboard_tabs_ctrl_k_r_is_bound_to_reveal_the_path_in_the_file_explorer(t: *testing.T) {
+    let r = tabkeys_rig(blank_tabs(1))
+    t.equal(ui.bindings_for_action(r.cx, reveal_path_action).len, 1)
+}
+
+fn test_keyboard_tabs_ctrl_shift_e_focuses_the_files_tree(t: *testing.T) {
+    let r = tabkeys_rig(blank_tabs(1))
+    chrome_char(r, "e", chrome_ctrl_shift())
+    shot(r)
+    t.equal(ui.focused(r.cx), "files-focus")
+}
+
+fn test_keyboard_tabs_ctrl_k_f_closes_the_folder_open_in_the_files_panel(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = filesnav_rig(t, top)
+    t.is_true(files_texts_of(r).len > 0)
+    files_frame(r)
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Character("k"), modifiers: chrome_ctrl() }))
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Character("f") }))
+    files_frame(r)
+    t.equal(files_texts_of(r).len, 0)
+}

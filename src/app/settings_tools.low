@@ -1,0 +1,87 @@
+import std/file
+import std/json
+import std/os
+import std/process
+import std/text
+
+const tools_file: str = "tools.json"
+const tools_environment: str = "DATUM_PG_BIN"
+const tools_marker: str = "pg_dump.exe"
+
+pub struct Tools {
+    pub binaries: str = ""
+}
+
+pub fn tools_path(directory: str) -> str {
+    file.child_path(directory, tools_file)
+}
+
+pub fn load_tools(directory: str) -> Tools ! SettingsError {
+    let content = read_if_present(tools_path(directory)) catch {
+        error => fail SettingsError.Message("{tools_file} could not be read: {describe_io(error)}")
+    }
+    let data = content ?? return Tools {}
+    json.deserialize[Tools](bytes(data)) catch {
+        error => fail SettingsError.Message("{tools_file} is not valid: {describe_serde(error)}")
+    }
+}
+
+pub fn save_tools(tools: Tools, directory: str) ! SettingsError {
+    let content = json.serialize_with(tools, json.Options { indent: 2 })
+    write_json_file(tools_path(directory), content)?
+}
+
+fn tools_in_folder(folder: str, program: str) -> str? {
+    if folder.len == 0 {
+        return none
+    }
+    let candidate = file.child_path(folder, program)
+    if file.is_file(candidate) {
+        return some(candidate)
+    }
+    none
+}
+
+fn tools_installed_folder() -> str {
+    let files = os.env("ProgramFiles") ?? return ""
+    let root = file.child_path(files, "PostgreSQL")
+    let names = file.list(root) or return ""
+    var newest = -1
+    var folder = ""
+    for name in names {
+        let version = text.parse_uint(name, 10) or continue
+        let release = file.child_path(root, name)
+        let bin = file.child_path(release, "bin")
+        let marker = file.child_path(bin, tools_marker)
+        if version > newest && file.is_file(marker) {
+            newest = version
+            folder = bin
+        }
+    }
+    folder
+}
+
+pub fn tools_binary(name: str, directory: str) -> str ! SettingsError {
+    let program = "{name}.exe"
+    let environment = os.env(tools_environment) ?? ""
+    let configured = tools_in_folder(environment, program)
+    if configured != none {
+        return configured ?? program
+    }
+    let chosen = load_tools(directory) or Tools {}
+    let trimmed = text.trim(chosen.binaries)
+    let picked = tools_in_folder(trimmed, program)
+    if picked != none {
+        return picked ?? program
+    }
+    let installed_folder = tools_installed_folder()
+    let installed = tools_in_folder(installed_folder, program)
+    if installed != none {
+        return installed ?? program
+    }
+    let on_path = process.find(program)
+    if on_path != none {
+        return on_path ?? program
+    }
+    fail SettingsError.Message("{program} was not found; install the PostgreSQL client tools or choose their folder in Settings, Connections")
+}

@@ -1,0 +1,255 @@
+import std/text
+
+/// The lines of a script read one at a time, so checking never holds a copy of the whole text. `text` returns line `n` without its break, and `indexed` carries each line's lexer start state and batch separator flag for SQL Server, one entry per line; Postgres ignores it.
+pub struct Lines {
+    pub count: i64
+    pub text: fn(i64) -> str
+    pub indexed: LineInfo[] = []
+}
+
+struct Unit {
+    first: i64
+    column: i64
+    last: i64
+    end: i64
+}
+
+struct Splitter {
+    lines: Lines
+    units: Unit[]
+    between: fn() -> bool
+    state: State
+    begin_line: i64
+    begin_column: i64
+    line: i64
+}
+
+/// Reads the lines of a source one at a time, with the line index of SQL Server batches when the dialect has them.
+pub fn lines_of(source: Source, dialect: Dialect) -> Lines {
+    var indexed: LineInfo[] = []
+    if dialect == Dialect.TSql {
+        indexed = index_lines(source, dialect)
+    }
+    Lines { count: line_count(source), text: fn(line: i64) -> str { line_text(source, line) }, indexed }
+}
+
+fn units_of(lines: Lines, dialect: Dialect, between: fn() -> bool) -> Unit[] {
+    match dialect {
+        TSql => batch_units(lines, between)
+        Postgres => statement_units(lines, between)
+    }
+}
+
+fn is_directive(content: str, dialect: Dialect) -> bool {
+    var at = 0
+    for at < content.len && (content[at] == ' ' || content[at] == '\t') {
+        at += 1
+    }
+    if at >= content.len {
+        return false
+    }
+    match dialect {
+        TSql => content[at] == ':' && !(at + 1 < content.len && content[at + 1] == ':')
+        Postgres => content[at] == '\\'
+    }
+}
+
+fn parts_between(lines: Lines, first: i64, column: i64, last: i64, end: i64) -> str[] {
+    var parts: str[] = []
+    for line in first..last + 1 {
+        let content = lines.text(line)
+        let from = if line == first { column } else { 0 }
+        let to = if line == last && end >= 0 { end } else { content.len }
+        parts.push(content[from..to])
+    }
+    parts
+}
+
+fn unit_parts(lines: Lines, unit: Unit) -> str[] {
+    var parts = parts_between(lines, unit.first, unit.column, unit.last, unit.end)
+    var length = parts.len
+    for length > 0 && parts[length - 1].len == 0 {
+        length -= 1
+    }
+    parts.truncate(length)
+    parts
+}
+
+fn parts_blank(parts: str[]) -> bool {
+    for part in parts {
+        if !is_blank(part, Range { start: 0, end: part.len }) {
+            return false
+        }
+    }
+    true
+}
+
+fn parts_mention(parts: str[], needle: str) -> bool {
+    for part in parts {
+        if text.contains(part, needle) {
+            return true
+        }
+    }
+    false
+}
+
+fn batch_units(lines: Lines, between: fn() -> bool) -> Unit[] {
+    var found: Unit[] = []
+    var first = 0
+    for line in 0..lines.count {
+        if lines.indexed[line].separator {
+            found.push_batch_unit(first, line)
+            first = line + 1
+            between()
+        }
+    }
+    found.push_batch_unit(first, lines.count)
+    found
+}
+
+fn push_batch_unit(mut found: Unit[], first: i64, to: i64) {
+    if first < to {
+        found.push(Unit { first, column: 0, last: to - 1, end: -1 })
+    }
+}
+
+fn statement_units(lines: Lines, between: fn() -> bool) -> Unit[] {
+    let splitter = new(Splitter { lines, units: [], between, state: State.Code, begin_line: 0, begin_column: 0, line: 0 })
+    for splitter.line < lines.count {
+        splitter.split_line()
+        splitter.line += 1
+    }
+    splitter.push_final_unit()
+    splitter.units
+}
+
+fn split_line(splitter: *Splitter) {
+    let content = splitter.lines.text(splitter.line)
+    if splitter.state == State.Code && is_directive(content, Dialect.Postgres) {
+        return
+    }
+    let terminated = terminators(content, splitter.state, Dialect.Postgres)
+    splitter.state = terminated.end
+    for position in terminated.positions {
+        let end = position + 1
+        let parts = parts_between(splitter.lines, splitter.begin_line, splitter.begin_column, splitter.line, end)
+        if inside_rule_parens(parts) {
+            continue
+        }
+        splitter.push_statement_unit(end)
+        if copies_from_stdin(parts) {
+            splitter.skip_copy_data()
+            return
+        }
+    }
+}
+
+fn push_statement_unit(splitter: *Splitter, end: i64) {
+    let unit = Unit { first: splitter.begin_line, column: splitter.begin_column, last: splitter.line, end }
+    splitter.begin_line = splitter.line
+    splitter.begin_column = end
+    splitter.units.push(unit)
+    splitter.between()
+}
+
+fn push_final_unit(splitter: *Splitter) {
+    let count = splitter.lines.count
+    if splitter.begin_line >= count {
+        return
+    }
+    splitter.units.push(Unit { first: splitter.begin_line, column: splitter.begin_column, last: count - 1, end: -1 })
+}
+
+fn skip_copy_data(splitter: *Splitter) {
+    let lines = splitter.lines
+    var at = splitter.line + 1
+    for at < lines.count && trim_whitespace(lines.text(at)) != "\\." {
+        at += 1
+    }
+    splitter.begin_line = at + 1
+    splitter.begin_column = 0
+    splitter.line = at
+    splitter.state = State.Code
+}
+
+fn inside_rule_parens(parts: str[]) -> bool {
+    if !parts_mention(parts, "ULE") && !parts_mention(parts, "ule") {
+        return false
+    }
+    let source = source_of(text.join(parts, "\n"))
+    var state = State.Code
+    var head: str[] = []
+    var depth = 0
+    for line in 0..line_count(source) {
+        let content = line_text(source, line)
+        if state == State.Code && is_directive(content, Dialect.Postgres) {
+            continue
+        }
+        let lexed = spans(content, state, Dialect.Postgres)
+        for span in lexed.spans {
+            if span.token == Token.Comment {
+                continue
+            }
+            if head.len < 4 {
+                head.push(word_text(content, span))
+            }
+            if span.token == Token.Punctuation && content[span.start] == '(' {
+                depth += 1
+            } else if span.token == Token.Punctuation && content[span.start] == ')' {
+                depth -= 1
+            }
+        }
+        state = lexed.end
+    }
+    depth > 0 && creates_rule(head)
+}
+
+fn word_text(content: str, span: Span) -> str {
+    if span.token == Token.Keyword || span.token == Token.Identifier {
+        return content[span.start..span.end]
+    }
+    ""
+}
+
+fn creates_rule(head: str[]) -> bool {
+    if head.len < 2 || !text.equal_fold(head[0], "CREATE") {
+        return false
+    }
+    if text.equal_fold(head[1], "RULE") {
+        return true
+    }
+    head.len >= 4 && text.equal_fold(head[1], "OR") && text.equal_fold(head[2], "REPLACE") && text.equal_fold(head[3], "RULE")
+}
+
+fn copies_from_stdin(parts: str[]) -> bool {
+    if !parts_mention(parts, "tdin") && !parts_mention(parts, "TDIN") {
+        return false
+    }
+    let source = source_of(text.join(parts, "\n"))
+    var state = State.Code
+    var first = true
+    var from_stdin = false
+    var copy = false
+    for line in 0..line_count(source) {
+        let content = line_text(source, line)
+        if state == State.Code && is_directive(content, Dialect.Postgres) {
+            continue
+        }
+        let lexed = spans(content, state, Dialect.Postgres)
+        for span in lexed.spans {
+            if span.token == Token.Keyword || span.token == Token.Identifier {
+                let word = content[span.start..span.end]
+                if first {
+                    copy = text.equal_fold(word, "COPY")
+                    first = false
+                } else if text.equal_fold(word, "STDIN") {
+                    from_stdin = true
+                }
+            } else if span.token != Token.Comment {
+                first = false
+            }
+        }
+        state = lexed.end
+    }
+    copy && from_stdin
+}

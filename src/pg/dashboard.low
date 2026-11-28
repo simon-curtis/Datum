@@ -1,0 +1,72 @@
+import std/text
+
+fn dashboard_activity_scope(database: str?) -> str {
+    match database {
+        some(name) => " AND a.datname = {literal(name)}"
+        none => ""
+    }
+}
+
+fn dashboard_timed(query: str) -> str {
+    "SET LOCAL statement_timeout = '10s'; {query}"
+}
+
+/// The sessions page: every backend with its state, what it waits for and how long it has run, scoped to `database` when given.
+pub fn dashboard_sessions(database: str?) -> str {
+    let scope = dashboard_activity_scope(database)
+    let columns = "SELECT a.pid, a.datname AS database, a.usename AS user, a.application_name AS application, a.client_addr::text AS client, a.state, concat_ws(': ', a.wait_event_type, a.wait_event) AS waiting, date_trunc('second', now() - a.query_start)::text AS running_for, a.backend_type, left(a.query, 300) AS query "
+    let filter = "FROM pg_stat_activity a WHERE a.pid <> pg_backend_pid(){scope} ORDER BY a.backend_type <> 'client backend', a.state, a.query_start"
+    "{columns}{filter}"
+}
+
+/// The locks page: every lock held or waited for, with a hidden `_object` that tells locks on the same object apart.
+pub fn dashboard_locks(database: str?) -> str {
+    let scope = dashboard_activity_scope(database)
+    let columns = "SELECT l.pid, a.datname AS database, l.locktype, coalesce(l.relation::regclass::text, '') AS relation, l.mode, l.granted::text, l.waitstart::text AS waiting_since, left(a.query, 200) AS query, concat_ws('/', l.virtualxid, l.transactionid, l.page, l.tuple, l.classid, l.objid, l.objsubid) AS _object "
+    let filter = "FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.pid <> pg_backend_pid(){scope} ORDER BY l.granted, l.pid"
+    "{columns}{filter}"
+}
+
+/// The prepared transactions page.
+pub const dashboard_prepared: str = "SELECT gid, prepared::text, owner, database, transaction::text FROM pg_prepared_xacts ORDER BY prepared"
+
+/// The configuration page: every setting with its unit, category and where its value came from.
+pub const dashboard_configuration: str = "SELECT name, setting, unit, category, short_desc AS description, source FROM pg_settings ORDER BY category, name"
+
+/// The replication page: the standbys that stream from this server, then its replication slots.
+pub fn dashboard_replication() -> str[] {
+    let standbys = "SELECT pid, usename AS user, application_name AS application, client_addr::text AS client, state, sent_lsn::text, write_lsn::text, flush_lsn::text, replay_lsn::text, write_lag::text, flush_lag::text, replay_lag::text, sync_state FROM pg_stat_replication"
+    let slots = "SELECT slot_name, plugin, slot_type, database, active::text, restart_lsn::text, confirmed_flush_lsn::text FROM pg_replication_slots"
+    [standbys, slots]
+}
+
+/// The system page, read through the system_stats extension: the operating system, the disks, and on Unix the processes, each stopped after ten seconds.
+pub fn dashboard_system(unix: bool) -> str[] {
+    var queries = [dashboard_timed("SELECT * FROM pg_sys_os_info()"), dashboard_timed("SELECT * FROM pg_sys_disk_info()")]
+    if unix {
+        queries.push(dashboard_timed("SELECT * FROM pg_sys_process_info()"))
+        queries.push(dashboard_timed("SELECT * FROM pg_sys_cpu_memory_by_process() ORDER BY cpu_usage DESC NULLS LAST LIMIT 100"))
+    }
+    queries
+}
+
+/// Whether the operating system described in the first row of the system page is one that has the process views.
+pub fn dashboard_is_unix(described: str) -> bool {
+    for name in ["Linux", "Darwin", "macOS", "BSD"] {
+        if text.contains(described, name) {
+            return true
+        }
+    }
+    false
+}
+
+/// The server log page: the last 64 KiB of the current log file, with its name.
+pub const dashboard_log: str = "SELECT pg_current_logfile() AS file, pg_read_file(pg_current_logfile(), greatest(0, (pg_stat_file(pg_current_logfile())).size - 65536), 65536) AS text"
+
+/// The statement that signals backend `pid` with `function`, `pg_cancel_backend` or `pg_terminate_backend`, or none while `pid` is not a process number.
+pub fn dashboard_signal(function: str, pid: str) -> str? {
+    if pid == "" || !text.is_digits(pid) {
+        return none
+    }
+    some("SELECT {function}({pid})")
+}

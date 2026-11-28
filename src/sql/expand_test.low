@@ -1,0 +1,125 @@
+import std/testing
+import std/text
+
+fn expand_ladder(script: str, at: str, dialect: Dialect) -> str[] {
+    let source = source_of(script)
+    let syntax = pending(dialect)
+    syntax.install(0, index_lines(source, dialect))
+    let caret = text.index(script, at)
+    var current = Range { start: caret, end: caret }
+    var steps: str[] = []
+    for {
+        match wider(source, syntax, current) {
+            some(next) => {
+                steps.push(script[next.start..next.end])
+                current = next
+            }
+            none => {
+                break
+            }
+        }
+    }
+    steps
+}
+
+fn expand_second(script: str, at: str) -> str {
+    let steps = expand_ladder(script, at, Dialect.TSql)
+    if steps.len < 2 {
+        return ""
+    }
+    steps[1]
+}
+
+fn expand_first(script: str, at: str, count: i64) -> str[] {
+    let steps = expand_ladder(script, at, Dialect.TSql)
+    var kept: str[] = []
+    for step in 0..count {
+        if step < steps.len {
+            kept.push(steps[step])
+        }
+    }
+    kept
+}
+
+fn test_a_name_widens_to_its_qualified_name_then_its_statement_then_its_batch(t: *testing.T) {
+    let script = "select * from stock.Stock_77_ProductPriceLog\nwhere 1 = 1\nselect 2\nGO\nselect 3"
+    t.equal_slice(expand_ladder(script, "ProductPrice", Dialect.TSql), [
+        "Stock_77_ProductPriceLog",
+        "stock.Stock_77_ProductPriceLog",
+        "select * from stock.Stock_77_ProductPriceLog\nwhere 1 = 1",
+        "select * from stock.Stock_77_ProductPriceLog\nwhere 1 = 1\nselect 2",
+        script,
+    ])
+}
+
+fn test_a_batch_without_go_ends_at_its_last_statement(t: *testing.T) {
+    let script = "select * from stock.Messages\n\nselect * from Houses\n"
+    t.equal_slice(expand_ladder(script, "ssages", Dialect.TSql), ["Messages", "stock.Messages", "select * from stock.Messages", "select * from stock.Messages\n\nselect * from Houses"])
+}
+
+fn test_a_reference_takes_its_alias_from_either_end(t: *testing.T) {
+    let script = "SELECT m.Id AS MessageId FROM stock.Messages AS m JOIN dbo.Houses h ON h.Id = m.HouseId JOIN dbo.User u ON 1 = 1"
+    t.equal_slice(expand_first(script, "ssages", 3), ["Messages", "stock.Messages", "stock.Messages AS m"])
+    t.equal_slice(expand_first(script, "Houses", 3), ["Houses", "dbo.Houses", "dbo.Houses h"])
+    t.equal_slice(expand_first(script, "h ON", 2), ["h", "dbo.Houses h"])
+    t.equal_slice(expand_first(script, "Id AS", 3), ["Id", "m.Id", "m.Id AS MessageId"])
+    t.equal_slice(expand_first(script, "MessageId", 2), ["MessageId", "m.Id AS MessageId"])
+    t.equal_slice(expand_first(script, "ser u", 3), ["User", "dbo.User", "dbo.User u"])
+    t.equal(expand_ladder(script, "HouseId", Dialect.TSql)[1], "m.HouseId")
+}
+
+fn test_types_and_clauses_after_a_name_are_not_its_alias(t: *testing.T) {
+    t.equal(expand_second("SELECT CAST(a.b AS int) FROM t", "b AS"), "a.b")
+    t.equal(expand_second("CREATE TABLE t (Id int, Name nvarchar(50))", "Id"), "Id int, Name nvarchar(50)")
+    t.equal(expand_second("ALTER TABLE t ADD c int", "c int"), "ALTER TABLE t ADD c int")
+    t.equal(expand_second("SELECT a FROM t ORDER BY s.a OFFSET 5 ROWS", "a OFFSET"), "s.a")
+    t.equal(expand_second("SELECT x FROM (SELECT a.b c FROM t) d", "b c"), "a.b")
+    t.equal(expand_ladder("SELECT x FROM (SELECT a.b c FROM t) d", "b c", Dialect.TSql)[2], "a.b c")
+}
+
+fn test_brackets_blocks_and_their_owners_are_each_a_level(t: *testing.T) {
+    let script = "SET NOCOUNT ON\nIF @x = 1\nBEGIN\n  UPDATE t SET a = (SELECT max([b].[Value]) FROM b)\n  PRINT 'done'\nEND\nELSE PRINT 'no'"
+    t.equal_slice(expand_ladder(script, "Value", Dialect.TSql), [
+        "Value",
+        "[Value]",
+        "[b].[Value]",
+        "([b].[Value])",
+        "SELECT max([b].[Value]) FROM b",
+        "(SELECT max([b].[Value]) FROM b)",
+        "UPDATE t SET a = (SELECT max([b].[Value]) FROM b)",
+        "BEGIN\n  UPDATE t SET a = (SELECT max([b].[Value]) FROM b)\n  PRINT 'done'\nEND",
+        "IF @x = 1\nBEGIN\n  UPDATE t SET a = (SELECT max([b].[Value]) FROM b)\n  PRINT 'done'\nEND",
+        script,
+    ])
+}
+
+fn test_clauses_that_reuse_statement_keywords_stay_in_their_statement(t: *testing.T) {
+    t.equal(expand_second("WITH c AS (SELECT 1 AS n) SELECT n FROM c\nPRINT 1", "n FROM"), "WITH c AS (SELECT 1 AS n) SELECT n FROM c")
+    t.equal(expand_second("INSERT INTO t (a)\nSELECT a FROM s\nPRINT 1", "a FROM"), "INSERT INTO t (a)\nSELECT a FROM s")
+    t.equal(expand_second("SELECT 1 UNION ALL SELECT 2\nPRINT 1", "2"), "SELECT 1 UNION ALL SELECT 2")
+    t.equal(expand_second("RAISERROR('x', 0, 1) WITH NOWAIT\nPRINT 1", "NOWAIT"), "RAISERROR('x', 0, 1) WITH NOWAIT")
+    t.equal(expand_second("SELECT CASE WHEN 1 = 1 THEN 1 ELSE 2 END AS v\nPRINT 1", "v"), "SELECT CASE WHEN 1 = 1 THEN 1 ELSE 2 END AS v")
+    t.equal(expand_second("DROP TABLE IF EXISTS t\nPRINT 1", "t\n"), "DROP TABLE IF EXISTS t")
+    t.equal(expand_second("ALTER TABLE t ALTER COLUMN c int\nALTER TABLE u DROP COLUMN d", "c int"), "ALTER TABLE t ALTER COLUMN c int")
+    t.equal(expand_second("BEGIN TRAN\nUPDATE t SET a = 1\nCOMMIT", "a = 1"), "UPDATE t SET a = 1")
+}
+
+fn test_postgres_widens_through_brackets_to_its_semicolon_statement(t: *testing.T) {
+    let script = "SELECT count(*) FROM public.orders WHERE id IN (1, 2);\nSELECT 2;"
+    t.equal_slice(expand_ladder(script, "rders", Dialect.Postgres), ["orders", "public.orders", "SELECT count(*) FROM public.orders WHERE id IN (1, 2);", script])
+}
+
+fn test_a_quoted_name_widens_to_its_quotes_and_qualified_name(t: *testing.T) {
+    t.equal_slice(expand_first("select * from [dbo].[Orders]", "rders", 4), ["Orders", "[Orders]", "[dbo].[Orders]", "select * from [dbo].[Orders]"])
+}
+
+fn test_a_name_with_non_ascii_letters_widens_as_one_word(t: *testing.T) {
+    t.equal_slice(expand_first("select ñandú.día from t", "andú", 3), ["ñandú", "ñandú.día", "select ñandú.día from t"])
+}
+
+fn test_an_empty_script_does_not_widen(t: *testing.T) {
+    let source = source_of("")
+    let syntax = pending(Dialect.TSql)
+    syntax.install(0, index_lines(source, Dialect.TSql))
+    t.equal(wider(source, syntax, Range { start: 0, end: 0 }) == none, true)
+}

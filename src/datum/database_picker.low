@@ -1,0 +1,248 @@
+import core
+import islands = std/ui/islands
+import profiles
+import std/ui
+
+pub const database_picker_id: str = "database-picker"
+pub const database_anchor: str = "database"
+const database_picker_placeholder: str = "Search databases"
+const database_picker_empty: str = "No matching databases"
+const database_picker_system_role: str = "System database"
+const database_picker_separator: str = " · "
+const database_picker_gap: f32 = 4.0
+
+pub struct DatabasePicker {
+    pub open: bool = false
+    pub query: str = ""
+    pub selected: i64 = -1
+    pub choices: islands.PickerChoice[] = []
+    pub status: str? = none
+    pub restore: str = ""
+    pub server: str = ""
+}
+
+pub fn database_picker_with(shell: Shell, picker: DatabasePicker) -> Shell {
+    var next = shell
+    next.database_picker = picker
+    next
+}
+
+fn database_choice_detail(node: core.Node, role: str) -> str {
+    let state = node.detail ?? ""
+    if state.len > 0 && role.len > 0 {
+        return "{state}{database_picker_separator}{role}"
+    }
+    "{state}{role}"
+}
+
+fn database_choice_of(node: core.Node, role: str, current: str) -> islands.PickerChoice {
+    let name = core.path_name(node.path)
+    var choice = islands.picker_choice(name, name, database_choice_detail(node, role), "")
+    choice.current = name == current
+    choice
+}
+
+/// The databases a connection offers, as picker rows: the ones its filter shows first, then the server's own, which carry a role in their detail.
+pub fn database_choices(nodes: core.Node[], source: TreeSource, current: str) -> islands.PickerChoice[] {
+    var user: islands.PickerChoice[] = []
+    var system: islands.PickerChoice[] = []
+    for node in nodes {
+        match node.path {
+            Database(name) => {
+                if tree_system_database(source.kind, name) {
+                    system.push(database_choice_of(node, database_picker_system_role, current))
+                } else if tree_shows(source, name) {
+                    user.push(database_choice_of(node, "", current))
+                }
+            }
+            _ => {}
+        }
+    }
+    for choice in system {
+        user.push(choice)
+    }
+    user
+}
+
+fn database_picker_loaded(shell: Shell, server: str, choices: islands.PickerChoice[], status: str?) -> Shell {
+    if !shell.database_picker.open || shell.database_picker.server != server {
+        return shell
+    }
+    var picker = shell.database_picker
+    picker.choices = choices
+    picker.status = status
+    database_picker_with(shell, picker)
+}
+
+fn database_picker_listed(state: ui.Signal[Shell], post: ui.Handle, link: *EngineLink, source: TreeSource, server: str, current: str) {
+    let waited = engine_awaited(link)
+    let answer = match waited {
+        some(reason) => core.unanswered_by[core.Node[]](reason)
+        none => engine_lookup(link, EngineLookup.Children(core.Path.Server))
+    }
+    let failure = answer.failure
+    let nodes = answer.value ?? []
+    let choices = database_choices(nodes, source, current)
+    ui.post(post, fn() {
+        ui.update(state, fn(shell: Shell) -> Shell { database_picker_loaded(shell, server, choices, failure) })
+    })
+}
+
+fn database_picker_closed(shell: Shell) -> Shell {
+    database_picker_with(shell, DatabasePicker {})
+}
+
+fn database_picker_dismissed(cx: ui.Context, state: ui.Signal[Shell]) {
+    let shell = ui.get(state)
+    if !shell.database_picker.open {
+        return
+    }
+    ui.update(state, database_picker_closed)
+    match tabs_active(shell.tabs) {
+        some(tab) => ui.set_focus(cx, editor_key(tab.id))
+        none => ui.set_focus(cx, shell.database_picker.restore)
+    }
+}
+
+fn database_picker_start(state: ui.Signal[Shell], cx: ui.Context, current: Shell, tab: Tab, target: Target) {
+    let source = tree_source(current.servers, target.id) ?? return
+    let post = current.host.post ?? return
+    let before = ui.focused(cx)
+    ui.update(state, fn(shell: Shell) -> Shell {
+        database_picker_with(shell, DatabasePicker { open: true, status: some(tree_loading_note), restore: before, server: target.id })
+    })
+    ui.set_focus(cx, islands.picker_field_of(database_picker_id))
+    let link = engine_tab_link(current, tab.id, target) ?? {
+        ui.update(state, fn(shell: Shell) -> Shell { database_picker_loaded(shell, target.id, [], some(engine_missing_reason)) })
+        return
+    }
+    spawn database_picker_listed(state, post, link, source, target.id, target.database ?? "")
+}
+
+/// Opens the list of the active query's server databases under the database button, or closes it when it is open.
+pub fn database_picker_pressed(state: ui.Signal[Shell]) -> fn() {
+    fn() {
+        let shell = ui.get(state)
+        let cx = shell.host.context ?? return
+        if shell.database_picker.open {
+            database_picker_dismissed(cx, state)
+            return
+        }
+        let tab = tabs_active(shell.tabs) ?? return
+        let target = tab.target ?? return
+        database_picker_start(state, cx, shell, tab, target)
+    }
+}
+
+/// Points a query at another database of its connection.
+pub fn database_chosen(tabs: Tabs, id: i64, database: str) -> Tabs {
+    for index, tab in tabs.items {
+        if tab.id != id {
+            continue
+        }
+        var target = tab.target ?? return tabs
+        if target.database == some(database) {
+            return tabs
+        }
+        target.database = some(database)
+        var changed = tab
+        changed.target = some(target)
+        var next = tabs_replaced(tabs, index, changed)
+        next.recent = target
+        return next
+    }
+    tabs
+}
+
+fn database_entered_on(state: ui.Signal[Shell], post: ui.Handle, link: *EngineLink, id: i64, database: str) {
+    let refused = engine_entered(link, database)
+    ui.post(post, fn() {
+        ui.update(state, fn(shell: Shell) -> Shell {
+            match refused {
+                some(reason) => with_tabs(shell, tabs_noticed(shell.tabs, reason))
+                none => with_tabs(shell, database_chosen(shell.tabs, id, database))
+            }
+        })
+    })
+}
+
+fn database_live_link(shell: Shell, tab: Tab, target: Target) -> *EngineLink? {
+    if target.kind != profiles.Kind.SqlServer {
+        return none
+    }
+    let engine = shell.host.engine ?? return none
+    let link = engine_link_find(engine, engine_tab_key(tab.id)) ?? return none
+    if engine_link_closed(link) {
+        return none
+    }
+    some(link)
+}
+
+/// Switches the active query to `database`. A SQL Server query that has a session enters the database on it at once, and keeps its target when the server refuses; any other query is retargeted and its next run connects there.
+pub fn database_entered(state: ui.Signal[Shell], database: str) {
+    let current = ui.get(state)
+    let tab = tabs_active(current.tabs) ?? return
+    let target = tab.target ?? return
+    if target.database == some(database) {
+        return
+    }
+    let id = tab.id
+    let live = database_live_link(current, tab, target)
+    let post = current.host.post
+    match live {
+        some(link) => {
+            let handle = post ?? return
+            spawn database_entered_on(state, handle, link, id, database)
+        }
+        none => ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, database_chosen(shell.tabs, id, database)) })
+    }
+}
+
+fn database_picker_picked(cx: ui.Context, state: ui.Signal[Shell], shown: islands.PickerChoice[]) -> fn(i64) {
+    fn(position: i64) {
+        if position < 0 || position >= shown.len {
+            return
+        }
+        let database = shown[position].key
+        database_picker_dismissed(cx, state)
+        database_entered(state, database)
+    }
+}
+
+fn database_picker_handlers(cx: ui.Context, state: ui.Signal[Shell], shown: islands.PickerChoice[]) -> islands.PickerHandlers {
+    islands.PickerHandlers {
+        typed: fn(value: str) {
+            ui.update(state, fn(shell: Shell) -> Shell {
+                var picker = shell.database_picker
+                picker.query = value
+                picker.selected = -1
+                database_picker_with(shell, picker)
+            })
+        }
+        moved: fn(at: i64) {
+            ui.update(state, fn(shell: Shell) -> Shell {
+                var picker = shell.database_picker
+                picker.selected = at
+                database_picker_with(shell, picker)
+            })
+        }
+        chosen: database_picker_picked(cx, state, shown)
+        submitted: fn(typed: str) {}
+        dismissed: fn() { database_picker_dismissed(cx, state) }
+    }
+}
+
+/// The picker, hanging under the database button while it is open.
+pub fn database_picker_added(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, root: ui.Element) -> ui.Element {
+    if !shell.database_picker.open {
+        return root
+    }
+    let cx = shell.host.context ?? return root
+    let picker = shell.database_picker
+    let shown = islands.picker_filtered(picker.choices, picker.query)
+    let view = islands.PickerView { id: database_picker_id, placeholder: database_picker_placeholder, empty: database_picker_empty, status: picker.status, glyph: "database", owner: database_anchor }
+    let selected = islands.picker_selected(shown, picker.selected)
+    let card = islands.picker_element(look, cx, view, picker.query, selected, shown, database_picker_handlers(cx, state, shown))
+    let anchor = ui.bounds_of(cx, database_anchor) ?? return root
+    root.child(ui.div().absolute().left(anchor.x).top(anchor.y + anchor.height + database_picker_gap).child(card))
+}

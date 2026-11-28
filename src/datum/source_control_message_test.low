@@ -1,0 +1,406 @@
+import git
+import islands = std/ui/islands
+import std/file
+import std/testing
+import std/text
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+fn msg_rig(folder: str?) -> ScmRig {
+    var folders: str[] = []
+    match folder {
+        some(chosen) => folders.push(chosen)
+        none => {}
+    }
+    let cx = ui.headless(islands.default_theme().canvas)
+    ui.bind_keys(cx, editor_bindings())
+    let state = ui.signal(cx, scm_shell(folders))
+    scm_attach(state, ui.handle(cx))
+    ScmRig { cx, state, paint: render(cx, state) }
+}
+
+fn msg_key(r: ScmRig) -> str {
+    "git-message-text-{scm_panel_state(r).message_epoch}"
+}
+
+fn msg_focus(r: ScmRig) {
+    scm_shot(r)
+    ui.set_focus(r.cx, msg_key(r))
+    scm_shot(r)
+}
+
+fn msg_type(r: ScmRig, s: str) {
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Character(s), text: s }))
+    scm_shot(r)
+}
+
+fn msg_named(r: ScmRig, key: platform.NamedKey) {
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(key) }))
+    scm_shot(r)
+}
+
+fn msg_commit_key(r: ScmRig) {
+    let modifiers = platform.Modifiers { control: true }
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(platform.NamedKey.Enter), modifiers: modifiers }))
+}
+
+fn msg_hint_glyphs(r: ScmRig) -> i64 {
+    let look = islands.default_theme()
+    let sc = scm_shot(r)
+    let box = ui.bounds_of(r.cx, "git-message") ?? geometry.rect(0.0, 0.0, 0.0, 0.0)
+    var found = 0
+    for sprite in sc.sprites {
+        let inside = sprite.bounds.x >= box.x && sprite.bounds.x <= box.x + box.width && sprite.bounds.y >= box.y && sprite.bounds.y <= box.y + box.height
+        if inside && is_colour(sprite.color, look.faint) {
+            found += 1
+        }
+    }
+    found
+}
+
+fn msg_state(message: str, changes: git.Change[]) -> ScmState {
+    var scm = scm_with([scm_ready("C:/work/repo", changes)])
+    scm.message = [message]
+    scm
+}
+
+fn msg_edit(from_line: i64, from_column: i64, to_line: i64, to_column: i64, text: str) -> ui.TextEdit {
+    ui.TextEdit { start: ui.TextPosition { line: from_line, column: from_column }, end: ui.TextPosition { line: to_line, column: to_column }, text }
+}
+
+fn msg_subject(t: *testing.T, directory: str) -> str {
+    text.trim(scm_git(t, directory, ["log", "-1", "--format=%s"]))
+}
+
+fn msg_count(t: *testing.T, directory: str) -> str {
+    text.trim(scm_git(t, directory, ["rev-list", "--count", "HEAD"]))
+}
+
+fn test_an_edit_replaces_the_span_it_names_in_the_message_lines(t: *testing.T) {
+    var scm = ScmState {}
+    scm.message = ["one", "two", "three"]
+    let joined = scm_message_edited(scm, msg_edit(0, 3, 1, 0, ""))
+    t.equal_slice(joined.message, ["onetwo", "three"])
+    let split = scm_message_edited(scm, msg_edit(1, 1, 1, 2, "x\ny"))
+    t.equal_slice(split.message, ["one", "tx", "yo", "three"])
+    let across = scm_message_edited(scm, msg_edit(0, 1, 2, 2, "-"))
+    t.equal_slice(across.message, ["o-ree"])
+}
+
+fn test_message_columns_are_bytes_of_the_line(t: *testing.T) {
+    var scm = ScmState {}
+    scm.message = ["é😀z"]
+    let after = scm_message_edited(scm, msg_edit(0, 6, 0, 6, "!"))
+    t.equal_slice(after.message, ["é😀!z"])
+    let removed = scm_message_edited(scm, msg_edit(0, 2, 0, 6, ""))
+    t.equal_slice(removed.message, ["éz"])
+}
+
+fn test_the_message_reads_back_joined_and_empty_only_when_blank(t: *testing.T) {
+    var scm = ScmState {}
+    t.is_true(scm_message_empty(scm))
+    scm.message = ["a", "b"]
+    t.equal(scm_message_text(scm), "a\nb")
+    t.is_false(scm_message_empty(scm))
+    scm.message = ["", ""]
+    t.is_false(scm_message_empty(scm))
+}
+
+fn test_the_box_shows_at_most_eight_lines(t: *testing.T) {
+    var scm = ScmState {}
+    t.equal(scm_message_shown(scm), 1)
+    scm.message = ["1", "2", "3"]
+    t.equal(scm_message_shown(scm), 3)
+    var many: str[] = []
+    for _ in 0..20 {
+        many.push("x")
+    }
+    scm.message = many
+    t.equal(scm_message_shown(scm), scm_message_lines_most)
+}
+
+fn test_clearing_the_message_starts_a_new_box(t: *testing.T) {
+    var scm = ScmState {}
+    scm.message = ["a", "b"]
+    let cleared = scm_message_cleared(scm)
+    t.equal_slice(cleared.message, [""])
+    t.equal(cleared.message_epoch, 1)
+}
+
+fn test_a_commit_is_refused_with_the_reason_in_order(t: *testing.T) {
+    let none_tracked = scm_commit_plan(ScmState {})
+    t.equal(none_tracked.failure ?? "", "There is no repository to commit to.")
+    var loading = ScmState { tracked: [ScmTracked { repository: git.Repository { root: "C:/work/repo" }, load: ScmLoad.Loading }] }
+    loading.message = ["m"]
+    t.equal(scm_commit_plan(loading).failure ?? "", "The repository's status is still being read.")
+    t.equal(scm_commit_plan(msg_state("m", [])).failure ?? "", "There is nothing to commit.")
+    let staged = scm_change(git.Area.Staged, git.Status.Added, "a.sql")
+    t.equal(scm_commit_plan(msg_state("   ", [staged])).failure ?? "", "Type a message to commit with.")
+    let unstaged = scm_change(git.Area.Changes, git.Status.Modified, "a.sql")
+    let merge = scm_change(git.Area.Merge, git.Status.Modified, "a.sql")
+    t.equal(scm_commit_plan(msg_state("m", [merge, unstaged])).failure ?? "", "Resolve the merge changes and stage them before committing.")
+}
+
+fn test_a_commit_with_nothing_staged_plans_a_confirmation_to_stage_everything(t: *testing.T) {
+    let unstaged = scm_change(git.Area.Changes, git.Status.Modified, "a.sql")
+    let untracked = scm_change(git.Area.Changes, git.Status.Untracked, "b.sql")
+    let plan = scm_commit_plan(msg_state("  Wanted ", [unstaged, untracked]))
+    t.is_none(plan.failure)
+    t.equal(plan.message, "Wanted")
+    let confirmation = plan.confirmation ?? ScmConfirmation { title: "", detail: "", verb: "" }
+    t.equal(confirmation.title, "Stage every change and commit?")
+    t.equal(confirmation.detail, "Nothing is staged in repo. Stage all 2 changes and commit them?")
+    t.equal(confirmation.verb, "Stage and commit")
+    let single = scm_commit_plan(msg_state("m", [unstaged]))
+    t.equal((single.confirmation ?? confirmation).detail, "Nothing is staged in repo. Stage all 1 change and commit them?")
+}
+
+fn test_a_commit_with_something_staged_plans_no_confirmation(t: *testing.T) {
+    let staged = scm_change(git.Area.Staged, git.Status.Added, "a.sql")
+    t.is_none(scm_commit_plan(msg_state("m", [staged])).confirmation)
+}
+
+fn test_the_commit_button_names_the_target_when_several_repositories_are_open(t: *testing.T) {
+    let change = scm_change(git.Area.Changes, git.Status.Modified, "a.sql")
+    let one = scm_with([scm_ready("C:/work/alpha", [change])])
+    t.equal(scm_commit_label(one), "Commit")
+    var several = scm_with([scm_ready("C:/work/alpha", []), scm_ready("C:/work/beta", [change])])
+    t.equal(scm_commit_label(several), "Commit to beta")
+    several = scm_targeted(several, 0)
+    t.equal(scm_commit_label(several), "Commit to alpha")
+}
+
+fn test_the_commit_button_is_available_only_when_the_target_has_changes_and_nothing_runs(t: *testing.T) {
+    let change = scm_change(git.Area.Changes, git.Status.Modified, "a.sql")
+    var scm = scm_with([scm_ready("C:/work/alpha", [change])])
+    t.is_true(scm_commit_ready(scm))
+    scm.busy = true
+    t.is_false(scm_commit_ready(scm))
+    t.is_false(scm_commit_ready(scm_with([scm_ready("C:/work/alpha", [])])))
+    t.is_false(scm_commit_ready(ScmState {}))
+    t.is_false(scm_commit_ready(ScmState { tracked: [ScmTracked { repository: git.Repository { root: "C:/work/alpha" }, load: ScmLoad.Loading }] }))
+}
+
+fn test_a_commit_with_something_staged_plans_the_trimmed_message(t: *testing.T) {
+    let staged = scm_change(git.Area.Staged, git.Status.Added, "a.sql")
+    let unstaged = scm_change(git.Area.Changes, git.Status.Modified, "b.sql")
+    let plan = scm_commit_plan(msg_state("  Add a  ", [unstaged, staged]))
+    t.is_none(plan.failure)
+    t.equal((plan.repository ?? git.Repository { root: "" }).root, "C:/work/repo")
+    t.equal(plan.message, "Add a")
+}
+
+fn test_a_finished_commit_clears_the_message_only_when_it_worked(t: *testing.T) {
+    var scm = ScmState {}
+    scm.message = ["keep"]
+    scm.busy = true
+    let failed = scm_committed(scm, some("hook failed"))
+    t.equal_slice(failed.message, ["keep"])
+    t.equal(failed.problem ?? "", "hook failed")
+    t.is_false(failed.busy)
+    let worked = scm_committed(scm, none)
+    t.equal_slice(worked.message, [""])
+    t.equal(worked.message_epoch, 1)
+    t.is_none(worked.problem)
+    t.is_false(worked.busy)
+}
+
+fn test_the_placeholder_shows_only_while_the_message_is_empty(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = msg_rig(some(fixture.folder))
+    scm_settle(t, r)
+    t.is_true(msg_hint_glyphs(r) > 0)
+    msg_focus(r)
+    msg_type(r, "x")
+    t.equal(msg_hint_glyphs(r), 0)
+    msg_named(r, platform.NamedKey.Backspace)
+    t.is_true(msg_hint_glyphs(r) > 0)
+}
+
+fn test_typing_in_the_box_fills_the_message_lines(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = msg_rig(some(fixture.folder))
+    scm_settle(t, r)
+    msg_focus(r)
+    msg_type(r, "Fix")
+    msg_named(r, platform.NamedKey.Enter)
+    msg_type(r, "é😀")
+    t.equal_slice(scm_panel_state(r).message, ["Fix", "é😀"])
+    msg_named(r, platform.NamedKey.Backspace)
+    t.equal_slice(scm_panel_state(r).message, ["Fix", "é"])
+    msg_named(r, platform.NamedKey.Backspace)
+    msg_named(r, platform.NamedKey.Backspace)
+    t.equal_slice(scm_panel_state(r).message, ["Fix"])
+}
+
+fn test_undo_in_the_box_restores_the_message(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = msg_rig(some(fixture.folder))
+    scm_settle(t, r)
+    msg_focus(r)
+    msg_type(r, "abc")
+    let modifiers = platform.Modifiers { control: true }
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Character("z"), modifiers: modifiers }))
+    scm_shot(r)
+    t.equal_slice(scm_panel_state(r).message, [""])
+}
+
+fn test_a_message_with_more_lines_makes_the_box_taller(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = msg_rig(some(fixture.folder))
+    scm_settle(t, r)
+    scm_shot(r)
+    let one = ui.bounds_of(r.cx, "git-message") ?? geometry.rect(0.0, 0.0, 0.0, 0.0)
+    msg_focus(r)
+    msg_type(r, "a")
+    msg_named(r, platform.NamedKey.Enter)
+    msg_type(r, "b")
+    let two = ui.bounds_of(r.cx, "git-message") ?? geometry.rect(0.0, 0.0, 0.0, 0.0)
+    t.is_true(two.height > one.height)
+}
+
+fn test_the_commit_button_commits_the_staged_files_with_the_message(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = msg_rig(some(fixture.folder))
+    scm_settle(t, r)
+    msg_focus(r)
+    msg_type(r, "Add staged file")
+    scm_press(r, "git-commit")
+    t.is_true(scm_panel_state(r).busy)
+    scm_settle(t, r)
+    t.equal(msg_subject(t, fixture.folder), "Add staged file")
+    t.equal(msg_count(t, fixture.folder), "2")
+    t.equal_slice(scm_panel_state(r).message, [""])
+    t.equal(scm_panel_state(r).message_epoch, 1)
+    t.is_none(scm_panel_state(r).problem)
+    t.equal_slice(scm_outline(scm_panel_state(r)), ["Changes (2)", "  Tables/", "    New.sql U", "  readme.md M"])
+    t.is_true(msg_hint_glyphs(r) > 0)
+}
+
+fn test_ctrl_enter_in_the_box_commits(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = msg_rig(some(fixture.folder))
+    scm_settle(t, r)
+    msg_focus(r)
+    msg_type(r, "Keyboard commit")
+    msg_commit_key(r)
+    t.is_true(scm_panel_state(r).busy)
+    scm_settle(t, r)
+    t.equal(msg_subject(t, fixture.folder), "Keyboard commit")
+    t.equal_slice(scm_panel_state(r).message, [""])
+}
+
+fn test_a_second_line_in_the_message_becomes_the_commit_body(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = msg_rig(some(fixture.folder))
+    scm_settle(t, r)
+    msg_focus(r)
+    msg_type(r, "Subject")
+    msg_named(r, platform.NamedKey.Enter)
+    msg_named(r, platform.NamedKey.Enter)
+    msg_type(r, "Body")
+    msg_commit_key(r)
+    scm_settle(t, r)
+    t.equal(msg_subject(t, fixture.folder), "Subject")
+    let body = text.trim(scm_git(t, fixture.folder, ["log", "-1", "--format=%b"]))
+    t.equal(body, "Body")
+}
+
+fn test_a_commit_without_a_message_is_refused_and_commits_nothing(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = msg_rig(some(fixture.folder))
+    scm_settle(t, r)
+    scm_press(r, "git-commit")
+    t.equal(scm_panel_state(r).problem ?? "", "Type a message to commit with.")
+    t.is_false(scm_panel_state(r).busy)
+    t.equal(msg_count(t, fixture.folder), "1")
+}
+
+fn msg_unstaged_rig(t: *testing.T, message: str) -> ScmRig {
+    let fixture = scm_fixture(t)
+    scm_write(t, fixture.repository, "a.sql", "select 1\n")
+    git.commit(fixture.repository, "First", true) catch { e => t.error(git.describe(e)) }
+    scm_write(t, fixture.repository, "a.sql", "select 2\n")
+    scm_write(t, fixture.repository, "b.sql", "select 3\n")
+    let r = msg_rig(some(fixture.folder))
+    scm_settle(t, r)
+    msg_focus(r)
+    msg_type(r, message)
+    r
+}
+
+fn test_a_commit_with_nothing_staged_asks_before_staging_everything(t: *testing.T) {
+    let r = msg_unstaged_rig(t, "Wanted")
+    let folder = scm_panel_state(r).folders[0]
+    defer file.remove_all(folder) or {}
+    scm_press(r, "git-commit")
+    scm_shot(r)
+    t.is_true(ui.overlay_open(r.cx, scm_commit_dialog_id))
+    t.is_false(scm_panel_state(r).busy)
+    t.is_none(scm_panel_state(r).problem)
+    t.equal(msg_count(t, folder), "1")
+    let cancel = ui.bounds_of(r.cx, "dialog-cancel") ?? geometry.Rect {}
+    t.is_true(cancel.width > 0.0)
+    scm_click(r, cancel.x + cancel.width / 2.0, cancel.y + cancel.height / 2.0)
+    scm_settle(t, r)
+    t.is_false(ui.overlay_open(r.cx, scm_commit_dialog_id))
+    t.equal_slice(scm_panel_state(r).message, ["Wanted"])
+    t.equal(msg_count(t, folder), "1")
+}
+
+fn test_confirming_stage_and_commit_commits_every_change_and_clears_the_message(t: *testing.T) {
+    let r = msg_unstaged_rig(t, "Everything")
+    let folder = scm_panel_state(r).folders[0]
+    defer file.remove_all(folder) or {}
+    scm_press(r, "git-commit")
+    scm_press(r, "dialog-confirm")
+    scm_settle(t, r)
+    t.equal(msg_subject(t, folder), "Everything")
+    t.equal(msg_count(t, folder), "2")
+    t.equal_slice(scm_panel_state(r).message, [""])
+    t.equal(scm_panel_state(r).message_epoch, 1)
+    t.equal_slice(scm_outline(scm_panel_state(r)), ["note: No changes"])
+    t.equal(text.trim(scm_git(t, folder, ["show", "--name-only", "--format=", "HEAD"])), "a.sql\nb.sql")
+}
+
+fn test_the_commit_button_does_nothing_while_the_repository_has_no_changes(t: *testing.T) {
+    let fixture = scm_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    scm_write(t, fixture.repository, "a.sql", "select 1\n")
+    git.commit(fixture.repository, "First", true) catch { e => t.error(git.describe(e)) }
+    let r = msg_rig(some(fixture.folder))
+    scm_settle(t, r)
+    msg_focus(r)
+    msg_type(r, "Nothing")
+    scm_press(r, "git-commit")
+    t.is_none(scm_panel_state(r).problem)
+    t.is_false(scm_panel_state(r).busy)
+    t.is_false(ui.overlay_open(r.cx, scm_commit_dialog_id))
+    t.equal(msg_count(t, fixture.folder), "1")
+}
+
+fn test_a_failed_commit_keeps_the_message_and_shows_the_failure(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = msg_rig(some(fixture.folder))
+    scm_settle(t, r)
+    msg_focus(r)
+    msg_type(r, "Will fail")
+    let lock = "{fixture.folder}/.git/index.lock"
+    file.write_text(lock, "") catch { e => t.error("{lock} was not written: {e}") }
+    scm_press(r, "git-commit")
+    scm_settle(t, r)
+    file.remove(lock) catch { e => t.error("{lock} was not removed: {e}") }
+    t.is_true((scm_panel_state(r).problem ?? "").len > 0)
+    t.equal_slice(scm_panel_state(r).message, ["Will fail"])
+    t.equal(msg_count(t, fixture.folder), "1")
+}

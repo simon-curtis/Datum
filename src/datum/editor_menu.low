@@ -1,0 +1,103 @@
+import islands = std/ui/islands
+import std/text
+import std/ui
+import std/ui/geometry
+
+fn editor_menu_item(label: str, icon: str, hint: str, action: fn()) -> islands.MenuItem {
+    islands.hint(islands.plain(label, icon, action), hint)
+}
+
+fn editor_selected(shell: Shell, tab: Tab) -> bool {
+    let cx = shell.host.context ?? return false
+    let chosen = ui.text_area_selection(cx, editor_key(tab.id))
+    chosen.anchor.line != chosen.caret.line || chosen.anchor.column != chosen.caret.column
+}
+
+fn editor_dispatched(state: ui.Signal[Shell], action: str) -> fn() {
+    fn() {
+        let cx = ui.get(state).host.context ?? return
+        ui.dispatch_action(cx, action)
+    }
+}
+
+fn editor_run_items(state: ui.Signal[Shell], tab: Tab, selected: bool) -> islands.MenuItem[] {
+    if tab.tab_running() {
+        let cancel = editor_menu_item("Cancel", "square", "Ctrl+Break", fn() { engine_cancel_active(state) })
+        return [islands.danger(cancel, true)]
+    }
+    var items: islands.MenuItem[] = [editor_menu_item("Run selection", "play", "F5", fn() { run_active(state) })]
+    if !selected {
+        items = [
+            editor_menu_item("Run", "play", "F5", fn() { run_active(state) })
+            editor_menu_item("Run statement", "step-forward", "Ctrl+Enter", fn() { run_statement_active(state) })
+        ]
+    }
+    items.push(islands.separated(editor_menu_item("Explain", "list-tree", "F7", fn() { explain_active(state) })))
+    items.push(editor_menu_item(explain_analyze_item_label(tab), "activity", explain_analyze_hint, fn() { explain_analyze_active(state) }))
+    items
+}
+
+/// Lists the items of the context menu of the text, in the order and with the hints of the Rust editor.
+pub fn editor_menu_items(state: ui.Signal[Shell], shell: Shell, tab: Tab) -> islands.MenuItem[] {
+    let selected = editor_selected(shell, tab)
+    var items = editor_run_items(state, tab, selected)
+    if selected {
+        items.push(islands.separated(editor_menu_item("Cut", "scissors", "Ctrl+X", editor_dispatched(state, cut_action))))
+        items.push(editor_menu_item("Copy", "copy", "Ctrl+C", editor_dispatched(state, copy_action)))
+    }
+    items.push(islands.separated_when(editor_menu_item("Paste", "clipboard-paste", "Ctrl+V", editor_dispatched(state, paste_action)), !selected))
+    items.push(editor_menu_item("Select all", "square-dashed-text", "Ctrl+A", editor_dispatched(state, select_all_action)))
+    items.push(islands.separated(editor_menu_item("Toggle comment", "message-square-code", "Ctrl+/", fn() { comment_toggled(state) })))
+    items.push(editor_menu_item("Format SQL", "wand-sparkles", "Shift+Alt+F", fn() { sql_formatted(state) }))
+    items.push(editor_menu_item("Upper case", "case-upper", "Ctrl+Shift+U", fn() { upper_cased(state) }))
+    items.push(editor_menu_item("Lower case", "case-lower", "Ctrl+Shift+L", fn() { lower_cased(state) }))
+    items
+}
+
+/// Opens the context menu of the text where it was pressed, with the editor focused so the commands reach it.
+pub fn editor_menu_opened(state: ui.Signal[Shell], id: i64) -> fn(ui.MouseDownEvent) {
+    fn(event: ui.MouseDownEvent) {
+        let shell = ui.get(state)
+        let chosen = shell.text_menu ?? return
+        let cx = shell.host.context ?? return
+        ui.set_focus(cx, editor_key(id))
+        panel_menu_opened(chosen, event.position)
+    }
+}
+
+fn editor_caret_point(shell: Shell, tab: Tab, area: geometry.Rect) -> geometry.Point {
+    let cx = shell.host.context ?? return geometry.point(area.x, area.y)
+    let caret = ui.text_area_selection(cx, editor_key(tab.id)).caret
+    let size = f32(shell.code_size)
+    let row = row_height(size)
+    let content = tab_line_text(tab, caret.line)
+    let cut = if caret.column > content.len { content.len } else { caret.column }
+    let column = text.char_count(content[..cut])
+    let rows = ui.text_area_visible_row(cx, editor_key(tab.id), caret.line) ?? (caret.line - ui.text_area_top_line(cx, editor_key(tab.id)))
+    let down = f32(rows + 1) * row - ui.text_area_top_shift(cx, editor_key(tab.id))
+    let height = match down {
+        > area.height => area.height
+        < row => row
+        _ => down
+    }
+    geometry.point(area.x + text_padding + f32(column) * size * 0.6, area.y + height)
+}
+
+/// Shift+F10 and the Menu key. Opens the context menu below the caret, which is placed from the font size and the top line because the text area gives no caret position.
+pub fn editor_menu_at_caret(state: ui.Signal[Shell]) {
+    let shell = ui.get(state)
+    let chosen = shell.text_menu ?? return
+    let cx = shell.host.context ?? return
+    let tab = tabs_active(shell.tabs) ?? return
+    let area = ui.bounds_of(cx, editor_key(tab.id)) ?? return
+    ui.set_focus(cx, editor_key(tab.id))
+    panel_menu_opened(chosen, editor_caret_point(shell, tab, area))
+}
+
+pub fn editor_menu_view(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, tab: Tab) -> ui.Element {
+    let chosen = shell.text_menu ?? return ui.div().absolute()
+    if !islands.menu_is_open(chosen.menu) {
+        return ui.div().absolute()
+    }
+    panel_menu_view(look, chosen, editor_menu_items(state, shell, tab))
+}

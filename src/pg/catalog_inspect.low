@@ -1,0 +1,409 @@
+import core
+import std/sql
+import std/text
+
+const inspect_gone = "-- The object no longer exists."
+const object_gone = "The object no longer exists"
+const script_none = "There is no script for this item"
+const script_sql_server = "This script is written for SQL Server objects"
+const script_usage_indexes = "Usage statistics are kept for indexes"
+const identity_none = "This item has no properties to change"
+const unexpected_rows = "query returned an unexpected number of rows"
+const database_identity_query = "SELECT d.datname::text, pg_get_userbyid(d.datdba)::text, shobj_description(d.oid, 'pg_database') FROM pg_database d WHERE d.datname = $1"
+const database_oid_query = "SELECT d.oid::text FROM pg_database d WHERE d.datname = $1"
+
+fn inspect_catalog(kind: core.Kind) -> str {
+    match kind {
+        Role => "pg_authid"
+        Tablespace => "pg_tablespace"
+        Cast => "pg_cast"
+        EventTrigger => "pg_event_trigger"
+        Extension => "pg_extension"
+        ForeignDataWrapper => "pg_foreign_data_wrapper"
+        ForeignServer => "pg_foreign_server"
+        UserMapping => "pg_user_mapping"
+        Language => "pg_language"
+        Publication => "pg_publication"
+        Subscription => "pg_subscription"
+        Schema => "pg_namespace"
+        Aggregate => "pg_proc"
+        Function => "pg_proc"
+        Procedure => "pg_proc"
+        TriggerFunction => "pg_proc"
+        Collation => "pg_collation"
+        Domain => "pg_type"
+        Type => "pg_type"
+        FtsConfiguration => "pg_ts_config"
+        FtsDictionary => "pg_ts_dict"
+        FtsParser => "pg_ts_parser"
+        FtsTemplate => "pg_ts_template"
+        Operator => "pg_operator"
+        Constraint => "pg_constraint"
+        Policy => "pg_policy"
+        Rule => "pg_rewrite"
+        Trigger => "pg_trigger"
+        ForeignTable => "pg_class"
+        MaterializedView => "pg_class"
+        Sequence => "pg_class"
+        Table => "pg_class"
+        PartitionedTable => "pg_class"
+        View => "pg_class"
+        Column => "pg_class"
+        Index => "pg_class"
+        Partition => "pg_class"
+    }
+}
+
+fn properties_query(kind: core.Kind) -> str {
+    match kind {
+        Table => properties_relation
+        PartitionedTable => properties_relation
+        ForeignTable => properties_relation
+        Partition => properties_relation
+        View => properties_relation
+        MaterializedView => properties_relation
+        Sequence => properties_relation
+        Index => properties_relation
+        Function => properties_routine
+        Procedure => properties_routine
+        TriggerFunction => properties_routine
+        Aggregate => properties_routine
+        Column => properties_column
+        Constraint => properties_constraint
+        Schema => properties_schema
+        Role => properties_role
+        Tablespace => properties_tablespace
+        Extension => properties_extension
+        Trigger => properties_trigger
+        _ => properties_identified
+    }
+}
+
+fn statistics_query(kind: core.Kind) -> str? {
+    match kind {
+        Table => some(statistics_table)
+        PartitionedTable => some(statistics_table)
+        Partition => some(statistics_table)
+        MaterializedView => some(statistics_table)
+        Index => some(statistics_index)
+        Sequence => some(statistics_sequence)
+        Function => some(statistics_function)
+        Procedure => some(statistics_function)
+        TriggerFunction => some(statistics_function)
+        Schema => some(statistics_schema)
+        Tablespace => some(statistics_tablespace)
+        _ => none
+    }
+}
+
+fn attnum(position: u32) -> i64 {
+    if position > 32767 {
+        return 0
+    }
+    i64(position)
+}
+
+fn column_number(position: u32) -> i64 {
+    if position > 2147483647 {
+        return 0
+    }
+    i64(position)
+}
+
+fn cell_text(row: core.Cell[], index: i64) -> str {
+    if index >= row.len {
+        return ""
+    }
+    row[index].value ?? ""
+}
+
+fn catalog_first(catalog: *Catalog, database: str, sql_text: str, values: sql.Value[]) -> str? ! SessionError {
+    let table = catalog.catalog_rows(database, sql_text, values)?
+    if table.rows.len == 0 || table.rows[0].len == 0 {
+        return none
+    }
+    table.rows[0][0].value
+}
+
+fn catalog_text(catalog: *Catalog, database: str, sql_text: str, values: sql.Value[]) -> str ! SessionError {
+    let first = catalog.catalog_first(database, sql_text, values)?
+    first ?? inspect_gone
+}
+
+fn catalog_single(catalog: *Catalog, database: str, sql_text: str, values: sql.Value[]) -> core.Cell[] ! SessionError {
+    let table = catalog.catalog_rows(database, sql_text, values)?
+    if table.rows.len != 1 {
+        fail SessionError.Failed(unexpected_rows)
+    }
+    table.rows[0]
+}
+
+fn transposed(single: core.Table) -> core.Table {
+    var values: core.Cell[] = []
+    if single.rows.len > 0 {
+        values = single.rows[0]
+    }
+    var rows: core.Cell[][] = []
+    for index, name in single.columns {
+        var value = core.Cell { value: none }
+        if index < values.len {
+            value = values[index]
+        }
+        rows.push([core.Cell { value: some(name) }, value])
+    }
+    core.Table { columns: ["Property", "Value"], rows, truncated: false }
+}
+
+fn catalog_pairs(catalog: *Catalog, database: str, sql_text: str, values: sql.Value[]) -> core.Inspection ! SessionError {
+    let single = catalog.catalog_rows(database, sql_text, values)?
+    core.Inspection.Table(transposed(single))
+}
+
+fn catalog_listed(catalog: *Catalog, database: str, sql_text: str, values: sql.Value[]) -> core.Inspection ! SessionError {
+    let table = catalog.catalog_rows(database, sql_text, values)?
+    core.Inspection.Table(table)
+}
+
+fn database_dependencies(catalog: *Catalog, name: str, aspect: core.Aspect) -> core.Inspection ! SessionError {
+    let named = [sql.Value.Text(name)]
+    let oid = catalog.catalog_first(name, database_oid_query, named)?
+    let text_oid = oid ?? fail SessionError.Failed(unexpected_rows)
+    let number = core.parse_oid(text_oid) ?? fail SessionError.Failed(unexpected_rows)
+    let values = [sql.Value.Text("pg_database"), sql.Value.Int(i64(number)), sql.Value.Int(0)]
+    match aspect {
+        Dependents => catalog.catalog_listed(name, shared_dependents_query, values)?
+        _ => catalog.catalog_listed(name, dependencies_query, values)?
+    }
+}
+
+fn database_inspect(catalog: *Catalog, name: str, aspect: core.Aspect) -> core.Inspection ! SessionError {
+    let named = [sql.Value.Text(name)]
+    match aspect {
+        Sql => core.Inspection.Text(catalog.catalog_text(name, database_script(), named)?)
+        Properties => catalog.catalog_pairs(name, database_properties, named)?
+        Statistics => catalog.catalog_pairs(name, database_statistics, named)?
+        Dependencies => catalog.database_dependencies(name, aspect)?
+        Dependents => catalog.database_dependencies(name, aspect)?
+    }
+}
+
+fn dependents_of(catalog: *Catalog, database: str, kind: core.Kind, values: sql.Value[]) -> core.Inspection ! SessionError {
+    let own = catalog.catalog_rows(database, dependents_query, values)?
+    var rows = own.rows
+    if kind == core.Kind.Role || kind == core.Kind.Tablespace {
+        let shared = catalog.catalog_rows(database, shared_dependents_query, values)?
+        for row in shared.rows {
+            rows.push(row)
+        }
+    }
+    core.Inspection.Table(core.Table { columns: own.columns, rows, truncated: own.truncated })
+}
+
+fn entry_inspect(source: *Catalog, database: str, kind: core.Kind, oid: u32, owner: u32, aspect: core.Aspect) -> core.Inspection ! SessionError {
+    var object = i64(oid)
+    var column = 0
+    if kind == core.Kind.Column {
+        object = i64(owner)
+        column = column_number(oid)
+    }
+    let catalog = inspect_catalog(kind)
+    let own = [sql.Value.Int(i64(oid))]
+    let located = [sql.Value.Text(catalog), sql.Value.Int(object), sql.Value.Int(column)]
+    let query = properties_query(kind)
+    match aspect {
+        Sql => {
+            if kind == core.Kind.Column {
+                let column_values = [sql.Value.Int(attnum(oid)), sql.Value.Int(i64(owner))]
+                return core.Inspection.Text(source.catalog_text(database, object_script(kind), column_values)?)
+            }
+            core.Inspection.Text(source.catalog_text(database, object_script(kind), own)?)
+        }
+        Properties => {
+            if kind == core.Kind.Column {
+                let column_values = [sql.Value.Int(attnum(oid)), sql.Value.Int(i64(owner))]
+                return source.catalog_pairs(database, query, column_values)?
+            }
+            if text.contains(query, "$2::text::regclass") {
+                let identified = [sql.Value.Int(i64(oid)), sql.Value.Text(catalog)]
+                return source.catalog_pairs(database, query, identified)?
+            }
+            source.catalog_pairs(database, query, own)?
+        }
+        Statistics => {
+            match statistics_query(kind) {
+                some(statement) => source.catalog_pairs(database, statement, own)?
+                none => core.Inspection.Table(core.Table { columns: [], rows: [], truncated: false })
+            }
+        }
+        Dependencies => source.catalog_listed(database, dependencies_query, located)?
+        Dependents => source.dependents_of(database, kind, located)?
+    }
+}
+
+/// What the details pane shows for a database or an entry of its catalog under one aspect: properties and statistics as property and value rows, the script that recreates it, or what it depends on and what depends on it. A role or tablespace lists what the cluster holds of it too. Any other path shows nothing.
+pub fn catalog_inspect(catalog: *Catalog, path: core.Path, aspect: core.Aspect) -> core.Inspection ! SessionError {
+    match path {
+        Database(name) => catalog.database_inspect(name, aspect)?
+        Entry(parent, kind, oid, _, _) => {
+            let database = core.path_database(path) ?? ""
+            catalog.entry_inspect(database, kind, oid, core.path_owner(*parent), aspect)?
+        }
+        _ => core.Inspection.Text("")
+    }
+}
+
+fn script_rows(catalog: *Catalog, database: str, oid: u32, script: core.Script) -> str ! SessionError {
+    let values = [sql.Value.Int(i64(oid))]
+    let row = catalog.catalog_single(database, script_columns_query, values)?
+    let name = cell_text(row, 0)
+    let listed = cell_text(row, 1)
+    let assignments = cell_text(row, 2)
+    let insertable = cell_text(row, 3)
+    let placeholders = cell_text(row, 4)
+    var condition = cell_text(row, 5)
+    if condition == "" {
+        condition = "<condition>"
+    }
+    var keys: str[] = []
+    let key_text = cell_text(row, 6)
+    if key_text != "" {
+        keys = text.lines(key_text)
+    }
+    match script {
+        Rows(limit, newest) => {
+            var order = "1"
+            if keys.len > 0 {
+                var ordered: str[] = []
+                for part in keys {
+                    ordered.push(if newest { "{part} DESC" } else { part })
+                }
+                order = text.join(ordered, ", ")
+            }
+            var bound = ""
+            match limit {
+                some(count) => {
+                    bound = "\nLIMIT {count}"
+                }
+                none => {}
+            }
+            "SELECT *\nFROM {name}\nORDER BY {order}{bound};"
+        }
+        Select => "SELECT {listed}\nFROM {name};"
+        Insert => "INSERT INTO {name} ({insertable})\nVALUES ({placeholders});"
+        Update => "UPDATE {name}\nSET {assignments}\nWHERE {condition};"
+        _ => "DELETE FROM {name}\nWHERE {condition};"
+    }
+}
+
+fn script_drop(catalog: *Catalog, database: str, parent: core.Path, kind: core.Kind, oid: u32, cascade: bool) -> str ! SessionError {
+    let values = [sql.Value.Int(i64(oid)), sql.Value.Text(core.kind_code(kind)), sql.Value.Int(i64(core.path_owner(parent))), sql.Value.Text(inspect_catalog(kind)), sql.Value.Int(attnum(oid))]
+    let first = catalog.catalog_first(database, script_drop_query, values)?
+    let statement = first ?? fail SessionError.Failed(object_gone)
+    let tail = if cascade { " CASCADE" } else { "" }
+    "{statement}{tail};"
+}
+
+fn entry_script(catalog: *Catalog, database: str, parent: core.Path, kind: core.Kind, oid: u32, script: core.Script) -> str ! SessionError {
+    match script {
+        Usage => {
+            if kind != core.Kind.Index {
+                fail SessionError.Failed(script_usage_indexes)
+            }
+            usage_script(oid)
+        }
+        Create => fail SessionError.Failed(script_sql_server)
+        Alter => fail SessionError.Failed(script_sql_server)
+        Execute => fail SessionError.Failed(script_sql_server)
+        Generate => fail SessionError.Failed(script_sql_server)
+        Drop(cascade) => catalog.script_drop(database, parent, kind, oid, cascade)?
+        _ => catalog.script_rows(database, oid, script)?
+    }
+}
+
+/// The text of a script for the entry at `path`: its row statements, the statement that drops it, or the usage query of an index. A database drops, with its sessions forced off when `cascade` is set. Scripts written for SQL Server objects, and every path that is not an entry, answer why there is none.
+pub fn catalog_script(catalog: *Catalog, path: core.Path, script: core.Script) -> str ! SessionError {
+    match path {
+        Database(name) => {
+            match script {
+                Drop(cascade) => {
+                    let tail = if cascade { " WITH (FORCE)" } else { "" }
+                    return "DROP DATABASE {identifier(name)}{tail};"
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    match path {
+        Entry(parent, kind, oid, _, _) => {
+            let database = core.path_database(path) ?? ""
+            catalog.entry_script(database, *parent, kind, oid, script)?
+        }
+        _ => fail SessionError.Failed(script_none)
+    }
+}
+
+fn database_identity(catalog: *Catalog, name: str) -> core.Identity ! SessionError {
+    let values = [sql.Value.Text(name)]
+    let row = catalog.catalog_single("", database_identity_query, values)?
+    core.Identity { word: "DATABASE", target: identifier(name), name: cell_text(row, 0), schema: none, owner: row[1].value, comment: row[2].value }
+}
+
+fn entry_identity(catalog: *Catalog, database: str, parent: core.Path, kind: core.Kind, oid: u32) -> core.Identity ! SessionError {
+    var object = i64(oid)
+    var column = 0
+    var table = inspect_catalog(kind)
+    if kind == core.Kind.Column {
+        object = i64(core.path_owner(parent))
+        column = column_number(oid)
+        table = "pg_class"
+    }
+    let values = [sql.Value.Int(object), sql.Value.Int(column), sql.Value.Text(table)]
+    let row = catalog.catalog_single(database, script_identity_query, values)?
+    let word = text.replace(text.upper(cell_text(row, 0)), "FOREIGN-DATA WRAPPER", "FOREIGN DATA WRAPPER")
+    core.Identity { word, target: cell_text(row, 1), name: cell_text(row, 2), schema: row[3].value, owner: row[4].value, comment: row[5].value }
+}
+
+/// What can be changed about the database or entry at `path`: its object word, its quoted target, name, schema, owner and comment.
+pub fn catalog_identity(catalog: *Catalog, path: core.Path) -> core.Identity ! SessionError {
+    match path {
+        Database(name) => catalog.database_identity(name)?
+        Entry(parent, kind, oid, _, _) => {
+            let database = core.path_database(path) ?? ""
+            catalog.entry_identity(database, *parent, kind, oid)?
+        }
+        _ => fail SessionError.Failed(identity_none)
+    }
+}
+
+/// The script of one object of `kind` in `database`, or a comment saying it no longer exists.
+pub fn catalog_definition(catalog: *Catalog, database: str, kind: core.Kind, oid: u32) -> str ! SessionError {
+    let values = [sql.Value.Int(i64(oid))]
+    catalog.catalog_text(database, object_script(kind), values)?
+}
+
+/// The scripts of the objects of `kind` in `database` with these oids, read in one query and answered in the order of the oids. An object that no longer exists answers a comment saying so. A kind whose script takes more than the oid cannot be read in a batch.
+pub fn catalog_definitions(catalog: *Catalog, database: str, kind: core.Kind, oids: u32[]) -> str[] ! SessionError {
+    let sql_text = batched_script(kind) catch {
+        Unbatched(reason) => fail SessionError.Failed(reason)
+    }
+    var numbers: str[] = []
+    for oid in oids {
+        numbers.push("{oid}")
+    }
+    let joined = text.join(numbers, ",")
+    let values = [sql.Value.Text("{{{joined}}}")]
+    let table = catalog.catalog_rows(database, sql_text, values)?
+    if table.rows.len != oids.len {
+        fail SessionError.Failed("{table.rows.len} definitions came back for {oids.len} objects")
+    }
+    var definitions: str[] = []
+    for row in table.rows {
+        var ddl = inspect_gone
+        if row.len > 0 {
+            ddl = row[0].value ?? inspect_gone
+        }
+        definitions.push(ddl)
+    }
+    definitions
+}

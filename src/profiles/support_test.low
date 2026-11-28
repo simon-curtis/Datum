@@ -1,0 +1,98 @@
+import app
+import std/file
+import std/os
+import std/process
+import std/testing
+import std/text
+import std/time
+import win32
+
+const listed_target = "Target: LegacyGeneric:target="
+
+fn run_prefix() -> str {
+    "datum-profiles-test-{os.pid()}"
+}
+
+fn unique_service() -> str {
+    "{run_prefix()}-{time.now_nanos()}"
+}
+
+fn scratch_directory(t: *testing.T) -> str {
+    file.temp_dir("datum-profiles-") catch { e => t.unexpected(e, "") }
+}
+
+fn write_file(t: *testing.T, location: str, content: str) {
+    file.write_text(location, content) catch { e => t.fatal("{location} was not written: {app.describe_io(e)}") }
+}
+
+fn read_file(t: *testing.T, location: str) -> str {
+    file.read_text(location) catch { e => t.unexpected(e, "") }
+}
+
+fn connections_path(directory: str) -> str {
+    file.child_path(directory, "connections.json")
+}
+
+fn groups_path(directory: str) -> str {
+    file.child_path(directory, "groups.json")
+}
+
+fn leftover_targets(prefix: str) -> str[] {
+    let output = process.run(process.command("cmdkey", ["/list"]), []) or return []
+    var found: str[] = []
+    for line in text.split(str(output.stdout), '\n') {
+        let cut = text.cut(line, listed_target)
+        if cut.found && text.contains(cut.after, prefix) {
+            found.push(text.trim(cut.after))
+        }
+    }
+    found
+}
+
+fn sweep(t: *testing.T, prefix: str) {
+    for target in leftover_targets(prefix) {
+        process.run(process.command("cmdkey", ["/delete:{target}"]), []) or continue
+    }
+    t.equal(leftover_targets(prefix).len, 0)
+}
+
+fn opened(t: *testing.T, directory: str, service: str) -> Profiles {
+    let loaded = profiles_load_with(directory, service)
+    t.equal(loaded.error, none)
+    loaded.store
+}
+
+fn sample(id: str, group: str) -> Profile {
+    Profile { id, name: "n", kind: Kind.Postgres, server: "db{id}", port: none, database: "d", user: "u", group }
+}
+
+fn sample_json(id: str, group: str) -> str {
+    "{{\"id\":\"{id}\",\"name\":\"n\",\"kind\":\"postgres\",\"server\":\"db{id}\",\"port\":null,\"database\":\"d\",\"user\":\"u\",\"group\":\"{group}\"}}"
+}
+
+fn failed(error: str?) -> str {
+    error ?? ""
+}
+
+fn save_failure(store: Profiles) -> str {
+    profiles_save(store) catch { e => return failure_text(e) }
+    ""
+}
+
+fn password_of(store: Profiles, profile: Profile) -> str? {
+    profile_password(store, profile) catch { e => return none }
+}
+
+fn ssh_secret_of(store: Profiles, profile: Profile) -> str? {
+    profile_ssh_secret(store, profile) catch { e => return none }
+}
+
+fn purge(service: str, id: str) {
+    win32.delete_credential(service, id) or {}
+    win32.delete_credential(service, "{id}-ssh") or {}
+}
+
+fn copy_fixture(t: *testing.T, directory: str) {
+    write_file(t, connections_path(directory), read_file(t, "testdata/rust_connections.json"))
+    write_file(t, groups_path(directory), read_file(t, "testdata/rust_groups.json"))
+}

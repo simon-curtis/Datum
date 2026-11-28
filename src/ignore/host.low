@@ -1,0 +1,121 @@
+import std/file
+import std/filepath
+import std/os
+import std/text
+
+/// What the global gitignore is found from: the home folder, the folder the configuration lives in, the git config the environment names, the system git config and the working folder.
+pub struct Host {
+    home: str
+    config_home: str
+    global_config: str
+    system_config: str
+    cwd: str
+}
+
+/// The global gitignore rules, and the names that place the walk's root and the folder the rules are anchored to.
+pub struct Globals {
+    rules: Glob[]
+    root_names: str[]
+    cwd_names: str[]
+}
+
+/// Takes an empty `config_home`, `global_config` or `system_config` as unset.
+pub fn host_of(home: str, config_home: str, global_config: str, system_config: str, cwd: str) -> Host {
+    var chosen_config_home = config_home
+    if chosen_config_home == "" {
+        chosen_config_home = filepath.join([home, ".config"])
+    }
+    var chosen_system = system_config
+    if chosen_system == "" {
+        chosen_system = "/etc/gitconfig"
+    }
+    Host { home, config_home: chosen_config_home, global_config, system_config: chosen_system, cwd }
+}
+
+fn environment(name: str) -> str {
+    os.env(name) ?? ""
+}
+
+/// The host this process runs on.
+pub fn host_now() -> Host {
+    let cwd = os.getcwd() catch { error => "" }
+    host_of(os.home_dir() ?? "", environment("XDG_CONFIG_HOME"), environment("GIT_CONFIG_GLOBAL"), environment("GIT_CONFIG_SYSTEM"), cwd)
+}
+
+fn excludes_file(config: str, home: str) -> str {
+    for line in text.lines(config) {
+        let split = text.cut(text.trim(line), "=")
+        if !split.found || text.lower(text.trim(split.before)) != "excludesfile" {
+            continue
+        }
+        let opened = text.trim(text.trim_prefix(text.trim(split.after), "\""))
+        let value = text.trim(text.trim_suffix(opened, "\""))
+        if value != "" && text.fields(value).len == 1 {
+            return text.replace(value, "~", home)
+        }
+    }
+    ""
+}
+
+fn global_rules(host: Host) -> Glob[] {
+    var configs: str[] = []
+    if host.global_config != "" {
+        configs.push(host.global_config)
+    }
+    configs.push(filepath.join([host.home, ".gitconfig"]))
+    configs.push(filepath.join([host.config_home, "git", "config"]))
+    configs.push(host.system_config)
+    for config in configs {
+        let contents = file.read_text(config) catch { error => "" }
+        let target = excludes_file(contents, host.home)
+        if target != "" {
+            return rules_read(target)
+        }
+    }
+    rules_read(filepath.join([host.config_home, "git", "ignore"]))
+}
+
+fn split_names(location: str) -> str[] {
+    var names: str[] = []
+    for name in text.split_str(text.replace(location, "\\", "/"), "/") {
+        if name != "" {
+            names.push(name)
+        }
+    }
+    names
+}
+
+/// Reads the global gitignore. Its rules are anchored to the process's working folder, as they are in the `ignore` crate when its walk is given no other, so a rule that holds a slash is matched against the path below that folder for an entry under it, and against the whole path for any other.
+pub fn globals_for(root: str, host: Host) -> Globals {
+    var rules: Glob[] = []
+    if host.cwd != "" {
+        rules = global_rules(host)
+    }
+    Globals { rules, root_names: split_names(root), cwd_names: split_names(host.cwd) }
+}
+
+fn below_working_folder(globals: Globals, below_root: str[]) -> str[] {
+    var names: str[] = []
+    for name in globals.root_names {
+        names.push(name)
+    }
+    for name in below_root {
+        names.push(name)
+    }
+    var anchor = 0
+    if names.len > globals.cwd_names.len {
+        anchor = globals.cwd_names.len
+        for index, name in globals.cwd_names {
+            if names[index] != name {
+                anchor = 0
+                break
+            }
+        }
+    }
+    names[anchor..]
+}
+
+fn globals_verdict(globals: Globals, below_root: str[], is_dir: bool) -> Verdict {
+    let names = below_working_folder(globals, below_root)
+    rules_verdict(globals.rules, text.join(names, "/"), is_dir)
+}

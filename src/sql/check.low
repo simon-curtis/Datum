@@ -1,0 +1,678 @@
+import std/slices
+import std/text
+
+/// A syntax error the checker is certain of, on a 0-based `line`, between byte columns `start` and `end` of that line.
+pub struct Problem {
+    pub line: i64
+    pub start: i64
+    pub end: i64
+    pub message: str
+}
+
+struct Cached {
+    body: str
+    dialect: Dialect
+    problems: Problem[]
+}
+
+/// Remembers each checked unit's problems, so an edit re-checks only the units whose text changed.
+pub struct Checker {
+    cache: [u64: Cached] = [:]
+    kept: [u64: Cached] = [:]
+    pub units_checked: i64 = 0
+}
+
+struct Mark {
+    line: i64
+    start: i64
+    end: i64
+}
+
+enum BlockKind {
+    Begin
+    Try
+    Catch
+    Case
+}
+
+struct Block {
+    kind: BlockKind
+    at: Mark
+}
+
+enum Pending {
+    Nothing
+    Begin
+    End
+}
+
+enum Closer {
+    Plain
+    Try
+    Catch
+}
+
+enum Word {
+    Other
+    Begin
+    End
+    Case
+    Try
+    Catch
+    Tran
+    Transaction
+    Distributed
+    Dialog
+    Conversation
+    Atomic
+    If
+    Loop
+    Always
+    As
+}
+
+struct Scan {
+    dialect: Dialect
+    problems: Problem[]
+    parens: Mark[]
+    blocks: Block[]
+    pending: Pending
+    pending_at: Mark
+    after_dot: bool
+    generated: i64
+    significant: bool
+    began: bool
+    stopped: bool
+    opening: Problem?
+}
+
+/// Makes a checker with nothing cached.
+pub fn checker() -> *Checker {
+    new(Checker {})
+}
+
+/// Checks the whole source from scratch.
+pub fn problems(source: Source, dialect: Dialect) -> Problem[] {
+    (checker()).checked(source, dialect)
+}
+
+fn unpaced() -> bool {
+    true
+}
+
+/// Checks the source, re-checking only the units whose text is not already cached, and forgets the units this call did not meet.
+pub fn checked(checker: *Checker, source: Source, dialect: Dialect) -> Problem[] {
+    let lines = lines_of(source, dialect)
+    checker.checked_lines(lines, dialect, unpaced) ?? []
+}
+
+/// Checks the lines, re-checking only the units whose text is not already cached, and forgets the units this call did not meet. A unit's text is built only when it is not cached. `between` is called after each unit is split off, after each is checked and every 256 lines within a unit, so a caller can give up its thread; when it returns false the check stops, keeps the units it has checked and returns none.
+pub fn checked_lines(checker: *Checker, lines: Lines, dialect: Dialect, between: fn() -> bool) -> Problem[]? {
+    var found: Problem[] = []
+    for unit in units_of(lines, dialect, between) {
+        let parts = unit_parts(lines, unit)
+        if parts_blank(parts) {
+            continue
+        }
+        let entry = checker.entry_for(parts, dialect, between) ?? return checker.stopped()
+        for problem in entry.problems {
+            found.push(shifted(problem, unit))
+        }
+        if !between() {
+            return checker.stopped()
+        }
+    }
+    checker.cache = checker.kept
+    checker.kept = [:]
+    some(found)
+}
+
+fn stopped(checker: *Checker) -> Problem[]? {
+    for key, entry in checker.kept {
+        checker.cache[key] = entry
+    }
+    checker.kept = [:]
+    none
+}
+
+fn shifted(problem: Problem, unit: Unit) -> Problem {
+    let column = if problem.line == 0 { unit.column } else { 0 }
+    Problem { line: problem.line + unit.first, start: problem.start + column, end: problem.end + column, message: problem.message }
+}
+
+fn entry_for(checker: *Checker, parts: str[], dialect: Dialect, between: fn() -> bool) -> Cached? {
+    let key = unit_key(parts, dialect)
+    match reusable(checker.kept[key], parts, dialect) {
+        some(entry) => return some(entry)
+        none => {}
+    }
+    match reusable(checker.cache[key], parts, dialect) {
+        some(entry) => {
+            checker.kept[key] = entry
+            return some(entry)
+        }
+        none => {}
+    }
+    checker.units_checked += 1
+    let body = text.join(parts, "\n")
+    let found = check_unit(body, dialect, between) ?? return none
+    let entry = Cached { body, dialect, problems: found }
+    checker.kept[key] = entry
+    some(entry)
+}
+
+fn reusable(held: Cached?, parts: str[], dialect: Dialect) -> Cached? {
+    match held {
+        some(entry) => {
+            if entry.dialect == dialect && same_text(entry.body, parts) {
+                return some(entry)
+            }
+            none
+        }
+        none => none
+    }
+}
+
+fn same_text(body: str, parts: str[]) -> bool {
+    var at = 0
+    for index, part in parts {
+        if index > 0 {
+            if at >= body.len || body[at] != '\n' {
+                return false
+            }
+            at += 1
+        }
+        if at + part.len > body.len || body[at..at + part.len] != part {
+            return false
+        }
+        at += part.len
+    }
+    at == body.len
+}
+
+fn unit_key(parts: str[], dialect: Dialect) -> u64 {
+    var hash: u64 = match dialect {
+        TSql => 0xcbf2_9ce4_8422_2325
+        Postgres => 0x8422_2325_cbf2_9ce4
+    }
+    for index, part in parts {
+        if index > 0 {
+            hash = (hash ^ u64('\n')) * 0x0100_0000_01b3
+        }
+        for at in 0..part.len {
+            hash = (hash ^ u64(part[at])) * 0x0100_0000_01b3
+        }
+    }
+    hash
+}
+
+fn check_unit(body: str, dialect: Dialect, between: fn() -> bool) -> Problem[]? {
+    let source = source_of(body)
+    let scan = new(Scan {
+        dialect,
+        problems: [],
+        parens: [],
+        blocks: [],
+        pending: Pending.Nothing,
+        pending_at: Mark { line: 0, start: 0, end: 0 },
+        after_dot: false,
+        generated: 0,
+        significant: false,
+        began: false,
+        stopped: false,
+        opening: none,
+    })
+    let collector = grammar_collector(dialect)
+    var state = State.Code
+    for line in 0..line_count(source) {
+        let content = line_text(source, line)
+        if state == State.Code && is_directive(content, dialect) {
+            continue
+        }
+        let lexed = spans(content, state, dialect)
+        for span in lexed.spans {
+            scan.scan_span(content, line, span)
+        }
+        collector.grammar_collect_line(content, line, state, lexed)
+        collector.grammar_drain()
+        if line % 256 == 255 && !between() {
+            return none
+        }
+        scan.note_opening(content, line, state, lexed)
+        state = lexed.end
+    }
+    scan.finish()
+    if scan.problems.len == 0 {
+        scan.problems = grammar_problems(collector)
+    }
+    slices.sort_by(mut scan.problems, fn(left: Problem, right: Problem) -> bool { left.line < right.line || left.line == right.line && left.start < right.start })
+    some(scan.problems)
+}
+
+fn note_opening(scan: *Scan, content: str, line: i64, start: State, lexed: Lexed) {
+    if lexed.end == State.Code {
+        scan.opening = none
+        return
+    }
+    if start == State.Code || lexed.spans.len >= 2 {
+        let span = lexed.spans[lexed.spans.len - 1]
+        scan.opening = some(opening_problem(content, line, span.start, lexed.end))
+    }
+}
+
+fn opening_problem(content: str, line: i64, start: i64, state: State) -> Problem {
+    let length = opening_length(content, start, state)
+    Problem { line, start, end: start + length, message: opening_message(state) }
+}
+
+fn opening_length(content: str, start: i64, state: State) -> i64 {
+    match state {
+        Comment(depth) => 2
+        String => prefixed_quote_length(content, start)
+        Escaped => prefixed_quote_length(content, start)
+        Dollar(tag) => dollar_tag_length(content, start)
+        Bracket => 1
+        Quoted => 1
+        Code => 1
+    }
+}
+
+fn prefixed_quote_length(content: str, start: i64) -> i64 {
+    if content[start] != '\'' {
+        return 2
+    }
+    1
+}
+
+fn dollar_tag_length(content: str, start: i64) -> i64 {
+    var at = start + 1
+    for at < content.len && content[at] != '$' {
+        at += 1
+    }
+    at + 1 - start
+}
+
+fn opening_message(state: State) -> str {
+    match state {
+        Comment(depth) => "Comment is never closed"
+        String => "String is never closed"
+        Escaped => "String is never closed"
+        Dollar(tag) => "Dollar-quoted string is never closed"
+        Bracket => "[ is never closed"
+        Quoted => "\" is never closed"
+        Code => ""
+    }
+}
+
+fn scan_span(scan: *Scan, content: str, line: i64, span: Span) {
+    match span.token {
+        Comment => {}
+        Punctuation => scan.scan_punctuation(content[span.start], line, span)
+        Keyword => scan.scan_word(content, line, span)
+        Identifier => scan.scan_word(content, line, span)
+        String => scan.scan_other()
+        Number => scan.scan_other()
+        Variable => scan.scan_other()
+    }
+}
+
+fn scan_other(scan: *Scan) {
+    scan.settle_pending()
+    scan.after_dot = false
+    scan.generated = 0
+    scan.significant = true
+}
+
+fn scan_punctuation(scan: *Scan, byte: u8, line: i64, span: Span) {
+    scan.settle_pending()
+    scan.significant = true
+    scan.generated = 0
+    scan.after_dot = byte == '.'
+    if byte == '(' {
+        scan.parens.push(Mark { line, start: span.start, end: span.end })
+    } else if byte == ')' {
+        scan.close_paren(line, span)
+    }
+}
+
+fn close_paren(scan: *Scan, line: i64, span: Span) {
+    if scan.parens.len == 0 {
+        scan.problems.push(Problem { line, start: span.start, end: span.end, message: ") has no matching (" })
+        return
+    }
+    scan.parens.pop()
+}
+
+fn scan_word(scan: *Scan, content: str, line: i64, span: Span) {
+    var word = Word.Other
+    if !scan.after_dot {
+        word = classify(content, span.start, span.end)
+    }
+    scan.after_dot = false
+    if scan.ends_generated_column(word) {
+        word = Word.Other
+    }
+    let at = Mark { line, start: span.start, end: span.end }
+    match scan.dialect {
+        TSql => scan.transact_word(word, at)
+        Postgres => scan.postgres_word(word, at)
+    }
+    scan.significant = true
+}
+
+fn ends_generated_column(scan: *Scan, word: Word) -> bool {
+    let step = scan.generated
+    scan.generated = match word {
+        Always => 1
+        As => if step == 1 { 2 } else { 0 }
+        _ => if step == 2 { 3 } else { 0 }
+    }
+    word == Word.End && step == 3
+}
+
+fn transact_word(scan: *Scan, word: Word, at: Mark) {
+    match scan.pending {
+        Begin => {
+            scan.pending = Pending.Nothing
+            if scan.begin_takes_word(word) {
+                return
+            }
+        }
+        End => {
+            scan.pending = Pending.Nothing
+            if scan.end_takes_word(word) {
+                return
+            }
+        }
+        Nothing => {}
+    }
+    match word {
+        Begin => scan.hold(Pending.Begin, at)
+        End => scan.transact_end(at)
+        Case => scan.open_block(BlockKind.Case, at)
+        _ => {}
+    }
+}
+
+fn begin_takes_word(scan: *Scan, word: Word) -> bool {
+    let at = scan.pending_at
+    match word {
+        Try => {
+            scan.open_block(BlockKind.Try, at)
+            true
+        }
+        Catch => {
+            scan.open_block(BlockKind.Catch, at)
+            true
+        }
+        Atomic => {
+            scan.open_block(BlockKind.Begin, at)
+            true
+        }
+        Tran => true
+        Transaction => true
+        Distributed => true
+        Dialog => true
+        Conversation => true
+        _ => {
+            scan.open_block(BlockKind.Begin, at)
+            false
+        }
+    }
+}
+
+fn end_takes_word(scan: *Scan, word: Word) -> bool {
+    let at = scan.pending_at
+    match word {
+        Try => {
+            scan.close_block(Closer.Try, at)
+            true
+        }
+        Catch => {
+            scan.close_block(Closer.Catch, at)
+            true
+        }
+        Conversation => true
+        _ => {
+            scan.close_block(Closer.Plain, at)
+            false
+        }
+    }
+}
+
+fn transact_end(scan: *Scan, at: Mark) {
+    if top_is_case(scan) {
+        scan.close_block(Closer.Plain, at)
+        return
+    }
+    scan.hold(Pending.End, at)
+}
+
+fn top_is_case(scan: *Scan) -> bool {
+    scan.blocks.len > 0 && scan.blocks[scan.blocks.len - 1].kind == BlockKind.Case
+}
+
+fn hold(scan: *Scan, pending: Pending, at: Mark) {
+    scan.pending = pending
+    scan.pending_at = at
+}
+
+fn postgres_word(scan: *Scan, word: Word, at: Mark) {
+    let first = !scan.significant
+    match scan.pending {
+        End => {
+            scan.pending = Pending.Nothing
+            if scan.postgres_end_takes_word(word) {
+                return
+            }
+        }
+        _ => {}
+    }
+    match word {
+        Begin => {
+            scan.began = true
+        }
+        Case => scan.open_block(BlockKind.Case, at)
+        End => {
+            if !first {
+                scan.hold(Pending.End, at)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn postgres_end_takes_word(scan: *Scan, word: Word) -> bool {
+    match word {
+        Case => {
+            if scan.blocks.len > 0 {
+                scan.blocks.pop()
+            }
+            true
+        }
+        If => true
+        Loop => true
+        _ => {
+            scan.close_block(Closer.Plain, scan.pending_at)
+            false
+        }
+    }
+}
+
+fn settle_pending(scan: *Scan) {
+    let pending = scan.pending
+    scan.pending = Pending.Nothing
+    match pending {
+        Begin => scan.open_block(BlockKind.Begin, scan.pending_at)
+        End => scan.close_block(Closer.Plain, scan.pending_at)
+        Nothing => {}
+    }
+}
+
+fn open_block(scan: *Scan, kind: BlockKind, at: Mark) {
+    scan.blocks.push(Block { kind, at })
+}
+
+fn close_block(scan: *Scan, closer: Closer, at: Mark) {
+    if scan.stopped {
+        return
+    }
+    if scan.blocks.len == 0 {
+        if scan.dialect == Dialect.Postgres && scan.began {
+            return
+        }
+        scan.report_at(at, unopened_message(scan.dialect, closer))
+        scan.stopped = true
+        return
+    }
+    let top = scan.blocks[scan.blocks.len - 1]
+    if closes(closer, top.kind) {
+        let _ = scan.blocks.pop()
+        return
+    }
+    scan.report_at(at, "{closer_text(closer)} does not close {opener_text(top.kind)}")
+    scan.stopped = true
+}
+
+fn closes(closer: Closer, kind: BlockKind) -> bool {
+    match closer {
+        Plain => true
+        Try => kind == BlockKind.Try
+        Catch => kind == BlockKind.Catch
+    }
+}
+
+fn unopened_message(dialect: Dialect, closer: Closer) -> str {
+    match closer {
+        Try => "END TRY has no BEGIN TRY"
+        Catch => "END CATCH has no BEGIN CATCH"
+        Plain => if dialect == Dialect.Postgres { "END has no CASE" } else { "END has no BEGIN or CASE" }
+    }
+}
+
+fn closer_text(closer: Closer) -> str {
+    match closer {
+        Plain => "END"
+        Try => "END TRY"
+        Catch => "END CATCH"
+    }
+}
+
+fn opener_text(kind: BlockKind) -> str {
+    match kind {
+        Begin => "BEGIN"
+        Try => "BEGIN TRY"
+        Catch => "BEGIN CATCH"
+        Case => "CASE"
+    }
+}
+
+fn closing_text(kind: BlockKind) -> str {
+    match kind {
+        Begin => "END"
+        Try => "END TRY"
+        Catch => "END CATCH"
+        Case => "END"
+    }
+}
+
+fn report_at(scan: *Scan, at: Mark, message: str) {
+    scan.problems.push(Problem { line: at.line, start: at.start, end: at.end, message })
+}
+
+fn finish(scan: *Scan) {
+    scan.settle_pending()
+    match scan.opening {
+        some(opening) => {
+            scan.problems.push(opening)
+            return
+        }
+        none => {}
+    }
+    if !scan.stopped {
+        for block in scan.blocks {
+            scan.report_at(block.at, "{opener_text(block.kind)} has no {closing_text(block.kind)}")
+        }
+    }
+    for paren in scan.parens {
+        scan.report_at(paren, "( is never closed")
+    }
+}
+
+fn classify(content: str, start: i64, end: i64) -> Word {
+    match end - start {
+        2 => classify_two(content, start)
+        3 => classify_three(content, start)
+        4 => classify_four(content, start)
+        5 => classify_five(content, start)
+        6 => classify_six(content, start)
+        11 => classify_eleven(content, start)
+        12 => classify_word(content, start, "CONVERSATION", Word.Conversation)
+        _ => Word.Other
+    }
+}
+
+fn classify_word(content: str, start: i64, word: str, found: Word) -> Word {
+    for at in 0..word.len {
+        if text.upper_byte(content[start + at]) != word[at] {
+            return Word.Other
+        }
+    }
+    found
+}
+
+fn classify_two(content: str, start: i64) -> Word {
+    let found = classify_word(content, start, "IF", Word.If)
+    if found != Word.Other {
+        return found
+    }
+    classify_word(content, start, "AS", Word.As)
+}
+
+fn classify_three(content: str, start: i64) -> Word {
+    let end = classify_word(content, start, "END", Word.End)
+    if end != Word.Other {
+        return end
+    }
+    classify_word(content, start, "TRY", Word.Try)
+}
+
+fn classify_four(content: str, start: i64) -> Word {
+    let case = classify_word(content, start, "CASE", Word.Case)
+    if case != Word.Other {
+        return case
+    }
+    let tran = classify_word(content, start, "TRAN", Word.Tran)
+    if tran != Word.Other {
+        return tran
+    }
+    classify_word(content, start, "LOOP", Word.Loop)
+}
+
+fn classify_five(content: str, start: i64) -> Word {
+    let begin = classify_word(content, start, "BEGIN", Word.Begin)
+    if begin != Word.Other {
+        return begin
+    }
+    classify_word(content, start, "CATCH", Word.Catch)
+}
+
+fn classify_six(content: str, start: i64) -> Word {
+    let dialog = classify_word(content, start, "DIALOG", Word.Dialog)
+    if dialog != Word.Other {
+        return dialog
+    }
+    let atomic = classify_word(content, start, "ATOMIC", Word.Atomic)
+    if atomic != Word.Other {
+        return atomic
+    }
+    classify_word(content, start, "ALWAYS", Word.Always)
+}
+
+fn classify_eleven(content: str, start: i64) -> Word {
+    let transaction = classify_word(content, start, "TRANSACTION", Word.Transaction)
+    if transaction != Word.Other {
+        return transaction
+    }
+    classify_word(content, start, "DISTRIBUTED", Word.Distributed)
+}

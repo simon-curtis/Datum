@@ -1,0 +1,227 @@
+import std/math
+import std/text
+
+/// The width of an operator's card at a zoom of 1.
+pub const card_width: f32 = 196.0
+/// The height of an operator's card at a zoom of 1.
+pub const card_height: f32 = 74.0
+/// The thickness of a line joining cards, which a zoom does not change.
+pub const connector_width: f32 = 1.0
+/// The length of each of the two horizontal lines between a card and its children, at a zoom of 1.
+pub const connector_reach: f32 = 14.0
+/// The smallest zoom, and the smallest zoom a fitted plan takes.
+pub const min_zoom: f32 = 0.5
+/// The largest zoom.
+pub const max_zoom: f32 = 2.0
+/// What one press of a zoom button multiplies or divides the zoom by.
+pub const zoom_step: f32 = 1.2
+
+const level_gap: f32 = 2.0 * connector_reach
+const graph_padding: f32 = 32.0
+const sibling_gap: f32 = 12.0
+const quiet_share: f64 = 0.1
+
+/// How the share pill and icon of a card are marked: lit for the operator that takes the most of the plan when that is a good part of it, faint for an operator that takes little, muted otherwise.
+pub enum Heat {
+    Hot
+    Faint
+    Muted
+}
+
+/// One operator of the Graphical view, every figure already written out for display.
+pub struct Card {
+    pub kind: str
+    pub detail: str
+    pub icon: str
+    pub share: str
+    pub figures: str
+    pub heat: Heat
+    pub children: Card[]
+}
+
+/// A card at the place the Graphical view draws it, measured from the top left of the graph. `path` is the card's position under each of its ancestors, from the root's `0`.
+pub struct PlacedCard {
+    pub card: Card
+    pub path: str
+    pub x: f32
+    pub y: f32
+}
+
+/// A line joining a card to its children.
+pub struct Connector {
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+}
+
+/// Every card and connector of a plan at one zoom, and the size they cover.
+pub struct Layout {
+    pub cards: PlacedCard[]
+    pub connectors: Connector[]
+    pub width: f32
+    pub height: f32
+}
+
+/// The name of the icon that stands for an operator of `kind`.
+pub fn card_icon(kind: str) -> str {
+    if text.contains(kind, "Index") {
+        return "hash"
+    }
+    if text.contains(kind, "Seq Scan") {
+        return "table"
+    }
+    if text.contains(kind, "Join") || text.contains(kind, "Nested Loop") {
+        return "merge"
+    }
+    if text.contains(kind, "Sort") {
+        return "arrow-up-down"
+    }
+    if text.contains(kind, "Aggregate") {
+        return "sigma"
+    }
+    if kind == "Hash" {
+        return "hash"
+    }
+    if kind == "Limit" {
+        return "funnel"
+    }
+    if text.contains(kind, "Gather") {
+        return "waypoints"
+    }
+    "box"
+}
+
+fn card_timed(node: Node) -> str? {
+    let actual = node.actual_rows ?? return none
+    let took = node.inclusive ?? return none
+    "{count(actual)} rows · {milliseconds(took)}"
+}
+
+/// The rows and the time an operator took when the statement ran, else the rows the planner expected and its cost.
+pub fn card_figures(node: Node) -> str {
+    card_timed(node) ?? "{count(node.plan_rows)} rows · cost {node.total_cost:f2}"
+}
+
+fn hottest_share(plan: Plan) -> f64 {
+    var hottest = 0.0
+    for placed in plan_nodes(plan) {
+        let share = node_share(plan, placed.node)
+        if share > hottest {
+            hottest = share
+        }
+    }
+    hottest
+}
+
+fn card_heat(share: f64, hottest: f64) -> Heat {
+    if share_is_hot(share) && share >= hottest {
+        return Heat.Hot
+    }
+    if share < quiet_share {
+        return Heat.Faint
+    }
+    Heat.Muted
+}
+
+fn card_of(plan: Plan, hottest: f64, node: Node) -> Card {
+    let share = node_share(plan, node)
+    let percent = share * 100.0
+    var children: Card[] = []
+    for child in node.children {
+        children.push(card_of(plan, hottest, child))
+    }
+    Card { kind: node.kind, detail: node.detail, icon: card_icon(node.kind), share: "{percent:f0}%", figures: card_figures(node), heat: card_heat(share, hottest), children }
+}
+
+/// The plan as the tree of cards the Graphical view draws.
+pub fn graph_of(plan: Plan) -> Card {
+    card_of(plan, hottest_share(plan), plan.root)
+}
+
+/// How many cards deep the tree is, counting `card` itself.
+pub fn graph_levels(card: Card) -> i64 {
+    var deepest = 0
+    for child in card.children {
+        let below = graph_levels(child)
+        if below > deepest {
+            deepest = below
+        }
+    }
+    1 + deepest
+}
+
+fn level_connector(x: f32, centre: f32, zoom: f32) -> Connector {
+    Connector { x, y: centre - connector_width / 2.0, width: connector_reach * zoom, height: connector_width }
+}
+
+fn place_card(mut layout: Layout, card: Card, zoom: f32, path: str, x: f32, centre: f32) {
+    let right = x + card_width * zoom
+    if right > layout.width {
+        layout.width = right
+    }
+    layout.cards.push(PlacedCard { card, path, x, y: centre - card_height * zoom / 2.0 })
+}
+
+fn place_subtree(mut layout: Layout, card: Card, zoom: f32, path: str, x: f32, top: f32) -> f32 {
+    if card.children.len == 0 {
+        let height = card_height * zoom
+        place_card(mut layout, card, zoom, path, x, top + height / 2.0)
+        return height
+    }
+    let bus = x + card_width * zoom + connector_reach * zoom
+    var below = top
+    var first = top
+    var last = top
+    for position, child in card.children {
+        if position > 0 {
+            below += sibling_gap * zoom
+        }
+        let height = place_subtree(mut layout, child, zoom, "{path}-{position}", bus + connector_reach * zoom, below)
+        last = below + height / 2.0
+        if position == 0 {
+            first = last
+        }
+        layout.connectors.push(level_connector(bus, last, zoom))
+        below += height
+    }
+    let centre = top + (below - top) / 2.0
+    place_card(mut layout, card, zoom, path, x, centre)
+    layout.connectors.push(level_connector(x + card_width * zoom, centre, zoom))
+    if last > first {
+        layout.connectors.push(Connector { x: bus, y: first, width: connector_width, height: last - first })
+    }
+    below - top
+}
+
+/// Where each card and connector of the tree under `card` is drawn at `zoom`: children to the right of their parent, one below the other, and the parent level with the middle of them.
+pub fn graph_layout(card: Card, zoom: f32) -> Layout {
+    var layout = Layout { cards: [], connectors: [], width: 0.0, height: 0.0 }
+    layout.height = place_subtree(mut layout, card, zoom, "0", 0.0, 0.0)
+    layout
+}
+
+/// The width of a tree `levels` deep at a zoom of 1, with the padding around it.
+pub fn graph_natural_width(levels: i64) -> f32 {
+    let count = f32(levels)
+    count * card_width + (count - 1.0) * level_gap + graph_padding
+}
+
+/// The zoom at which a tree `levels` deep fills a pane `pane` wide, between the smallest zoom and 1. A pane not yet measured gives 1.
+pub fn graph_fit(pane: f32, levels: i64) -> f32 {
+    if pane > 0.0 {
+        return math.clamp(pane / graph_natural_width(levels), min_zoom, 1.0)
+    }
+    1.0
+}
+
+/// The zoom after `factor` is applied to `current`, kept between the smallest and the largest zoom.
+pub fn graph_zoomed(current: f32, factor: f32) -> f32 {
+    math.clamp(current * factor, min_zoom, max_zoom)
+}
+
+/// A zoom as a whole percentage.
+pub fn zoom_text(zoom: f32) -> str {
+    let percent = zoom * 100.0
+    "{percent:f0}%"
+}

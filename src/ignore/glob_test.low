@@ -1,0 +1,175 @@
+import std/regex
+import std/testing
+
+fn glob_line(t: *testing.T, raw: str, strict: bool) -> Glob {
+    let empty: Glob? = none
+    let parsed = glob_parse(raw, strict) catch { e => t.unexpected(e, empty) }
+    match parsed {
+        some(glob) => glob
+        none => {
+            t.fatal("{raw} names nothing")
+            glob_line(t, "a", false)
+        }
+    }
+}
+
+fn glob_hits(t: *testing.T, raw: str, below: str) -> bool {
+    glob_matches(glob_line(t, raw, false), below, false)
+}
+
+fn glob_named(raw: str) -> bool {
+    let parsed = glob_parse(raw, false) catch { e => none }
+    parsed != none
+}
+
+fn glob_message(raw: str, strict: bool) -> str {
+    glob_parse(raw, strict) catch {
+        Invalid(message) => return message
+    }
+    ""
+}
+
+fn test_a_pattern_without_a_slash_matches_at_any_depth(t: *testing.T) {
+    t.is_true(glob_hits(t, "*.log", "a.log"))
+    t.is_true(glob_hits(t, "*.log", "x/y/a.log"))
+    t.is_true(!glob_hits(t, "*.log", "a.logs"))
+}
+
+fn test_a_leading_slash_anchors_a_pattern_to_its_folder(t: *testing.T) {
+    t.is_true(glob_hits(t, "/build", "build"))
+    t.is_true(!glob_hits(t, "/build", "x/build"))
+}
+
+fn test_a_slash_inside_a_pattern_anchors_it_too(t: *testing.T) {
+    t.is_true(glob_hits(t, "a/b", "a/b"))
+    t.is_true(!glob_hits(t, "a/b", "x/a/b"))
+}
+
+fn test_a_star_stops_at_a_slash(t: *testing.T) {
+    t.is_true(glob_hits(t, "a/*.txt", "a/b.txt"))
+    t.is_true(!glob_hits(t, "a/*.txt", "a/b/c.txt"))
+}
+
+fn test_a_leading_double_star_matches_any_folders_before_the_rest(t: *testing.T) {
+    t.is_true(glob_hits(t, "**/foo/bar", "foo/bar"))
+    t.is_true(glob_hits(t, "**/foo/bar", "x/y/foo/bar"))
+    t.is_true(!glob_hits(t, "**/foo/bar", "foo/baz"))
+}
+
+fn test_a_trailing_double_star_matches_everything_below(t: *testing.T) {
+    t.is_true(glob_hits(t, "abc/**", "abc/d"))
+    t.is_true(glob_hits(t, "abc/**", "abc/d/e"))
+    t.is_true(!glob_hits(t, "abc/**", "abd/e"))
+}
+
+fn test_a_middle_double_star_matches_zero_or_more_folders(t: *testing.T) {
+    t.is_true(glob_hits(t, "a/**/b", "a/b"))
+    t.is_true(glob_hits(t, "a/**/b", "a/x/y/b"))
+    t.is_true(!glob_hits(t, "a/**/b", "ab"))
+}
+
+fn test_a_double_star_that_is_not_a_whole_component_means_a_single_star(t: *testing.T) {
+    t.is_true(glob_hits(t, "a/b**c", "a/bxc"))
+    t.is_true(!glob_hits(t, "a/b**c", "a/bx/yc"))
+    t.is_true(glob_hits(t, "a/**b", "a/xb"))
+    t.is_true(!glob_hits(t, "a/**b", "a/x/yb"))
+}
+
+fn test_a_question_mark_matches_one_character_but_not_a_slash(t: *testing.T) {
+    t.is_true(glob_hits(t, "a?c", "abc"))
+    t.is_true(!glob_hits(t, "a?c", "ac"))
+    t.is_true(!glob_hits(t, "a/?c", "a//c"))
+}
+
+fn test_a_class_matches_its_members_and_ranges(t: *testing.T) {
+    t.is_true(glob_hits(t, "[a-c]x", "bx"))
+    t.is_true(!glob_hits(t, "[a-c]x", "dx"))
+    t.is_true(glob_hits(t, "[!a-c]x", "dx"))
+    t.is_true(!glob_hits(t, "[!a-c]x", "bx"))
+    t.is_true(glob_hits(t, "[^a]x", "bx"))
+}
+
+fn test_an_alternation_matches_any_of_its_choices(t: *testing.T) {
+    t.is_true(glob_hits(t, "*.{{rs,toml}}", "a.rs"))
+    t.is_true(glob_hits(t, "*.{{rs,toml}}", "a.toml"))
+    t.is_true(!glob_hits(t, "*.{{rs,toml}}", "a.md"))
+}
+
+fn test_a_comma_outside_an_alternation_is_a_plain_comma(t: *testing.T) {
+    t.is_true(glob_hits(t, "a,b", "a,b"))
+}
+
+fn test_a_backslash_makes_the_next_character_plain(t: *testing.T) {
+    t.is_true(glob_hits(t, "a\\*b", "a*b"))
+    t.is_true(!glob_hits(t, "a\\*b", "axb"))
+}
+
+fn test_a_trailing_slash_matches_folders_only(t: *testing.T) {
+    let glob = glob_line(t, "bin/", false)
+    t.is_true(glob.dir_only)
+    t.is_true(glob_matches(glob, "bin", true))
+    t.is_true(!glob_matches(glob, "bin", false))
+}
+
+fn test_an_escaped_trailing_slash_loses_its_backslash_and_still_marks_a_folder(t: *testing.T) {
+    let glob = glob_line(t, "a\\/", false)
+    t.is_true(glob.dir_only)
+    t.is_true(glob_matches(glob, "a", true))
+}
+
+fn test_a_leading_bang_negates_and_an_escaped_bang_does_not(t: *testing.T) {
+    t.is_true(glob_line(t, "!keep", false).negated)
+    let literal = glob_line(t, "\\!keep", false)
+    t.is_true(!literal.negated)
+    t.is_true(glob_matches(literal, "!keep", false))
+}
+
+fn test_an_escaped_hash_is_a_plain_character(t: *testing.T) {
+    t.is_true(glob_hits(t, "\\#tmp", "#tmp"))
+}
+
+fn test_a_comment_a_blank_line_and_a_line_of_spaces_name_nothing(t: *testing.T) {
+    t.is_true(!glob_named("# note"))
+    t.is_true(!glob_named(""))
+    t.is_true(!glob_named("   "))
+}
+
+fn test_trailing_spaces_are_dropped_unless_escaped(t: *testing.T) {
+    t.is_true(glob_hits(t, "name   ", "name"))
+    t.is_true(glob_hits(t, "name\\ ", "name "))
+}
+
+fn test_an_unclosed_bracket_is_a_plain_bracket_in_an_ignore_file_and_an_error_in_an_include_pattern(t: *testing.T) {
+    t.is_true(glob_hits(t, "[abc", "[abc"))
+    t.equal(glob_message("[abc", true), "unclosed character class; missing ']'")
+}
+
+fn test_a_descending_range_is_an_error(t: *testing.T) {
+    t.equal(glob_message("[z-a]", false), "invalid range; 'z' > 'a'")
+}
+
+fn test_alternation_errors_are_named(t: *testing.T) {
+    t.equal(glob_message("{{a,{{b}}}}", false), "nested alternate groups are not allowed")
+    t.equal(glob_message("a}}", false), "unopened alternate group; missing '{{'")
+    t.equal(glob_message("{{a", false), "unclosed alternate group; missing '}}'")
+}
+
+fn test_every_line_matches_the_same_entries_as_its_regular_expression(t: *testing.T) {
+    let lines = ["*.suo", "*_i.c", "*~", "*", "bin/", "[Bb]in/", "[Aa][Rr][Mm]64/", "[Tt]est[Rr]esult*/", "[Bb]uild[Ll]og.*", "*.[Rr]e[Ss]harper", "_ReSharper*/", "~$*", "Generated\\ Files/", "a\\*", "a\\*b", "**b", "*b*", "[!a]x", "[^a]x", "[a-c]x", "[]a]x", "[abc", "/build", "Doc/Help/Html2", "Doc/Help/*.HxT", "**/[Pp]ackages/*", "!**/[Pp]ackages/build/", "!?*.[Cc]ache/", "**/*.Server/Model.xml", "a/**/b", "abc/**", "*.{{rs,toml}}", "a,b", "\\#tmp", "名前", "x?y"]
+    let paths = ["a.suo", "x/a.suo", "suo", "lib_i.c", "a.c~", "bin", "Bin", "x/bin", "BIN", "arm64", "ARM64", "x/Arm64", "TestResults", "testresult", "x/TestResult9", "BuildLog.htm", "x/buildLog.", "Buildlog.htm", "a.ReSharper", "a.resharper", "_ReSharperCache", "~$doc.docx", "Generated Files", "a*", "a*b", "axb", "ab", "xab", "b", "abc", "ax", "bx", "]x", "[abc", "build", "x/build", "Doc/Help/Html2", "x/Doc/Help/Html2", "Doc/Help/a.HxT", "Doc/Help/x/a.HxT", "Packages/a", "x/packages/build", "x/packages/a/b", "a.Cache", ".cache", "x/a.Server/Model.xml", "a.Server/Model.xml", "a/b", "a/x/y/b", "abc/d", "a.rs", "a.toml", "a,b", "#tmp", "名前", "x/名前", "xzy", "x/y"]
+    for line in lines {
+        let glob = glob_line(t, line, false)
+        for path in paths {
+            for is_dir in [false, true] {
+                let expected = !(glob.dir_only && !is_dir) && regex.is_match(glob.expression, path)
+                if glob_matches(glob, path, is_dir) != expected {
+                    t.error("{line} on {path} (folder {is_dir}): want {expected}")
+                }
+            }
+        }
+    }
+}
+
+fn test_a_dangling_backslash_is_an_error(t: *testing.T) {
+    t.equal(glob_message("a\\", false), "dangling '\\'")
+}

@@ -1,0 +1,359 @@
+import core
+import islands = std/ui/islands
+import mssql
+import std/slices
+import std/text
+import std/ui
+
+pub const security_user_dialog_id: str = "security-user-dialog"
+pub const security_user_name_id: str = "security-user-name"
+pub const security_user_drop_dialog_id: str = "security-user-drop-dialog"
+pub const security_user_map_dialog_id: str = "security-user-map-dialog"
+pub const security_user_login_id: str = "security-user-login"
+
+pub struct SecurityUserModel {
+    pub database: str
+    pub creating: bool
+    pub contained: bool
+    pub orphaned: bool
+    pub original: mssql.UserSpec
+    pub logins: str[]
+    pub schemas: str[]
+    pub roles: str[]
+}
+
+pub struct SecurityUserValues {
+    pub name: str
+    pub kind: mssql.UserKind
+    pub login: str
+    pub password: str
+    pub schema: str
+    pub owned: bool[]
+    pub roles: bool[]
+}
+
+fn security_user_kind_of(authentication: str) -> mssql.UserKind {
+    match authentication {
+        "1" => mssql.UserKind.ForLogin
+        "2" => mssql.UserKind.WithPassword
+        "3" => mssql.UserKind.Windows
+        _ => mssql.UserKind.WithoutLogin
+    }
+}
+
+fn security_user_owned(schemas: core.Table, name: str) -> str[] {
+    var owned: str[] = []
+    for row in schemas.rows {
+        if security_cell(row, 1) == name {
+            owned.push(security_cell(row, 0))
+        }
+    }
+    owned
+}
+
+/// What the form needs from its reads: for a new user the logins, the schemas, the database roles and the containment of the database, and for an existing one the user and its roles come first. None for a user that is gone.
+pub fn security_user_model(creating: bool, database: str, tables: core.Table[]) -> SecurityUserModel? {
+    let shift = if creating { 0 } else { 2 }
+    let logins = security_column(tables[shift], 0)
+    let schemas = security_column(tables[shift + 1], 0)
+    let roles = security_column(tables[shift + 2], 0)
+    let contained = tables[shift + 3].rows.len > 0 && security_cell(tables[shift + 3].rows[0], 0) != "0"
+    var original = mssql.security_user_new(database, mssql.UserKind.ForLogin)
+    var orphaned = false
+    if !creating {
+        if tables[0].rows.len == 0 {
+            return none
+        }
+        let row = tables[0].rows[0]
+        original.name = security_cell(row, 0)
+        original.kind = security_user_kind_of(security_cell(row, 2))
+        original.default_schema = security_cell(row, 3)
+        original.login = security_cell(row, 4)
+        original.owned_schemas = security_user_owned(tables[shift + 1], original.name)
+        original.roles = security_column(tables[1], 0)
+        orphaned = security_flag(row, 5)
+    }
+    some(SecurityUserModel { database, creating, contained, orphaned, original, logins, schemas, roles })
+}
+
+/// The values a form starts with.
+pub fn security_user_values(model: SecurityUserModel) -> SecurityUserValues {
+    let original = model.original
+    SecurityUserValues { name: original.name, kind: original.kind, login: original.login, password: "", schema: original.default_schema, owned: security_flags_of(model.schemas, original.owned_schemas), roles: security_flags_of(model.roles, original.roles) }
+}
+
+/// The user the values describe. A new user with no name of its own takes the name of its login.
+pub fn security_user_spec(model: SecurityUserModel, values: SecurityUserValues) -> mssql.UserSpec {
+    var spec = mssql.security_user_new(model.database, if model.creating { values.kind } else { model.original.kind })
+    spec.login = text.trim(values.login)
+    var name = model.original.name
+    if model.creating {
+        name = text.trim(values.name)
+        if name == "" && values.kind == mssql.UserKind.ForLogin {
+            name = spec.login
+        }
+    }
+    spec.name = name
+    spec.password = values.password
+    spec.default_schema = text.trim(values.schema)
+    spec.owned_schemas = security_chosen(model.schemas, values.owned)
+    spec.roles = security_chosen(model.roles, values.roles)
+    spec
+}
+
+/// The steps the values save and the reason they cannot save yet.
+pub fn security_user_plan(model: SecurityUserModel, values: SecurityUserValues) -> SecurityPlan {
+    let spec = security_user_spec(model, values)
+    var problem = mssql.security_user_error(spec, model.creating)
+    if problem == none && model.creating && spec.kind == mssql.UserKind.ForLogin && !slices.contains(model.logins, spec.login) {
+        problem = some("There is no login called {spec.login}")
+    }
+    let moved = model.creating || spec.default_schema != model.original.default_schema
+    if problem == none && moved && spec.default_schema != "" && !slices.contains(model.schemas, spec.default_schema) {
+        problem = some("There is no schema called {spec.default_schema}")
+    }
+    var steps: mssql.SecurityStep[] = []
+    if model.creating {
+        steps = mssql.security_user_create(spec)
+    } else {
+        steps = mssql.security_user_alter(model.original, spec)
+    }
+    SecurityPlan { steps, problem }
+}
+
+fn security_user_with_name(values: SecurityUserValues, name: str) -> SecurityUserValues {
+    var next = values
+    next.name = name
+    next
+}
+
+fn security_user_with_kind(values: SecurityUserValues, kind: mssql.UserKind) -> SecurityUserValues {
+    var next = values
+    next.kind = kind
+    next
+}
+
+fn security_user_with_login(values: SecurityUserValues, login: str) -> SecurityUserValues {
+    var next = values
+    next.login = login
+    next
+}
+
+fn security_user_with_password(values: SecurityUserValues, password: str) -> SecurityUserValues {
+    var next = values
+    next.password = password
+    next
+}
+
+fn security_user_with_schema(values: SecurityUserValues, schema: str) -> SecurityUserValues {
+    var next = values
+    next.schema = schema
+    next
+}
+
+fn security_user_with_owned(values: SecurityUserValues, at: i64) -> SecurityUserValues {
+    var next = values
+    next.owned = tree_admin_flipped(values.owned, at)
+    next
+}
+
+fn security_user_with_role(values: SecurityUserValues, at: i64) -> SecurityUserValues {
+    var next = values
+    next.roles = tree_admin_flipped(values.roles, at)
+    next
+}
+
+fn security_user_text(look: islands.Theme, values: ui.Signal[SecurityUserValues], id: str, label: str, current: str, hint: str, edit: fn(SecurityUserValues, str) -> SecurityUserValues) -> ui.Element {
+    islands.form_field(look, id, label, current, hint, fn(entered: str) { ui.update(values, fn(security_user_values: SecurityUserValues) -> SecurityUserValues { edit(security_user_values, entered) }) })
+}
+
+fn security_user_kinds(look: islands.Theme, model: SecurityUserModel, values: ui.Signal[SecurityUserValues]) -> ui.Element {
+    let current = ui.get(values).kind
+    var segments: ui.Element[] = []
+    var kinds: mssql.UserKind[] = [mssql.UserKind.ForLogin, mssql.UserKind.WithoutLogin]
+    var labels: str[] = ["For a login", "Without a login"]
+    if model.contained {
+        kinds.push(mssql.UserKind.WithPassword)
+        labels.push("With a password")
+    }
+    kinds.push(mssql.UserKind.Windows)
+    labels.push("Windows user or group")
+    for position, kind in kinds {
+        let chosen = kind
+        segments.push(islands.segment(look, "security-user-kind-{position}", labels[position], kind == current, fn() { ui.update(values, fn(security_user_values: SecurityUserValues) -> SecurityUserValues { security_user_with_kind(security_user_values, chosen) }) }))
+    }
+    ui.row(ui.div()).child(islands.segmented(look, segments))
+}
+
+fn security_user_fields(cx: ui.Context, look: islands.Theme, model: SecurityUserModel, values: ui.Signal[SecurityUserValues]) -> ui.Element[] {
+    let current = ui.get(values)
+    let kind = if model.creating { current.kind } else { model.original.kind }
+    var fields: ui.Element[] = []
+    if model.creating {
+        fields.push(security_user_kinds(look, model, values))
+        let hint = if kind == mssql.UserKind.Windows { "DOMAIN\\user" } else { "User name" }
+        fields.push(security_user_text(look, values, security_user_name_id, "User name", current.name, hint, security_user_with_name))
+    } else {
+        fields.push(islands.form_caption(look, "User {model.original.name}"))
+        if model.orphaned {
+            fields.push(islands.form_note(look, "No login matches this user. Choose Map to login to connect it to one."))
+        }
+    }
+    if kind == mssql.UserKind.ForLogin && model.creating {
+        fields.push(security_user_text(look, values, security_user_login_id, "Login", current.login, "Login name", security_user_with_login))
+    }
+    if kind == mssql.UserKind.ForLogin && !model.creating && model.original.login != "" {
+        fields.push(islands.form_caption(look, "Login {model.original.login}"))
+    }
+    if kind == mssql.UserKind.WithPassword {
+        let hint = if model.creating { "Password" } else { "Leave blank to keep the current password" }
+        let read = fn() -> str { ui.get(values).password }
+        let edited = fn(entered: str) { ui.update(values, fn(security_user_values: SecurityUserValues) -> SecurityUserValues { security_user_with_password(security_user_values, entered) }) }
+        fields.push(islands.form_secret(look, cx, "security-user-password", "Password", hint, read, edited))
+    }
+    fields.push(security_user_text(look, values, "security-user-schema", "Default schema", current.schema, "dbo", security_user_with_schema))
+    let owned = fn(at: i64) { ui.update(values, fn(security_user_values: SecurityUserValues) -> SecurityUserValues { security_user_with_owned(security_user_values, at) }) }
+    fields.push(security_heading(look, "Owned schemas"))
+    fields.push(islands.check_group(look, "security-user-owned", model.schemas, current.owned, owned))
+    let member = fn(at: i64) { ui.update(values, fn(security_user_values: SecurityUserValues) -> SecurityUserValues { security_user_with_role(security_user_values, at) }) }
+    fields.push(security_heading(look, "Database roles"))
+    fields.push(islands.check_group(look, "security-user-roles", model.roles, current.roles, member))
+    fields
+}
+
+fn security_user_saved(cx: ui.Context, run: fn(TreeStatement), server: str, path: core.Path, model: SecurityUserModel, values: ui.Signal[SecurityUserValues]) -> fn() {
+    fn() {
+        let plan = security_user_plan(model, ui.get(values))
+        let after = if model.creating { TreeAfter.Added } else { TreeAfter.Changed }
+        let name = security_user_spec(model, ui.get(values)).name
+        security_saved(cx, run, security_user_dialog_id, server, path, plan.steps, after, "Saved user {mssql.identifier(name)} in {mssql.identifier(model.database)}")
+    }
+}
+
+fn security_user_card(cx: ui.Context, look: islands.Theme, run: fn(TreeStatement), server: str, path: core.Path, model: SecurityUserModel, values: ui.Signal[SecurityUserValues]) -> ui.Element {
+    let plan = security_user_plan(model, ui.get(values))
+    let title = if model.creating { "New user in {model.database}" } else { "User properties" }
+    let save = security_user_saved(cx, run, server, path, model, values)
+    security_card(cx, look, security_user_dialog_id, title, "Save", plan, security_user_fields(cx, look, model, values), save)
+}
+
+/// Opens the user form on `model`, saving through `run`.
+pub fn security_user_shown(state: ui.Signal[Shell], run: fn(TreeStatement), server: str, path: core.Path, model: SecurityUserModel) {
+    let cx = ui.get(state).host.context ?? return
+    let values = ui.signal(cx, security_user_values(model))
+    let card = fn(context: ui.Context, look: islands.Theme) -> ui.Element { security_user_card(context, look, run, server, path, model, values) }
+    let focus = if model.creating { security_user_name_id } else { "" }
+    security_shown(state, security_user_dialog_id, focus, card)
+}
+
+fn security_user_read_shown(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path, database: str, creating: bool, tables: core.Table[]) {
+    let name = if creating { "" } else { core.path_name(path) }
+    let model = security_user_model(creating, database, tables) ?? return security_refused(state, "{name} no longer exists")
+    security_user_shown(state, security_run(state), subject.server, path, model)
+}
+
+fn security_user_shared_reads(database: str) -> str[] {
+    [mssql.security_logins_statement(), mssql.security_schemas_statement(database), mssql.security_roles_statement(database), mssql.security_containment_statement(database)]
+}
+
+/// Opens the form that creates a user in the database `path` is in.
+pub fn security_user_new_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let database = core.path_database(path) ?? return
+    let shown = fn(tables: core.Table[]) { security_user_read_shown(state, subject, path, database, true, tables) }
+    security_read_opened(state, subject.server, security_user_shared_reads(database), shown)
+}
+
+/// Opens the form that edits the user at `path`.
+pub fn security_user_edit_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let database = core.path_database(path) ?? return
+    let name = core.path_name(path)
+    let own = [mssql.security_user_statement(database, name), mssql.security_member_roles_statement(database, name)]
+    let shown = fn(tables: core.Table[]) { security_user_read_shown(state, subject, path, database, false, tables) }
+    security_read_opened(state, subject.server, slices.concat(own, security_user_shared_reads(database)), shown)
+}
+
+/// The names that no user drop, rename or login mapping touches.
+pub fn security_user_reserved(name: str) -> bool {
+    name == "dbo" || name == "guest" || name == "sys" || name == "INFORMATION_SCHEMA"
+}
+
+/// Why the user cannot be dropped, or none: a reserved user cannot, and a user that owns schemas cannot until they are handed to another.
+pub fn security_user_drop_refusal(name: str, owned: str[]) -> str? {
+    if security_user_reserved(name) {
+        return some("{name} is built in and cannot be dropped")
+    }
+    if owned.len > 0 {
+        return some("{name} owns the schemas {text.join(owned, ", ")}. Hand them to another user in its properties first")
+    }
+    none
+}
+
+fn security_user_drop_shown(state: ui.Signal[Shell], run: fn(TreeStatement), server: str, path: core.Path, database: str, tables: core.Table[]) {
+    let name = core.path_name(path)
+    if tables[0].rows.len == 0 {
+        return security_refused(state, "{name} no longer exists")
+    }
+    match security_user_drop_refusal(name, security_column(tables[1], 0)) {
+        some(reason) => return security_refused(state, reason)
+        none => {}
+    }
+    let step = mssql.security_user_drop(database, name)
+    security_confirm_opened(state, run, security_user_drop_dialog_id, "Drop user {name}", "Drop", "The user is removed from {database}, with its role memberships", server, path, [step], TreeAfter.Removed, "DROP USER {mssql.identifier(name)}")
+}
+
+/// Opens the confirm that drops the user at `path`, refusing while it owns schemas.
+pub fn security_user_drop_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let database = core.path_database(path) ?? return
+    let name = core.path_name(path)
+    let shown = fn(tables: core.Table[]) { security_user_drop_shown(state, security_run(state), subject.server, path, database, tables) }
+    security_read_opened(state, subject.server, [mssql.security_user_statement(database, name), mssql.security_owned_schemas_statement(database, name)], shown)
+}
+
+/// The steps that map the user to the login typed, and why they cannot run yet.
+pub fn security_user_map_plan(database: str, user: str, login: str, logins: str[]) -> SecurityPlan {
+    let named = text.trim(login)
+    var problem: str? = none
+    if named == "" {
+        problem = some("Choose the login to map the user to")
+    } else if !slices.contains(logins, named) {
+        problem = some("There is no login called {named}")
+    }
+    SecurityPlan { steps: [mssql.security_user_map(database, user, named)], problem }
+}
+
+fn security_user_map_card(cx: ui.Context, look: islands.Theme, run: fn(TreeStatement), server: str, path: core.Path, database: str, logins: str[], login: ui.Signal[str]) -> ui.Element {
+    let user = core.path_name(path)
+    let plan = security_user_map_plan(database, user, ui.get(login), logins)
+    let save = fn() {
+        let current = security_user_map_plan(database, user, ui.get(login), logins)
+        security_saved(cx, run, security_user_map_dialog_id, server, path, current.steps, TreeAfter.Changed, "ALTER USER {mssql.identifier(user)} WITH LOGIN")
+    }
+    let field = tree_admin_input(look, security_user_login_id, "Login", "Login name", login)
+    security_card(cx, look, security_user_map_dialog_id, "Map {user} to a login", "Map", plan, [field], save)
+}
+
+fn security_user_map_shown(state: ui.Signal[Shell], run: fn(TreeStatement), server: str, path: core.Path, database: str, tables: core.Table[]) {
+    let name = core.path_name(path)
+    if tables[0].rows.len == 0 {
+        return security_refused(state, "{name} no longer exists")
+    }
+    let row = tables[0].rows[0]
+    if !security_flag(row, 5) {
+        let login = security_cell(row, 4)
+        let mapped = if login == "" { "has no login to replace" } else { "is mapped to the login {login}" }
+        return security_refused(state, "{name} {mapped}; only a user whose login is missing can be mapped again")
+    }
+    let cx = ui.get(state).host.context ?? return
+    let logins = security_column(tables[1], 0)
+    let login = ui.signal(cx, "")
+    let card = fn(context: ui.Context, look: islands.Theme) -> ui.Element { security_user_map_card(context, look, run, server, path, database, logins, login) }
+    security_shown(state, security_user_map_dialog_id, security_user_login_id, card)
+}
+
+/// Opens the form that maps the orphaned user at `path` to a login.
+pub fn security_user_map_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let database = core.path_database(path) ?? return
+    let name = core.path_name(path)
+    let shown = fn(tables: core.Table[]) { security_user_map_shown(state, security_run(state), subject.server, path, database, tables) }
+    security_read_opened(state, subject.server, [mssql.security_user_statement(database, name), mssql.security_logins_statement()], shown)
+}

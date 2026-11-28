@@ -1,0 +1,152 @@
+import core
+import std/testing
+import std/text
+
+fn admin_sql(f: AdminForm, entered: Pair[], columns: TableColumn[], reveal: bool) -> str[] ! FormError {
+    var entries: [str: str] = [:]
+    for field in admin_fields(f) {
+        entries[field.key] = admin_value(f, field)
+    }
+    for entry in entered {
+        entries[entry.key] = entry.value
+    }
+    admin_statements(f, Values { entries }, columns, reveal)
+}
+
+fn admin_written(t: *testing.T, f: AdminForm, entered: Pair[]) -> str[] {
+    admin_sql(f, entered, admin_table_columns(), true) catch { e => t.unexpected(e, no_statements()) }
+}
+
+fn admin_refusal(f: AdminForm, entered: Pair[]) -> str {
+    admin_sql(f, entered, admin_table_columns(), true) catch { Message(reason) => return reason }
+    "no error"
+}
+
+fn the_role(members: str[]) -> RoleState {
+    RoleState { name: "app", flags: [true, false, false, false, true, false, false], limit: "-1", valid: "", members, comment: "" }
+}
+
+fn role_row(cells: str?[]) -> core.Cell[] {
+    var row: core.Cell[] = []
+    for cell in cells {
+        row.push(core.Cell { value: cell })
+    }
+    row
+}
+
+fn test_a_role_row_of_the_catalog_becomes_the_state_the_edit_form_opens_on(t: *testing.T) {
+    let row = role_row([some("app"), some("true"), some("false"), some("true"), some("false"), some("true"), some("false"), some("false"), some("-1"), some(""), some("staff,ops"), none])
+    let role = admin_role_state(row)
+    t.equal(role.name, "app")
+    t.equal_slice(role.flags, [true, false, true, false, true, false, false])
+    t.equal(role.limit, "-1")
+    t.equal(role.valid, "")
+    t.equal_slice(role.members, ["staff", "ops"])
+    t.equal(role.comment, "")
+    t.is_true(text.contains(admin_role_query(16500), "WHERE r.oid = 16500"))
+}
+
+fn test_a_schema_is_created_with_an_owner_and_a_comment_and_needs_a_name(t: *testing.T) {
+    t.equal_slice(admin_written(t, AdminForm.Schema, [pair("name", "sales")]), ["CREATE SCHEMA \"sales\";"])
+    t.equal_slice(admin_written(t, AdminForm.Schema, [pair("name", "sales"), pair("owner", "ann"), pair("comment", "Orders")]), ["CREATE SCHEMA \"sales\" AUTHORIZATION \"ann\";", "COMMENT ON SCHEMA \"sales\" IS 'Orders';"])
+    t.equal(admin_refusal(AdminForm.Schema, []), "A name is needed")
+}
+
+fn test_a_role_lists_every_flag_and_adds_its_password_limit_validity_memberships_and_comment(t: *testing.T) {
+    let plain = admin_written(t, AdminForm.Role, [pair("name", "reader")])
+    t.equal_slice(plain, ["CREATE ROLE \"reader\" WITH\n    LOGIN\n    NOSUPERUSER\n    NOCREATEDB\n    NOCREATEROLE\n    INHERIT\n    NOREPLICATION\n    NOBYPASSRLS;"])
+    let full = admin_written(t, AdminForm.Role, [pair("name", "ann"), pair("login", "false"), pair("superuser", "true"), pair("password", "p'w"), pair("limit", "5"), pair("valid", "2027-12-31"), pair("members", "staff, \"x\""), pair("member_admin", "true"), pair("member_set", "false"), pair("comment", "Ann")])
+    t.equal_slice(full, [
+        "CREATE ROLE \"ann\" WITH\n    NOLOGIN\n    SUPERUSER\n    NOCREATEDB\n    NOCREATEROLE\n    INHERIT\n    NOREPLICATION\n    NOBYPASSRLS\n    PASSWORD 'p''w'\n    CONNECTION LIMIT 5\n    VALID UNTIL '2027-12-31';",
+        "GRANT \"staff\", \"\"\"x\"\"\" TO \"ann\" WITH ADMIN TRUE, SET FALSE;",
+        "COMMENT ON ROLE \"ann\" IS 'Ann';",
+    ])
+}
+
+fn test_a_password_is_written_as_asterisks_for_the_preview_and_in_full_for_the_statement_that_runs(t: *testing.T) {
+    let entered = [pair("name", "ann"), pair("password", "hunter2")]
+    let shown = admin_sql(AdminForm.Role, entered, [], false) catch { e => t.unexpected(e, no_statements()) }
+    t.is_true(text.contains(shown[0], "PASSWORD '********'"))
+    t.is_false(text.contains(shown[0], "hunter2"))
+    let run = admin_sql(AdminForm.Role, entered, [], true) catch { e => t.unexpected(e, no_statements()) }
+    t.is_true(text.contains(run[0], "PASSWORD 'hunter2'"))
+    let edit = AdminForm.RoleEdit(the_role([]))
+    let edited = admin_sql(edit, [pair("password", "hunter2")], [], false) catch { e => t.unexpected(e, no_statements()) }
+    t.equal_slice(edited, ["ALTER ROLE \"app\" WITH PASSWORD '********';"])
+}
+
+fn test_an_edited_role_opens_on_what_it_holds_and_changes_only_what_differs(t: *testing.T) {
+    let edit = AdminForm.RoleEdit(the_role(["staff", "ops"]))
+    var fields: [str: str] = [:]
+    for field in admin_fields(edit) {
+        fields[field.key] = admin_value(edit, field)
+    }
+    t.equal(fields["login"] ?? "", "true")
+    t.equal(fields["superuser"] ?? "", "false")
+    t.equal(fields["limit"] ?? "", "-1")
+    t.equal(fields["members"] ?? "", "staff, ops")
+    t.is_true(fields["name"] == none)
+    t.equal(admin_refusal(edit, []), "Nothing has changed")
+    t.equal_slice(admin_written(t, edit, [pair("superuser", "true"), pair("login", "false"), pair("limit", "10"), pair("valid", "2030-01-01")]), ["ALTER ROLE \"app\" WITH NOLOGIN SUPERUSER CONNECTION LIMIT 10 VALID UNTIL '2030-01-01';"])
+}
+
+fn test_an_edited_role_grants_the_roles_added_revokes_the_roles_removed_and_clears_its_comment_to_null(t: *testing.T) {
+    var role = the_role(["staff", "ops"])
+    role.valid = "2030-01-01"
+    role.comment = "Old"
+    let edit = AdminForm.RoleEdit(role)
+    t.equal_slice(admin_written(t, edit, [pair("members", "ops, qa"), pair("valid", ""), pair("comment", ""), pair("member_inherit", "false")]), [
+        "ALTER ROLE \"app\" WITH VALID UNTIL 'infinity';",
+        "GRANT \"qa\" TO \"app\" WITH INHERIT FALSE;",
+        "REVOKE \"staff\" FROM \"app\";",
+        "COMMENT ON ROLE \"app\" IS NULL;",
+    ])
+}
+
+fn test_a_table_lists_its_columns_keys_parents_partitioning_owner_and_comment_and_skips_blank_columns(t: *testing.T) {
+    let form = AdminForm.Table("sales")
+    t.equal_slice(admin_written(t, form, [pair("name", "orders")]), ["CREATE TABLE \"sales\".\"orders\" (\n    \"id\" bigint GENERATED ALWAYS AS IDENTITY NOT NULL,\n    PRIMARY KEY (\"id\")\n);"])
+    let columns = [
+        TableColumn { name: "id", kind: "bigint", default: "", required: true, key: true },
+        TableColumn { name: " placed ", kind: " timestamptz ", default: " now() ", required: false, key: false },
+        TableColumn { name: "", kind: "text", default: "", required: false, key: false },
+        TableColumn { name: "note", kind: "", default: "", required: false, key: false },
+    ]
+    let entered = [pair("name", "orders"), pair("owner", "ann"), pair("partition_by", "RANGE (placed)"), pair("inherits", "base"), pair("comment", "Sales")]
+    let full = admin_sql(form, entered, columns, true) catch { e => t.unexpected(e, no_statements()) }
+    t.equal_slice(full, [
+        "CREATE TABLE \"sales\".\"orders\" (\n    \"id\" bigint NOT NULL,\n    \"placed\" timestamptz DEFAULT now(),\n    PRIMARY KEY (\"id\")\n)\nINHERITS (base)\nPARTITION BY RANGE (placed);",
+        "ALTER TABLE \"sales\".\"orders\" OWNER TO \"ann\";",
+        "COMMENT ON TABLE \"sales\".\"orders\" IS 'Sales';",
+    ])
+    t.equal(admin_refusal(form, []), "A name is needed")
+}
+
+fn test_a_partition_is_created_or_attached_with_its_bound_and_defaults_to_the_default_partition(t: *testing.T) {
+    let create = AdminForm.Partition("\"sales\".\"events\"", "sales", false)
+    t.equal_slice(admin_written(t, create, [pair("name", "events_2024"), pair("bound", "FOR VALUES FROM (1) TO (2)")]), ["CREATE TABLE \"sales\".\"events_2024\" PARTITION OF \"sales\".\"events\"\nFOR VALUES FROM (1) TO (2);"])
+    t.equal_slice(admin_written(t, create, [pair("name", "events_rest"), pair("owner", "ann"), pair("partition_by", "HASH (id)"), pair("comment", "Rest")]), [
+        "CREATE TABLE \"sales\".\"events_rest\" PARTITION OF \"sales\".\"events\"\nDEFAULT\nPARTITION BY HASH (id);",
+        "ALTER TABLE \"sales\".\"events_rest\" OWNER TO \"ann\";",
+        "COMMENT ON TABLE \"sales\".\"events_rest\" IS 'Rest';",
+    ])
+    let attach = AdminForm.Partition("\"sales\".\"events\"", "sales", true)
+    t.equal_slice(admin_written(t, attach, [pair("name", "sales.old"), pair("bound", "IN (1, 2)")]), ["ALTER TABLE \"sales\".\"events\" ATTACH PARTITION sales.old IN (1, 2);"])
+    t.equal_slice(admin_written(t, attach, [pair("name", "sales.old")]), ["ALTER TABLE \"sales\".\"events\" ATTACH PARTITION sales.old DEFAULT;"])
+    t.equal(admin_refusal(attach, []), "A table is needed")
+}
+
+fn test_a_table_inherits_or_stops_inheriting_a_named_parent(t: *testing.T) {
+    let form = AdminForm.Inherit("\"sales\".\"orders\"")
+    t.equal_slice(admin_written(t, form, [pair("name", "base")]), ["ALTER TABLE \"sales\".\"orders\" INHERIT base;"])
+    t.equal_slice(admin_written(t, form, [pair("name", "base"), pair("direction", "No inherit")]), ["ALTER TABLE \"sales\".\"orders\" NO INHERIT base;"])
+    t.equal(admin_refusal(form, []), "A table is needed")
+}
+
+fn test_a_role_reassigns_what_it_owns_and_then_drops_the_rest_with_or_without_cascade(t: *testing.T) {
+    let form = AdminForm.Reassign("old")
+    t.equal_slice(admin_written(t, form, [pair("target", "new")]), ["REASSIGN OWNED BY \"old\" TO \"new\";"])
+    t.equal_slice(admin_written(t, form, [pair("target", "new"), pair("drop", "true"), pair("cascade", "true")]), ["REASSIGN OWNED BY \"old\" TO \"new\";", "DROP OWNED BY \"old\" CASCADE;"])
+    t.equal_slice(admin_written(t, form, [pair("drop", "true")]), ["DROP OWNED BY \"old\";"])
+    t.equal(admin_refusal(form, [pair("cascade", "true")]), "Name a role to take over, or drop what is left")
+}

@@ -1,0 +1,237 @@
+import islands = std/ui/islands
+import std/text
+import std/ui
+import std/ui/platform
+
+pub const palette_id: str = "palette"
+const palette_width: f32 = 600.0
+const palette_file_row: f32 = islands.control_height + 12.0
+const palette_command_row: f32 = islands.control_height + 4.0
+const palette_visible_rows: i64 = 12
+const palette_placeholder: str = "Go to a file by name, > for a command, : for a line"
+const palette_no_commands: str = "No matching commands"
+const palette_no_files: str = "No matching files"
+const palette_no_workspace: str = "Open a folder or workspace to go to its files, or type > for a command"
+const palette_listing: str = "Listing the workspace's files…"
+const palette_hint_idle: str = "Open a query to go to one of its lines"
+const palette_hint_blank: str = "Type a line number, and a column after a colon if wanted"
+
+struct PaletteFrame {
+    view: islands.PickerView
+    shown: islands.PickerChoice[]
+    chosen: fn(i64)
+}
+
+fn palette_editing(shell: Shell) -> bool {
+    match tabs_active(shell.tabs) {
+        some(tab) => true
+        none => false
+    }
+}
+
+fn palette_showing(shell: Shell) -> str? {
+    let tab = tabs_active(shell.tabs) ?? return none
+    tab.document.path
+}
+
+pub fn palette_opened(cx: ui.Context, state: ui.Signal[Shell], typed: str) {
+    let before = ui.focused(cx)
+    ui.update(state, fn(shell: Shell) -> Shell { palette_with(shell, palette_opened_with(shell.palette, typed, before, palette_recent_keys(shell.tabs.recent_files, palette_showing(shell)))) })
+    palette_index_started(state)
+    ui.set_focus(cx, islands.picker_field_of(palette_id))
+}
+
+fn palette_refocus_key(shell: Shell) -> str {
+    match tabs_active(shell.tabs) {
+        some(tab) => editor_key(tab.id)
+        none => shell.palette.restore
+    }
+}
+
+fn palette_dismissed(cx: ui.Context, state: ui.Signal[Shell]) {
+    let current = ui.get(state)
+    if !current.palette.open {
+        return
+    }
+    ui.update(state, fn(shell: Shell) -> Shell { palette_with(shell, palette_closed(shell.palette)) })
+    ui.set_focus(cx, palette_refocus_key(current))
+}
+
+fn palette_column_offset(content: str, columns: i64) -> i64 {
+    var at = 0
+    var seen = 0
+    for character in content {
+        if seen >= columns {
+            break
+        }
+        at += text.char_len(character)
+        seen += 1
+    }
+    at
+}
+
+fn palette_line_reached(cx: ui.Context, state: ui.Signal[Shell], target: PaletteLine) {
+    palette_dismissed(cx, state)
+    editor_line_reached(cx, state, target)
+}
+
+fn palette_submitted(cx: ui.Context, state: ui.Signal[Shell]) -> fn(str) {
+    fn(typed: str) {
+        let current = ui.get(state)
+        let split = palette_split(typed)
+        if split.mode == PaletteMode.Files && current.palette.index.listing == PaletteListing.Listing {
+            ui.update(state, fn(shell: Shell) -> Shell { palette_with(shell, palette_entered(shell.palette)) })
+            return
+        }
+        if split.mode != PaletteMode.Line || !palette_editing(current) {
+            return
+        }
+        let target = palette_line_target(split.rest) ?? return
+        palette_line_reached(cx, state, target)
+    }
+}
+
+fn palette_title_area(title: str) -> str {
+    let at = text.index(title, ": ")
+    if at < 0 {
+        return ""
+    }
+    title[..at]
+}
+
+fn palette_command_chosen(cx: ui.Context, state: ui.Signal[Shell], commands: PaletteCommand[], ranked: i64[]) -> fn(i64) {
+    fn(position: i64) {
+        if position < 0 || position >= ranked.len {
+            return
+        }
+        let run = commands[ranked[position]].run
+        palette_dismissed(cx, state)
+        run()
+    }
+}
+
+fn palette_file_chosen(cx: ui.Context, state: ui.Signal[Shell], paths: str[]) -> fn(i64) {
+    fn(position: i64) {
+        if position < 0 || position >= paths.len {
+            return
+        }
+        palette_dismissed(cx, state)
+        open_in_tab(state, paths[position])
+    }
+}
+
+fn palette_commands_frame(cx: ui.Context, state: ui.Signal[Shell], shell: Shell, query: str) -> PaletteFrame {
+    let commands = palette_commands(state, shell)
+    let ranked = palette_rank_titles(palette_titles(commands), query)
+    var shown: islands.PickerChoice[] = []
+    for index in ranked {
+        let command = commands[index]
+        let choice = islands.PickerChoice { key: command.title, name: palette_title_name(command.title), area: palette_title_area(command.title), chord: command.chord }
+        shown.push(choice)
+    }
+    let view = islands.PickerView { id: palette_id, placeholder: palette_placeholder, empty: palette_no_commands, glyph: "square-chevron-right", width: palette_width, row_height: palette_command_row, line_height: palette_command_row, visible_rows: palette_visible_rows }
+    PaletteFrame { view, shown, chosen: palette_command_chosen(cx, state, commands, ranked) }
+}
+
+fn palette_files_status(shell: Shell) -> str? {
+    let listed = shell.palette.index.listing == PaletteListing.Ready
+    if shell.files.tree.workspace.roots.len == 0 && (!listed || shell.palette.index.candidates.len == 0) {
+        return some(palette_no_workspace)
+    }
+    if !listed {
+        return some(palette_listing)
+    }
+    none
+}
+
+fn palette_files_frame(cx: ui.Context, state: ui.Signal[Shell], shell: Shell) -> PaletteFrame {
+    var shown: islands.PickerChoice[] = []
+    var paths: str[] = []
+    for index in shell.palette.ranked {
+        let candidate = shell.palette.index.candidates[index]
+        shown.push(islands.PickerChoice { key: candidate.path, name: candidate.name, detail: candidate.folder, glyph: "file-code" })
+        paths.push(candidate.path)
+    }
+    let view = islands.PickerView { id: palette_id, placeholder: palette_placeholder, empty: palette_no_files, status: palette_files_status(shell), width: palette_width, row_height: palette_file_row, line_height: palette_file_row, visible_rows: palette_visible_rows, path_details: true }
+    PaletteFrame { view, shown, chosen: palette_file_chosen(cx, state, paths) }
+}
+
+fn palette_line_hint(shell: Shell, rest: str) -> str {
+    if !palette_editing(shell) {
+        return palette_hint_idle
+    }
+    let target = palette_line_target(rest) ?? return palette_hint_blank
+    if target.column == 1 {
+        return "Press Enter to go to line {target.line}"
+    }
+    "Press Enter to go to line {target.line}, column {target.column}"
+}
+
+fn palette_line_frame(shell: Shell, rest: str) -> PaletteFrame {
+    let view = islands.PickerView { id: palette_id, placeholder: palette_placeholder, empty: "", status: palette_line_hint(shell, rest), glyph: "hash", width: palette_width, row_height: palette_command_row, line_height: palette_command_row, visible_rows: palette_visible_rows }
+    PaletteFrame { view, shown: [], chosen: fn(position: i64) {} }
+}
+
+fn palette_frame(cx: ui.Context, state: ui.Signal[Shell], shell: Shell) -> PaletteFrame {
+    let split = palette_split(shell.palette.query)
+    match split.mode {
+        Commands => palette_commands_frame(cx, state, shell, split.rest)
+        Line => palette_line_frame(shell, split.rest)
+        Files => palette_files_frame(cx, state, shell)
+    }
+}
+
+fn palette_handlers(cx: ui.Context, state: ui.Signal[Shell], frame: PaletteFrame) -> islands.PickerHandlers {
+    islands.PickerHandlers {
+        typed: fn(value: str) { ui.update(state, fn(shell: Shell) -> Shell { palette_with(shell, palette_typed(shell.palette, value)) }) }
+        moved: fn(index: i64) { ui.update(state, fn(shell: Shell) -> Shell { palette_with(shell, palette_moved(shell.palette, index)) }) }
+        chosen: frame.chosen
+        submitted: palette_submitted(cx, state)
+        dismissed: fn() { palette_dismissed(cx, state) }
+    }
+}
+
+fn palette_caret_settled(cx: ui.Context, state: ui.Signal[Shell], current: Shell) {
+    if !current.palette.settling {
+        return
+    }
+    match ui.bounds_of(cx, islands.picker_field_of(palette_id)) {
+        some(bounds) => {}
+        none => {
+            ui.update(state, fn(shell: Shell) -> Shell { shell })
+            return
+        }
+    }
+    ui.dispatch(cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(platform.NamedKey.End) }))
+    ui.update(state, fn(shell: Shell) -> Shell { palette_with(shell, palette_settled(shell.palette)) })
+}
+
+fn palette_overlay(cx: ui.Context, state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let frame = palette_frame(cx, state, shell)
+    let selected = islands.picker_selected(frame.shown, shell.palette.selected)
+    let card = islands.picker_element(look, cx, frame.view, shell.palette.query, selected, frame.shown, palette_handlers(cx, state, frame))
+    ui.row(ui.div()).absolute().top(islands.title_height + island_gap).left(0.0).right(0.0).justify_center().child(card)
+}
+
+fn palette_entry_resolved(cx: ui.Context, state: ui.Signal[Shell], current: Shell) {
+    if !current.palette.entered || current.palette.index.listing != PaletteListing.Ready {
+        return
+    }
+    ui.update(state, fn(shell: Shell) -> Shell { palette_with(shell, palette_entry_taken(shell.palette)) })
+    if current.palette.ranked.len == 0 {
+        return
+    }
+    let chosen = current.palette.ranked[palette_selected_at(current.palette)]
+    let target = current.palette.index.candidates[chosen].path
+    palette_dismissed(cx, state)
+    open_in_tab(state, target)
+}
+
+pub fn palette_added(cx: ui.Context, state: ui.Signal[Shell], shell: Shell, look: islands.Theme, root: ui.Element) -> ui.Element {
+    if !shell.palette.open {
+        return root
+    }
+    palette_caret_settled(cx, state, shell)
+    palette_entry_resolved(cx, state, shell)
+    root.child(palette_overlay(cx, state, shell, look))
+}

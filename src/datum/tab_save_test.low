@@ -1,0 +1,449 @@
+import app
+import editor
+import rope
+import std/file
+import std/testing
+import std/text
+import std/time
+import std/time/duration
+import std/ui
+import win32
+
+fn saving_scratch(t: *testing.T) -> str {
+    file.temp_dir("datum-save-") catch { e => t.unexpected(e, "") }
+}
+
+fn saving_file(t: *testing.T, directory: str, body: str) -> app.Opened {
+    let location = "{directory}/query.sql"
+    file.write_text(location, body) catch { e => t.fatal("{location} was not written: {app.describe_io(e)}") }
+    app.open_document(location) catch { e => t.unexpected(failure_message(e), app.untitled_document("", "")) }
+}
+
+fn saving_state(opened: app.Opened) -> Shell {
+    var s = initial()
+    s.panel_open = false
+    s.tabs = tabs_added(Tabs {}, opened.document, rope.to_string(opened.text), none)
+    s
+}
+
+fn saving_rig_of(s: Shell, script: Scripted) -> Rig {
+    let r = ed_rig(s)
+    dialogs_attached(r.cx, r.state, script, true)
+    shot(r)
+    ui.set_focus(r.cx, editor_key(1))
+    shot(r)
+    r
+}
+
+fn saving_rig(opened: app.Opened, script: Scripted) -> Rig {
+    saving_rig_of(saving_state(opened), script)
+}
+
+fn saving_awaited(t: *testing.T, r: Rig) {
+    for _ in 0..400 {
+        shot(r)
+        let tab = ed_tab(r)
+        if !tab.saving && tab.notice != none {
+            return
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    t.fatal("the save did not finish")
+}
+
+fn saving_idle(r: Rig) {
+    for _ in 0..20 {
+        shot(r)
+        time.sleep_for(duration.milliseconds(5))
+    }
+}
+
+fn saving_nothing() -> Scripted {
+    dialogs_scripted([])
+}
+
+fn saving_disk(t: *testing.T, directory: str) -> str {
+    file.read_text("{directory}/query.sql") catch { e => t.unexpected(app.describe_io(e), "") }
+}
+
+fn saving_changed(r: Rig, change: fn(Tab) -> Tab) {
+    ui.update(r.state, fn(s: Shell) -> Shell {
+        let tab = change(s.tabs.items[0])
+        with_tabs(s, tabs_replaced(s.tabs, 0, tab))
+    })
+}
+
+fn test_ctrl_s_writes_the_tab_to_its_file_and_clears_the_dirty_mark(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let opened = saving_file(t, directory, "select 1\r\nfrom t")
+    let r = saving_rig(opened, saving_nothing())
+    ed_type(r, "x")
+    t.is_true(ed_tab(r).dirty)
+    ed_ctrl(r, "s")
+    saving_awaited(t, r)
+    t.equal(saving_disk(t, directory), "xselect 1\r\nfrom t")
+    t.is_false(ed_tab(r).dirty)
+    t.equal(ed_tab(r).notice ?? "", "Saved")
+    t.is_true(ed_tab(r).document.modified == app.modified_of("{directory}/query.sql"))
+    t.equal(ed_tab(r).document.size ?? -1, 17)
+}
+
+fn test_a_save_in_flight_shows_saving_until_it_settles(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let r = saving_rig(saving_file(t, directory, "select 1"), saving_nothing())
+    ed_type(r, "x")
+    tab_saved(r.state)
+    t.equal(ed_tab(r).notice ?? "", "Saving")
+    t.is_true(ed_tab(r).saving)
+    saving_awaited(t, r)
+    t.equal(ed_tab(r).notice ?? "", "Saved")
+    t.is_false(ed_tab(r).saving)
+}
+
+fn test_undo_back_to_the_saved_text_clears_the_mark_and_past_it_sets_it_again(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let r = saving_rig(saving_file(t, directory, "select 1"), saving_nothing())
+    ed_type(r, "a")
+    ed_ctrl(r, "s")
+    saving_awaited(t, r)
+    ed_type(r, "b")
+    t.is_true(ed_tab(r).dirty)
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "aselect 1")
+    t.is_false(ed_tab(r).dirty)
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "select 1")
+    t.is_true(ed_tab(r).dirty)
+    ed_ctrl(r, "y")
+    t.is_false(ed_tab(r).dirty)
+    ed_ctrl(r, "y")
+    t.is_true(ed_tab(r).dirty)
+}
+
+fn test_text_typed_after_a_save_is_its_own_undo_step(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let r = saving_rig(saving_file(t, directory, ""), saving_nothing())
+    ed_type(r, "a")
+    ed_ctrl(r, "s")
+    saving_awaited(t, r)
+    ed_type(r, "b")
+    t.equal(transform_steps(r), 2)
+}
+
+fn test_a_save_marks_the_step_it_wrote_and_not_the_step_the_history_has_reached(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let r = saving_rig(saving_file(t, directory, "select 1"), saving_nothing())
+    ed_type(r, "a")
+    let written = save_written(ed_tab(r).document, ed_tab(r).text)
+    let checkpoint = editor.checkpoint(mut *ed_tab(r).history)
+    ed_type(r, "b")
+    save_settled(r.state, 1, checkpoint, written)
+    t.is_true(ed_tab(r).dirty)
+    t.equal(ed_tab(r).notice ?? "", "Saved")
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "aselect 1")
+    t.is_false(ed_tab(r).dirty)
+}
+
+fn test_ctrl_s_while_a_save_is_writing_writes_nothing_and_asks_for_another(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let r = saving_rig(saving_file(t, directory, "select 1"), saving_nothing())
+    ed_type(r, "x")
+    saving_changed(r, fn(tab: Tab) -> Tab {
+        var next = tab
+        next.saving = true
+        next
+    })
+    ed_ctrl(r, "s")
+    saving_idle(r)
+    t.equal(saving_disk(t, directory), "select 1")
+    t.is_true(ed_tab(r).resave)
+    t.is_true(ed_tab(r).saving)
+    t.is_none(ed_tab(r).notice)
+    t.is_true(ed_tab(r).dirty)
+}
+
+fn test_a_save_asked_for_during_a_save_runs_again_when_the_text_moved_on(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let r = saving_rig(saving_file(t, directory, "select 1"), saving_nothing())
+    ed_type(r, "a")
+    let first = ed_tab(r)
+    let written = save_written(first.document, first.text)
+    let checkpoint = editor.checkpoint(mut *first.history)
+    saving_changed(r, fn(tab: Tab) -> Tab {
+        var next = tab
+        next.saving = true
+        next
+    })
+    ed_ctrl(r, "s")
+    ed_type(r, "b")
+    save_settled(r.state, 1, checkpoint, written)
+    t.is_true(ed_tab(r).saving)
+    saving_awaited(t, r)
+    t.equal(saving_disk(t, directory), ed_body(r))
+    t.is_false(ed_tab(r).dirty)
+    t.is_false(ed_tab(r).resave)
+}
+
+fn test_a_save_asked_for_during_a_save_does_not_run_again_when_nothing_changed(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let r = saving_rig(saving_file(t, directory, "select 1"), saving_nothing())
+    ed_type(r, "a")
+    let first = ed_tab(r)
+    let written = save_written(first.document, first.text)
+    let checkpoint = editor.checkpoint(mut *first.history)
+    saving_changed(r, fn(tab: Tab) -> Tab {
+        var next = tab
+        next.saving = true
+        next
+    })
+    ed_ctrl(r, "s")
+    save_settled(r.state, 1, checkpoint, written)
+    t.is_false(ed_tab(r).saving)
+    t.is_false(ed_tab(r).dirty)
+    t.is_false(ed_tab(r).resave)
+    t.equal(saving_disk(t, directory), "aselect 1")
+}
+
+fn test_a_file_changed_on_disk_is_not_overwritten_and_the_tab_stays_dirty(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let r = saving_rig(saving_file(t, directory, "select 1"), saving_nothing())
+    saving_changed(r, fn(tab: Tab) -> Tab {
+        var next = tab
+        next.document.modified = some(app.SystemTime { secs_since_epoch: 1, nanos_since_epoch: 0 })
+        next
+    })
+    ed_type(r, "x")
+    ed_ctrl(r, "s")
+    saving_awaited(t, r)
+    t.is_true(ed_tab(r).dirty)
+    let path = ed_tab(r).document.path ?? ""
+    t.equal(ed_tab(r).notice ?? "", "{path} changed on disk after it was opened; it was not overwritten")
+    t.equal(saving_disk(t, directory), "select 1")
+}
+
+fn test_saving_an_untitled_tab_asks_where_then_writes_and_names_the_tab(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let target = "{directory}/chosen.sql"
+    let script = dialogs_choosing([target])
+    let untitled = app.untitled_document("SQLQuery1.sql", "select 1")
+    let r = saving_rig(untitled, script)
+    ed_type(r, "x")
+    ed_ctrl(r, "s")
+    saving_awaited(t, r)
+    let asked = dialogs_asked_to_save(script)
+    t.equal(asked.len, 1)
+    t.equal(asked[0].name, "SQLQuery1.sql")
+    let documents = win32.documents_folder() ?? t.unexpected("no documents folder", "")
+    t.equal(asked[0].directory, documents)
+    t.equal(file.read_text(target) catch { e => "" }, "xselect 1")
+    t.equal(ed_tab(r).document.title, "chosen.sql")
+    t.equal(ed_tab(r).document.path ?? "", target)
+    t.is_false(ed_tab(r).dirty)
+}
+
+fn test_cancelling_the_save_dialog_leaves_the_untitled_tab_unwritten_and_dirty(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let script = dialogs_choosing([])
+    let r = saving_rig(app.untitled_document("SQLQuery1.sql", "select 1"), script)
+    ed_type(r, "x")
+    ed_ctrl(r, "s")
+    saving_idle(r)
+    t.equal(dialogs_asked_to_save(script).len, 1)
+    t.is_true(ed_tab(r).dirty)
+    t.is_none(ed_tab(r).document.path)
+    t.is_none(ed_tab(r).notice)
+}
+
+fn test_saving_an_untitled_tab_to_a_file_open_in_another_tab_selects_that_tab_and_writes_nothing(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let opened = saving_file(t, directory, "select 1")
+    let path = opened.document.path ?? ""
+    var s = saving_state(opened)
+    s.tabs = tabs_new_query(s.tabs)
+    let script = dialogs_choosing([path])
+    let r = saving_rig_of(s, script)
+    t.equal(ui.get(r.state).tabs.active, 1)
+    tab_saved(r.state)
+    for _ in 0..400 {
+        shot(r)
+        if ui.get(r.state).tabs.active == 0 {
+            break
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    let tabs = ui.get(r.state).tabs
+    t.equal(tabs.items.len, 2)
+    t.equal(tabs.active, 0)
+    t.equal(tabs.items[0].notice ?? "", "{path} is already open in this tab, so the query was not saved there")
+    t.is_none(tabs.items[1].document.path)
+    t.equal(saving_disk(t, directory), "select 1")
+}
+
+fn test_save_is_one_ported_file_menu_command_in_the_menu_the_palette_and_the_keymap(t: *testing.T) {
+    let r = rig(editing("select 1"))
+    var found = 0
+    for command in commands() {
+        if command.action == save_action {
+            found += 1
+            t.is_true(command.ported)
+            t.equal_slice(command.chords, ["ctrl-s"])
+            t.equal(command.menu, "File")
+            t.is_true(menus_has(r, command_title(command)))
+        }
+    }
+    t.equal(found, 1)
+    t.is_true(menus_has(r, "File: Save"))
+    var rows = 0
+    for row in menus_rows_of(r, "File") {
+        if row == "Save" {
+            rows += 1
+        }
+    }
+    t.equal(rows, 1)
+    var chords = 0
+    for chord in command_chords() {
+        if chord.action == save_action {
+            chords += 1
+            t.equal(chord.keys, "ctrl-s")
+            t.equal(chord.context, pane_context)
+        }
+    }
+    t.equal(chords, 1)
+}
+
+fn saving_marked_file(t: *testing.T, directory: str, body: str) -> app.Opened {
+    let location = "{directory}/marked.sql"
+    var bytes: u8[] = [0xEF, 0xBB, 0xBF]
+    for i in 0..body.len {
+        bytes.push(u8(body[i]))
+    }
+    file.write_file(location, bytes) catch { e => t.fatal("{location} was not written: {app.describe_io(e)}") }
+    app.open_document(location) catch { e => t.unexpected(failure_message(e), app.untitled_document("", "")) }
+}
+
+fn saving_bytes(t: *testing.T, location: str) -> str {
+    let bytes = file.read_file(location) catch { e => t.unexpected(app.describe_io(e), saving_no_bytes()) }
+    str(bytes)
+}
+
+fn saving_no_bytes() -> u8[] {
+    []
+}
+
+fn saving_mark() -> str {
+    let bytes: u8[] = [0xEF, 0xBB, 0xBF]
+    str(bytes)
+}
+
+fn test_ctrl_s_keeps_the_byte_order_mark_and_the_line_endings_of_the_file(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let opened = saving_marked_file(t, directory, "a\nb\nc")
+    let r = saving_rig(opened, saving_nothing())
+    ed_type(r, "x")
+    ed_ctrl(r, "s")
+    saving_awaited(t, r)
+    t.equal(saving_bytes(t, "{directory}/marked.sql"), "{saving_mark()}xa\nb\nc")
+    t.is_false(ed_tab(r).dirty)
+}
+
+fn test_ctrl_s_keeps_crlf_line_endings_and_adds_no_byte_order_mark(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let r = saving_rig(saving_file(t, directory, "a\r\nb\r\nc"), saving_nothing())
+    ed_type(r, "x")
+    ed_ctrl(r, "s")
+    saving_awaited(t, r)
+    t.equal(saving_bytes(t, "{directory}/query.sql"), "xa\r\nb\r\nc")
+}
+
+fn test_saving_a_file_with_nothing_changed_writes_the_same_bytes(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let r = saving_rig(saving_marked_file(t, directory, "a\r\nb"), saving_nothing())
+    ed_ctrl(r, "s")
+    saving_awaited(t, r)
+    t.equal(saving_bytes(t, "{directory}/marked.sql"), "{saving_mark()}a\r\nb")
+    t.equal(ed_tab(r).notice ?? "", "Saved")
+}
+
+fn test_a_read_only_file_is_reported_in_the_tab_and_stays_dirty_and_unchanged(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let location = "{directory}/query.sql"
+    let r = saving_rig(saving_file(t, directory, "select 1"), saving_nothing())
+    file.chmod(location, 0o444) catch { e => t.fatal(app.describe_io(e)) }
+    defer file.chmod(location, 0o644) or {}
+    ed_type(r, "x")
+    ed_ctrl(r, "s")
+    saving_awaited(t, r)
+    t.is_true(ed_tab(r).dirty)
+    t.is_false(ed_tab(r).saving)
+    t.is_true(text.contains(ed_tab(r).notice ?? "", "cannot be replaced"))
+    t.equal(saving_disk(t, directory), "select 1")
+}
+
+fn test_a_missing_folder_is_reported_in_the_tab_and_stays_dirty(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let target = "{directory}/absent/chosen.sql"
+    let r = saving_rig(app.untitled_document("SQLQuery1.sql", "select 1"), dialogs_choosing([target]))
+    ed_type(r, "x")
+    ed_ctrl(r, "s")
+    saving_awaited(t, r)
+    t.is_true(ed_tab(r).dirty)
+    t.is_true(text.contains(ed_tab(r).notice ?? "", "cannot be written"))
+    t.is_false(file.exists(target))
+    t.is_false(file.exists("{directory}/absent"))
+}
+
+fn test_a_saved_file_tab_is_clean_and_current_in_the_session_it_writes(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let opened = saving_file(t, directory, "select 1")
+    let r = saving_rig(opened, saving_nothing())
+    ed_type(r, "x")
+    let keeper = keep_resumed_keeper(directory)
+    keep_written(t, keeper, ui.get(r.state))
+    t.equal(keep_loaded(t, directory).tabs[0].tab.dirty, true)
+    ed_ctrl(r, "s")
+    saving_awaited(t, r)
+    keep_written(t, keeper, ui.get(r.state))
+    let loaded = keep_loaded(t, directory)
+    t.equal(loaded.tabs.len, 1)
+    t.is_false(loaded.tabs[0].tab.dirty)
+    t.equal(rope.to_string(loaded.tabs[0].opened.text), "xselect 1")
+    t.is_true(loaded.tabs[0].opened.document.modified == ed_tab(r).document.modified)
+    let restored = tabs_restored(Tabs {}, list_initial(), loaded)
+    t.is_false(restored.tabs.items[0].dirty)
+    t.is_true(editor.is_saved(*restored.tabs.items[0].history))
+}
+
+fn test_a_saved_untitled_tab_reopens_as_its_file(t: *testing.T) {
+    let directory = saving_scratch(t)
+    defer file.remove_all(directory) or {}
+    let target = "{directory}/chosen.sql"
+    let r = saving_rig(app.untitled_document("SQLQuery1.sql", "select 1"), dialogs_choosing([target]))
+    ed_ctrl(r, "s")
+    saving_awaited(t, r)
+    let keeper = keep_resumed_keeper(directory)
+    keep_written(t, keeper, ui.get(r.state))
+    let loaded = keep_loaded(t, directory)
+    t.equal(loaded.tabs.len, 1)
+    t.equal(loaded.tabs[0].tab.path ?? "", target)
+    t.is_false(loaded.tabs[0].tab.dirty)
+    t.equal(loaded.tabs[0].opened.document.title, "chosen.sql")
+}

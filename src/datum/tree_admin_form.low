@@ -1,0 +1,124 @@
+import core
+import forms
+import islands = std/ui/islands
+import std/text
+import std/ui
+
+/// The connection limit a form field holds as the text to put in a statement, empty while the field is blank, or why it cannot be used.
+pub fn tree_admin_limit(source: str) -> str ! forms.FormError {
+    let trimmed = text.trim(source)
+    if trimmed == "" {
+        return ""
+    }
+    forms.connection_limit(trimmed)?
+}
+
+/// The text without the blanks at its ends, or none when nothing else is left.
+pub fn tree_admin_nonblank(value: str) -> str? {
+    let trimmed = text.trim(value)
+    if trimmed == "" {
+        return none
+    }
+    some(trimmed)
+}
+
+/// `flags` with the one at `at` turned over.
+pub fn tree_admin_flipped(flags: bool[], at: i64) -> bool[] {
+    var next: bool[] = []
+    for position, flag in flags {
+        next.push(if position == at { !flag } else { flag })
+    }
+    next
+}
+
+/// `items` with the one at `index` replaced by `item`, leaving `items` as it was.
+pub fn slice_replaced[T](items: T[], index: i64, item: T) -> T[] {
+    var next: T[] = []
+    for at, held in items {
+        next.push(if at == index { item } else { held })
+    }
+    next
+}
+
+/// A single-line field whose text lives in `value`.
+pub fn tree_admin_input(look: islands.Theme, id: str, label: str, hint: str, value: ui.Signal[str]) -> ui.Element {
+    islands.form_field(look, id, label, ui.get(value), hint, fn(typed: str) { ui.set(value, typed) })
+}
+
+/// A multi-line field whose text lives in `value`.
+pub fn tree_admin_area(look: islands.Theme, id: str, label: str, hint: str, value: ui.Signal[str]) -> ui.Element {
+    islands.form_area(look, id, label, hint, fn() -> str { ui.get(value) }, fn(typed: str) { ui.set(value, typed) })
+}
+
+/// `fields` side by side, each taking an equal share of the width.
+pub fn tree_admin_row(fields: ui.Element[]) -> ui.Element {
+    var cells: ui.Element[] = []
+    for field in fields {
+        cells.push(ui.column(ui.div()).basis(0.0).grow(1.0).shrink(1.0).min_width(0.0).child(field))
+    }
+    ui.row(ui.div()).gap(islands.step(2.0)).children(cells)
+}
+
+/// A checkbox that turns `flag` over.
+pub fn tree_admin_toggle(look: islands.Theme, id: str, label: str, flag: ui.Signal[bool]) -> ui.Element {
+    islands.checkbox(look, id, label, ui.get(flag), fn() { ui.set(flag, !ui.get(flag)) })
+}
+
+/// A row of checkboxes, one for each label, that turns over the matching one of `flags`.
+pub fn tree_admin_toggles(look: islands.Theme, id: str, labels: str[], flags: ui.Signal[bool[]]) -> ui.Element {
+    let flipped = fn(at: i64) { ui.update(flags, fn(on: bool[]) -> bool[] { tree_admin_flipped(on, at) }) }
+    islands.check_group(look, id, labels, ui.get(flags), flipped)
+}
+
+/// A Set and a Remove style pair of buttons, where `second` is true while the second is chosen.
+pub fn tree_admin_pair(look: islands.Theme, id: str, first: str, second_label: str, second: ui.Signal[bool]) -> ui.Element {
+    let first_segment = islands.segment(look, "{id}-first", first, !ui.get(second), fn() { ui.set(second, false) })
+    let second_segment = islands.segment(look, "{id}-second", second_label, ui.get(second), fn() { ui.set(second, true) })
+    ui.row(ui.div()).child(islands.segmented(look, [first_segment, second_segment]))
+}
+
+/// The card of a form that runs `statements` on Save: a Save button that waits until there is one, and `empty` in place of the statement text until then.
+pub fn tree_admin_card(cx: ui.Context, look: islands.Theme, id: str, title: str, statements: str[], empty: str, fields: ui.Element[], save: fn()) -> ui.Element {
+    let ready = statements.len > 0
+    let preview = if ready { text.join(statements, "\n") } else { empty }
+    let card = islands.FormCard { id, title, verb: "Save", verb_id: "dialog-save", ready, preview }
+    islands.form_card(cx, look, card, fields, save, dialog_kept)
+}
+
+/// Opens the dialog `id` over the window, holding the card `card` draws, and focuses `focus` when it names a field.
+pub fn tree_admin_shown(state: ui.Signal[Shell], id: str, focus: str, card: fn(ui.Context, islands.Theme) -> ui.Element) {
+    let shell = ui.get(state)
+    let cx = shell.host.context ?? return
+    let look = islands.theme(shell.scheme)
+    ui.open_dialog(cx, id, fn() -> ui.Element { card(cx, look) })
+    if focus != "" {
+        ui.set_focus(cx, "{focus}-entry")
+    }
+}
+
+/// Closes the dialog `id`, then runs `statements` on the connection under `server` and reloads what `after` says they changed.
+pub fn tree_admin_saved(state: ui.Signal[Shell], id: str, server: str, path: core.Path, statements: str[], after: TreeAfter) {
+    let cx = ui.get(state).host.context ?? return
+    ui.close_overlay(cx, id)
+    let sql = text.join(statements, "\n")
+    tree_statement_run(state, TreeStatement { server, path, sql, after, parts: statements })
+}
+
+fn tree_admin_identified_settled(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path, shown: fn(ui.Signal[Shell], TreeSubject, core.Path, core.Identity), answer: core.Answer[core.Identity]) {
+    match answer.failure {
+        some(reason) => {
+            ui.update(state, fn(shell: Shell) -> Shell { tree_failure_reported(shell, reason) })
+            return
+        }
+        none => {}
+    }
+    let identity = answer.value ?? return
+    shown(state, subject, path, identity)
+}
+
+/// Reads what can be changed about the object at `path` off the window thread and hands it to `shown`. A failure is reported in the Servers status strip.
+pub fn tree_admin_identified(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path, shown: fn(ui.Signal[Shell], TreeSubject, core.Path, core.Identity)) {
+    let work = fn(link: *EngineLink) -> core.Answer[core.Identity] { engine_identity(link, path) }
+    let done = fn(answer: core.Answer[core.Identity]) { tree_admin_identified_settled(state, subject, path, shown, answer) }
+    tree_sql(state, subject.server, work, done)
+}

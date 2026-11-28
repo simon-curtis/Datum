@@ -1,0 +1,590 @@
+import islands = std/ui/islands
+import mssql
+import std/big
+import std/text
+import std/ui
+import std/ui/geometry
+import std/unicode
+
+const mssql_restore_preview_width: f32 = 400.0
+const mssql_restore_grid_height: f32 = 260.0
+const mssql_restore_source_hint: str = "Database with backups"
+const mssql_restore_credential_default: str = "Shared access signature credential named for the container"
+
+fn mssql_restore_columns() -> f32[] {
+    [28.0, 120.0, 220.0, 60.0, 150.0, 150.0, 150.0, 80.0, 320.0]
+}
+
+fn mssql_restore_headings() -> str[] {
+    ["", "Type", "Name", "Position", "First LSN", "Last LSN", "Finished", "Size", "Media"]
+}
+
+fn mssql_restore_flag(look: islands.Theme, pane: MssqlRestorePane, id: str, label: str, on: bool, flip: fn(MssqlRestoreDraft) -> MssqlRestoreDraft) -> ui.Element {
+    islands.checkbox(look, id, label, on, fn() { mssql_restore_edited(pane, flip) })
+}
+
+fn mssql_restore_menu_pressed(pane: MssqlRestorePane, which: i64) -> fn() {
+    fn() {
+        let menus = ui.get(pane.menus)
+        if which >= menus.len {
+            return
+        }
+        let menu = menus[which]
+        if islands.menu_is_open(menu) {
+            islands.dismiss_menu(menu)
+            return
+        }
+        islands.show_menu(menu, geometry.Point {})
+    }
+}
+
+fn mssql_restore_origin_index(origin: MssqlRestoreOrigin) -> i64 {
+    match origin {
+        History => 0
+        Media => 1
+    }
+}
+
+fn mssql_restore_origin_at(index: i64) -> MssqlRestoreOrigin {
+    match index {
+        1 => MssqlRestoreOrigin.Media
+        _ => MssqlRestoreOrigin.History
+    }
+}
+
+fn mssql_restore_stop_index(stop: MssqlRestoreStop) -> i64 {
+    match stop {
+        Latest => 0
+        Time => 1
+        Mark => 2
+    }
+}
+
+fn mssql_restore_stop_at(index: i64) -> MssqlRestoreStop {
+    match index {
+        1 => MssqlRestoreStop.Time
+        2 => MssqlRestoreStop.Mark
+        _ => MssqlRestoreStop.Latest
+    }
+}
+
+fn mssql_restore_recovery_index(recovery: MssqlRestoreRecovery) -> i64 {
+    match recovery {
+        Recover => 0
+        NoRecovery => 1
+        Standby => 2
+    }
+}
+
+fn mssql_restore_recovery_at(index: i64) -> MssqlRestoreRecovery {
+    match index {
+        1 => MssqlRestoreRecovery.NoRecovery
+        2 => MssqlRestoreRecovery.Standby
+        _ => MssqlRestoreRecovery.Recover
+    }
+}
+
+fn mssql_restore_place_index(place: MssqlBackupPlace) -> i64 {
+    match place {
+        Disk => 0
+        Url => 1
+        Device => 2
+    }
+}
+
+fn mssql_restore_place_at(index: i64) -> MssqlBackupPlace {
+    match index {
+        1 => MssqlBackupPlace.Url
+        2 => MssqlBackupPlace.Device
+        _ => MssqlBackupPlace.Disk
+    }
+}
+
+fn mssql_restore_page_index(page: MssqlRestorePage) -> i64 {
+    match page {
+        General => 0
+        Files => 1
+        Options => 2
+    }
+}
+
+fn mssql_restore_page_picked(pane: MssqlRestorePane, index: i64) {
+    mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+        var next = draft
+        match index {
+            1 => { next.page = MssqlRestorePage.Files }
+            2 => { next.page = MssqlRestorePage.Options }
+            _ => { next.page = MssqlRestorePage.General }
+        }
+        next
+    })
+}
+
+fn mssql_restore_medium_row(look: islands.Theme, pane: MssqlRestorePane, index: i64, medium: mssql.Medium) -> ui.Element {
+    let icon = islands.small_icon_in("hard-drive", look.muted)
+    let place = ui.row(ui.div()).grow(1.0).min_width(0.0).overflow_hidden().font_family(islands.code_font).child(ui.text(mssql.medium_shown(medium)).nowrap().ellipsis())
+    let remove = islands.icon_button(look, "mssql-restore-medium-remove-{index}", "x", fn() { mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft { mssql_restore_medium_removed(draft, index) }) })
+    ui.row(ui.div()).items_center().gap(islands.step(2.0)).child(icon).child(place).child(remove)
+}
+
+fn mssql_restore_adding(look: islands.Theme, state: ui.Signal[Shell], cx: ui.Context, pane: MssqlRestorePane, draft: MssqlRestoreDraft) -> ui.Element {
+    let typed = islands.form_input(look, "mssql-restore-medium", draft.medium, "A file on the server, a URL or a device", fn(value: str) { mssql_restore_edited(pane, fn(mssql_restore_draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+        var next = mssql_restore_draft
+        next.medium = value
+        next
+    }) }).grow(1.0).min_width(0.0)
+    let add = islands.button(look, "mssql-restore-medium-add", "Add", islands.ButtonKind.Secondary, fn() { mssql_restore_edited(pane, mssql_restore_medium_added) })
+    var parts: ui.Element[] = [typed, add]
+    if draft.place == MssqlBackupPlace.Disk {
+        parts.push(islands.button(look, "mssql-restore-browse", "Browse…", islands.ButtonKind.Secondary, fn() { mssql_restore_browsed(state, cx, look, pane, MssqlRestoreBrowse.Medium) }))
+    }
+    if draft.place == MssqlBackupPlace.Device {
+        parts.push(islands.dropdown(look, "mssql-restore-device", "hard-drive", none, "Existing device", mssql_restore_menu_pressed(pane, mssql_restore_device_menu)))
+    }
+    ui.row(ui.div()).items_center().gap(islands.step(2.0)).children(parts)
+}
+
+fn mssql_restore_media_source(look: islands.Theme, state: ui.Signal[Shell], cx: ui.Context, pane: MssqlRestorePane, draft: MssqlRestoreDraft) -> ui.Element[] {
+    let places = mssql_backup_choice(look, ["mssql-restore-place-disk", "mssql-restore-place-url", "mssql-restore-place-device"], ["Disk", "URL", "Backup device"], mssql_restore_place_index(draft.place), fn(index: i64) { mssql_restore_edited(pane, fn(mssql_restore_draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+        var next = mssql_restore_draft
+        next.place = mssql_restore_place_at(index)
+        next.medium = ""
+        next
+    }) })
+    var rows: ui.Element[] = [mssql_backup_labelled(look, "Read from", places)]
+    if draft.place == MssqlBackupPlace.Url {
+        let shown = draft.credential ?? mssql_restore_credential_default
+        let picker = islands.dropdown(look, "mssql-restore-credential", "key-round", some(shown), "Credential", mssql_restore_menu_pressed(pane, mssql_restore_credential_menu))
+        rows.push(mssql_backup_labelled(look, "Credential", picker))
+    }
+    var media: ui.Element[] = []
+    for index, medium in draft.media {
+        media.push(mssql_restore_medium_row(look, pane, index, medium))
+    }
+    rows.push(ui.column(ui.div()).gap(islands.step(1.0)).children(media))
+    rows.push(mssql_restore_adding(look, state, cx, pane, draft))
+    rows.push(mssql_backup_labelled(look, "", islands.button(look, "mssql-restore-read", "Read backups", islands.ButtonKind.Secondary, fn() { mssql_restore_media_read(state, pane) })))
+    rows
+}
+
+fn mssql_restore_source(look: islands.Theme, state: ui.Signal[Shell], cx: ui.Context, pane: MssqlRestorePane, draft: MssqlRestoreDraft) -> ui.Element {
+    let origins = mssql_backup_choice(look, ["mssql-restore-origin-history", "mssql-restore-origin-media"], ["Backup history", "Backup files, URLs or devices"], mssql_restore_origin_index(draft.origin), fn(index: i64) { mssql_restore_origin_picked(state, pane, mssql_restore_origin_at(index)) })
+    var rows: ui.Element[] = [mssql_backup_heading(look, "Source"), mssql_backup_labelled(look, "Backups from", origins)]
+    if draft.origin == MssqlRestoreOrigin.History {
+        let picker = islands.dropdown(look, "mssql-restore-source", "database", draft.source, mssql_restore_source_hint, mssql_restore_menu_pressed(pane, mssql_restore_source_menu))
+        rows.push(mssql_backup_labelled(look, "Database", picker))
+    } else {
+        for row in mssql_restore_media_source(look, state, cx, pane, draft) {
+            rows.push(row)
+        }
+    }
+    ui.column(ui.div()).gap(islands.step(2.0)).children(rows)
+}
+
+fn mssql_restore_destination(look: islands.Theme, state: ui.Signal[Shell], pane: MssqlRestorePane, draft: MssqlRestoreDraft) -> ui.Element {
+    var rows: ui.Element[] = [mssql_backup_heading(look, "Destination")]
+    if draft.mode == MssqlRestoreMode.Database {
+        let typed = islands.form_input(look, "mssql-restore-target-name", draft.target, "Database to restore into", fn(value: str) { mssql_restore_target_edited(state, pane, value) }).grow(1.0).min_width(0.0)
+        let existing = islands.dropdown(look, "mssql-restore-target", "database", none, "Existing database", mssql_restore_menu_pressed(pane, mssql_restore_target_menu))
+        rows.push(mssql_backup_labelled(look, "Restore into", ui.row(ui.div()).grow(1.0).items_center().gap(islands.step(2.0)).child(typed).child(existing)))
+    } else {
+        rows.push(mssql_backup_labelled(look, "Restore into", ui.text(draft.target).id("mssql-restore-target-name")))
+    }
+    let line = mssql_restore_facts_line(draft)
+    if line != "" {
+        rows.push(mssql_backup_labelled(look, "On the server", ui.text(line).text_color(look.muted)))
+    }
+    ui.column(ui.div()).gap(islands.step(2.0)).children(rows)
+}
+
+fn mssql_restore_mark_label(mark: MssqlRestoreMark) -> str {
+    "{mark.name} · {mark.time}"
+}
+
+fn mssql_restore_stop(look: islands.Theme, state: ui.Signal[Shell], pane: MssqlRestorePane, draft: MssqlRestoreDraft) -> ui.Element {
+    let stops = mssql_backup_choice(look, ["mssql-restore-stop-latest", "mssql-restore-stop-time", "mssql-restore-stop-mark"], ["Latest backup", "A point in time", "A marked transaction"], mssql_restore_stop_index(draft.stop), fn(index: i64) { mssql_restore_replanned(state, pane, fn(mssql_restore_draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+        var next = mssql_restore_draft
+        next.stop = mssql_restore_stop_at(index)
+        next
+    }) })
+    var rows: ui.Element[] = [mssql_backup_heading(look, "Restore to"), mssql_backup_labelled(look, "Stop at", stops)]
+    if draft.stop == MssqlRestoreStop.Time {
+        let typed = islands.form_input(look, "mssql-restore-stop-time-entry", draft.stop_time, "2026-11-10 14:30:00", fn(value: str) { mssql_restore_replanned(state, pane, fn(mssql_restore_draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+            var next = mssql_restore_draft
+            next.stop_time = value
+            next
+        }) })
+        rows.push(mssql_backup_labelled(look, "Time", typed))
+    }
+    if draft.stop == MssqlRestoreStop.Mark {
+        var shown: str? = none
+        if draft.mark >= 0 && draft.mark < draft.marks.len {
+            shown = some(mssql_restore_mark_label(draft.marks[draft.mark]))
+        }
+        let picker = islands.dropdown(look, "mssql-restore-mark", "bookmark", shown, "Marked transaction", mssql_restore_menu_pressed(pane, mssql_restore_mark_menu))
+        rows.push(mssql_backup_labelled(look, "Transaction", picker))
+        rows.push(mssql_backup_labelled(look, "", islands.checkbox(look, "mssql-restore-mark-inclusive", "Include the marked transaction", draft.mark_inclusive, fn() { mssql_restore_replanned(state, pane, fn(mssql_restore_draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+            var next = mssql_restore_draft
+            next.mark_inclusive = !mssql_restore_draft.mark_inclusive
+            next
+        }) })))
+        if draft.marks.len == 0 {
+            rows.push(mssql_backup_aside(look, look.faint, "The source's log has no marked transactions."))
+        }
+    }
+    ui.column(ui.div()).gap(islands.step(2.0)).children(rows)
+}
+
+fn mssql_restore_cell(width: f32, words: str) -> ui.Element {
+    ui.div().width(width).shrink(0.0).overflow_hidden().child(ui.text(words).nowrap().ellipsis())
+}
+
+fn mssql_restore_media_words(set: mssql.BackupSet) -> str {
+    var shown: str[] = []
+    for medium in set.media {
+        shown.push(mssql.medium_shown(medium))
+    }
+    text.join(shown, ", ")
+}
+
+fn mssql_restore_grid_header(look: islands.Theme) -> ui.Element {
+    var cells: ui.Element[] = []
+    let widths = mssql_restore_columns()
+    for index, words in mssql_restore_headings() {
+        cells.push(mssql_restore_cell(widths[index], words))
+    }
+    ui.row(ui.div()).id("mssql-restore-sets-header").items_center().height(islands.control_height).text_color(look.muted).text_size(islands.small_size).font_weight(islands.semibold).border_bottom(1.0).border_color(look.border).children(cells)
+}
+
+fn mssql_restore_set_row(look: islands.Theme, state: ui.Signal[Shell], pane: MssqlRestorePane, draft: MssqlRestoreDraft, index: i64, set: mssql.BackupSet) -> ui.Element {
+    let widths = mssql_restore_columns()
+    let on = index < draft.chosen.len && draft.chosen[index]
+    let tick = ui.div().width(widths[0]).shrink(0.0).child(islands.checkbox(look, "mssql-restore-set-{index}", "", on, fn() { mssql_restore_set_toggled(state, pane, index) }))
+    let colour = if mssql.set_usable(set) { look.text } else { look.faint }
+    let cells: ui.Element[] = [
+        tick
+        mssql_restore_cell(widths[1], mssql.set_kind_label(set.kind))
+        mssql_restore_cell(widths[2], set.name)
+        mssql_restore_cell(widths[3], "{set.position}")
+        mssql_restore_cell(widths[4], big.to_str(set.first_lsn, 10))
+        mssql_restore_cell(widths[5], big.to_str(set.last_lsn, 10))
+        mssql_restore_cell(widths[6], set.finish)
+        mssql_restore_cell(widths[7], mssql_restore_megabytes(set.size))
+        mssql_restore_cell(widths[8], mssql_restore_media_words(set))
+    ]
+    ui.row(ui.div()).id("mssql-restore-set-row-{index}").items_center().height(islands.control_height).text_color(colour).text_size(islands.small_size).children(cells)
+}
+
+fn mssql_restore_sets(look: islands.Theme, state: ui.Signal[Shell], pane: MssqlRestorePane, draft: MssqlRestoreDraft) -> ui.Element {
+    var rows: ui.Element[] = [mssql_restore_grid_header(look)]
+    for index, set in draft.sets {
+        rows.push(mssql_restore_set_row(look, state, pane, draft, index, set))
+    }
+    let grid = ui.column(ui.div()).id("mssql-restore-sets").height(mssql_restore_grid_height).overflow_scroll().border(1.0, look.border).rounded(islands.radius).children(rows).scrollbar(islands.scrollbars(look))
+    var parts: ui.Element[] = [mssql_backup_heading(look, "Backup sets")]
+    if draft.reading {
+        parts.push(ui.text("Reading the backups…").id("mssql-restore-reading").text_color(look.muted))
+    } else if draft.sets.len == 0 {
+        parts.push(ui.text("No backup sets to show; choose a source with backups.").id("mssql-restore-empty").text_color(look.faint))
+    }
+    parts.push(grid)
+    match draft.plan_problem {
+        some(reason) => parts.push(ui.text(reason).id("mssql-restore-plan-problem").text_color(look.warn).wrapping())
+        none => {}
+    }
+    ui.column(ui.div()).gap(islands.step(2.0)).children(parts)
+}
+
+fn mssql_restore_general(look: islands.Theme, state: ui.Signal[Shell], cx: ui.Context, pane: MssqlRestorePane, draft: MssqlRestoreDraft) -> ui.Element {
+    ui.column(ui.div()).gap(islands.step(2.0)).child(mssql_restore_source(look, state, cx, pane, draft)).child(mssql_restore_destination(look, state, pane, draft)).child(mssql_restore_stop(look, state, pane, draft)).child(mssql_restore_sets(look, state, pane, draft))
+}
+
+fn mssql_restore_part_label(part: MssqlRestorePart) -> str {
+    match part.piece {
+        Filegroup(name) => "Filegroup {name}"
+        File(name) => "File {name}"
+    }
+}
+
+fn mssql_restore_move_row(look: islands.Theme, pane: MssqlRestorePane, index: i64, held: MssqlRestoreMove) -> ui.Element {
+    let caption = ui.div().width(220.0).shrink(0.0).overflow_hidden().child(ui.text("{held.logical} ({unicode.lower(mssql.file_kind_label(held.kind))})").nowrap().ellipsis())
+    let typed = islands.form_input(look, "mssql-restore-move-{index}", held.to, "File to restore into", fn(value: str) { mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft { mssql_restore_move_set(draft, index, value) }) }).grow(1.0).min_width(0.0)
+    ui.row(ui.div()).items_center().gap(islands.step(2.0)).child(caption).child(typed)
+}
+
+fn mssql_restore_folder_row(look: islands.Theme, state: ui.Signal[Shell], cx: ui.Context, pane: MssqlRestorePane, id: str, label: str, value: str, browse: MssqlRestoreBrowse, set: fn(MssqlRestoreDraft, str) -> MssqlRestoreDraft) -> ui.Element {
+    let typed = islands.form_input(look, id, value, "Folder on the server", fn(text: str) { mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft { mssql_restore_placed(set(draft, text)) }) }).grow(1.0).min_width(0.0)
+    let choose = islands.button(look, "{id}-browse", "Browse…", islands.ButtonKind.Secondary, fn() { mssql_restore_browsed(state, cx, look, pane, browse) })
+    mssql_backup_labelled(look, label, ui.row(ui.div()).grow(1.0).items_center().gap(islands.step(2.0)).child(typed).child(choose))
+}
+
+fn mssql_restore_files_page(look: islands.Theme, state: ui.Signal[Shell], cx: ui.Context, pane: MssqlRestorePane, draft: MssqlRestoreDraft) -> ui.Element {
+    var rows: ui.Element[] = []
+    if draft.mode == MssqlRestoreMode.Files {
+        rows.push(mssql_backup_heading(look, "Files and filegroups to restore"))
+        var parts: ui.Element[] = []
+        for index, part in draft.parts {
+            parts.push(islands.checkbox(look, "mssql-restore-part-{index}", mssql_restore_part_label(part), part.chosen, fn() { mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft { mssql_restore_part_flipped(draft, index) }) }))
+        }
+        if draft.parts.len == 0 {
+            parts.push(ui.text("The target database's files and filegroups are not known yet.").text_color(look.faint))
+        }
+        rows.push(ui.column(ui.div()).gap(islands.step(1.0)).children(parts))
+    }
+    if draft.mode != MssqlRestoreMode.Log {
+        rows.push(mssql_backup_heading(look, "Place the files"))
+        rows.push(mssql_backup_labelled(look, "", mssql_restore_flag(look, pane, "mssql-restore-relocate", "Restore into the server's data and log folders", draft.relocate, fn(mssql_restore_draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+            var next = mssql_restore_draft
+            next.relocate = !mssql_restore_draft.relocate
+            mssql_restore_placed(next)
+        })))
+        if draft.relocate {
+            rows.push(mssql_restore_folder_row(look, state, cx, pane, "mssql-restore-data-folder", "Data folder", draft.data_folder, MssqlRestoreBrowse.DataFolder, fn(mssql_restore_draft: MssqlRestoreDraft, folder: str) -> MssqlRestoreDraft {
+                var next = mssql_restore_draft
+                next.data_folder = folder
+                next
+            }))
+            rows.push(mssql_restore_folder_row(look, state, cx, pane, "mssql-restore-log-folder", "Log folder", draft.log_folder, MssqlRestoreBrowse.LogFolder, fn(mssql_restore_draft: MssqlRestoreDraft, folder: str) -> MssqlRestoreDraft {
+                var next = mssql_restore_draft
+                next.log_folder = folder
+                next
+            }))
+        }
+        rows.push(mssql_backup_heading(look, "Files"))
+        var moves: ui.Element[] = []
+        for index, held in draft.moves {
+            moves.push(mssql_restore_move_row(look, pane, index, held))
+        }
+        if draft.moves.len == 0 {
+            moves.push(ui.text("Choose a backup set to list its files.").text_color(look.faint))
+        }
+        rows.push(ui.column(ui.div()).gap(islands.step(2.0)).children(moves))
+    } else {
+        rows.push(mssql_backup_aside(look, look.faint, "A log restore writes to the files the database already has."))
+    }
+    ui.column(ui.div()).gap(islands.step(2.0)).children(rows)
+}
+
+fn mssql_restore_recovery_note(recovery: MssqlRestoreRecovery) -> str {
+    match recovery {
+        Recover => "Bring the database online once the last backup is restored."
+        NoRecovery => "Leave the database restoring, ready for more backups."
+        Standby => "Leave the database readable, with its undo kept in the standby file."
+    }
+}
+
+fn mssql_restore_tail(look: islands.Theme, state: ui.Signal[Shell], cx: ui.Context, pane: MssqlRestorePane, draft: MssqlRestoreDraft) -> ui.Element[] {
+    var rows: ui.Element[] = [mssql_backup_heading(look, "Tail of the log")]
+    var offered = false
+    match draft.facts {
+        some(facts) => { offered = text.equal_fold(facts.state, "ONLINE") && !mssql.database_simple(facts) }
+        none => {}
+    }
+    if !offered {
+        rows.push(mssql_backup_aside(look, look.faint, "A tail-log backup is offered when the target is an online database that keeps a log."))
+        return rows
+    }
+    rows.push(mssql_backup_labelled(look, "", mssql_restore_flag(look, pane, "mssql-restore-tail", "Back up the tail of the log before restoring", draft.tail, fn(mssql_restore_draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+        var next = mssql_restore_draft
+        next.tail = !mssql_restore_draft.tail
+        next
+    })))
+    if draft.tail {
+        let typed = islands.form_input(look, "mssql-restore-tail-file", draft.tail_file, "File on the server", fn(value: str) { mssql_restore_edited(pane, fn(mssql_restore_draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+            var next = mssql_restore_draft
+            next.tail_file = value
+            next
+        }) }).grow(1.0).min_width(0.0)
+        let choose = islands.button(look, "mssql-restore-tail-browse", "Browse…", islands.ButtonKind.Secondary, fn() { mssql_restore_browsed(state, cx, look, pane, MssqlRestoreBrowse.Tail) })
+        rows.push(mssql_backup_labelled(look, "Tail-log file", ui.row(ui.div()).grow(1.0).items_center().gap(islands.step(2.0)).child(typed).child(choose)))
+    }
+    rows
+}
+
+fn mssql_restore_options_page(look: islands.Theme, state: ui.Signal[Shell], cx: ui.Context, pane: MssqlRestorePane, draft: MssqlRestoreDraft) -> ui.Element {
+    let recoveries = mssql_backup_choice(look, ["mssql-restore-recovery-recover", "mssql-restore-recovery-norecovery", "mssql-restore-recovery-standby"], ["Recover", "Leave restoring", "Standby"], mssql_restore_recovery_index(draft.recovery), fn(index: i64) { mssql_restore_edited(pane, fn(mssql_restore_draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+        var next = mssql_restore_draft
+        next.recovery = mssql_restore_recovery_at(index)
+        next
+    }) })
+    var rows: ui.Element[] = [
+        mssql_backup_heading(look, "Restore options")
+        mssql_backup_labelled(look, "", mssql_restore_flag(look, pane, "mssql-restore-replace", "Overwrite the existing database", draft.replace, fn(mssql_restore_draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+            var next = mssql_restore_draft
+            next.replace = !mssql_restore_draft.replace
+            next
+        }))
+        mssql_backup_labelled(look, "", mssql_restore_flag(look, pane, "mssql-restore-keep-replication", "Keep the replication settings", draft.keep_replication, fn(mssql_restore_draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+            var next = mssql_restore_draft
+            next.keep_replication = !mssql_restore_draft.keep_replication
+            next
+        }))
+        mssql_backup_labelled(look, "", mssql_restore_flag(look, pane, "mssql-restore-keep-cdc", "Keep change data capture", draft.keep_cdc, fn(mssql_restore_draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+            var next = mssql_restore_draft
+            next.keep_cdc = !mssql_restore_draft.keep_cdc
+            next
+        }))
+        mssql_backup_labelled(look, "", mssql_restore_flag(look, pane, "mssql-restore-restricted", "Restrict access to the restored database", draft.restricted, fn(mssql_restore_draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+            var next = mssql_restore_draft
+            next.restricted = !mssql_restore_draft.restricted
+            next
+        }))
+        mssql_backup_heading(look, "When the restore ends")
+        mssql_backup_labelled(look, "Leave the database", recoveries)
+        mssql_backup_aside(look, look.faint, mssql_restore_recovery_note(draft.recovery))
+    ]
+    if draft.recovery == MssqlRestoreRecovery.Standby {
+        let typed = islands.form_input(look, "mssql-restore-standby", draft.standby, "Standby file on the server", fn(value: str) { mssql_restore_edited(pane, fn(mssql_restore_draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+            var next = mssql_restore_draft
+            next.standby = value
+            next
+        }) }).grow(1.0).min_width(0.0)
+        let choose = islands.button(look, "mssql-restore-standby-browse", "Browse…", islands.ButtonKind.Secondary, fn() { mssql_restore_browsed(state, cx, look, pane, MssqlRestoreBrowse.Standby) })
+        rows.push(mssql_backup_labelled(look, "Standby file", ui.row(ui.div()).grow(1.0).items_center().gap(islands.step(2.0)).child(typed).child(choose)))
+    }
+    if draft.mode == MssqlRestoreMode.Database {
+        for row in mssql_restore_tail(look, state, cx, pane, draft) {
+            rows.push(row)
+        }
+    }
+    rows.push(mssql_backup_heading(look, "Reliability"))
+    rows.push(mssql_backup_labelled(look, "", mssql_restore_flag(look, pane, "mssql-restore-close", "Close existing connections to the database", draft.close_connections, fn(mssql_restore_draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+        var next = mssql_restore_draft
+        next.close_connections = !mssql_restore_draft.close_connections
+        next
+    })))
+    rows.push(mssql_backup_labelled(look, "", mssql_restore_flag(look, pane, "mssql-restore-checksum", "Check the backup's checksums", draft.checksum, fn(mssql_restore_draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+        var next = mssql_restore_draft
+        next.checksum = !mssql_restore_draft.checksum
+        next
+    })))
+    rows.push(mssql_backup_labelled(look, "", mssql_restore_flag(look, pane, "mssql-restore-continue", "Continue on error", draft.continue_after_error, fn(mssql_restore_draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+        var next = mssql_restore_draft
+        next.continue_after_error = !mssql_restore_draft.continue_after_error
+        next
+    })))
+    ui.column(ui.div()).gap(islands.step(2.0)).children(rows)
+}
+
+fn mssql_restore_page_body(look: islands.Theme, state: ui.Signal[Shell], cx: ui.Context, pane: MssqlRestorePane, draft: MssqlRestoreDraft) -> ui.Element {
+    match draft.page {
+        General => mssql_restore_general(look, state, cx, pane, draft)
+        Files => mssql_restore_files_page(look, state, cx, pane, draft)
+        Options => mssql_restore_options_page(look, state, cx, pane, draft)
+    }
+}
+
+fn mssql_restore_status(look: islands.Theme, pane: MssqlRestorePane) -> ui.Element {
+    let shown = ui.get(pane.note) ?? return ui.row(ui.div()).id("mssql-restore-status").grow(1.0).min_width(0.0)
+    let colour = if shown.failed { look.danger } else { look.muted }
+    ui.row(ui.div()).id("mssql-restore-status").grow(1.0).min_width(0.0).overflow_hidden().child(ui.text(shown.text).text_color(colour).nowrap().ellipsis())
+}
+
+fn mssql_restore_recoverable(draft: MssqlRestoreDraft) -> bool {
+    match draft.facts {
+        some(facts) => text.equal_fold(facts.state, "RESTORING")
+        none => false
+    }
+}
+
+fn mssql_restore_header(look: islands.Theme, state: ui.Signal[Shell], pane: MssqlRestorePane, draft: MssqlRestoreDraft, window: ui.Window) -> ui.Element {
+    let pages = mssql_backup_choice(look, ["mssql-restore-page-general", "mssql-restore-page-files", "mssql-restore-page-options"], ["General", "Files", "Options"], mssql_restore_page_index(draft.page), fn(index: i64) { mssql_restore_page_picked(pane, index) })
+    var parts: ui.Element[] = [pages, mssql_restore_status(look, pane)]
+    if mssql_restore_recoverable(draft) {
+        parts.push(islands.button(look, "mssql-restore-recover", "Recover now", islands.ButtonKind.Secondary, fn() { mssql_restore_recovered(state, pane, window) }))
+    }
+    parts.push(islands.button(look, "mssql-restore-verify", "Verify", islands.ButtonKind.Secondary, fn() { mssql_restore_verified(state, pane) }))
+    parts.push(islands.button(look, "mssql-restore-script", "Script", islands.ButtonKind.Secondary, fn() { mssql_restore_scripted(state, pane) }))
+    parts.push(islands.button(look, "mssql-restore-run", "Restore", islands.ButtonKind.Primary, fn() { mssql_restore_run(state, pane, window) }))
+    let content = ui.row(ui.div()).grow(1.0).items_center().gap(islands.step(3.0)).padding_xy(islands.step(4.0), 0.0).children(parts)
+    islands.band(look, content)
+}
+
+fn mssql_restore_preview(look: islands.Theme, draft: MssqlRestoreDraft) -> ui.Element {
+    let built = mssql_restore_built(draft)
+    var shown = ui.text("").text_color(look.warn).wrapping()
+    match built.restore {
+        some(restore) => {
+            shown = ui.text(mssql_backup_script(mssql.restore_statements(restore))).font_family(islands.code_font).wrapping()
+        }
+        none => {
+            shown = ui.text(built.problem ?? "").text_color(look.warn).wrapping()
+        }
+    }
+    ui.column(ui.div()).id("mssql-restore-preview").width(mssql_restore_preview_width).shrink(0.0).overflow_y_scroll().padding(islands.step(4.0)).border_left(1.0).border_color(look.border).background(look.control).child(shown).scrollbar(islands.scrollbars(look))
+}
+
+fn mssql_restore_menu_items(state: ui.Signal[Shell], pane: MssqlRestorePane, draft: MssqlRestoreDraft, which: i64) -> islands.MenuItem[] {
+    var items: islands.MenuItem[] = []
+    if which == mssql_restore_source_menu {
+        for name in draft.sources {
+            items.push(islands.plain(name, "database", fn() { mssql_restore_source_picked(state, pane, name) }))
+        }
+    }
+    if which == mssql_restore_target_menu {
+        for held in draft.databases {
+            let name = held.name
+            items.push(islands.plain(name, "database", fn() { mssql_restore_target_edited(state, pane, name) }))
+        }
+    }
+    if which == mssql_restore_mark_menu {
+        for index, mark in draft.marks {
+            items.push(islands.plain(mssql_restore_mark_label(mark), "bookmark", fn() { mssql_restore_replanned(state, pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+                var next = draft
+                next.mark = index
+                next
+            }) }))
+        }
+    }
+    if which == mssql_restore_credential_menu {
+        items.push(islands.plain(mssql_restore_credential_default, "key-round", fn() { mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft { mssql_restore_credential_set(draft, none) }) }))
+        for name in draft.credentials {
+            items.push(islands.plain(name, "key-round", fn() { mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft { mssql_restore_credential_set(draft, some(name)) }) }))
+        }
+    }
+    if which == mssql_restore_device_menu {
+        for name in draft.devices {
+            items.push(islands.plain(name, "hard-drive", fn() { mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft { mssql_restore_medium_pushed(draft, mssql.Medium.Device(name)) }) }))
+        }
+    }
+    items
+}
+
+fn mssql_restore_credential_set(draft: MssqlRestoreDraft, credential: str?) -> MssqlRestoreDraft {
+    var next = draft
+    next.credential = credential
+    next
+}
+
+fn mssql_restore_menu_elements(look: islands.Theme, state: ui.Signal[Shell], pane: MssqlRestorePane, draft: MssqlRestoreDraft) -> ui.Element[] {
+    var elements: ui.Element[] = []
+    for which, menu in ui.get(pane.menus) {
+        elements.push(islands.menu_element(look, menu, mssql_restore_menu_items(state, pane, draft, which)))
+    }
+    elements
+}
+
+fn mssql_restore_body(state: ui.Signal[Shell], cx: ui.Context, pane: MssqlRestorePane, look: islands.Theme, window: ui.Window) -> ui.Element {
+    let draft = ui.get(pane.draft)
+    let form = ui.column(ui.div()).id("mssql-restore-form").grow(1.0).min_width(0.0).overflow_y_scroll().padding(islands.step(4.0)).child(mssql_restore_page_body(look, state, cx, pane, draft)).scrollbar(islands.scrollbars(look))
+    let panes = ui.row(ui.div()).grow(1.0).min_height(0.0).overflow_hidden().child(form).child(mssql_restore_preview(look, draft))
+    var parts: ui.Element[] = [mssql_restore_header(look, state, pane, draft, window), panes]
+    for menu in mssql_restore_menu_elements(look, state, pane, draft) {
+        parts.push(menu)
+    }
+    ui.column(ui.div()).id(mssql_restore_body_id).relative().grow(1.0).min_width(0.0).overflow_hidden().children(parts)
+}
+
+fn mssql_restore_window(state: ui.Signal[Shell], pane: MssqlRestorePane, window: ui.Window) -> ui.Element {
+    let shell = ui.get(state)
+    let look = islands.theme(shell.scheme)
+    let cx = ui.window_context(window)
+    let closed = fn() { ui.close_window(window) }
+    let body = mssql_restore_body(state, cx, pane, look, window).focusable().on_key(islands.escape_key(closed))
+    islands.tool_window(cx, look, shell.art, shell.scheme, pane.title, brand(look, shell), body)
+}
+
+/// The view of a Restore window over `pane`.
+pub fn mssql_restore_view(state: ui.Signal[Shell], pane: MssqlRestorePane) -> fn(ui.Window) -> ui.Element {
+    fn(window: ui.Window) -> ui.Element { mssql_restore_window(state, pane, window) }
+}

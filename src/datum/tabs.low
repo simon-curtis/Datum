@@ -1,0 +1,788 @@
+import app
+import core
+import editor
+import islands = std/ui/islands
+import plan
+import profiles
+import rope
+import sql
+import std/filepath
+import std/slices
+import std/text
+import std/ui
+
+const untitled_stem: str = "SQLQuery"
+const untitled_extension: str = ".sql"
+const target_separator: str = " · "
+const closed_kept: i64 = 20
+const recent_files_kept: i64 = 50
+const cycle_window_ms: i64 = 1000
+
+pub struct Target {
+    pub id: str
+    pub label: str
+    pub kind: profiles.Kind
+    pub database: str?
+}
+
+pub struct Settle {
+    pub settling: bool = false
+}
+
+pub struct Tab {
+    pub id: i64
+    pub document: app.Document
+    pub target: Target?
+    pub text: rope.Rope
+    pub lines: sql.LineInfo[]
+    pub batches: i64 = 1
+    pub dirty: bool = false
+    pub saving: bool = false
+    pub resave: bool = false
+    pub untabifying: bool = false
+    pub results_hidden: bool = false
+    pub revision: u64 = 0
+    pub settle: *Settle
+    pub trail: *CursorTrail
+    pub history: *editor.History
+    pub output: *core.Output
+    pub run: Run? = none
+    pub notice: str? = none
+    pub scratch: Scratch? = none
+    pub expansion: editor.Selection[] = []
+    pub occurrence: Occurrence = Occurrence {}
+    pub transactions: Transactions = Transactions {}
+    pub plan_options: plan.Options = plan.Options {}
+    pub problems: ProblemSet = ProblemSet {}
+    pub watch: *ProblemWatch
+    pub annotations: Annotations = Annotations {}
+    pub annotate_watch: *AnnotateWatch
+    pub disk: DiskCheck = DiskCheck {}
+    pub flash: LineFlash? = none
+}
+
+/// The lines, first to last and counted from zero, that flash in the editor from `started` on the window's clock, after a click on a Messages entry.
+pub struct LineFlash {
+    pub first: i64
+    pub last: i64
+    pub started: i64
+}
+
+pub struct TabInsertion {
+    pub id: i64
+    pub after: bool
+}
+
+/// What reopening a closed tab needs: the file it held, or for an untitled query its title, text and connection.
+pub struct ClosedTab {
+    pub path: str?
+    pub title: str
+    pub body: str
+    pub target: Target?
+}
+
+/// A run of Ctrl+Tab presses: the tabs in the order the run started with, where in it the last press landed, and when.
+pub struct TabCycle {
+    pub order: i64[]
+    pub at: i64
+    pub stamp: i64
+}
+
+pub struct Tabs {
+    pub items: Tab[] = []
+    pub active: i64 = 0
+    pub used: i64[] = []
+    pub closed: ClosedTab[] = []
+    pub recent_files: str[] = []
+    pub cycle: TabCycle? = none
+    pub last_id: i64 = 0
+    pub recent: Target? = none
+    pub insertion: TabInsertion? = none
+    pub menu: i64 = 0
+    pub changes: ChangesTab = ChangesTab {}
+}
+
+pub fn target_of(profile: profiles.Profile) -> Target {
+    let database: str? = if profile.database.len > 0 { profile.database } else { none }
+    Target { id: profile.id, label: profiles.profile_label(profile), kind: profile.kind, database }
+}
+
+/// Whether two targets point at the same connection and database.
+pub fn target_same(current: Target?, target: Target?) -> bool {
+    let left = current ?? return target == none
+    let right = target ?? return false
+    left.id == right.id && left.kind == right.kind && left.database == right.database
+}
+
+pub fn target_label(target: Target) -> str {
+    match target.database {
+        some(database) => "{target.label}{target_separator}{database}"
+        none => target.label
+    }
+}
+
+pub fn target_dialect(target: Target?) -> sql.Dialect {
+    match target {
+        some(chosen) => {
+            if chosen.kind == profiles.Kind.Postgres {
+                return sql.Dialect.Postgres
+            }
+            sql.Dialect.TSql
+        }
+        none => sql.Dialect.TSql
+    }
+}
+
+pub fn tab_dialect(tab: Tab) -> sql.Dialect {
+    target_dialect(tab.target)
+}
+
+pub fn untitled_title(number: i64) -> str {
+    "{untitled_stem}{number}{untitled_extension}"
+}
+
+fn untitled_number(title: str) -> i64? {
+    let rest = text.strip_prefix(title, untitled_stem) ?? return none
+    let digits = text.strip_suffix(rest, untitled_extension) ?? return none
+    let number = text.parse_uint(digits, 10) or return none
+    number
+}
+
+fn tabs_titled(tabs: Tabs, title: str) -> bool {
+    for tab in tabs.items {
+        if tab.document.title == title {
+            return true
+        }
+    }
+    false
+}
+
+/// Why the untitled tab `id` cannot take `title`, or none when it can.
+pub fn tabs_title_refusal(tabs: Tabs, id: i64, title: str) -> str? {
+    if title.len == 0 {
+        return files_name_needed
+    }
+    if !files_valid_name(title) {
+        return "{title} is not a valid file name."
+    }
+    for tab in tabs.items {
+        if tab.id != id && text.equal_fold(tab.document.title, title) {
+            return "{title} is already open."
+        }
+    }
+    none
+}
+
+pub fn tabs_retitled(tabs: Tabs, id: i64, title: str) -> Tabs {
+    let index = tabs_index_of(tabs, id) ?? return tabs
+    let next = tabs
+    var tab = next.items[index]
+    tab.document.title = title
+    next.items[index] = tab
+    next
+}
+
+fn untitled_free(tabs: Tabs) -> i64 {
+    let last = tabs.items.len + 1
+    for number in 1..last {
+        if !tabs_titled(tabs, untitled_title(number)) {
+            return number
+        }
+    }
+    last
+}
+
+fn untitled_highest(tabs: Tabs) -> i64 {
+    var highest = 0
+    for tab in tabs.items {
+        let number = match tab.document.path {
+            some(_) => 0
+            none => untitled_number(tab.document.title) ?? 0
+        }
+        if number > highest {
+            highest = number
+        }
+    }
+    highest
+}
+
+pub fn batches_in(lines: sql.LineInfo[]) -> i64 {
+    var count = 1
+    for info in lines {
+        if info.separator {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn tab_new(id: i64, document: app.Document, body: str, target: Target?) -> Tab {
+    let text = rope.from_str(body)
+    let lines = tab_indexed(text, target_dialect(target))
+    let checker = sql.checker()
+    let watch = new(ProblemWatch { checker })
+    Tab { id, document, target, text, lines, batches: batches_in(lines), settle: new(Settle {}), trail: new(CursorTrail {}), history: new(editor.new_history()), output: core.new_output(), watch, annotate_watch: new(AnnotateWatch {}) }
+}
+
+pub fn tabs_has(tabs: Tabs) -> bool {
+    tabs.items.len > 0
+}
+
+pub fn tabs_active(tabs: Tabs) -> Tab? {
+    if tabs.changes.shown || tabs.active < 0 || tabs.active >= tabs.items.len {
+        return none
+    }
+    tabs.items[tabs.active]
+}
+
+pub fn tabs_added(tabs: Tabs, document: app.Document, body: str, target: Target?) -> Tabs {
+    var next = tabs
+    next.last_id += 1
+    next.used = tabs_visited(tabs, next.last_id)
+    next.cycle = none
+    next.items.push(tab_new(next.last_id, document, body, target))
+    next.active = next.items.len - 1
+    next.changes.shown = false
+    match target {
+        some(chosen) => {
+            next.recent = chosen
+        }
+        none => {}
+    }
+    match document.path {
+        some(path) => tabs_file_recorded(next, path)
+        none => next
+    }
+}
+
+pub fn tabs_opened(tabs: Tabs, document: app.Document, body: str, environment: Target?) -> Tabs {
+    match document.path {
+        some(path) => {
+            match tabs_position_of(tabs, path) {
+                some(index) => return tabs_file_recorded(tabs_selected(tabs, index), path)
+                none => {}
+            }
+        }
+        none => {}
+    }
+    tabs_added(tabs, document, body, environment ?? tabs.recent)
+}
+
+fn path_same(left: str, right: str) -> bool {
+    text.equal_fold(filepath.clean(left), filepath.clean(right))
+}
+
+/// The files opened most recently first, led by `paths` and followed by those of `older` not among them, up to the number kept.
+pub fn recent_files_merged(paths: str[], older: str[]) -> str[] {
+    var merged: str[] = []
+    for candidate in paths {
+        merged.recent_file_pushed(candidate)
+    }
+    for candidate in older {
+        merged.recent_file_pushed(candidate)
+    }
+    merged
+}
+
+fn recent_file_pushed(mut merged: str[], candidate: str) {
+    if merged.len >= recent_files_kept {
+        return
+    }
+    for kept in merged {
+        if path_same(kept, candidate) {
+            return
+        }
+    }
+    merged.push(candidate)
+}
+
+pub fn tabs_file_recorded(tabs: Tabs, path: str) -> Tabs {
+    var next = tabs
+    next.recent_files = recent_files_merged([path], tabs.recent_files)
+    next
+}
+
+pub fn tabs_untitled(tabs: Tabs, body: str, target: Target?) -> Tabs {
+    let opened = app.untitled_document(untitled_title(untitled_free(tabs)), body)
+    tabs_added(tabs, opened.document, body, target)
+}
+
+pub fn tabs_new_query(tabs: Tabs) -> Tabs {
+    tabs_untitled(tabs, "", tabs.recent)
+}
+
+fn tabs_landed(tabs: Tabs, index: i64) -> Tabs {
+    var next = tabs
+    next.changes.shown = false
+    if tabs.items.len == 0 {
+        next.active = 0
+        return next
+    }
+    next.active = match index {
+        < 0 => 0
+        >= tabs.items.len => tabs.items.len - 1
+        _ => index
+    }
+    next
+}
+
+pub fn tabs_selected(tabs: Tabs, index: i64) -> Tabs {
+    var next = tabs_landed(tabs, index)
+    next.cycle = none
+    if tabs.items.len > 0 {
+        next.used = tabs_visited(tabs, tabs.items[next.active].id)
+    }
+    next
+}
+
+fn tab_closed_record(tab: Tab) -> ClosedTab {
+    let body = if tab.document.path == none { tab_body(tab) } else { "" }
+    ClosedTab { path: tab.document.path, title: tab.document.title, body, target: tab.target }
+}
+
+fn tabs_closed_remembered(closed: ClosedTab[], tab: Tab) -> ClosedTab[] {
+    var kept = closed
+    kept.push(tab_closed_record(tab))
+    if kept.len <= closed_kept {
+        return kept
+    }
+    var recent: ClosedTab[] = []
+    for position, record in kept {
+        if position >= kept.len - closed_kept {
+            recent.push(record)
+        }
+    }
+    recent
+}
+
+pub fn tabs_closed(tabs: Tabs, index: i64) -> Tabs {
+    if index < 0 || index >= tabs.items.len {
+        return tabs
+    }
+    var next = tabs
+    var kept: Tab[] = []
+    for position, tab in tabs.items {
+        if position != index {
+            kept.push(tab)
+        }
+    }
+    next.items = kept
+    next.used = tabs_without(tabs.used, tabs.items[index].id)
+    next.closed = tabs_closed_remembered(tabs.closed, tabs.items[index])
+    next.cycle = none
+    next.changes.shown = false
+    if tabs.active > index || tabs.active == kept.len {
+        next.active = if tabs.active > 0 { tabs.active - 1 } else { 0 }
+    }
+    next
+}
+
+/// The tab closed most recently, or none when nothing was closed.
+pub fn tabs_last_closed(tabs: Tabs) -> ClosedTab? {
+    if tabs.closed.len == 0 {
+        return none
+    }
+    tabs.closed[tabs.closed.len - 1]
+}
+
+/// The tabs with the one closed most recently taken off the closed list.
+pub fn tabs_closed_dropped(tabs: Tabs) -> Tabs {
+    var next = tabs
+    var kept: ClosedTab[] = []
+    for position, record in tabs.closed {
+        if position < tabs.closed.len - 1 {
+            kept.push(record)
+        }
+    }
+    next.closed = kept
+    next
+}
+
+fn tabs_without(ids: i64[], id: i64) -> i64[] {
+    var kept: i64[] = []
+    for existing in ids {
+        if existing != id {
+            kept.push(existing)
+        }
+    }
+    kept
+}
+
+fn tabs_visited(tabs: Tabs, id: i64) -> i64[] {
+    var order: i64[] = [id]
+    if tabs.active >= 0 && tabs.active < tabs.items.len && tabs.items[tabs.active].id != id {
+        order.push(tabs.items[tabs.active].id)
+    }
+    for existing in tabs.used {
+        if !slices.contains(order, existing) {
+            order.push(existing)
+        }
+    }
+    order
+}
+
+/// The ids of the open tabs from the one showing to the one used longest ago.
+pub fn tabs_recent(tabs: Tabs) -> i64[] {
+    var order: i64[] = []
+    if tabs.active >= 0 && tabs.active < tabs.items.len {
+        order.push(tabs.items[tabs.active].id)
+    }
+    for id in tabs.used {
+        if tabs_index_of(tabs, id) != none && !slices.contains(order, id) {
+            order.push(id)
+        }
+    }
+    for tab in tabs.items {
+        if !slices.contains(order, tab.id) {
+            order.push(tab.id)
+        }
+    }
+    order
+}
+
+fn tabs_cycle_order(tabs: Tabs, now: i64) -> TabCycle {
+    match tabs.cycle {
+        some(run) => {
+            if now - run.stamp <= cycle_window_ms && run.order.len == tabs.items.len {
+                return run
+            }
+        }
+        none => {}
+    }
+    TabCycle { order: tabs_recent(tabs), at: 0, stamp: now }
+}
+
+/// Moves to the next tab in order of use for a step of 1, or the previous for -1. Presses within a second of each other keep walking the order the run began with, so the tabs passed over are not counted as used.
+pub fn tabs_cycled(tabs: Tabs, step: i64, now: i64) -> Tabs {
+    let count = tabs.items.len
+    if count < 2 {
+        return tabs
+    }
+    let run = tabs_cycle_order(tabs, now)
+    let at = ((run.at + step) % count + count) % count
+    let index = tabs_index_of(tabs, run.order[at]) ?? return tabs
+    var next = tabs_landed(tabs, index)
+    next.cycle = TabCycle { order: run.order, at, stamp: now }
+    next
+}
+
+/// Moves to the tab `step` places along the strip, wrapping at its ends.
+pub fn tabs_stepped(tabs: Tabs, step: i64) -> Tabs {
+    let count = tabs.items.len
+    if count < 2 {
+        return tabs
+    }
+    tabs_selected(tabs, ((tabs.active + step) % count + count) % count)
+}
+
+pub fn tabs_moved(tabs: Tabs, from: i64, to: i64) -> Tabs {
+    let count = tabs.items.len
+    if from == to || from < 0 || to < 0 || from >= count || to >= count {
+        return tabs
+    }
+    let moving = tabs.items[from]
+    var rest: Tab[] = []
+    for position, tab in tabs.items {
+        if position != from {
+            rest.push(tab)
+        }
+    }
+    var ordered: Tab[] = []
+    for position, tab in rest {
+        if position == to {
+            ordered.push(moving)
+        }
+        ordered.push(tab)
+    }
+    if to >= rest.len {
+        ordered.push(moving)
+    }
+    var next = tabs
+    next.items = ordered
+    next.active = 0
+    if tabs.active >= 0 && tabs.active < count {
+        let current = tabs.items[tabs.active]
+        for position, tab in ordered {
+            if tab.id == current.id {
+                next.active = position
+            }
+        }
+    }
+    next
+}
+
+pub fn tabs_index_of(tabs: Tabs, id: i64) -> i64? {
+    for index, tab in tabs.items {
+        if tab.id == id {
+            return index
+        }
+    }
+    none
+}
+
+pub fn tabs_insertion_at(tabs: Tabs, target: TabInsertion?) -> Tabs {
+    var next = tabs
+    next.insertion = target
+    next
+}
+
+pub fn tabs_menu_for(tabs: Tabs, id: i64) -> Tabs {
+    var next = tabs
+    next.menu = id
+    next
+}
+
+pub fn tabs_dropped(tabs: Tabs, dragged: i64, beside: TabInsertion?) -> Tabs {
+    var next = tabs
+    next.insertion = none
+    let from = tabs_index_of(tabs, dragged) ?? return next
+    var to = tabs.items.len - 1
+    match beside {
+        some(target) => {
+            match tabs_index_of(tabs, target.id) {
+                some(anchor) => {
+                    let slot = if target.after { anchor + 1 } else { anchor }
+                    to = if slot > from { slot - 1 } else { slot }
+                }
+                none => {}
+            }
+        }
+        none => {}
+    }
+    tabs_moved(next, from, to)
+}
+
+pub fn tabs_shifted(tabs: Tabs, step: i64) -> Tabs {
+    tabs_moved(tabs, tabs.active, tabs.active + step)
+}
+
+pub fn tabs_targeted(tabs: Tabs, target: Target) -> Tabs {
+    var next = tabs
+    next.recent = target
+    if tabs.active < 0 || tabs.active >= tabs.items.len {
+        return next
+    }
+    var tab = tabs.items[tabs.active]
+    let before = tab_dialect(tab)
+    tab.target = target
+    if target_dialect(target) != before {
+        tab.lines = tab_indexed(tab.text, target_dialect(target))
+        tab.batches = batches_in(tab.lines)
+        tab.annotate_watch.brows_read = false
+    }
+    tabs_replaced(next, tabs.active, tab)
+}
+
+pub fn tabs_position_of(tabs: Tabs, path: str) -> i64? {
+    for index, tab in tabs.items {
+        match tab.document.path {
+            some(existing) => {
+                if path_same(existing, path) {
+                    return index
+                }
+            }
+            none => {}
+        }
+    }
+    none
+}
+
+pub fn tabs_places(tabs: Tabs) -> str?[] {
+    var paths: str?[] = []
+    for tab in tabs.items {
+        paths.push(tab.document.path)
+    }
+    app.distinguish(paths)
+}
+
+pub fn tabs_find(tabs: Tabs, id: i64) -> Tab? {
+    for tab in tabs.items {
+        if tab.id == id {
+            return tab
+        }
+    }
+    none
+}
+
+pub fn tabs_text_edited(tabs: Tabs, id: i64, edit: ui.TextEdit, before: editor.Selection) -> Tabs {
+    for index, tab in tabs.items {
+        if tab.id == id {
+            return tabs_replaced(tabs, index, tab_edited(tab, edit, before))
+        }
+    }
+    tabs
+}
+
+pub fn tabs_text_edited_all(tabs: Tabs, id: i64, batch: ui.TextEdit[], before: editor.Selection[]) -> Tabs {
+    for index, tab in tabs.items {
+        if tab.id == id {
+            return tabs_replaced(tabs, index, tab.tab_edited_all(batch, before))
+        }
+    }
+    tabs
+}
+
+pub fn tabs_changed(tabs: Tabs, id: i64, change: fn(Tab) -> Tab) -> Tabs {
+    for index, tab in tabs.items {
+        if tab.id == id {
+            return tabs_replaced(tabs, index, change(tab))
+        }
+    }
+    tabs
+}
+
+fn tabs_replaced(tabs: Tabs, index: i64, tab: Tab) -> Tabs {
+    var next = tabs
+    var items: Tab[] = []
+    for at, existing in tabs.items {
+        items.push(if at == index { tab } else { existing })
+    }
+    next.items = items
+    next
+}
+
+pub fn tabs_ran(tabs: Tabs, now: i64, batches: i64) -> Tabs {
+    if tabs.active < 0 || tabs.active >= tabs.items.len {
+        return tabs
+    }
+    var tab = tabs.items[tabs.active]
+    tab.output = core.new_output()
+    tab.run = Run { started: now, batches }
+    tab.notice = none
+    tabs_replaced(tabs, tabs.active, tab)
+}
+
+fn tab_finished(tab: Tab) -> bool {
+    let summary = core.with_log(tab.output, core.log_summary)
+    match summary.outcome {
+        some(_) => true
+        none => false
+    }
+}
+
+pub fn tabs_observed(tabs: Tabs, id: i64, output: *core.Output, now: i64) -> Tabs {
+    for index, tab in tabs.items {
+        if tab.id != id || tab.output != output {
+            continue
+        }
+        let run = tab.run ?? continue
+        if run.elapsed != none || !tab.tab_finished() {
+            return tabs
+        }
+        var changed = tab
+        var timed = run
+        timed.elapsed = now - run.started
+        changed.run = timed
+        return tabs_replaced(tabs, index, changed)
+    }
+    tabs
+}
+
+pub fn tabs_viewing(tabs: Tabs, view: OutputView) -> Tabs {
+    if tabs.active < 0 || tabs.active >= tabs.items.len {
+        return tabs
+    }
+    var tab = tabs.items[tabs.active]
+    var run = tab.run ?? return tabs
+    run.view = view
+    tab.run = run
+    tabs_replaced(tabs, tabs.active, tab)
+}
+
+/// Flashes in the active tab, from `now`, the lines the Messages entry `entry` points at from line `line` counted from one.
+pub fn tabs_flashed(tabs: Tabs, entry: core.Entry, line: i64, now: i64) -> Tabs {
+    if tabs.active < 0 || tabs.active >= tabs.items.len {
+        return tabs
+    }
+    var tab = tabs.items[tabs.active]
+    let run = tab.run ?? return tabs
+    tab.flash = run_flash(run, entry, line, tab, now)
+    tabs_replaced(tabs, tabs.active, tab)
+}
+
+pub fn tabs_set_stepped(tabs: Tabs, step: i64, sets: i64) -> Tabs {
+    if tabs.active < 0 || tabs.active >= tabs.items.len || sets < 1 {
+        return tabs
+    }
+    var tab = tabs.items[tabs.active]
+    var run = tab.run ?? return tabs
+    let moved = run.set + step
+    run.set = match moved {
+        < 0 => 0
+        >= sets => sets - 1
+        _ => moved
+    }
+    run.grid = islands.sheet_state()
+    tab.run = run
+    tabs_replaced(tabs, tabs.active, tab)
+}
+
+fn clamped(value: f32, most: f32) -> f32 {
+    if value < 0.0 {
+        return 0.0
+    }
+    if value > most {
+        return most
+    }
+    value
+}
+
+pub fn tabs_grid_edited(tabs: Tabs, change: fn(islands.SheetState) -> islands.SheetState) -> Tabs {
+    if tabs.active < 0 || tabs.active >= tabs.items.len {
+        return tabs
+    }
+    var tab = tabs.items[tabs.active]
+    var run = tab.run ?? return tabs
+    run.grid = change(run.grid)
+    tab.run = run
+    tabs_replaced(tabs, tabs.active, tab)
+}
+
+/// The tabs with the active run changed by `change`.
+pub fn tabs_run_changed(tabs: Tabs, change: fn(Run) -> Run) -> Tabs {
+    if tabs.active < 0 || tabs.active >= tabs.items.len {
+        return tabs
+    }
+    var tab = tabs.items[tabs.active]
+    let run = tab.run ?? return tabs
+    tab.run = some(change(run))
+    tabs_replaced(tabs, tabs.active, tab)
+}
+
+/// The tabs with the editing state of run `started` on tab `id` set, unless that tab has since run something else: an answer for an earlier run changes nothing.
+pub fn tabs_editing_set(tabs: Tabs, id: i64, output: *core.Output, started: i64, editing: Editing) -> Tabs {
+    for index, tab in tabs.items {
+        if tab.id != id || tab.output != output {
+            continue
+        }
+        var run = tab.run ?? return tabs
+        if run.started != started {
+            return tabs
+        }
+        run.editing = some(editing)
+        var changed = tab
+        changed.run = some(run)
+        return tabs_replaced(tabs, index, changed)
+    }
+    tabs
+}
+
+pub fn tabs_messages_scrolled(tabs: Tabs, delta: f32, entries: i64) -> Tabs {
+    if tabs.active < 0 || tabs.active >= tabs.items.len {
+        return tabs
+    }
+    var tab = tabs.items[tabs.active]
+    var run = tab.run ?? return tabs
+    run.messages_top = clamped(run.messages_top + delta, f32(entries - 1) * output_row)
+    tab.run = run
+    tabs_replaced(tabs, tabs.active, tab)
+}
+
+pub fn tabs_noticed(tabs: Tabs, message: str?) -> Tabs {
+    if tabs.active < 0 || tabs.active >= tabs.items.len {
+        return tabs
+    }
+    var tab = tabs.items[tabs.active]
+    tab.notice = message
+    tabs_replaced(tabs, tabs.active, tab)
+}

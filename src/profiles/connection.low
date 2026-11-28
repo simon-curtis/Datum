@@ -1,0 +1,156 @@
+import app
+import mssql
+import pg
+import std/slices
+import std/text
+
+pub const connection_variable = "DATUM_CONNECTION"
+
+const default_sql_server_database = "master"
+
+pub enum Kind {
+    SqlServer
+    Postgres
+}
+
+pub enum Endpoint {
+    SqlServer(target: mssql.Target)
+    Postgres(target: pg.Target, label: str)
+}
+
+pub struct Connection {
+    pub endpoint: Endpoint
+    pub colour: str
+    pub read_only: bool
+    pub profile: str?
+}
+
+pub fn kind_name(kind: Kind) -> str {
+    match kind {
+        SqlServer => "sql-server"
+        Postgres => "postgres"
+    }
+}
+
+pub fn kind_named(name: str) -> Kind? {
+    match name {
+        "sql-server" => Kind.SqlServer
+        "postgres" => Kind.Postgres
+        _ => none
+    }
+}
+
+pub fn kind_default_schema(kind: Kind) -> str {
+    match kind {
+        SqlServer => "dbo"
+        Postgres => "public"
+    }
+}
+
+fn endpoint_read_only(endpoint: Endpoint) -> bool {
+    match endpoint {
+        SqlServer(target) => target.read_only
+        Postgres(target, _) => pg.target_read_only(target)
+    }
+}
+
+pub fn connection_new(endpoint: Endpoint, colour: str, profile: str?) -> Connection {
+    Connection { endpoint, colour, read_only: endpoint_read_only(endpoint), profile }
+}
+
+fn refusal(reason: str) -> app.SettingsError {
+    app.SettingsError.Message(reason)
+}
+
+fn is_postgres_url(source: str) -> bool {
+    text.starts_with(source, "postgres://") || text.starts_with(source, "postgresql://")
+}
+
+fn postgres_connection(source: str) -> Connection ! app.SettingsError {
+    let conninfo = pg.conninfo_parse(source) catch {
+        Invalid(reason) => fail refusal(reason)
+    }
+    let endpoint = Endpoint.Postgres(pg.target_new(source), pg.conninfo_label(conninfo))
+    connection_new(endpoint, "", none)
+}
+
+fn application_intent(value: str) -> bool ! app.SettingsError {
+    match text.lower(value) {
+        "readonly" => true
+        "readwrite" => false
+        _ => fail refusal("{value} is not an ApplicationIntent; use ReadOnly or ReadWrite")
+    }
+}
+
+fn sql_server_connection(source: str) -> Connection ! app.SettingsError {
+    var server = ""
+    var database = default_sql_server_database
+    var user = ""
+    var password = ""
+    var read_only = false
+    for pair in text.split_str(source, ";") {
+        let part = text.trim(pair)
+        if part.len == 0 {
+            continue
+        }
+        let split = text.cut(part, "=")
+        if !split.found {
+            fail refusal("{part} is not a key=value pair")
+        }
+        let value = text.trim(split.after)
+        let key = text.lower(text.trim(split.before))
+        if slices.contains(["server", "data source", "address"], key) {
+            server = value
+        } else if slices.contains(["database", "initial catalog"], key) {
+            database = value
+        } else if slices.contains(["user", "user id", "uid"], key) {
+            user = value
+        } else if slices.contains(["password", "pwd"], key) {
+            password = value
+        } else if slices.contains(["applicationintent", "application intent"], key) {
+            read_only = application_intent(value)?
+        } else {
+            fail refusal("{key} is not a supported connection setting")
+        }
+    }
+    if server.len == 0 || user.len == 0 {
+        fail refusal("the connection needs Server and User")
+    }
+    let target = mssql.Target { server, database, user, password, read_only }
+    connection_new(Endpoint.SqlServer(target), "", none)
+}
+
+pub fn connection_parse(source: str) -> Connection ! app.SettingsError {
+    let trimmed = text.trim(source)
+    if is_postgres_url(trimmed) {
+        return postgres_connection(trimmed)
+    }
+    sql_server_connection(trimmed)?
+}
+
+pub fn connection_kind(connection: Connection) -> Kind {
+    match connection.endpoint {
+        SqlServer(_) => Kind.SqlServer
+        Postgres(_, _) => Kind.Postgres
+    }
+}
+
+pub fn connection_label(connection: Connection) -> str {
+    match connection.endpoint {
+        SqlServer(target) => "{target.user}@{target.server}"
+        Postgres(_, label) => label
+    }
+}
+
+fn retargeted_conninfo(target: pg.Target, database: str) -> str {
+    let conninfo = pg.conninfo_parse(target.conninfo) or return target.conninfo
+    pg.conninfo_text(pg.conninfo_with_database(conninfo, database))
+}
+
+pub fn connection_with_database(connection: Connection, database: str) -> Connection {
+    let endpoint = match connection.endpoint {
+        SqlServer(target) => Endpoint.SqlServer(mssql.Target { server: target.server, database, user: target.user, password: target.password, read_only: target.read_only })
+        Postgres(target, label) => Endpoint.Postgres(pg.Target { conninfo: retargeted_conninfo(target, database), setup: target.setup }, label)
+    }
+    Connection { endpoint, colour: connection.colour, read_only: connection.read_only, profile: connection.profile }
+}

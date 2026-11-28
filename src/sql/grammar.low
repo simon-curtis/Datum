@@ -1,0 +1,232 @@
+enum Starter {
+    Nothing
+    Select
+    With
+    Insert
+    Update
+    Delete
+    Merge
+}
+
+struct Resume {
+    at: i64
+    problems: i64
+}
+
+fn grammar_problems(collector: *GrammarCollector) -> Problem[] {
+    var found = collector.problems
+    if collector.tokens.len == 0 {
+        return found
+    }
+    let grammar = new(Grammar { dialect: collector.dialect, tokens: collector.tokens, at: 0, bail: false, problems: [] })
+    if collector.dialect == Dialect.TSql {
+        grammar.check_batch_statements()
+    } else {
+        grammar.check_unit_statement()
+    }
+    for problem in grammar.problems {
+        found.push(problem)
+    }
+    found
+}
+
+fn grammar_drain(collector: *GrammarCollector) {
+    if collector.dialect != Dialect.TSql || collector.tokens.len < collector.drain_at {
+        return
+    }
+    let grammar = new(Grammar { dialect: collector.dialect, tokens: collector.tokens, at: 0, bail: false, problems: [] })
+    let resume = grammar.check_batch_statements()
+    if resume.at == 0 {
+        collector.drain_at = collector.tokens.len * 2
+        return
+    }
+    for index in 0..resume.problems {
+        collector.problems.push(grammar.problems[index])
+    }
+    var kept: GrammarToken[] = []
+    for index in resume.at..collector.tokens.len {
+        kept.push(collector.tokens[index])
+    }
+    collector.tokens = kept
+    collector.drain_at = kept.len + grammar_drain_tokens
+}
+
+fn check_unit_statement(grammar: *Grammar) {
+    if starter_at(grammar, 0) != Starter.Nothing {
+        grammar.parse_statement()
+    }
+}
+
+fn check_batch_statements(grammar: *Grammar) -> Resume {
+    var resume = Resume { at: 0, problems: 0 }
+    for grammar.at < grammar.tokens.len {
+        let begin = grammar.at
+        if starts_statement(grammar, begin) {
+            resume = Resume { at: begin, problems: grammar.problems.len }
+            grammar.bail = false
+            let merging = at_word(grammar, "MERGE")
+            grammar.parse_statement()
+            if merging {
+                grammar.skip_to_semicolon()
+            }
+        }
+        if grammar.at <= begin {
+            grammar.at = begin + 1
+        }
+    }
+    resume
+}
+
+fn skip_to_semicolon(grammar: *Grammar) {
+    for grammar.at < grammar.tokens.len && !(grammar.tokens[grammar.at].depth == 0 && at_symbol(grammar, ";")) {
+        grammar.step()
+    }
+}
+
+fn starter_at(grammar: *Grammar, index: i64) -> Starter {
+    let token = grammar.tokens[index]
+    if token.kind != GrammarKind.Word {
+        return Starter.Nothing
+    }
+    match token.text.len {
+        6 => starter_of_six(token.text)
+        5 => starter_of_five(token.text)
+        4 => starter_of_four(token.text, grammar, index)
+        _ => Starter.Nothing
+    }
+}
+
+fn starter_of_six(text: str) -> Starter {
+    if upper_matches(text, "SELECT") {
+        return Starter.Select
+    }
+    if upper_matches(text, "INSERT") {
+        return Starter.Insert
+    }
+    if upper_matches(text, "UPDATE") {
+        return Starter.Update
+    }
+    if upper_matches(text, "DELETE") {
+        return Starter.Delete
+    }
+    Starter.Nothing
+}
+
+fn starter_of_five(text: str) -> Starter {
+    if upper_matches(text, "MERGE") {
+        return Starter.Merge
+    }
+    Starter.Nothing
+}
+
+fn starter_of_four(text: str, grammar: *Grammar, index: i64) -> Starter {
+    if upper_matches(text, "WITH") && with_opens_common_table(grammar, index) {
+        return Starter.With
+    }
+    Starter.Nothing
+}
+
+fn word_token(token: GrammarToken, upper: str) -> bool {
+    token.kind == GrammarKind.Word && upper_matches(token.text, upper)
+}
+
+fn symbol_token(token: GrammarToken, text: str) -> bool {
+    token.kind == GrammarKind.Symbol && token.text == text
+}
+
+fn with_opens_common_table(grammar: *Grammar, index: i64) -> bool {
+    var at = index + 1
+    if grammar.dialect == Dialect.Postgres && at < grammar.tokens.len && word_token(grammar.tokens[at], "RECURSIVE") {
+        at += 1
+    }
+    if at >= grammar.tokens.len || (grammar.tokens[at].kind != GrammarKind.Word && grammar.tokens[at].kind != GrammarKind.Name) {
+        return false
+    }
+    at += 1
+    if at < grammar.tokens.len && symbol_token(grammar.tokens[at], "(") {
+        let level = grammar.tokens[at].depth
+        at += 1
+        for at < grammar.tokens.len && !(symbol_token(grammar.tokens[at], ")") && grammar.tokens[at].depth == level) {
+            at += 1
+        }
+        at += 1
+    }
+    if at >= grammar.tokens.len || !word_token(grammar.tokens[at], "AS") {
+        return false
+    }
+    at += 1
+    if grammar.dialect == Dialect.Postgres {
+        if at < grammar.tokens.len && word_token(grammar.tokens[at], "NOT") {
+            at += 1
+        }
+        if at < grammar.tokens.len && word_token(grammar.tokens[at], "MATERIALIZED") {
+            at += 1
+        }
+    }
+    at < grammar.tokens.len && symbol_token(grammar.tokens[at], "(")
+}
+
+fn starts_statement(grammar: *Grammar, index: i64) -> bool {
+    if grammar.tokens[index].depth != 0 {
+        return false
+    }
+    let starter = starter_at(grammar, index)
+    if starter == Starter.Nothing {
+        return false
+    }
+    if index > 0 && previous_blocks_start(grammar.tokens[index - 1], starter) {
+        return false
+    }
+    starter_fits_next(grammar, index, starter)
+}
+
+fn starter_fits_next(grammar: *Grammar, index: i64, starter: Starter) -> bool {
+    if starter == Starter.Select || starter == Starter.With {
+        return true
+    }
+    if index + 1 >= grammar.tokens.len {
+        return false
+    }
+    let next = grammar.tokens[index + 1]
+    match starter {
+        Update => !symbol_token(next, "(") && !word_token(next, "STATISTICS")
+        Insert => !symbol_token(next, ",")
+        Merge => !word_token(next, "JOIN")
+        _ => true
+    }
+}
+
+fn previous_blocks_start(previous: GrammarToken, starter: Starter) -> bool {
+    if previous.kind == GrammarKind.Symbol {
+        return previous.text == "," || previous.text == "."
+    }
+    if previous.kind != GrammarKind.Word {
+        return false
+    }
+    let upper = grammar_upper(previous.text)
+    match upper {
+        "THEN" => return true
+        "ON" => return true
+        "DO" => return true
+        "OF" => return true
+        "AFTER" => return true
+        "INSTEAD" => return true
+        "UNION" => return true
+        "ALL" => return true
+        "EXCEPT" => return true
+        "INTERSECT" => return true
+        "GRANT" => return true
+        "REVOKE" => return true
+        "DENY" => return true
+        "BULK" => return true
+        "WITH" => return true
+        _ => {}
+    }
+    if starter == Starter.Select || starter == Starter.With {
+        return false
+    }
+    if upper == "FOR" {
+        return true
+    }
+    starter == Starter.Merge && (upper == "INNER" || upper == "LEFT" || upper == "RIGHT" || upper == "FULL" || upper == "OUTER")
+}

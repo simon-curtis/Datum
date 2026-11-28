@@ -1,0 +1,497 @@
+import app
+import islands = std/ui/islands
+import std/file
+import std/filepath
+import std/os
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+pub const files_empty_text: str = "No folder is open. Open a folder of scripts, or a .code-workspace file from Azure Data Studio or VS Code."
+pub const files_list_id: str = "files-list"
+const files_focus_id: str = "files-focus"
+pub const files_row_height: f32 = islands.control_height - 4.0
+const files_row_start: f32 = 1.5
+const files_chevron_edge: f32 = 14.0
+
+pub enum FilesSubject {
+    Body
+    Entry(entry: FileEntry, root: bool)
+}
+
+/// The two files the Files panel was asked to compare, left the one picked first.
+pub struct Comparison {
+    pub left: str
+    pub right: str
+}
+
+pub struct Files {
+    pub tree: FilesTree = FilesTree {}
+    pub comparison: Comparison? = none
+    pub post: ui.Handle? = none
+    pub menu: PanelMenu? = none
+    pub subject: FilesSubject = FilesSubject.Body
+}
+
+pub enum FilesError {
+    Unreadable(message: str)
+}
+
+pub fn files_with_tree(shell: Shell, tree: FilesTree) -> Shell {
+    var next = shell
+    next.files.tree = tree
+    next.workspace = files_title(tree)
+    next
+}
+
+pub fn files_shown(shell: Shell) -> Shell {
+    var next = shell
+    next.panel = Panel.Files
+    next.panel_open = true
+    next
+}
+
+fn files_failure(error: app.SettingsError) -> str {
+    match error {
+        Message(content) => content
+    }
+}
+
+fn files_workspace_at(path: str) -> app.Workspace ! FilesError {
+    if file.is_dir(path) {
+        return app.folder_workspace(path)
+    }
+    app.load_workspace(path) catch {
+        error => fail FilesError.Unreadable(files_failure(error))
+    }
+}
+
+fn files_read_into(state: ui.Signal[Shell], post: ui.Handle, path: str) {
+    let load = files_listed(path)
+    ui.post(post, fn() {
+        ui.update(state, fn(shell: Shell) -> Shell { files_with_tree(shell, files_loaded(shell.files.tree, path, load)) })
+        files_reveal_checked(state)
+    })
+}
+
+fn files_pump(state: ui.Signal[Shell]) {
+    let shell = ui.get(state)
+    let paths = shell.files.tree.queued
+    let post = shell.files.post ?? return
+    if paths.len == 0 {
+        return
+    }
+    ui.update(state, fn(current: Shell) -> Shell { files_with_tree(current, files_drained(current.files.tree)) })
+    for path in paths {
+        spawn files_read_into(state, post, path)
+    }
+}
+
+pub fn files_apply(state: ui.Signal[Shell], change: fn(FilesTree) -> FilesTree) {
+    ui.update(state, fn(shell: Shell) -> Shell { files_with_tree(shell, change(shell.files.tree)) })
+    files_pump(state)
+}
+
+pub fn files_install(state: ui.Signal[Shell], found: app.Workspace) {
+    files_apply(state, fn(tree: FilesTree) -> FilesTree { files_opened(found) })
+    if found.roots.len > 0 {
+        let root = found.roots[0].path
+        ui.update(state, fn(shell: Shell) -> Shell {
+            var next = shell
+            next.folder = root
+            next
+        })
+    }
+}
+
+fn files_remember(state: ui.Signal[Shell]) {
+    let shell = ui.get(state)
+    if shell.host.directory.len == 0 {
+        return
+    }
+    app.remember_workspace(shell.files.tree.workspace, shell.host.directory) catch {
+        error => {
+            let message = files_failure(error)
+            files_apply(state, fn(tree: FilesTree) -> FilesTree { files_reported(tree, message) })
+        }
+    }
+}
+
+pub fn files_open(state: ui.Signal[Shell], path: str) {
+    let found = files_workspace_at(path) catch {
+        Unreadable(message) => {
+            files_apply(state, fn(tree: FilesTree) -> FilesTree { files_reported(tree, message) })
+            ui.update(state, files_shown)
+            return
+        }
+    }
+    files_install(state, found)
+    ui.update(state, files_shown)
+    files_remember(state)
+}
+
+pub fn files_reveal_missing_note(name: str) -> str {
+    "Could not find {name} in the workspace"
+}
+
+fn files_reveal_finished(state: ui.Signal[Shell], path: str, index: i64) {
+    files_apply(state, fn(tree: FilesTree) -> FilesTree { files_selected(files_reveal_ended(tree), path) })
+    let chrome = ui.get(state).chrome ?? return
+    ui.scroll_to_item(chrome.files_scroll, index, ui.ScrollStrategy.Center)
+}
+
+fn files_reveal_absent(state: ui.Signal[Shell], tree: FilesTree, wanted: FilesReveal) {
+    if wanted.reread || files_root_holding(tree, wanted.path) == none {
+        let note = files_reveal_missing_note(filepath.base(wanted.path))
+        files_apply(state, fn(current: FilesTree) -> FilesTree { files_reported(files_reveal_ended(current), note) })
+        return
+    }
+    files_apply(state, files_reveal_reread)
+}
+
+/// Selects and scrolls to the row a reveal waits for once it is in the tree. When nothing more is being read and the row is not there, its folder is read once more, and a note says so if it is still missing.
+pub fn files_reveal_checked(state: ui.Signal[Shell]) {
+    let wanted = ui.get(state).files.tree.revealing ?? return
+    files_apply(state, files_reveal_opened)
+    let tree = ui.get(state).files.tree
+    for at, shown in files_rows(tree) {
+        let entry = files_entry_of(shown) ?? continue
+        if files_same_path(entry.path, wanted.path) {
+            files_reveal_finished(state, entry.path, at)
+            return
+        }
+    }
+    if !files_reading(tree) {
+        files_reveal_absent(state, tree, wanted)
+    }
+}
+
+/// Shows `path` in the Files panel: the panel opens, every folder above the file opens, and its row is selected and scrolled into the middle of the list as soon as it exists.
+pub fn files_reveal(state: ui.Signal[Shell], path: str) {
+    ui.update(state, files_shown)
+    files_apply(state, fn(tree: FilesTree) -> FilesTree { files_reveal_began(tree, path) })
+    files_reveal_checked(state)
+}
+
+fn files_absolute(given: str) -> str {
+    if filepath.is_absolute(given) {
+        return filepath.clean(given)
+    }
+    let here = os.getcwd() or return given
+    filepath.clean(filepath.join([here, given]))
+}
+
+pub fn files_attach(state: ui.Signal[Shell], post: ui.Handle) {
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var next = shell
+        next.files.post = post
+        next
+    })
+    files_pump(state)
+}
+
+fn files_activate(state: ui.Signal[Shell], entry: FileEntry) -> fn() {
+    fn() {
+        files_apply(state, fn(tree: FilesTree) -> FilesTree { files_activated(tree, entry.path, entry.folder) })
+        if entry.folder {
+            return
+        }
+        if files_is_workspace_file(entry.path) {
+            files_open(state, entry.path)
+            return
+        }
+        open_in_tab(state, entry.path)
+    }
+}
+
+pub fn files_visit(state: ui.Signal[Shell], path: str) {
+    if file.is_dir(path) || files_is_workspace_file(path) {
+        files_open(state, path)
+        return
+    }
+    open_in_tab(state, path)
+}
+
+pub fn files_dropped(state: ui.Signal[Shell]) -> fn(ui.DropEvent) {
+    fn(event: ui.DropEvent) {
+        for path in event.drag.paths {
+            files_visit(state, path)
+        }
+    }
+}
+
+fn files_follow_first_root(state: ui.Signal[Shell]) {
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var next = shell
+        var folder: str? = none
+        if shell.files.tree.workspace.roots.len > 0 {
+            folder = shell.files.tree.workspace.roots[0].path
+        }
+        next.folder = folder
+        next
+    })
+}
+
+fn files_save_named(state: ui.Signal[Shell]) {
+    let tree = ui.get(state).files.tree
+    let location = tree.workspace.file ?? return
+    var workspace = tree.workspace
+    app.save_workspace(mut workspace, location) catch {
+        error => {
+            let message = files_failure(error)
+            files_apply(state, fn(current: FilesTree) -> FilesTree { files_reported(current, message) })
+        }
+    }
+}
+
+fn files_remove_root(state: ui.Signal[Shell], path: str) -> fn() {
+    fn() {
+        files_apply(state, fn(tree: FilesTree) -> FilesTree { files_removed(tree, path) })
+        files_save_named(state)
+        files_remember(state)
+        files_follow_first_root(state)
+    }
+}
+
+fn files_close_workspace(state: ui.Signal[Shell]) -> fn() {
+    fn() {
+        files_apply(state, fn(tree: FilesTree) -> FilesTree { files_closed() })
+        files_remember(state)
+        files_follow_first_root(state)
+    }
+}
+
+fn files_subject_set(state: ui.Signal[Shell], subject: FilesSubject) {
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var next = shell
+        next.files.subject = subject
+        next
+    })
+}
+
+fn files_entry_menu_shown(state: ui.Signal[Shell], entry: FileEntry, root: bool, position: geometry.Point) {
+    let chosen = ui.get(state).files.menu ?? return
+    files_subject_set(state, FilesSubject.Entry(entry, root))
+    files_apply(state, fn(tree: FilesTree) -> FilesTree { files_selected(tree, entry.path) })
+    panel_menu_opened(chosen, position)
+}
+
+fn files_entry_pressed(state: ui.Signal[Shell], entry: FileEntry, root: bool) -> fn(ui.MouseDownEvent) {
+    fn(event: ui.MouseDownEvent) { files_entry_menu_shown(state, entry, root, event.position) }
+}
+
+fn files_body_pressed(state: ui.Signal[Shell]) -> fn(ui.MouseDownEvent) {
+    fn(event: ui.MouseDownEvent) {
+        let chosen = ui.get(state).files.menu ?? return
+        files_subject_set(state, FilesSubject.Body)
+        panel_menu_opened(chosen, event.position)
+    }
+}
+
+fn files_searched(state: ui.Signal[Shell], path: str) -> fn() {
+    fn() { search_in(state, path) }
+}
+
+fn files_compare_picked(state: ui.Signal[Shell], path: str) -> fn() {
+    fn() { files_apply(state, fn(tree: FilesTree) -> FilesTree { files_compare_selected(tree, path) }) }
+}
+
+fn files_compare_chosen(state: ui.Signal[Shell], left: str, right: str) -> fn() {
+    fn() {
+        ui.update(state, fn(shell: Shell) -> Shell {
+            var next = shell
+            next.files.comparison = some(Comparison { left, right })
+            next
+        })
+    }
+}
+
+fn files_compare_items(state: ui.Signal[Shell], path: str) -> islands.MenuItem[] {
+    var items: islands.MenuItem[] = [islands.plain("Select for compare", "git-compare", files_compare_picked(state, path))]
+    let base = ui.get(state).files.tree.compared ?? return items
+    if !files_same_path(base, path) {
+        items.push(islands.plain("Compare with {filepath.base(base)}", "git-compare-arrows", files_compare_chosen(state, base, path)))
+    }
+    items
+}
+
+fn files_create_items(state: ui.Signal[Shell], folder: str) -> islands.MenuItem[] {
+    [
+        islands.plain("New file…", "file-plus", files_new_file(state, folder)),
+        islands.plain("New folder…", "folder-plus", files_new_folder(state, folder)),
+    ]
+}
+
+fn files_change_items(state: ui.Signal[Shell], entry: FileEntry) -> islands.MenuItem[] {
+    let duplicate = islands.plain("Duplicate…", "copy-plus", files_duplicate(state, entry))
+    let rename = islands.plain("Rename…", "pencil", files_rename(state, entry))
+    let delete = islands.plain("Delete", "trash", files_delete(state, entry))
+    [islands.separated(duplicate), rename, islands.danger(delete, true)]
+}
+
+fn files_entry_items(state: ui.Signal[Shell], chosen: PanelMenu, entry: FileEntry, root: bool) -> islands.MenuItem[] {
+    var items: islands.MenuItem[] = []
+    if entry.folder {
+        for item in files_create_items(state, entry.path) {
+            items.push(item)
+        }
+    }
+    let reveal = islands.plain("Reveal in File Explorer", "external-link", fn() { panel_reveal(entry.path) })
+    items.push(islands.separated_when(reveal, entry.folder))
+    items.push(islands.plain("Copy path", "copy", fn() { panel_copy(chosen, entry.path) }))
+    if entry.folder {
+        items.push(islands.plain("Find in folder", "folder-search", files_searched(state, entry.path)))
+    } else {
+        for item in files_compare_items(state, entry.path) {
+            items.push(item)
+        }
+    }
+    if root {
+        items.push(islands.plain("Remove folder from workspace", "folder-minus", files_remove_root(state, entry.path)))
+        return items
+    }
+    for item in files_change_items(state, entry) {
+        items.push(item)
+    }
+    items
+}
+
+fn files_chosen_folder(state: ui.Signal[Shell], add: bool) -> fn() {
+    fn() { files_choose_folder(state, add) }
+}
+
+fn files_chosen_workspace(state: ui.Signal[Shell]) -> fn() {
+    fn() { files_choose_workspace(state) }
+}
+
+fn files_saved_workspace(state: ui.Signal[Shell]) -> fn() {
+    fn() { files_save_workspace_as(state) }
+}
+
+fn files_body_items(state: ui.Signal[Shell], files: Files) -> islands.MenuItem[] {
+    var items: islands.MenuItem[] = []
+    let roots = files.tree.workspace.roots
+    let creating = roots.len == 1
+    if creating {
+        for item in files_create_items(state, roots[0].path) {
+            items.push(item)
+        }
+    }
+    let open_folder = islands.plain("Open folder…", "folder-open", files_chosen_folder(state, false))
+    items.push(islands.separated_when(open_folder, creating))
+    items.push(islands.plain("Open workspace…", "folder-tree", files_chosen_workspace(state)))
+    items.push(islands.plain("Add folder to workspace…", "folder-plus", files_chosen_folder(state, true)))
+    if files_has_folders(files.tree) {
+        items.push(islands.plain("Save workspace as…", "save", files_saved_workspace(state)))
+        items.push(islands.plain("Close workspace", "x", files_close_workspace(state)))
+    }
+    items
+}
+
+pub fn files_menu_items(state: ui.Signal[Shell], files: Files) -> islands.MenuItem[] {
+    let chosen = files.menu ?? return []
+    match files.subject {
+        Body => files_body_items(state, files)
+        Entry(entry, root) => files_entry_items(state, chosen, entry, root)
+    }
+}
+
+fn files_refresh(state: ui.Signal[Shell]) -> fn() {
+    fn() { files_apply(state, files_refreshed) }
+}
+
+fn files_collapse(state: ui.Signal[Shell]) -> fn() {
+    fn() { files_apply(state, files_collapsed) }
+}
+
+fn files_blank(edge: f32) -> ui.Element {
+    ui.div().width(edge).shrink(0.0)
+}
+
+fn files_note_view(look: islands.Theme, depth: i64, content: str, failed: bool) -> ui.Element {
+    let colour = if failed { look.danger } else { look.faint }
+    let inset = 8.0 + f32(depth) * files_indent + files_indent + 22.0 - islands.step(2.0)
+    let label = ui.text(content).shrink(0.0)
+    ui.row(ui.div()).height(files_row_height).shrink(0.0).items_center().padding_xy(islands.step(2.0), 0.0).overflow_hidden().text_size(islands.small_size).text_color(colour).child(files_blank(inset)).child(label)
+}
+
+fn files_entry_view(state: ui.Signal[Shell], look: islands.Theme, tree: FilesTree, index: i64, shown: FileRow, entry: FileEntry, root: bool) -> ui.Element {
+    let selected = (tree.selected ?? "") == entry.path
+    let chevron = if entry.folder {
+        islands.small_icon(if shown.expanded { "chevron-down" } else { "chevron-right" })
+    } else {
+        files_blank(files_chevron_edge)
+    }
+    let name = ui.text(entry.name).shrink(0.0)
+    let label = if root { name.font_weight(islands.semibold) } else { name }
+    let content = ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(1.0)).child(chevron).child(islands.small_icon(files_glyph(shown))).child(label)
+    let start = files_row_start + f32(shown.depth) * files_indent
+    islands.row(look, "file-{index}", selected, files_activate(state, entry)).height(files_row_height).gap(0.0).on_mouse_down(platform.Button.Right, files_entry_pressed(state, entry, root)).child(files_blank(start)).child(content)
+}
+
+fn files_row_view(state: ui.Signal[Shell], look: islands.Theme, tree: FilesTree, index: i64, shown: FileRow) -> ui.Element {
+    match shown.kind {
+        Note(content, failed) => files_note_view(look, shown.depth, content, failed)
+        Root(entry) => files_entry_view(state, look, tree, index, shown, entry, true)
+        Item(entry) => files_entry_view(state, look, tree, index, shown, entry, false)
+    }
+}
+
+fn files_rows_between(state: ui.Signal[Shell], look: islands.Theme, tree: FilesTree, rows: FileRow[]) -> fn(i64, i64) -> ui.Element[] {
+    fn(first: i64, end: i64) -> ui.Element[] {
+        var views: ui.Element[] = []
+        for index in first..end {
+            views.push(files_row_view(state, look, tree, index, rows[index]))
+        }
+        views
+    }
+}
+
+fn files_list(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, tree: FilesTree) -> ui.Element {
+    let rows = files_rows(tree)
+    let list = ui.uniform_list(files_list_id, rows.len, files_rows_between(state, look, tree, rows)).grow(1.0).padding(islands.step(1.0)).scrollbar(islands.scrollbars(look))
+    let tracked = match shell.chrome {
+        some(chrome) => list.track_scroll(chrome.files_scroll)
+        none => list
+    }
+    nav_view(state, look, files_nav_panel(shell), tracked)
+}
+
+fn files_empty(state: ui.Signal[Shell], look: islands.Theme) -> ui.Element {
+    let note = ui.text(files_empty_text).text_size(islands.small_size).text_color(look.faint)
+    let open_folder = islands.button(look, "files-open-folder", "Open folder", islands.ButtonKind.Secondary, files_chosen_folder(state, false))
+    let open_workspace = islands.button(look, "files-open-workspace", "Open workspace", islands.ButtonKind.Secondary, files_chosen_workspace(state))
+    ui.column(ui.div()).gap(islands.step(2.0)).padding(islands.step(3.0)).child(note).child(open_folder).child(open_workspace)
+}
+
+fn files_header(state: ui.Signal[Shell], look: islands.Theme, tree: FilesTree) -> ui.Element {
+    var heading: ui.Element[] = [islands.panel_title(look, panel_title(Panel.Files))]
+    match files_title(tree) {
+        some(place) => heading.push(ui.text(place).text_size(islands.small_size).text_color(look.faint))
+        none => {}
+    }
+    let leading = ui.row(ui.div()).items_center().gap(islands.step(2.0)).overflow_hidden().children(heading)
+    let refresh = islands.icon_button(look, "files-refresh", "refresh-cw", files_refresh(state))
+    let collapse = islands.icon_button(look, "files-collapse", "chevrons-down-up", files_collapse(state))
+    let add = islands.icon_button(look, "files-add-folder", "folder-plus", files_chosen_folder(state, true))
+    let trailing = [islands.tooltip(look, add, "Add a folder to the workspace"), islands.tooltip(look, refresh, "Refresh"), islands.tooltip(look, collapse, "Collapse folders")]
+    islands.panel_header(look, leading, trailing)
+}
+
+fn files_status_view(look: islands.Theme, message: str) -> ui.Element {
+    ui.div().shrink(0.0).padding_xy(islands.step(3.0), islands.step(2.0)).text_size(islands.small_size).text_color(look.danger).child(ui.text(message))
+}
+
+pub fn files_view(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let tree = shell.files.tree
+    let content = if files_has_folders(tree) { files_list(state, shell, look, tree) } else { files_empty(state, look) }
+    let body = ui.column(ui.div()).id("files-body").grow(1.0).overflow_hidden().on_mouse_down(platform.Button.Right, files_body_pressed(state)).child(content)
+    var panel = ui.column(ui.div()).grow(1.0).overflow_hidden().child(files_header(state, look, tree)).child(body)
+    match tree.status {
+        some(message) => {
+            panel = panel.child(files_status_view(look, message))
+        }
+        none => {}
+    }
+    panel.child(panel_menu_view(look, shell.files.menu, files_menu_items(state, shell.files)))
+}

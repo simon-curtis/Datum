@@ -1,0 +1,118 @@
+import core
+import std/testing
+import std/text
+
+fn written(t: *testing.T, f: ObjectForm, entered: Pair[]) -> str[] {
+    sql(f, entered) catch { e => t.unexpected(e, no_statements()) }
+}
+
+fn test_edit_queries_name_their_catalog_and_keep_the_continuations(t: *testing.T) {
+    t.equal(edit_query(core.Kind.View, 7, 0), some("SELECT pg_get_viewdef(7) AS definition"))
+    t.equal(edit_query(core.Kind.Schema, 7, 0), none)
+    t.equal(edit_query(core.Kind.Role, 7, 0), none)
+    let column = edit_query(core.Kind.Column, 9, 5) ?? ""
+    t.is_true(text.ends_with(column, "WHERE a.attrelid = 5 AND a.attnum = 9"))
+    let kind = edit_query(core.Kind.Type, 4, 0) ?? ""
+    t.is_true(text.contains(kind, "ORDER BY enumsortorder) FROM pg_enum WHERE enumtypid = t.oid), '') AS labels, coalesce((SELECT string_agg(attname"))
+    t.is_true(text.contains(kind, "format_type(atttypid, atttypmod), E'\\n' ORDER BY attnum)"))
+    let space = edit_query(core.Kind.Tablespace, 3, 0) ?? ""
+    t.is_true(text.starts_with(space, "SELECT coalesce((SELECT option_value FROM pg_options_to_table(spcoptions) WHERE option_name = 'seq_page_cost'), '') AS seq_page_cost, coalesce("))
+    t.is_true(text.ends_with(space, "AS maintenance_io_concurrency FROM pg_tablespace WHERE oid = 3"))
+    let configuration = edit_query(core.Kind.FtsConfiguration, 6, 0) ?? ""
+    t.is_true(text.ends_with(configuration, "HAVING EXISTS (SELECT 1 FROM pg_ts_config WHERE oid = 6)"))
+    let table = edit_query(core.Kind.PartitionedTable, 2, 0) ?? ""
+    t.is_true(text.contains(table, "AS unlogged, coalesce((SELECT option_value"))
+}
+
+fn test_suffix_trimming_repeats(t: *testing.T) {
+    t.equal(trim_all_suffix("a;;;", ";"), "a")
+    t.equal(trim_all_suffix("f()()", "()"), "f")
+    t.equal(trim_all_suffix("abc", ""), "abc")
+    t.equal(trim_all_suffix("", ";"), "")
+    let view = written(t, form(core.Kind.View, none, []), [pair("name", "v"), pair("definition", "SELECT 1;;")])
+    t.equal_slice(view, ["CREATE VIEW \"shop\".\"v\" AS\nSELECT 1;"])
+}
+
+fn test_function_bodies_pick_a_tag_the_body_does_not_contain(t: *testing.T) {
+    t.equal(body("SELECT 1\n"), "$body$\nSELECT 1\n$body$")
+    t.equal(body("x $body$ y"), "$xbody$\nx $body$ y\n$xbody$")
+    t.equal(body("$body$ $xbody$"), "$xxbody$\n$body$ $xbody$\n$xxbody$")
+}
+
+fn test_option_changes(t: *testing.T) {
+    t.equal(options_change("a=1", "a = '1'", true), none)
+    t.equal(options_change("a=1", "a=2", true), some("OPTIONS (SET a '2')"))
+    t.equal(options_change("", "a=1, b=2", true), some("OPTIONS (ADD a '1', ADD b '2')"))
+    t.equal(options_change("a=1", "", true), some("OPTIONS (DROP a)"))
+    t.equal(options_clause("", true), "")
+    t.equal(options_clause("a=it's", true), " OPTIONS (a 'it''s')")
+}
+
+fn test_which_kinds_can_be_created_and_edited(t: *testing.T) {
+    t.is_false(creatable(core.Kind.Table))
+    t.is_false(creatable(core.Kind.Schema))
+    t.is_true(creatable(core.Kind.View))
+    t.is_true(editable(core.Kind.Table))
+    t.is_true(editable(core.Kind.Collation))
+    t.is_false(editable(core.Kind.Cast))
+    t.is_false(editable(core.Kind.Schema))
+}
+
+fn test_titles_and_default_values(t: *testing.T) {
+    t.equal(form_title(form(core.Kind.View, none, [])), "Create view on \"shop\".\"orders\"")
+    t.equal(form_title(form(core.Kind.View, some("v"), [])), "Edit view v")
+    let alone = ObjectForm { kind: core.Kind.MaterializedView, place: Place { schema: none, table: none, parent: none, foreign: false }, editing: none, initial: [], schemas: [] }
+    t.equal(form_title(alone), "Create materialized view")
+    let fields = form_fields(form(core.Kind.Sequence, none, []))
+    t.equal(fields.len, 11)
+    t.equal(form_value(form(core.Kind.Sequence, none, []), fields[1]), "shop")
+    t.equal(form_value(form(core.Kind.Sequence, none, [pair("schema", "other")]), fields[1]), "other")
+    t.equal(form_value(form(core.Kind.Sequence, none, []), fields[2]), "bigint")
+    t.equal(form_fields(form(core.Kind.Schema, none, [])).len, 0)
+    t.equal(form_fields(form(core.Kind.Type, some("t"), [pair("form", "c")]))[0].key, "attributes")
+    t.equal(form_fields(form(core.Kind.Type, some("t"), [pair("form", "e")]))[0].key, "labels")
+}
+
+fn test_other_kinds_write_their_creation_statements(t: *testing.T) {
+    t.equal_slice(written(t, form(core.Kind.Extension, none, []), [pair("name", "hstore"), pair("cascade", "true"), pair("comment", "x")]), ["CREATE EXTENSION IF NOT EXISTS \"hstore\" SCHEMA \"shop\" CASCADE;", "COMMENT ON EXTENSION \"hstore\" IS 'x';"])
+    t.equal_slice(written(t, form(core.Kind.Cast, none, []), [pair("source", "text"), pair("target", "integer"), pair("method", "inout"), pair("context", "implicit"), pair("comment", "x")]), ["CREATE CAST (text AS integer) WITH INOUT AS IMPLICIT;"])
+    t.equal_slice(written(t, form(core.Kind.EventTrigger, none, []), [pair("name", "guard"), pair("tags", "CREATE TABLE, DROP TABLE"), pair("function", "audit()()")]), ["CREATE EVENT TRIGGER \"guard\" ON ddl_command_end\n    WHEN TAG IN ('CREATE TABLE', 'DROP TABLE')\n    EXECUTE FUNCTION audit();"])
+    t.equal_slice(written(t, form(core.Kind.Index, none, []), [pair("name", "ix"), pair("columns", "total"), pair("unique", "true"), pair("concurrently", "true"), pair("include", "id"), pair("where", "total > 0"), pair("comment", "c")]), ["CREATE UNIQUE INDEX CONCURRENTLY \"ix\" ON \"shop\".\"orders\" USING btree (total) INCLUDE (id) WHERE total > 0;"])
+    t.equal_slice(written(t, form(core.Kind.Index, none, []), [pair("name", "ix"), pair("columns", "total"), pair("comment", "c")]), ["CREATE INDEX \"ix\" ON \"shop\".\"orders\" USING btree (total);", "COMMENT ON INDEX \"shop\".\"ix\" IS 'c';"])
+    t.equal_slice(written(t, form(core.Kind.Column, none, []), [pair("name", "note"), pair("default", "''"), pair("not_null", "true"), pair("comment", "c")]), ["ALTER TABLE \"shop\".\"orders\" ADD COLUMN \"note\" text DEFAULT '' NOT NULL;", "COMMENT ON COLUMN \"shop\".\"orders\".\"note\" IS 'c';"])
+    t.equal_slice(written(t, form(core.Kind.Subscription, none, []), [pair("name", "s"), pair("publications", "p1, p2"), pair("connection", "host=x")]), ["CREATE SUBSCRIPTION \"s\"\n    CONNECTION 'host=x'\n    PUBLICATION \"p1\", \"p2\"\n    WITH (enabled = true, copy_data = true);"])
+    t.equal_slice(written(t, form(core.Kind.Subscription, none, []), [pair("name", "s"), pair("publications", "p1"), pair("connection", "host=x"), pair("connect", "false")]), ["CREATE SUBSCRIPTION \"s\"\n    CONNECTION 'host=x'\n    PUBLICATION \"p1\"\n    WITH (connect = false, enabled = false, create_slot = false, copy_data = false);"])
+    t.equal_slice(written(t, form(core.Kind.UserMapping, none, []), []), ["CREATE USER MAPPING FOR CURRENT_USER SERVER \"remote\" OPTIONS (user 'name', password 'secret');"])
+    t.equal_slice(written(t, form(core.Kind.FtsConfiguration, none, []), [pair("name", "c"), pair("copy", ""), pair("parser", "p")]), ["CREATE TEXT SEARCH CONFIGURATION \"shop\".\"c\" (PARSER = p);"])
+}
+
+fn test_creation_refusals(t: *testing.T) {
+    t.equal(refusal(form(core.Kind.FtsConfiguration, none, []), [pair("name", "c"), pair("copy", ""), pair("parser", "")]), "Give a configuration to copy or a parser")
+    t.equal(refusal(form(core.Kind.Schema, none, []), []), "Schema has no form")
+    t.equal(refusal(form(core.Kind.Cast, none, []), [pair("source", "a"), pair("target", "b")]), "A function is needed")
+}
+
+fn test_alterations_for_other_kinds(t: *testing.T) {
+    let composite = form(core.Kind.Type, some("t"), [pair("form", "c"), pair("attributes", "id integer\nname text")])
+    t.equal_slice(written(t, composite, [pair("attributes", "id bigint\nname TEXT\nnote text")]), ["ALTER TYPE t ALTER ATTRIBUTE id TYPE bigint, ADD ATTRIBUTE note text;"])
+    t.equal_slice(written(t, composite, [pair("attributes", "id integer")]), ["ALTER TYPE t DROP ATTRIBUTE name;"])
+    t.equal_slice(written(t, form(core.Kind.Type, some("t"), [pair("labels", "")]), [pair("labels", "a, b")]), ["ALTER TYPE t ADD VALUE 'a';", "ALTER TYPE t ADD VALUE 'b';"])
+    let constraint = form(core.Kind.Constraint, some("c"), [pair("validated", "true"), pair("deferrable", "false"), pair("deferred", "false")])
+    t.equal_slice(written(t, constraint, [pair("deferrable", "true"), pair("deferred", "true")]), ["ALTER TABLE \"shop\".\"orders\" ALTER CONSTRAINT c DEFERRABLE INITIALLY DEFERRED;"])
+    t.equal_slice(written(t, constraint, [pair("deferrable", "true")]), ["ALTER TABLE \"shop\".\"orders\" ALTER CONSTRAINT c DEFERRABLE INITIALLY IMMEDIATE;"])
+    t.equal(refusal(constraint, [pair("validated", "false")]), "A validated constraint cannot be made unvalidated")
+    let publication = form(core.Kind.Publication, some("p"), [pair("tables", "a, b"), pair("publish", "insert")])
+    t.equal_slice(written(t, publication, [pair("tables", "")]), ["ALTER PUBLICATION p DROP TABLE a, b;"])
+    t.equal_slice(written(t, publication, [pair("tables", "c, d"), pair("publish", "update")]), ["ALTER PUBLICATION p SET TABLE c, d;", "ALTER PUBLICATION p SET (publish = 'update');"])
+    let space = form(core.Kind.Tablespace, some("s"), [pair("seq_page_cost", ""), pair("random_page_cost", "4")])
+    t.equal_slice(written(t, space, [pair("seq_page_cost", "1.5"), pair("random_page_cost", "")]), ["ALTER TABLESPACE s SET (seq_page_cost = 1.5);", "ALTER TABLESPACE s RESET (random_page_cost);"])
+    let rule = form(core.Kind.Rule, some("r"), [])
+    t.equal_slice(written(t, rule, [pair("definition", "CREATE RULE r CREATE RULE s;")]), ["CREATE OR REPLACE RULE r CREATE RULE s;"])
+    t.equal_slice(written(t, form(core.Kind.Index, some("\"shop\".\"ix\""), []), [pair("definition", "CREATE INDEX ix ON t (a)")]), ["DROP INDEX \"shop\".\"ix\";", "CREATE INDEX ix ON t (a);"])
+}
+
+fn test_alteration_refusals(t: *testing.T) {
+    t.equal(refusal(form(core.Kind.Collation, some("c"), []), []), "Nothing has changed")
+    t.equal(refusal(form(core.Kind.Cast, some("c"), []), []), "Cast cannot be edited here; use Properties")
+    t.equal(refusal(form(core.Kind.View, some("v"), []), [pair("definition", "")]), "A definition is needed")
+}

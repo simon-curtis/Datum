@@ -1,0 +1,540 @@
+import editor
+import std/testing
+import std/text
+import std/ui
+import std/ui/platform
+
+fn cursors_caret(line: i64, column: i64) -> ui.TextSelection {
+    let place = ui.TextPosition { line, column }
+    ui.TextSelection { anchor: place, caret: place }
+}
+
+fn cursors_span(from_line: i64, from_column: i64, to_line: i64, to_column: i64) -> ui.TextSelection {
+    ui.TextSelection { anchor: ui.TextPosition { line: from_line, column: from_column }, caret: ui.TextPosition { line: to_line, column: to_column } }
+}
+
+fn cursors_set(r: Rig, selections: ui.TextSelection[]) {
+    ui.set_text_area_selections(r.cx, editor_key(1), selections)
+    shot(r)
+}
+
+fn cursors_all(r: Rig) -> ui.TextSelection[] {
+    ui.text_area_selections(r.cx, editor_key(1))
+}
+
+fn cursors_shown(r: Rig) -> str {
+    var parts: str[] = []
+    for one in cursors_all(r) {
+        if one.anchor.line == one.caret.line && one.anchor.column == one.caret.column {
+            parts.push("{one.caret.line}:{one.caret.column}")
+        } else {
+            parts.push("{one.anchor.line}:{one.anchor.column}-{one.caret.line}:{one.caret.column}")
+        }
+    }
+    text.join(parts, " ")
+}
+
+fn cursors_next(r: Rig) {
+    transform_character(r, "d", control())
+}
+
+fn cursors_every(r: Rig) {
+    transform_character(r, "d", control_shift())
+}
+
+fn cursors_below(r: Rig) {
+    transform_named(r, platform.NamedKey.Down, platform.Modifiers { control: true, alt: true })
+}
+
+fn cursors_above(r: Rig) {
+    transform_named(r, platform.NamedKey.Up, platform.Modifiers { control: true, alt: true })
+}
+
+fn test_cursors_typing_at_several_carets_inserts_at_each_and_merges_into_one_undo_step(t: *testing.T) {
+    let r = ed_open("one\r\ntwo\r\nthree")
+    cursors_set(r, [cursors_caret(0, 0), cursors_caret(1, 0), cursors_caret(2, 0)])
+    ed_type(r, "x")
+    t.equal(ed_body(r), "xone\r\nxtwo\r\nxthree")
+    t.equal(cursors_shown(r), "0:1 1:1 2:1")
+    ed_type(r, "y")
+    t.equal(ed_body(r), "xyone\r\nxytwo\r\nxythree")
+    t.equal(transform_steps(r), 1)
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "one\r\ntwo\r\nthree")
+    t.equal(cursors_shown(r), "0:0 1:0 2:0")
+    t.is_false(ed_tab(r).dirty)
+    ed_ctrl(r, "y")
+    t.equal(ed_body(r), "xyone\r\nxytwo\r\nxythree")
+    t.equal(cursors_shown(r), "0:2 1:2 2:2")
+    t.is_true(ed_tab(r).dirty)
+}
+
+fn test_cursors_carets_on_one_line_each_land_after_their_own_text(t: *testing.T) {
+    let r = ed_open("ab")
+    cursors_set(r, [cursors_caret(0, 0), cursors_caret(0, 1), cursors_caret(0, 2)])
+    ed_type(r, "x")
+    t.equal(ed_body(r), "xaxbx")
+    t.equal(cursors_shown(r), "0:1 0:3 0:5")
+    ed_same_index(t, ed_tab(r))
+}
+
+fn test_cursors_typing_over_selections_replaces_each(t: *testing.T) {
+    let r = ed_open("one\r\ntwo\r\nthree")
+    cursors_set(r, [cursors_span(0, 0, 0, 3), cursors_span(1, 0, 1, 3)])
+    ed_type(r, "z")
+    t.equal(ed_body(r), "z\r\nz\r\nthree")
+    t.equal(cursors_shown(r), "0:1 1:1")
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "one\r\ntwo\r\nthree")
+    t.equal(cursors_shown(r), "0:0-0:3 1:0-1:3")
+}
+
+fn test_cursors_backspace_erases_before_each_caret_and_keeps_the_one_that_cannot(t: *testing.T) {
+    let r = ed_open("one\r\ntwo\r\nthree")
+    cursors_set(r, [cursors_caret(0, 0), cursors_caret(1, 3), cursors_caret(2, 5)])
+    ed_press(r, platform.NamedKey.Backspace)
+    t.equal(ed_body(r), "one\r\ntw\r\nthre")
+    t.equal(cursors_shown(r), "0:0 1:2 2:4")
+    ed_press(r, platform.NamedKey.Backspace)
+    t.equal(ed_body(r), "one\r\nt\r\nthr")
+    t.equal(transform_steps(r), 1)
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "one\r\ntwo\r\nthree")
+    t.equal(cursors_shown(r), "0:0 1:3 2:5")
+}
+
+fn test_cursors_delete_erases_after_each_caret(t: *testing.T) {
+    let r = ed_open("one\r\ntwo\r\nthree")
+    cursors_set(r, [cursors_caret(0, 0), cursors_caret(1, 0)])
+    ed_press(r, platform.NamedKey.Delete)
+    t.equal(ed_body(r), "ne\r\nwo\r\nthree")
+    t.equal(cursors_shown(r), "0:0 1:0")
+}
+
+fn test_cursors_a_paste_of_as_many_lines_as_carets_gives_each_caret_its_line(t: *testing.T) {
+    let r = ed_open("one\r\ntwo\r\nthree")
+    cursors_set(r, [cursors_caret(0, 0), cursors_caret(1, 0)])
+    ui.set_clipboard(r.cx, "A\r\nB")
+    ed_ctrl(r, "v")
+    t.equal(ed_body(r), "Aone\r\nBtwo\r\nthree")
+    t.equal(cursors_shown(r), "0:1 1:1")
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "one\r\ntwo\r\nthree")
+    t.equal(cursors_shown(r), "0:0 1:0")
+}
+
+fn test_cursors_a_paste_of_another_number_of_lines_goes_whole_to_every_caret(t: *testing.T) {
+    let r = ed_open("one\r\ntwo\r\nthree")
+    cursors_set(r, [cursors_caret(0, 0), cursors_caret(1, 0), cursors_caret(2, 0)])
+    ui.set_clipboard(r.cx, "A\r\nB")
+    ed_ctrl(r, "v")
+    t.equal(ed_body(r), "A\r\nBone\r\nA\r\nBtwo\r\nA\r\nBthree")
+    ed_same_index(t, ed_tab(r))
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "one\r\ntwo\r\nthree")
+    ed_same_index(t, ed_tab(r))
+}
+
+fn test_cursors_a_cut_takes_every_selection(t: *testing.T) {
+    let r = ed_open("one\r\ntwo\r\nthree")
+    cursors_set(r, [cursors_span(0, 0, 0, 3), cursors_span(1, 0, 1, 3)])
+    ed_ctrl(r, "x")
+    t.equal(ed_body(r), "\r\n\r\nthree")
+    t.equal(cursors_shown(r), "0:0 1:0")
+}
+
+fn test_cursors_enter_breaks_at_each_caret_with_the_blanks_of_its_own_line(t: *testing.T) {
+    let r = ed_open("  a\r\n    b")
+    cursors_set(r, [cursors_caret(0, 3), cursors_caret(1, 5)])
+    ed_press(r, platform.NamedKey.Enter)
+    t.equal(ed_body(r), "  a\r\n  \r\n    b\r\n    ")
+    t.equal(cursors_shown(r), "1:2 3:4")
+    ed_same_index(t, ed_tab(r))
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "  a\r\n    b")
+    t.equal(cursors_shown(r), "0:3 1:5")
+    ed_same_index(t, ed_tab(r))
+}
+
+fn test_cursors_tab_gives_each_caret_the_spaces_to_its_own_next_stop(t: *testing.T) {
+    let r = ed_open("ab\r\ncd")
+    cursors_set(r, [cursors_caret(0, 0), cursors_caret(1, 2)])
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(ed_body(r), "     ab\r\ncd   ")
+    t.equal(cursors_shown(r), "0:5 1:5")
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "ab\r\ncd")
+    t.equal(cursors_shown(r), "0:0 1:2")
+}
+
+fn test_cursors_tab_over_a_selection_with_another_caret_replaces_each_selection_with_spaces(t: *testing.T) {
+    let r = ed_open("ab\r\ncd")
+    cursors_set(r, [cursors_span(0, 0, 0, 2), cursors_caret(1, 0)])
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(ed_body(r), "     \r\n     cd")
+    t.equal(cursors_shown(r), "0:5 1:5")
+}
+
+fn test_cursors_tab_does_not_expand_a_star_while_there_are_several_carets(t: *testing.T) {
+    let r = ed_open("select *\r\nfrom t")
+    cursors_set(r, [cursors_caret(0, 8)])
+    let single = editor_site(r.state) ?? panic("no site")
+    t.is_true(star_after(single))
+    cursors_set(r, [cursors_caret(0, 8), cursors_caret(1, 0)])
+    let several = editor_site(r.state) ?? panic("no site")
+    t.is_false(star_after(several))
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(ed_body(r), "select *  \r\n     from t")
+}
+
+fn test_cursors_a_transform_acts_on_the_primary_selection_alone_and_collapses_the_rest(t: *testing.T) {
+    let r = ed_open("a\r\nb\r\nc")
+    cursors_set(r, [cursors_caret(0, 0), cursors_caret(2, 0)])
+    transform_character(r, "/", control())
+    t.equal(ed_body(r), "-- a\r\nb\r\nc")
+    t.equal(cursors_shown(r), "0:0-0:4")
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "a\r\nb\r\nc")
+    t.equal(cursors_shown(r), "0:0 2:0")
+}
+
+fn test_cursors_a_transform_that_plans_nothing_leaves_the_others_in_place(t: *testing.T) {
+    let r = ed_open("\r\n\r\nx")
+    cursors_set(r, [cursors_caret(0, 0), cursors_caret(2, 0)])
+    transform_character(r, "/", control())
+    t.equal(ed_body(r), "\r\n\r\nx")
+    t.equal(cursors_shown(r), "0:0 2:0")
+    t.equal(transform_steps(r), 0)
+}
+
+fn test_cursors_a_case_change_takes_the_word_at_the_primary_and_collapses_the_rest(t: *testing.T) {
+    let r = ed_open("ab cd\r\nef")
+    cursors_set(r, [cursors_caret(0, 1), cursors_caret(1, 1)])
+    transform_character(r, "u", control_shift())
+    t.equal(ed_body(r), "AB cd\r\nef")
+    t.equal(cursors_shown(r), "0:0-0:3")
+}
+
+fn test_cursors_moving_lines_moves_the_primary_lines_and_collapses_the_rest(t: *testing.T) {
+    let r = ed_open("a\r\nb\r\nc")
+    cursors_set(r, [cursors_caret(0, 0), cursors_caret(2, 0)])
+    transform_named(r, platform.NamedKey.Down, alt())
+    t.equal(ed_body(r), "b\r\na\r\nc")
+    t.equal(cursors_shown(r), "1:0")
+}
+
+fn test_cursors_control_d_on_a_caret_selects_the_word_and_a_second_press_adds_the_next_whole_word(t: *testing.T) {
+    let r = ed_open("foo bar foo\r\nFOO foo_x foo")
+    cursors_set(r, [cursors_caret(0, 1)])
+    cursors_next(r)
+    t.equal(cursors_shown(r), "0:0-0:3")
+    cursors_next(r)
+    t.equal(cursors_shown(r), "0:0-0:3 0:8-0:11")
+    cursors_next(r)
+    t.equal(cursors_shown(r), "0:0-0:3 0:8-0:11 1:0-1:3")
+    cursors_next(r)
+    t.equal(cursors_shown(r), "0:0-0:3 0:8-0:11 1:0-1:3 1:10-1:13")
+    cursors_next(r)
+    t.equal(cursors_shown(r), "0:0-0:3 0:8-0:11 1:0-1:3 1:10-1:13")
+}
+
+fn test_cursors_control_d_wraps_past_the_end_to_the_first_occurrence(t: *testing.T) {
+    let r = ed_open("foo bar foo\r\nFOO foo_x foo")
+    cursors_set(r, [cursors_caret(1, 11)])
+    cursors_next(r)
+    t.equal(cursors_shown(r), "1:10-1:13")
+    cursors_next(r)
+    t.equal(cursors_shown(r), "0:0-0:3 1:10-1:13")
+    cursors_next(r)
+    t.equal(cursors_shown(r), "0:0-0:3 0:8-0:11 1:10-1:13")
+}
+
+fn test_cursors_control_d_on_a_selection_made_by_hand_finds_any_case_inside_any_word(t: *testing.T) {
+    let r = ed_open("foobar foo FOO_BAR")
+    cursors_set(r, [cursors_span(0, 0, 0, 3)])
+    cursors_next(r)
+    t.equal(cursors_shown(r), "0:0-0:3 0:7-0:10")
+    cursors_next(r)
+    t.equal(cursors_shown(r), "0:0-0:3 0:7-0:10 0:11-0:14")
+}
+
+fn test_cursors_control_d_after_a_word_seed_skips_the_occurrences_inside_longer_words(t: *testing.T) {
+    let r = ed_open("foo foobar foo")
+    cursors_set(r, [cursors_caret(0, 1)])
+    cursors_next(r)
+    cursors_next(r)
+    t.equal(cursors_shown(r), "0:0-0:3 0:11-0:14")
+}
+
+fn test_cursors_control_d_on_a_selection_over_two_lines_adds_nothing(t: *testing.T) {
+    let r = ed_open("a\r\nb\r\na\r\nb")
+    cursors_set(r, [cursors_span(0, 0, 1, 1)])
+    cursors_next(r)
+    t.equal(cursors_shown(r), "0:0-1:1")
+}
+
+fn test_cursors_control_d_on_a_caret_beside_no_word_does_nothing(t: *testing.T) {
+    let r = ed_open("a  b")
+    cursors_set(r, [cursors_caret(0, 2)])
+    cursors_next(r)
+    t.equal(cursors_shown(r), "0:2")
+}
+
+fn test_cursors_typing_after_control_d_replaces_every_selected_occurrence_and_undo_restores_them(t: *testing.T) {
+    let r = ed_open("foo x foo")
+    cursors_set(r, [cursors_caret(0, 1)])
+    cursors_next(r)
+    cursors_next(r)
+    ed_type(r, "z")
+    t.equal(ed_body(r), "z x z")
+    t.equal(cursors_shown(r), "0:1 0:5")
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "foo x foo")
+    t.equal(cursors_shown(r), "0:0-0:3 0:6-0:9")
+}
+
+fn test_cursors_control_shift_d_on_a_caret_selects_every_whole_word(t: *testing.T) {
+    let r = ed_open("foo x foo\r\nFoo foobar")
+    cursors_set(r, [cursors_caret(0, 1)])
+    cursors_every(r)
+    t.equal(cursors_shown(r), "0:0-0:3 0:6-0:9 1:0-1:3")
+}
+
+fn test_cursors_control_shift_d_on_a_selection_made_by_hand_selects_every_occurrence_inside_words(t: *testing.T) {
+    let r = ed_open("foo x foo\r\nFoo foobar")
+    cursors_set(r, [cursors_span(0, 0, 0, 3)])
+    cursors_every(r)
+    t.equal(cursors_shown(r), "0:0-0:3 0:6-0:9 1:0-1:3 1:4-1:7")
+    ed_type(r, "z")
+    t.equal(ed_body(r), "z x z\r\nz zbar")
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "foo x foo\r\nFoo foobar")
+    t.equal(cursors_shown(r), "0:0-0:3 0:6-0:9 1:0-1:3 1:4-1:7")
+}
+
+fn test_cursors_control_shift_d_stops_at_ten_thousand_and_says_so(t: *testing.T) {
+    let r = ed_open(text.repeat("a\r\n", 10001))
+    cursors_set(r, [cursors_span(0, 0, 0, 1)])
+    cursors_every(r)
+    t.equal(cursors_all(r).len, 10000)
+    t.equal(commands_notice(r), "Selected the first 10000 occurrences")
+}
+
+fn test_cursors_control_shift_d_below_the_cap_says_nothing(t: *testing.T) {
+    let r = ed_open("a\r\na")
+    cursors_set(r, [cursors_span(0, 0, 0, 1)])
+    cursors_every(r)
+    t.equal(cursors_all(r).len, 2)
+    t.equal(commands_notice(r), "")
+}
+
+fn test_cursors_add_a_cursor_below_uses_the_column_of_the_primary_and_the_end_of_a_short_line(t: *testing.T) {
+    let r = ed_open("abcd\r\nef\r\nghij")
+    cursors_set(r, [cursors_caret(0, 3)])
+    cursors_below(r)
+    t.equal(cursors_shown(r), "0:3 1:2")
+    cursors_below(r)
+    t.equal(cursors_shown(r), "0:3 1:2 2:3")
+    cursors_below(r)
+    t.equal(cursors_shown(r), "0:3 1:2 2:3")
+}
+
+fn test_cursors_add_a_cursor_above_goes_above_the_topmost_caret(t: *testing.T) {
+    let r = ed_open("abcd\r\nef\r\nghij")
+    cursors_set(r, [cursors_caret(2, 2)])
+    cursors_above(r)
+    t.equal(cursors_shown(r), "1:2 2:2")
+    cursors_above(r)
+    t.equal(cursors_shown(r), "0:2 1:2 2:2")
+    cursors_above(r)
+    t.equal(cursors_shown(r), "0:2 1:2 2:2")
+}
+
+fn test_cursors_escape_collapses_the_carets_to_one(t: *testing.T) {
+    let r = ed_open("a\r\nb")
+    cursors_set(r, [cursors_caret(0, 0), cursors_caret(1, 0)])
+    ed_press(r, platform.NamedKey.Escape)
+    t.equal(cursors_shown(r), "0:0")
+    ed_press(r, platform.NamedKey.Escape)
+    t.equal(cursors_shown(r), "0:0")
+}
+
+fn test_cursors_escape_closes_the_list_first_and_collapses_the_carets_the_second_time(t: *testing.T) {
+    let r = commands_open("se\r\nse\r\nse")
+    cursors_set(r, [cursors_caret(0, 2), cursors_caret(1, 2), cursors_caret(2, 2)])
+    ed_type(r, "l")
+    t.equal(ed_body(r), "sel\r\nsel\r\nsel")
+    t.is_true(completion_opens(r))
+    ed_press(r, platform.NamedKey.Escape)
+    t.is_true(completion_quiet(r))
+    t.equal(cursors_shown(r), "0:3 1:3 2:3")
+    ed_press(r, platform.NamedKey.Escape)
+    t.equal(cursors_shown(r), "0:3")
+}
+
+fn test_cursors_accepting_a_completion_replaces_the_word_at_the_primary_and_keeps_the_other_carets(t: *testing.T) {
+    let r = commands_open("se\r\nse\r\nse")
+    cursors_set(r, [cursors_caret(0, 2), cursors_caret(1, 2), cursors_caret(2, 2)])
+    ed_type(r, "l")
+    t.is_true(completion_opens(r))
+    ed_press(r, platform.NamedKey.Enter)
+    t.equal(ed_body(r), "SELECT\r\nsel\r\nsel")
+    t.equal(cursors_shown(r), "0:6 1:3 2:3")
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "sel\r\nsel\r\nsel")
+    t.equal(cursors_shown(r), "0:3 1:3 2:3")
+}
+
+fn test_cursors_the_four_commands_are_in_the_palette_and_run_from_it(t: *testing.T) {
+    let r = commands_open("foo bar foo\r\nabcd")
+    t.equal(commands_command(r, "Edit: Select the next occurrence").chord, "Ctrl+D")
+    t.equal(commands_command(r, "Edit: Select every occurrence").chord, "Ctrl+Shift+D")
+    t.equal(commands_command(r, "Edit: Add a cursor above").chord, "Ctrl+Shift+Up")
+    t.equal(commands_command(r, "Edit: Add a cursor below").chord, "Ctrl+Shift+Down")
+    commands_select(r, transform_at(0, 1), transform_at(0, 1))
+    commands_invoked(r, "Edit: Select the next occurrence")
+    t.equal(cursors_shown(r), "0:0-0:3")
+    commands_invoked(r, "Edit: Select the next occurrence")
+    t.equal(cursors_shown(r), "0:0-0:3 0:8-0:11")
+    commands_invoked(r, "Edit: Select every occurrence")
+    t.equal(cursors_shown(r), "0:0-0:3 0:8-0:11")
+    commands_select(r, transform_at(0, 2), transform_at(0, 2))
+    commands_invoked(r, "Edit: Add a cursor below")
+    t.equal(cursors_shown(r), "0:2 1:2")
+    commands_invoked(r, "Edit: Add a cursor above")
+    t.equal(cursors_shown(r), "0:2 1:2")
+}
+
+fn test_cursors_one_selection_edits_stay_one_undo_step_each(t: *testing.T) {
+    let r = ed_open("one")
+    ed_type(r, "a")
+    ed_type(r, "b")
+    t.equal(transform_steps(r), 1)
+    t.equal(cursors_shown(r), "0:2")
+}
+
+fn test_cursors_the_history_keeps_the_whole_set_for_a_step_made_of_a_transform(t: *testing.T) {
+    let r = ed_open("a\r\nb\r\nc")
+    cursors_set(r, [cursors_caret(0, 0), cursors_caret(1, 0), cursors_caret(2, 0)])
+    transform_character(r, "u", control_shift())
+    var history = *ed_tab(r).history
+    let change = editor.undo(mut history) ?? panic("no step")
+    t.equal(change.selections.len, 3)
+}
+
+fn cursors_pointer(r: Rig, x: f32, y: f32, mods: platform.Modifiers) {
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Left, x, y, clicks: 1, modifiers: mods }))
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Left, x, y, clicks: 1, modifiers: mods }))
+    shot(r)
+}
+
+fn test_cursors_a_control_click_adds_a_caret_where_the_press_lands(t: *testing.T) {
+    let r = ed_open("aaaaaaaa\r\nbbbbbbbb\r\ncccccccc\r\ndddddddd")
+    shot(r)
+    let place = ui.bounds_of(r.cx, editor_key(1)) ?? panic("the editor is not drawn")
+    cursors_pointer(r, place.x + 20.0, place.y + 8.0, platform.Modifiers {})
+    t.equal(cursors_all(r).len, 1)
+    cursors_pointer(r, place.x + 20.0, place.y + 70.0, platform.Modifiers { control: true })
+    t.equal(cursors_all(r).len, 2)
+    t.is_true(cursors_all(r)[1].caret.line >= 2)
+}
+
+fn test_cursors_control_shift_up_and_down_add_a_cursor_above_and_below(t: *testing.T) {
+    let r = ed_open("abcd\r\nabcd\r\nabcd")
+    cursors_set(r, [cursors_caret(1, 2)])
+    transform_named(r, platform.NamedKey.Down, control_shift())
+    t.equal(cursors_shown(r), "1:2 2:2")
+    transform_named(r, platform.NamedKey.Up, control_shift())
+    t.equal(cursors_shown(r), "0:2 1:2 2:2")
+}
+
+fn cursors_box_dragged(button: platform.Button, mods: platform.Modifiers) -> ui.TextSelection[] {
+    let r = ed_open("aaaaaaaa\r\naaaaaaaa\r\naaaaaaaa\r\naaaaaaaa")
+    shot(r)
+    let place = ui.bounds_of(r.cx, editor_key(1)) ?? panic("the editor is not drawn")
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button, x: place.x + 20.0, y: place.y + 8.0, clicks: 1, modifiers: mods }))
+    ui.dispatch(r.cx, platform.Event.PointerMoved(place.x + 50.0, place.y + 70.0))
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button, x: place.x + 50.0, y: place.y + 70.0, clicks: 1, modifiers: mods }))
+    shot(r)
+    cursors_all(r)
+}
+
+fn test_cursors_a_middle_drag_selects_a_box_with_a_selection_on_each_line(t: *testing.T) {
+    let boxed = cursors_box_dragged(platform.Button.Middle, platform.Modifiers {})
+    t.is_true(boxed.len >= 3)
+    t.equal(boxed[0].caret.column, boxed[boxed.len - 1].caret.column)
+    t.equal(boxed[0].anchor.column, boxed[boxed.len - 1].anchor.column)
+    for at, one in boxed {
+        t.equal(one.caret.line, at)
+    }
+}
+
+fn test_cursors_an_alt_drag_selects_a_box_with_a_selection_on_each_line(t: *testing.T) {
+    let boxed = cursors_box_dragged(platform.Button.Left, platform.Modifiers { alt: true })
+    t.is_true(boxed.len >= 3)
+    t.equal(boxed[0].caret.column, boxed[boxed.len - 1].caret.column)
+    t.equal(boxed[0].anchor.column, boxed[boxed.len - 1].anchor.column)
+    for at, one in boxed {
+        t.equal(one.caret.line, at)
+    }
+}
+
+fn cursors_far_body() -> str {
+    var lines: str[] = []
+    for n in 0..152 {
+        lines.push(if n == 0 || n == 75 || n == 150 { "foo" } else { "x" })
+    }
+    text.join(lines, "\r\n")
+}
+
+fn cursors_top(r: Rig) -> i64 {
+    ui.text_area_top_line(r.cx, editor_key(1))
+}
+
+fn cursors_shows_line(r: Rig, line: i64) -> bool {
+    shot(r)
+    shot(r)
+    let top = cursors_top(r)
+    line >= top && line < top + editor_page_lines(ui.get(r.state)) + 1
+}
+
+fn test_cursors_ctrl_d_scrolls_to_the_occurrence_it_added_not_the_first_selection(t: *testing.T) {
+    let r = ed_open(cursors_far_body())
+    ed_put(r, 0, 1)
+    cursors_next(r)
+    cursors_next(r)
+    cursors_next(r)
+    t.equal(cursors_shown(r), "0:0-0:3 75:0-75:3 150:0-150:3")
+    t.is_true(cursors_shows_line(r, 150))
+}
+
+fn test_cursors_ctrl_k_ctrl_d_scrolls_to_the_selection_it_moved_to(t: *testing.T) {
+    let r = ed_open(cursors_far_body())
+    ed_put(r, 0, 1)
+    cursors_next(r)
+    cursors_next(r)
+    t.equal(cursors_shown(r), "0:0-0:3 75:0-75:3")
+    transform_character(r, "k", control())
+    transform_character(r, "d", control())
+    t.equal(cursors_shown(r), "0:0-0:3 150:0-150:3")
+    t.is_true(cursors_shows_line(r, 150))
+}
+
+fn test_dragging_the_editor_scrollbar_thumb_to_the_end_scrolls_as_far_as_the_wheel_can_and_keeps_the_caret(t: *testing.T) {
+    let r = ed_open(cursors_far_body())
+    let place = ui.bounds_of(r.cx, editor_key(1)) ?? panic("the editor is not drawn")
+    let across = place.x + place.width - 5.0
+    ui.dispatch(r.cx, platform.Event.PointerMoved(across, place.y + 4.0))
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Left, x: across, y: place.y + 4.0, clicks: 1 }))
+    ui.dispatch(r.cx, platform.Event.PointerMoved(across, place.y + place.height * 4.0))
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Left, x: across, y: place.y + place.height * 4.0, clicks: 1 }))
+    shot(r)
+    let dragged = cursors_top(r)
+    t.is_true(dragged > 100)
+    ui.dispatch(r.cx, platform.Event.PointerMoved(place.x + 40.0, place.y + 40.0))
+    ui.dispatch(r.cx, platform.Event.Scrolled(0.0, 100000.0, platform.Modifiers {}))
+    shot(r)
+    t.equal(cursors_top(r), dragged)
+    t.equal(top_line(ui.get(r.state), ed_tab(r)), cursors_top(r))
+    t.equal(ed_caret(r).line, 0)
+}

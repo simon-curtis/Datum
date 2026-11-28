@@ -1,0 +1,434 @@
+import editor
+import rope
+import sql
+import std/slices
+import std/text
+import std/time
+import std/ui
+
+pub fn tab_body(tab: Tab) -> str {
+    rope.to_string(tab.text)
+}
+
+pub fn tab_line_count(tab: Tab) -> i64 {
+    rope.len_lines(tab.text)
+}
+
+fn break_width(whole: str) -> i64 {
+    let size = whole.len
+    if size == 0 {
+        return 0
+    }
+    let last = whole[size - 1]
+    if last == '\n' {
+        if size >= 2 && whole[size - 2] == '\r' {
+            return 2
+        }
+        return 1
+    }
+    if last == '\r' || last == 11 || last == 12 {
+        return 1
+    }
+    if size >= 2 && whole[size - 2] == 0xC2 && last == 0x85 {
+        return 2
+    }
+    if size >= 3 && whole[size - 3] == 0xE2 && whole[size - 2] == 0x80 && (last == 0xA8 || last == 0xA9) {
+        return 3
+    }
+    0
+}
+
+fn rope_line(document: rope.Rope, line: i64) -> str {
+    let whole = rope.slice_to_string(rope.line(document, line))
+    whole[..whole.len - break_width(whole)]
+}
+
+pub fn tab_line_text(tab: Tab, line: i64) -> str {
+    if line < 0 || line >= tab_line_count(tab) {
+        return ""
+    }
+    rope_line(tab.text, line)
+}
+
+fn with_endings(inserted: str, ending: str) -> str {
+    if ending == "\n" {
+        return inserted
+    }
+    text.replace(inserted, "\n", ending)
+}
+
+fn offset_of(document: rope.Rope, place: ui.TextPosition) -> i64 {
+    let line = if place.line < 0 { 0 } else if place.line >= rope.len_lines(document) { rope.len_lines(document) - 1 } else { place.line }
+    let bytes = rope.line_to_byte(document, line) + place.column
+    let last = rope.len_bytes(document)
+    rope.byte_to_char(document, if bytes > last { last } else { bytes })
+}
+
+fn line_info(content: str, start: sql.State, dialect: sql.Dialect) -> sql.LineInfo {
+    sql.LineInfo { start, separator: sql.is_batch_separator(content, start, dialect) }
+}
+
+fn lines_reindexed(old: sql.LineInfo[], document: rope.Rope, dialect: sql.Dialect, first: i64, replaced: i64, added: i64) -> sql.LineInfo[] {
+    var out: sql.LineInfo[] = []
+    for at in 0..first {
+        out.push(old[at])
+    }
+    var state = sql.State.Code
+    if first > 0 {
+        state = sql.end_state(rope_line(document, first - 1), old[first - 1].start, dialect)
+    }
+    var line = first
+    for line < first + added {
+        let content = rope_line(document, line)
+        out.push(line_info(content, state, dialect))
+        state = sql.end_state(content, state, dialect)
+        line += 1
+    }
+    var kept = first + replaced
+    for kept < old.len {
+        if old[kept].start == state {
+            for at in kept..old.len {
+                out.push(old[at])
+            }
+            return out
+        }
+        let content = rope_line(document, line)
+        out.push(line_info(content, state, dialect))
+        state = sql.end_state(content, state, dialect)
+        line += 1
+        kept += 1
+    }
+    out
+}
+
+pub fn tab_indexed(document: rope.Rope, dialect: sql.Dialect) -> sql.LineInfo[] {
+    lines_reindexed([], document, dialect, 0, 0, rope.len_lines(document))
+}
+
+pub fn tab_offset(tab: Tab, place: ui.TextPosition) -> i64 {
+    offset_of(tab.text, place)
+}
+
+pub fn tab_place(tab: Tab, offset: i64) -> ui.TextPosition {
+    let last = rope.len_chars(tab.text)
+    let at = match offset {
+        < 0 => 0
+        > last => last
+        _ => offset
+    }
+    let line = rope.char_to_line(tab.text, at)
+    ui.TextPosition { line, column: rope.char_to_byte(tab.text, at) - rope.line_to_byte(tab.text, line) }
+}
+
+/// Returns the selection of the text area as offsets in characters into the text of the tab.
+pub fn tab_offsets_of(tab: Tab, selection: ui.TextSelection) -> editor.Selection {
+    editor.Selection { anchor: tab_offset(tab, selection.anchor), head: tab_offset(tab, selection.caret) }
+}
+
+/// Returns the selection in the lines and byte columns a text area counts by, for offsets in characters into the text of the tab.
+pub fn tab_selection_at(tab: Tab, offsets: editor.Selection) -> ui.TextSelection {
+    ui.TextSelection { anchor: tab_place(tab, offsets.anchor), caret: tab_place(tab, offsets.head) }
+}
+
+fn tab_slice(tab: Tab, from: i64, to: i64) -> str {
+    rope.slice_to_string(rope.slice(tab.text, from, to))
+}
+
+fn is_line_break_at(value: str, at: i64) -> bool {
+    let byte = value[at]
+    if byte == '\n' || byte == '\r' || byte == 11 || byte == 12 {
+        return true
+    }
+    if byte == 0xC2 {
+        return at + 1 < value.len && value[at + 1] == 0x85
+    }
+    byte == 0xE2 && at + 2 < value.len && value[at + 1] == 0x80 && (value[at + 2] == 0xA8 || value[at + 2] == 0xA9)
+}
+
+fn has_line_break(value: str) -> bool {
+    if text.index_byte(value, '\n') >= 0 || text.index_byte(value, '\r') >= 0 || text.index_byte(value, 11) >= 0 || text.index_byte(value, 12) >= 0 {
+        return true
+    }
+    if text.is_ascii(value) {
+        return false
+    }
+    for at in 0..value.len {
+        if is_line_break_at(value, at) {
+            return true
+        }
+    }
+    false
+}
+
+fn edit_in_one_line(edit: editor.Edit) -> bool {
+    !has_line_break(edit.removed) && !has_line_break(edit.inserted)
+}
+
+fn lines_touched(old: sql.LineInfo[], document: rope.Rope, dialect: sql.Dialect, touched: i64[]) -> sql.LineInfo[] {
+    let out = slices.clone(old)
+    var done = 0
+    for line in touched {
+        if line < done {
+            continue
+        }
+        var at = line
+        var start = out[at].start
+        for {
+            let content = rope_line(document, at)
+            out[at] = line_info(content, start, dialect)
+            let end = sql.end_state(content, start, dialect)
+            at += 1
+            if at >= out.len || out[at].start == end {
+                break
+            }
+            start = end
+        }
+        done = at
+    }
+    out
+}
+
+struct LineRegion {
+    old_first: i64
+    old_last: i64
+    new_first: i64
+    new_last: i64
+}
+
+fn edits_descending(edits: editor.Edit[]) -> bool {
+    for at in 1..edits.len {
+        if edits[at].start + text.char_count(edits[at].removed) > edits[at - 1].start {
+            return false
+        }
+    }
+    true
+}
+
+fn edits_reversed(edits: editor.Edit[]) -> editor.Edit[] {
+    var ascending: editor.Edit[] = []
+    var at = edits.len - 1
+    for at >= 0 {
+        ascending.push(edits[at])
+        at -= 1
+    }
+    ascending
+}
+
+fn edits_chained_up(edits: editor.Edit[]) -> editor.Edit[] {
+    var ascending: editor.Edit[] = []
+    var delta = 0
+    var reached = 0
+    for edit in edits {
+        let start = edit.start - delta
+        if start < reached {
+            return []
+        }
+        ascending.push(editor.Edit { start, removed: edit.removed, inserted: edit.inserted })
+        reached = start + text.char_count(edit.removed)
+        delta += text.char_count(edit.inserted) - text.char_count(edit.removed)
+    }
+    ascending
+}
+
+fn edits_ascending(edits: editor.Edit[]) -> editor.Edit[] {
+    if edits_descending(edits) {
+        return edits_reversed(edits)
+    }
+    edits_chained_up(edits)
+}
+
+fn line_regions(before: rope.Rope, after: rope.Rope, ascending: editor.Edit[]) -> LineRegion[] {
+    var regions: LineRegion[] = []
+    var delta = 0
+    for edit in ascending {
+        let removed = text.char_count(edit.removed)
+        let inserted = text.char_count(edit.inserted)
+        let old_first = rope.char_to_line(before, edit.start)
+        let old_last = rope.char_to_line(before, edit.start + removed)
+        let new_first = rope.char_to_line(after, edit.start + delta)
+        let new_last = rope.char_to_line(after, edit.start + delta + inserted)
+        delta += inserted - removed
+        let last = regions.len - 1
+        if last >= 0 && old_first <= regions[last].old_last {
+            var joined = regions[last]
+            if old_last > joined.old_last {
+                joined.old_last = old_last
+            }
+            joined.new_last = new_last
+            regions[last] = joined
+        } else {
+            regions.push(LineRegion { old_first, old_last, new_first, new_last })
+        }
+    }
+    regions
+}
+
+fn regions_of_lines(touched: i64[]) -> LineRegion[] {
+    var regions: LineRegion[] = []
+    var last = -1
+    for line in touched {
+        if line > last {
+            regions.push(LineRegion { old_first: line, old_last: line, new_first: line, new_last: line })
+            last = line
+        }
+    }
+    regions
+}
+
+fn lines_in_regions(old: sql.LineInfo[], document: rope.Rope, dialect: sql.Dialect, regions: LineRegion[]) -> sql.LineInfo[] {
+    var out: sql.LineInfo[] = []
+    var at = 0
+    var state = sql.State.Code
+    var dirty = false
+    for region in regions {
+        for at < region.old_first {
+            if dirty && old[at].start == state {
+                dirty = false
+            }
+            if dirty {
+                let content = rope_line(document, out.len)
+                out.push(line_info(content, state, dialect))
+                state = sql.end_state(content, state, dialect)
+            } else {
+                out.push(old[at])
+            }
+            at += 1
+        }
+        var start = if dirty { state } else { old[region.old_first].start }
+        for _ in region.new_first..region.new_last + 1 {
+            let content = rope_line(document, out.len)
+            out.push(line_info(content, start, dialect))
+            start = sql.end_state(content, start, dialect)
+        }
+        state = start
+        dirty = true
+        at = region.old_last + 1
+    }
+    for at < old.len {
+        if dirty && old[at].start == state {
+            dirty = false
+        }
+        if dirty {
+            let content = rope_line(document, out.len)
+            out.push(line_info(content, state, dialect))
+            state = sql.end_state(content, state, dialect)
+        } else {
+            out.push(old[at])
+        }
+        at += 1
+    }
+    out
+}
+
+/// Applies the edits in the order given to the text of the tab, each in the coordinates the one before it left.
+pub fn tab_applied(tab: Tab, edits: editor.Edit[]) -> Tab {
+    var document = tab.text
+    var first = -1
+    var tail = -1
+    var touched: i64[] = []
+    var in_lines = true
+    for edit in edits {
+        let from = edit.start
+        let to = edit.start + text.char_count(edit.removed)
+        let line = rope.char_to_line(document, from)
+        let beyond = rope.len_chars(document) - to
+        if in_lines && edit_in_one_line(edit) {
+            touched.push(line)
+        } else {
+            in_lines = false
+        }
+        if first < 0 || line < first {
+            first = line
+        }
+        if tail < 0 || beyond < tail {
+            tail = beyond
+        }
+        rope.remove(mut document, from, to)
+        rope.insert(mut document, from, edit.inserted)
+    }
+    if first < 0 {
+        return tab
+    }
+    let old_last = rope.char_to_line(tab.text, rope.len_chars(tab.text) - tail)
+    let new_last = rope.char_to_line(document, rope.len_chars(document) - tail)
+    var next = tab
+    next.text = document
+    var regions: LineRegion[] = []
+    if in_lines && rope.len_lines(document) == rope.len_lines(tab.text) {
+        slices.sort(mut touched)
+        next.lines = lines_touched(tab.lines, document, tab_dialect(tab), touched)
+        regions = regions_of_lines(touched)
+    } else {
+        var ascending: editor.Edit[] = []
+        if edits.len > 1 {
+            ascending = edits_ascending(edits)
+        }
+        if ascending.len > 0 {
+            regions = line_regions(tab.text, document, ascending)
+            next.lines = lines_in_regions(tab.lines, document, tab_dialect(tab), regions)
+        } else {
+            regions = [LineRegion { old_first: first, old_last, new_first: first, new_last }]
+            next.lines = lines_reindexed(tab.lines, document, tab_dialect(tab), first, old_last + 1 - first, new_last + 1 - first)
+        }
+    }
+    next.batches = batches_in(next.lines)
+    next.revision += 1
+    next.problems = problems_carried(tab, regions, next.revision)
+    next.annotations = annotate_carried(tab, regions, next.revision)
+    next.watch.edited = time.monotonic()
+    next
+}
+
+/// Returns the tab with the text, line index, batch count and revision of an applied copy of it.
+pub fn tab_transplanted(tab: Tab, applied: Tab) -> Tab {
+    var next = tab
+    next.text = applied.text
+    next.lines = applied.lines
+    next.batches = applied.batches
+    next.revision = applied.revision
+    next.problems = applied.problems
+    next
+}
+
+/// Returns the tab with its unsaved mark following whether its history is at the saved state.
+pub fn tab_marked(tab: Tab) -> Tab {
+    var next = tab
+    next.dirty = !editor.is_saved(*tab.history)
+    next
+}
+
+/// Returns the edit that replaces the characters from `from` up to `to` with `inserted`, for the document of the tab as it stands.
+pub fn tab_edit_of(tab: Tab, from: i64, to: i64, inserted: str) -> editor.Edit {
+    editor.Edit { start: from, removed: tab_slice(tab, from, to), inserted }
+}
+
+/// Replaces the characters from `from` up to `to` with `inserted`, which already carries the line endings of the document, and records it as one edit that merges with the typing beside it. The caret ends after the inserted text.
+pub fn tab_replaced(tab: Tab, from: i64, to: i64, inserted: str, before: editor.Selection) -> Tab {
+    let change = tab_edit_of(tab, from, to, inserted)
+    let after = from + text.char_count(inserted)
+    editor.record(mut *tab.history, change, before, editor.Selection { anchor: after, head: after })
+    tab_marked(tab_applied(tab, [change]))
+}
+
+/// Applies the edits the text area made in one step with several selections, last position first and each in the text as it stood before the step, and records them as one step from the selections `before` to the carets the edits leave.
+pub fn tab_edited_all(tab: Tab, batch: ui.TextEdit[], before: editor.Selection[]) -> Tab {
+    if batch.len == 1 && before.len == 1 {
+        return tab_edited(tab, batch[0], before[0])
+    }
+    var edits: editor.Edit[] = []
+    for made in batch {
+        let from = offset_of(tab.text, made.start)
+        let to = offset_of(tab.text, made.end)
+        edits.push(tab_edit_of(tab, from, to, with_endings(made.text, tab.document.line_ending)))
+    }
+    let after = editor.selections_landed(before, edits)
+    editor.record_step(mut *tab.history, edits, before, after)
+    tab_marked(tab_applied(tab, edits))
+}
+
+/// Applies an edit the text area made.
+pub fn tab_edited(tab: Tab, edit: ui.TextEdit, before: editor.Selection) -> Tab {
+    let from = offset_of(tab.text, edit.start)
+    let to = offset_of(tab.text, edit.end)
+    tab.tab_replaced(from, to, with_endings(edit.text, tab.document.line_ending), before)
+}

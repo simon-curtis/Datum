@@ -1,0 +1,227 @@
+import backup
+import core
+import islands = std/ui/islands
+import pg
+import std/text
+import std/ui
+import win32
+
+pub const tree_copy_dialog_id: str = "tree-copy-dialog"
+fn tree_copy_format_names() -> str[] {
+    ["csv", "text", "binary"]
+}
+
+/// What the import and export form holds for one table.
+pub struct TreeCopy {
+    pub server: str
+    pub database: str
+    pub table: str
+    pub importing: bool = false
+    pub format: str = "csv"
+    pub header: bool = true
+    pub file: str = ""
+    pub delimiter: str = ""
+    pub quote: str = ""
+    pub escape: str = ""
+    pub null: str = ""
+    pub encoding: str = ""
+    pub columns: str = ""
+}
+
+fn tree_copy_file_name(table: str) -> str {
+    let bare = text.replace(table, "\"", "")
+    "{text.replace(bare, ".", "_")}.csv"
+}
+
+/// The form for `table`, exporting to a CSV file in the Documents folder.
+pub fn tree_copy_new(server: str, database: str, table: str, documents: str) -> TreeCopy {
+    TreeCopy { server, database, table, file: backup.join_folder(documents, tree_copy_file_name(table)) }
+}
+
+fn tree_copy_options(copy: TreeCopy) -> str[] {
+    var options = ["FORMAT {copy.format}"]
+    if copy.format != "binary" {
+        if copy.header && copy.format == "csv" {
+            options.push("HEADER")
+        }
+        if copy.delimiter.len > 0 {
+            options.push("DELIMITER {pg.literal(copy.delimiter)}")
+        }
+        if copy.null.len > 0 {
+            options.push("NULL {pg.literal(copy.null)}")
+        }
+        if copy.format == "csv" {
+            let quote = text.trim(copy.quote)
+            if quote.len > 0 {
+                options.push("QUOTE {pg.literal(quote)}")
+            }
+            let escape = text.trim(copy.escape)
+            if escape.len > 0 {
+                options.push("ESCAPE {pg.literal(escape)}")
+            }
+        }
+    }
+    let encoding = text.trim(copy.encoding)
+    if encoding.len > 0 {
+        options.push("ENCODING {pg.literal(encoding)}")
+    }
+    options
+}
+
+/// The psql meta-command that copies between the file and the table.
+pub fn tree_copy_command(tree_copy: TreeCopy) -> str {
+    let columns = text.trim(tree_copy.columns)
+    let listed = if columns.len == 0 { "" } else { " ({columns})" }
+    let direction = if tree_copy.importing { "FROM" } else { "TO" }
+    "\\copy {tree_copy.table}{listed} {direction} {pg.literal(text.trim(tree_copy.file))} WITH ({text.join(tree_copy_options(tree_copy), ", ")})"
+}
+
+/// The plan that runs the copy: one psql step on the table's database that stops at the first error, and reloads nothing.
+pub fn tree_copy_plan(copy: TreeCopy) -> backup.Plan {
+    let step = backup.Step { program: backup.tool_program(backup.Tool.Script), database: some(copy.database), arguments: ["--set=ON_ERROR_STOP=1", "--command={tree_copy_command(copy)}"], list: none }
+    backup.Plan { title: "Copy of {copy.table}", steps: [step], output: none, refresh: backup.Refresh.Nothing }
+}
+
+fn tree_copy_update(form: ui.Signal[TreeCopy], change: fn(TreeCopy) -> TreeCopy) {
+    ui.set(form, change(ui.get(form)))
+}
+
+fn tree_copy_browsed(state: ui.Signal[Shell], form: ui.Signal[TreeCopy]) {
+    let held = ui.get(form)
+    let failed = fn(message: str) { backup_reported(state, message) }
+    let chosen = fn(path: str) { tree_copy_update(form, fn(copy: TreeCopy) -> TreeCopy { tree_copy_with_file(copy, path) }) }
+    if held.importing {
+        prompts_ask_paths(state, PathsRequest { label: "Import", folders: false, multiple: false }, fn(paths: str[]) { chosen(paths[0]) }, failed)
+        return
+    }
+    let current = text.trim(held.file)
+    let at = text.last_index_byte(current, '\\')
+    let documents = win32.documents_folder() ?? ""
+    let directory = if at > 0 { current[..at] } else { documents }
+    let name = if at >= 0 { current[at + 1..] } else { current }
+    prompts_ask_new_path(state, NewPathRequest { directory, name }, chosen, failed)
+}
+
+fn tree_copy_with_file(copy: TreeCopy, file: str) -> TreeCopy {
+    var next = copy
+    next.file = file
+    next
+}
+
+fn tree_copy_text(look: islands.Theme, form: ui.Signal[TreeCopy], id: str, label: str, value: str, hint: str, set: fn(TreeCopy, str) -> TreeCopy) -> ui.Element {
+    let edited = fn(entry: str) { tree_copy_update(form, fn(copy: TreeCopy) -> TreeCopy { set(copy, entry) }) }
+    ui.div().grow(1.0).min_width(0.0).child(islands.form_field(look, id, label, value, hint, edited))
+}
+
+fn tree_copy_direction(look: islands.Theme, form: ui.Signal[TreeCopy], held: TreeCopy) -> ui.Element {
+    let export = islands.segment(look, "copy-export", "Export", !held.importing, fn() { tree_copy_update(form, fn(tree_copy: TreeCopy) -> TreeCopy { tree_copy_direction_set(tree_copy, false) }) })
+    let inbound = islands.segment(look, "copy-import", "Import", held.importing, fn() { tree_copy_update(form, fn(tree_copy: TreeCopy) -> TreeCopy { tree_copy_direction_set(tree_copy, true) }) })
+    islands.segmented(look, [export, inbound])
+}
+
+fn tree_copy_direction_set(copy: TreeCopy, importing: bool) -> TreeCopy {
+    var next = copy
+    next.importing = importing
+    next
+}
+
+fn tree_copy_format_set(copy: TreeCopy, format: str) -> TreeCopy {
+    var next = copy
+    next.format = format
+    next
+}
+
+fn tree_copy_formats(look: islands.Theme, form: ui.Signal[TreeCopy], held: TreeCopy) -> ui.Element {
+    var items: ui.Element[] = []
+    for format in tree_copy_format_names() {
+        let chosen = fn() { tree_copy_update(form, fn(copy: TreeCopy) -> TreeCopy { tree_copy_format_set(copy, format) }) }
+        items.push(islands.segment(look, "copy-format-{format}", format, held.format == format, chosen))
+    }
+    islands.segmented(look, items)
+}
+
+fn tree_copy_header_set(copy: TreeCopy) -> TreeCopy {
+    var next = copy
+    next.header = !copy.header
+    next
+}
+
+fn tree_copy_fields(look: islands.Theme, state: ui.Signal[Shell], form: ui.Signal[TreeCopy], held: TreeCopy) -> ui.Element[] {
+    let header = islands.checkbox(look, "copy-header", "Header row", held.header, fn() { tree_copy_update(form, tree_copy_header_set) })
+    let top = ui.row(ui.div()).items_center().gap(islands.step(2.0)).child(tree_copy_direction(look, form, held)).child(tree_copy_formats(look, form, held)).child(header)
+    let browse = islands.tooltip(look, islands.icon_button(look, "tool-browse", "folder-open", fn() { tree_copy_browsed(state, form) }), "Choose the file")
+    let file = ui.row(ui.div()).items_end().gap(4.0).child(tree_copy_text(look, form, "copy-file", "File", held.file, "File", tree_copy_with_file)).child(browse)
+    let marks = ui.row(ui.div()).gap(islands.step(2.0)).child(tree_copy_text(look, form, "copy-delimiter", "Delimiter", held.delimiter, ",", tree_copy_delimiter_set)).child(tree_copy_text(look, form, "copy-quote", "Quote", held.quote, "\"", tree_copy_quote_set)).child(tree_copy_text(look, form, "copy-escape", "Escape", held.escape, "same as quote", tree_copy_escape_set)).child(tree_copy_text(look, form, "copy-null", "NULL as", held.null, "empty", tree_copy_null_set))
+    let rest = ui.row(ui.div()).gap(islands.step(2.0)).child(tree_copy_text(look, form, "copy-encoding", "Encoding", held.encoding, "client encoding", tree_copy_encoding_set)).child(tree_copy_text(look, form, "copy-columns", "Columns", held.columns, "all columns, or a comma separated list", tree_copy_columns_set))
+    [top, file, marks, rest, islands.form_note(look, "psql copies between the file and the table; progress shows in Jobs.")]
+}
+
+fn tree_copy_delimiter_set(copy: TreeCopy, value: str) -> TreeCopy {
+    var next = copy
+    next.delimiter = value
+    next
+}
+
+fn tree_copy_quote_set(copy: TreeCopy, value: str) -> TreeCopy {
+    var next = copy
+    next.quote = value
+    next
+}
+
+fn tree_copy_escape_set(copy: TreeCopy, value: str) -> TreeCopy {
+    var next = copy
+    next.escape = value
+    next
+}
+
+fn tree_copy_null_set(copy: TreeCopy, value: str) -> TreeCopy {
+    var next = copy
+    next.null = value
+    next
+}
+
+fn tree_copy_encoding_set(copy: TreeCopy, value: str) -> TreeCopy {
+    var next = copy
+    next.encoding = value
+    next
+}
+
+fn tree_copy_columns_set(copy: TreeCopy, value: str) -> TreeCopy {
+    var next = copy
+    next.columns = value
+    next
+}
+
+fn tree_copy_saved(state: ui.Signal[Shell], cx: ui.Context, form: ui.Signal[TreeCopy]) -> fn() {
+    fn() {
+        let held = ui.get(form)
+        if text.trim(held.file).len == 0 {
+            return
+        }
+        ui.close_overlay(cx, tree_copy_dialog_id)
+        let failure = jobs_plan_started(state, held.server, tree_copy_plan(held))
+        match failure {
+            some(reason) => backup_reported(state, reason)
+            none => {}
+        }
+    }
+}
+
+fn tree_copy_card(look: islands.Theme, cx: ui.Context, state: ui.Signal[Shell], form: ui.Signal[TreeCopy], save: fn()) -> ui.Element {
+    let held = ui.get(form)
+    let card = islands.FormCard { id: tree_copy_dialog_id, title: "Import or export {held.table}", verb: "Save", verb_id: "dialog-save", ready: text.trim(held.file).len > 0, preview: tree_copy_command(held) }
+    islands.form_card(cx, look, card, tree_copy_fields(look, state, form, held), save, dialog_kept)
+}
+
+/// Opens the form that imports a file into the table at `path` or exports the table to one, and runs it as a job.
+pub fn tree_copy_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let shell = ui.get(state)
+    let cx = shell.host.context ?? return
+    let database = core.path_database(path) ?? return
+    let look = islands.theme(shell.scheme)
+    let documents = win32.documents_folder() ?? ""
+    let form = ui.signal(cx, tree_copy_new(subject.server, database, tree_qualified(path), documents))
+    let save = tree_copy_saved(state, cx, form)
+    ui.open_dialog(cx, tree_copy_dialog_id, fn() -> ui.Element { tree_copy_card(look, cx, state, form, save) })
+    ui.set_focus(cx, "copy-file-entry")
+}

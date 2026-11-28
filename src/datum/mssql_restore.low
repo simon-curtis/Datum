@@ -1,0 +1,774 @@
+import core
+import islands = std/ui/islands
+import mssql
+import std/text
+import std/time/zone
+import std/time/zoned
+import std/ui
+
+pub const mssql_restore_window_width: i64 = 1320
+pub const mssql_restore_window_height: i64 = 840
+pub const mssql_restore_body_id: str = "mssql-restore-body"
+pub const mssql_restore_source_menu: i64 = 0
+pub const mssql_restore_target_menu: i64 = 1
+pub const mssql_restore_mark_menu: i64 = 2
+pub const mssql_restore_credential_menu: i64 = 3
+pub const mssql_restore_device_menu: i64 = 4
+pub const mssql_restore_moment_layout: str = "%Y-%m-%d %H:%M:%S"
+pub const mssql_restore_stamp_layout: str = "%Y_%m_%d_%H_%M_%S"
+
+/// What a Browse button of the Restore window picks: a backup file, the tail-log backup file, the standby file, or the folder data or log files are restored into.
+pub enum MssqlRestoreBrowse {
+    Medium
+    Tail
+    Standby
+    DataFolder
+    LogFolder
+}
+
+/// The state of one Restore window: the draft, the status line, the menus of its dropdowns, the server files card, and four tickets, so an older reply is dropped. `session` covers what the server says about itself, `history` the backup sets and marks of the source, `target` what the server says about the database restored into, and `listing` the files of the first chosen set. `listed` names the files already listed.
+pub struct MssqlRestorePane {
+    pub server: str
+    pub title: str
+    pub draft: ui.Signal[MssqlRestoreDraft]
+    pub note: ui.Signal[MssqlBackupNote?]
+    pub menus: ui.Signal[islands.OpenMenu[]]
+    pub files: MssqlFiles
+    pub session: ui.Signal[i64]
+    pub history: ui.Signal[i64]
+    pub target: ui.Signal[i64]
+    pub listing: ui.Signal[i64]
+    pub listed: ui.Signal[str]
+}
+
+fn mssql_restore_no_menus() -> islands.OpenMenu[] {
+    []
+}
+
+fn mssql_restore_no_note() -> MssqlBackupNote? {
+    none
+}
+
+fn mssql_restore_moment(layout: str) -> str {
+    let here = zone.local() catch {
+        _ => return ""
+    }
+    let moment = zoned.now(here) catch {
+        _ => return ""
+    }
+    zoned.format(moment, layout) catch {
+        _ => ""
+    }
+}
+
+/// A pane for a restore of `mode` on `server`, of `database` when one is named, with nothing read yet.
+pub fn mssql_restore_pane_made(cx: ui.Context, server: str, title: str, mode: MssqlRestoreMode, database: str?) -> MssqlRestorePane {
+    let now = mssql_restore_moment(mssql_restore_moment_layout)
+    let stamp = mssql_restore_moment(mssql_restore_stamp_layout)
+    let draft = mssql_restore_draft(mode, database, now, stamp)
+    let files = mssql_files_made(cx, server)
+    MssqlRestorePane {
+        server
+        title
+        draft: ui.signal(cx, draft)
+        note: ui.signal(cx, mssql_restore_no_note())
+        menus: ui.signal(cx, mssql_restore_no_menus())
+        files
+        session: ui.signal(cx, 0)
+        history: ui.signal(cx, 0)
+        target: ui.signal(cx, 0)
+        listing: ui.signal(cx, 0)
+        listed: ui.signal(cx, "")
+    }
+}
+
+fn mssql_restore_mode_word(mode: MssqlRestoreMode) -> str {
+    match mode {
+        Database => "database"
+        Files => "files"
+        Log => "log"
+    }
+}
+
+/// The key a Restore window is shown under, so one restore of a kind and database is open at a time.
+pub fn mssql_restore_key(server: str, mode: MssqlRestoreMode, database: str?) -> str {
+    "restore:{server}:{mssql_restore_mode_word(mode)}:{database ?? ""}"
+}
+
+/// The title of the Restore window: the kind of restore and the database, or the server when no database is named.
+pub fn mssql_restore_window_title(server: str, mode: MssqlRestoreMode, database: str?) -> str {
+    let place = database ?? server
+    match mode {
+        Database => "Restore · {place}"
+        Files => "Restore files · {place}"
+        Log => "Restore log · {place}"
+    }
+}
+
+fn mssql_restore_noted(pane: MssqlRestorePane, text: str, failed: bool) {
+    ui.set(pane.note, some(MssqlBackupNote { text, failed }))
+}
+
+fn mssql_restore_edited(pane: MssqlRestorePane, change: fn(MssqlRestoreDraft) -> MssqlRestoreDraft) {
+    ui.update(pane.draft, change)
+}
+
+fn mssql_restore_marks_read(table: core.Table) -> MssqlRestoreMark[] {
+    var found: MssqlRestoreMark[] = []
+    for row in table.rows {
+        found.push(mssql_restore_mark_of(mssql_backup_cell(row, 0), mssql_backup_cell(row, 1), mssql_backup_cell(row, 2), mssql_backup_cell(row, 3)))
+    }
+    found
+}
+
+fn mssql_restore_databases_read(table: core.Table) -> MssqlRestoreDatabase[] {
+    var found: MssqlRestoreDatabase[] = []
+    for row in table.rows {
+        found.push(MssqlRestoreDatabase { name: mssql_backup_cell(row, 0), state: mssql_backup_cell(row, 1) })
+    }
+    found
+}
+
+fn mssql_restore_parts_read(table: core.Table) -> MssqlRestorePart[] {
+    var found: MssqlRestorePart[] = []
+    for row in table.rows {
+        let name = mssql_backup_cell(row, 1)
+        var piece = mssql.Piece.File(name)
+        if mssql_backup_cell(row, 0) == "G" {
+            piece = mssql.Piece.Filegroup(name)
+        }
+        found.push(MssqlRestorePart { piece, chosen: false })
+    }
+    found
+}
+
+fn mssql_restore_current(ticket: ui.Signal[i64], stamp: i64) -> bool {
+    ui.get(ticket) == stamp
+}
+
+fn mssql_restore_bumped(ticket: ui.Signal[i64]) -> i64 {
+    let next = ui.get(ticket) + 1
+    ui.set(ticket, next)
+    next
+}
+
+fn mssql_restore_server_settled(pane: MssqlRestorePane, stamp: i64, answer: core.Answer[core.Table]) {
+    if !mssql_restore_current(pane.session, stamp) {
+        return
+    }
+    match answer.failure {
+        some(reason) => {
+            mssql_restore_noted(pane, "The server's settings could not be read: {reason}", true)
+            return
+        }
+        none => {}
+    }
+    let table = answer.value ?? return
+    let server = mssql.read_server(table)
+    mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft { mssql_restore_with_server(draft, server) })
+}
+
+fn mssql_restore_sources_settled(pane: MssqlRestorePane, stamp: i64, answer: core.Answer[core.Table]) {
+    if !mssql_restore_current(pane.session, stamp) {
+        return
+    }
+    let table = answer.value ?? return
+    let names = mssql_backup_names(table, 0)
+    mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+        var next = draft
+        next.sources = names
+        next
+    })
+}
+
+fn mssql_restore_databases_settled(pane: MssqlRestorePane, stamp: i64, answer: core.Answer[core.Table]) {
+    if !mssql_restore_current(pane.session, stamp) {
+        return
+    }
+    let table = answer.value ?? return
+    let found = mssql_restore_databases_read(table)
+    mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+        var next = draft
+        next.databases = found
+        next
+    })
+}
+
+fn mssql_restore_credentials_settled(pane: MssqlRestorePane, stamp: i64, answer: core.Answer[core.Table]) {
+    if !mssql_restore_current(pane.session, stamp) {
+        return
+    }
+    let table = answer.value ?? return
+    let names = mssql_backup_names(table, 0)
+    mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+        var next = draft
+        next.credentials = names
+        next
+    })
+}
+
+fn mssql_restore_devices_settled(pane: MssqlRestorePane, stamp: i64, answer: core.Answer[core.Table]) {
+    if !mssql_restore_current(pane.session, stamp) {
+        return
+    }
+    let table = answer.value ?? return
+    let names = mssql_backup_names(table, 0)
+    mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+        var next = draft
+        next.devices = names
+        next
+    })
+}
+
+fn mssql_restore_asked(state: ui.Signal[Shell], pane: MssqlRestorePane, stamp: i64, sql: str, settled: fn(i64, core.Answer[core.Table])) {
+    let work = fn(link: *EngineLink) -> core.Answer[core.Table] { engine_table(link, "", sql) }
+    let done = fn(answer: core.Answer[core.Table]) { settled(stamp, answer) }
+    if !tree_sql(state, pane.server, work, done) {
+        settled(stamp, core.unanswered_by[core.Table](mssql_backup_unconnected))
+    }
+}
+
+fn mssql_restore_listing_settled(pane: MssqlRestorePane, stamp: i64, answer: core.Answer[core.Table]) {
+    if !mssql_restore_current(pane.listing, stamp) {
+        return
+    }
+    match answer.failure {
+        some(reason) => {
+            ui.set(pane.listed, "")
+            mssql_restore_noted(pane, "The backup's files could not be read: {reason}", true)
+            return
+        }
+        none => {}
+    }
+    let table = answer.value ?? return
+    let files = mssql.read_data_files(table)
+    mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft { mssql_restore_with_files(draft, files) })
+}
+
+/// Reads the files of the first chosen backup set that is not a log backup, unless they are already listed; with no such set the files are forgotten.
+pub fn mssql_restore_listing_loaded(state: ui.Signal[Shell], pane: MssqlRestorePane) {
+    let draft = ui.get(pane.draft)
+    let source = mssql_restore_files_source(draft) ?? {
+        ui.set(pane.listed, "")
+        let _ = mssql_restore_bumped(pane.listing)
+        mssql_restore_edited(pane, mssql_restore_without_files)
+        return
+    }
+    let key = mssql_restore_files_key(draft)
+    if key == ui.get(pane.listed) {
+        return
+    }
+    ui.set(pane.listed, key)
+    let stamp = mssql_restore_bumped(pane.listing)
+    let settled = fn(at: i64, answer: core.Answer[core.Table]) { mssql_restore_listing_settled(pane, at, answer) }
+    mssql_restore_asked(state, pane, stamp, mssql.file_list(source, draft.credential), settled)
+}
+
+fn mssql_restore_history_settled(state: ui.Signal[Shell], pane: MssqlRestorePane, stamp: i64, answer: core.Answer[core.Table]) {
+    if !mssql_restore_current(pane.history, stamp) {
+        return
+    }
+    match answer.failure {
+        some(reason) => {
+            mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft { mssql_restore_with_history(draft, []) })
+            mssql_restore_noted(pane, "The backup history could not be read: {reason}", true)
+            return
+        }
+        none => {}
+    }
+    let table = answer.value ?? return
+    let none_listed: mssql.Medium[] = []
+    let sets = mssql.read_sets(table, none_listed)
+    mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft { mssql_restore_with_history(draft, sets) })
+    mssql_restore_listing_loaded(state, pane)
+}
+
+fn mssql_restore_marks_settled(state: ui.Signal[Shell], pane: MssqlRestorePane, stamp: i64, answer: core.Answer[core.Table]) {
+    if !mssql_restore_current(pane.history, stamp) {
+        return
+    }
+    let table = answer.value ?? return
+    let marks = mssql_restore_marks_read(table)
+    mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft { mssql_restore_with_marks(draft, marks) })
+    mssql_restore_listing_loaded(state, pane)
+}
+
+fn mssql_restore_history_loaded(state: ui.Signal[Shell], pane: MssqlRestorePane) {
+    let draft = ui.get(pane.draft)
+    let source = draft.source ?? return
+    let stamp = mssql_restore_bumped(pane.history)
+    ui.set(pane.listed, "")
+    mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+        var next = mssql_restore_marks_forgotten(mssql_restore_with_sets(draft, []))
+        next.reading = true
+        next
+    })
+    let sets = fn(at: i64, answer: core.Answer[core.Table]) { mssql_restore_history_settled(state, pane, at, answer) }
+    let marks = fn(at: i64, answer: core.Answer[core.Table]) { mssql_restore_marks_settled(state, pane, at, answer) }
+    mssql_restore_asked(state, pane, stamp, mssql.history(source), sets)
+    mssql_restore_asked(state, pane, stamp, mssql.marks(source), marks)
+}
+
+fn mssql_restore_facts_settled(pane: MssqlRestorePane, stamp: i64, answer: core.Answer[core.Table]) {
+    if !mssql_restore_current(pane.target, stamp) {
+        return
+    }
+    match answer.failure {
+        some(reason) => {
+            mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft { mssql_restore_with_facts(draft, none) })
+            mssql_restore_noted(pane, reason, true)
+            return
+        }
+        none => {}
+    }
+    let table = answer.value ?? return
+    let facts = mssql.read_database(table)
+    mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft { mssql_restore_with_facts(draft, facts) })
+}
+
+fn mssql_restore_existing_settled(state: ui.Signal[Shell], pane: MssqlRestorePane, stamp: i64, answer: core.Answer[core.Table]) {
+    if !mssql_restore_current(pane.target, stamp) {
+        return
+    }
+    let table = answer.value ?? return
+    let files = mssql.read_data_files(table)
+    let redo = mssql.redo_start(table)
+    mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft { mssql_restore_with_existing(draft, files, redo) })
+    mssql_restore_listing_loaded(state, pane)
+}
+
+fn mssql_restore_parts_settled(pane: MssqlRestorePane, stamp: i64, answer: core.Answer[core.Table]) {
+    if !mssql_restore_current(pane.target, stamp) {
+        return
+    }
+    let table = answer.value ?? return
+    let found = mssql_restore_parts_read(table)
+    mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+        var next = draft
+        next.parts = found
+        next
+    })
+}
+
+fn mssql_restore_target_loaded(state: ui.Signal[Shell], pane: MssqlRestorePane) {
+    let draft = ui.get(pane.draft)
+    let target = text.trim(draft.target)
+    if target == "" || !mssql_restore_target_exists(draft) {
+        return
+    }
+    let stamp = ui.get(pane.target)
+    let facts = fn(at: i64, answer: core.Answer[core.Table]) { mssql_restore_facts_settled(pane, at, answer) }
+    let existing = fn(at: i64, answer: core.Answer[core.Table]) { mssql_restore_existing_settled(state, pane, at, answer) }
+    let parts = fn(at: i64, answer: core.Answer[core.Table]) { mssql_restore_parts_settled(pane, at, answer) }
+    mssql_restore_asked(state, pane, stamp, mssql.database_summary_query(target), facts)
+    mssql_restore_asked(state, pane, stamp, mssql.master_files(target), existing)
+    if draft.mode == MssqlRestoreMode.Files {
+        mssql_restore_asked(state, pane, stamp, mssql.files_and_filegroups(target), parts)
+    }
+}
+
+/// Reads the server's folders and version, its backed-up databases, databases, credentials and devices, then the history of the source and what the target database holds.
+pub fn mssql_restore_loaded(state: ui.Signal[Shell], pane: MssqlRestorePane) {
+    let stamp = ui.get(pane.session)
+    let server = fn(at: i64, answer: core.Answer[core.Table]) { mssql_restore_server_settled(pane, at, answer) }
+    let sources = fn(at: i64, answer: core.Answer[core.Table]) { mssql_restore_sources_settled(pane, at, answer) }
+    let databases = fn(at: i64, answer: core.Answer[core.Table]) { mssql_restore_databases_settled(pane, at, answer) }
+    let credentials = fn(at: i64, answer: core.Answer[core.Table]) { mssql_restore_credentials_settled(pane, at, answer) }
+    let devices = fn(at: i64, answer: core.Answer[core.Table]) { mssql_restore_devices_settled(pane, at, answer) }
+    mssql_restore_asked(state, pane, stamp, mssql.server_query, server)
+    mssql_restore_asked(state, pane, stamp, mssql.sources_query, sources)
+    mssql_restore_asked(state, pane, stamp, mssql.databases_query, databases)
+    mssql_restore_asked(state, pane, stamp, mssql.credentials_query, credentials)
+    mssql_restore_asked(state, pane, stamp, mssql.devices_query, devices)
+    mssql_restore_history_loaded(state, pane)
+    mssql_restore_target_loaded(state, pane)
+}
+
+fn mssql_restore_retargeted(draft: MssqlRestoreDraft, target: str) -> MssqlRestoreDraft {
+    var next = mssql_restore_target_changed(draft, target, draft.tail_stamp)
+    if next.mode == MssqlRestoreMode.Log {
+        next = mssql_restore_planned(next)
+    }
+    mssql_restore_placed(next)
+}
+
+/// Names the database to restore into and reads what the server holds under that name; replies for the name it left are dropped.
+pub fn mssql_restore_target_edited(state: ui.Signal[Shell], pane: MssqlRestorePane, target: str) {
+    let _ = mssql_restore_bumped(pane.target)
+    mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft { mssql_restore_retargeted(draft, target) })
+    mssql_restore_target_loaded(state, pane)
+    mssql_restore_listing_loaded(state, pane)
+}
+
+/// Chooses the database whose backup history is read; in a database restore the target follows it unless another was named.
+pub fn mssql_restore_source_picked(state: ui.Signal[Shell], pane: MssqlRestorePane, source: str) {
+    let before = ui.get(pane.draft).target
+    mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft { mssql_restore_source_chosen(draft, source) })
+    let after = ui.get(pane.draft).target
+    if after != before {
+        mssql_restore_target_edited(state, pane, after)
+    }
+    mssql_restore_history_loaded(state, pane)
+}
+
+/// Chooses where the backups come from. The history of the source is read again when it is chosen; media are read when the person asks.
+pub fn mssql_restore_origin_picked(state: ui.Signal[Shell], pane: MssqlRestorePane, origin: MssqlRestoreOrigin) {
+    let _ = mssql_restore_bumped(pane.history)
+    ui.set(pane.listed, "")
+    mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+        var next = mssql_restore_marks_forgotten(mssql_restore_with_sets(draft, []))
+        next.origin = origin
+        next.reading = false
+        next.plan_problem = none
+        next
+    })
+    mssql_restore_listing_loaded(state, pane)
+    if origin == MssqlRestoreOrigin.History {
+        mssql_restore_history_loaded(state, pane)
+    }
+}
+
+/// Applies `change` to the draft, plans the backup sets again and reads the files of the first one chosen.
+pub fn mssql_restore_replanned(state: ui.Signal[Shell], pane: MssqlRestorePane, change: fn(MssqlRestoreDraft) -> MssqlRestoreDraft) {
+    mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft { mssql_restore_planned(change(draft)) })
+    mssql_restore_listing_loaded(state, pane)
+}
+
+/// Ticks or unticks the backup set at `index` and reads the files of the first one chosen.
+pub fn mssql_restore_set_toggled(state: ui.Signal[Shell], pane: MssqlRestorePane, index: i64) {
+    mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft { mssql_restore_set_flipped(draft, index) })
+    mssql_restore_listing_loaded(state, pane)
+}
+
+fn mssql_restore_after_first(media: mssql.Medium[]) -> mssql.Medium[] {
+    var rest: mssql.Medium[] = []
+    for index, medium in media {
+        if index > 0 {
+            rest.push(medium)
+        }
+    }
+    rest
+}
+
+fn mssql_restore_read_failed(pane: MssqlRestorePane, reason: str) {
+    mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft { mssql_restore_with_history(draft, []) })
+    mssql_restore_noted(pane, reason, true)
+}
+
+fn mssql_restore_headers_settled(state: ui.Signal[Shell], pane: MssqlRestorePane, stamp: i64, group: mssql.Medium[], rest: mssql.Medium[][], found: mssql.BackupSet[], answer: core.Answer[core.Table]) {
+    if !mssql_restore_current(pane.history, stamp) {
+        return
+    }
+    match answer.failure {
+        some(reason) => {
+            mssql_restore_read_failed(pane, "The backup sets could not be read: {reason}")
+            return
+        }
+        none => {}
+    }
+    let table = answer.value ?? return
+    var all = found
+    for set in mssql.read_sets(table, group) {
+        all.push(set)
+    }
+    mssql_restore_headers_read(state, pane, stamp, rest, all)
+}
+
+fn mssql_restore_groups_after_first(groups: mssql.Medium[][]) -> mssql.Medium[][] {
+    var rest: mssql.Medium[][] = []
+    for index, group in groups {
+        if index > 0 {
+            rest.push(group)
+        }
+    }
+    rest
+}
+
+fn mssql_restore_headers_read(state: ui.Signal[Shell], pane: MssqlRestorePane, stamp: i64, groups: mssql.Medium[][], found: mssql.BackupSet[]) {
+    if groups.len == 0 {
+        mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft { mssql_restore_with_history(draft, found) })
+        mssql_restore_listing_loaded(state, pane)
+        let draft = ui.get(pane.draft)
+        if text.trim(draft.target) == "" && draft.sets.len > 0 {
+            mssql_restore_target_edited(state, pane, draft.sets[0].database)
+        }
+        return
+    }
+    let group = groups[0]
+    let rest = mssql_restore_groups_after_first(groups)
+    let settled = fn(at: i64, answer: core.Answer[core.Table]) { mssql_restore_headers_settled(state, pane, at, group, rest, found, answer) }
+    mssql_restore_asked(state, pane, stamp, mssql.headers(group, ui.get(pane.draft).credential), settled)
+}
+
+fn mssql_restore_grouped_read(state: ui.Signal[Shell], pane: MssqlRestorePane, stamp: i64, labelled: MssqlRestoreLabelled[]) {
+    let grouped = mssql_restore_grouped(labelled)
+    let none_found: mssql.BackupSet[] = []
+    mssql_restore_headers_read(state, pane, stamp, grouped.groups, none_found)
+    match grouped.problem {
+        some(reason) => mssql_restore_noted(pane, reason, true)
+        none => {}
+    }
+}
+
+fn mssql_restore_label_settled(state: ui.Signal[Shell], pane: MssqlRestorePane, stamp: i64, medium: mssql.Medium, rest: mssql.Medium[], found: MssqlRestoreLabelled[], answer: core.Answer[core.Table]) {
+    if !mssql_restore_current(pane.history, stamp) {
+        return
+    }
+    let shown = mssql.medium_shown(medium)
+    match answer.failure {
+        some(reason) => {
+            mssql_restore_read_failed(pane, "The media label of {shown} could not be read: {reason}")
+            return
+        }
+        none => {}
+    }
+    let table = answer.value ?? return
+    let label = mssql.read_label(table) ?? {
+        mssql_restore_read_failed(pane, "{shown} holds no media label")
+        return
+    }
+    var all = found
+    all.push(MssqlRestoreLabelled { medium, label })
+    mssql_restore_labelling(state, pane, stamp, rest, all)
+}
+
+fn mssql_restore_labelling(state: ui.Signal[Shell], pane: MssqlRestorePane, stamp: i64, pending: mssql.Medium[], found: MssqlRestoreLabelled[]) {
+    if pending.len == 0 {
+        mssql_restore_grouped_read(state, pane, stamp, found)
+        return
+    }
+    let medium = pending[0]
+    let rest = mssql_restore_after_first(pending)
+    let settled = fn(at: i64, answer: core.Answer[core.Table]) { mssql_restore_label_settled(state, pane, at, medium, rest, found, answer) }
+    mssql_restore_asked(state, pane, stamp, mssql.label(medium, ui.get(pane.draft).credential), settled)
+}
+
+/// Reads the media label of every medium added, groups them into media sets and reads the backup sets each set holds. A medium that cannot be read, or a media set missing a stripe, is named in the status.
+pub fn mssql_restore_media_read(state: ui.Signal[Shell], pane: MssqlRestorePane) {
+    let draft = ui.get(pane.draft)
+    let stamp = mssql_restore_bumped(pane.history)
+    ui.set(pane.listed, "")
+    if draft.media.len == 0 {
+        mssql_restore_read_failed(pane, mssql_restore_no_media)
+        return
+    }
+    mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft {
+        var next = mssql_restore_marks_forgotten(mssql_restore_with_sets(draft, []))
+        next.reading = true
+        next
+    })
+    let none_found: MssqlRestoreLabelled[] = []
+    mssql_restore_labelling(state, pane, stamp, draft.media, none_found)
+}
+
+fn mssql_restore_browse_title(target: MssqlRestoreBrowse) -> str {
+    match target {
+        Medium => "Backup file on the server"
+        Tail => "Tail-log backup file"
+        Standby => "Standby file"
+        DataFolder => "Folder for data files"
+        LogFolder => "Folder for log files"
+    }
+}
+
+fn mssql_restore_browse_start(draft: MssqlRestoreDraft, target: MssqlRestoreBrowse) -> str {
+    match target {
+        Medium => {
+            if draft.media.len > 0 {
+                return mssql.medium_shown(draft.media[0])
+            }
+            draft.server.backup_path
+        }
+        Tail => draft.tail_file
+        Standby => {
+            if text.trim(draft.standby) != "" {
+                return draft.standby
+            }
+            mssql.default_file(draft.server.backup_path, "{text.trim(draft.target)}_undo", mssql.BackupKind.Full)
+        }
+        DataFolder => {
+            if text.trim(draft.data_folder) != "" {
+                return draft.data_folder
+            }
+            draft.server.data_path
+        }
+        LogFolder => {
+            if text.trim(draft.log_folder) != "" {
+                return draft.log_folder
+            }
+            draft.server.log_path
+        }
+    }
+}
+
+fn mssql_restore_browse_applied(draft: MssqlRestoreDraft, target: MssqlRestoreBrowse, path: str) -> MssqlRestoreDraft {
+    var next = draft
+    match target {
+        Medium => {
+            next = mssql_restore_medium_pushed(draft, mssql.Medium.Disk(path))
+        }
+        Tail => {
+            next.tail_file = path
+        }
+        Standby => {
+            next.standby = path
+        }
+        DataFolder => {
+            next.data_folder = path
+            next = mssql_restore_placed(next)
+        }
+        LogFolder => {
+            next.log_folder = path
+            next = mssql_restore_placed(next)
+        }
+    }
+    next
+}
+
+/// Opens the server files card on the window of `cx`, for the file or folder `target` names, and puts what is chosen into the draft.
+pub fn mssql_restore_browsed(state: ui.Signal[Shell], cx: ui.Context, look: islands.Theme, pane: MssqlRestorePane, target: MssqlRestoreBrowse) {
+    let chosen = fn(path: str) {
+        mssql_restore_edited(pane, fn(draft: MssqlRestoreDraft) -> MssqlRestoreDraft { mssql_restore_browse_applied(draft, target, path) })
+    }
+    var purpose = MssqlFilesPurpose.File
+    if target == MssqlRestoreBrowse.DataFolder || target == MssqlRestoreBrowse.LogFolder {
+        purpose = MssqlFilesPurpose.Folder
+    }
+    let start = mssql_restore_browse_start(ui.get(pane.draft), target)
+    mssql_files_opened(state, cx, look, pane.files, purpose, mssql_restore_browse_title(target), start, chosen)
+}
+
+fn mssql_restore_job_of(pane: MssqlRestorePane, title: str, statements: str[], refresh: bool) -> MssqlJob {
+    var after: JobRefresh? = none
+    if refresh {
+        after = some(JobRefresh { server: pane.server, path: core.Path.Server })
+    }
+    MssqlJob { title, statements, refresh: after }
+}
+
+/// Starts the restore as a job and closes `w`. A draft that describes no restore, a connection that cannot run one or a missing window host leaves the window open with the reason in its status.
+pub fn mssql_restore_run(state: ui.Signal[Shell], pane: MssqlRestorePane, window: ui.Window) {
+    let draft = ui.get(pane.draft)
+    let built = mssql_restore_built(draft)
+    let restore = built.restore ?? {
+        mssql_restore_noted(pane, built.problem ?? "", true)
+        return
+    }
+    let title = mssql_restore_title(draft.mode, restore.database)
+    let job = mssql_restore_job_of(pane, title, mssql.restore_statements(restore), true)
+    let refused = mssql_job_started(state, pane.server, job)
+    match refused {
+        some(reason) => mssql_restore_noted(pane, reason, true)
+        none => ui.close_window(window)
+    }
+}
+
+fn mssql_restore_verified_name(pane: MssqlRestorePane, draft: MssqlRestoreDraft) -> str {
+    let target = text.trim(draft.target)
+    if target != "" {
+        return target
+    }
+    draft.source ?? pane.server
+}
+
+/// Starts a check of every chosen backup set as a job and leaves the window open.
+pub fn mssql_restore_verified(state: ui.Signal[Shell], pane: MssqlRestorePane) {
+    let draft = ui.get(pane.draft)
+    let statements = mssql_restore_verifications(draft)
+    if statements.len == 0 {
+        mssql_restore_noted(pane, mssql_restore_no_verify, true)
+        return
+    }
+    let title = "Verify {mssql_restore_verified_name(pane, draft)}"
+    let refused = mssql_job_started(state, pane.server, mssql_restore_job_of(pane, title, statements, false))
+    match refused {
+        some(reason) => mssql_restore_noted(pane, reason, true)
+        none => mssql_restore_noted(pane, "Verifying {statements.len} backup sets; follow the job in the Jobs list", false)
+    }
+}
+
+/// Opens the restore's statements as a script in a new query tab of the main window.
+pub fn mssql_restore_scripted(state: ui.Signal[Shell], pane: MssqlRestorePane) {
+    let built = mssql_restore_built(ui.get(pane.draft))
+    let restore = built.restore ?? {
+        mssql_restore_noted(pane, built.problem ?? "", true)
+        return
+    }
+    if tree_link(ui.get(state), pane.server) == none {
+        mssql_restore_noted(pane, mssql_backup_unconnected, true)
+        return
+    }
+    match ui.get(state).chrome {
+        some(held) => ui.activate_window(ui.main_window(held.cx))
+        none => {}
+    }
+    tree_query_opened_with(state, pane.server, some("master"), mssql_backup_script(mssql.restore_statements(restore)), false)
+}
+
+/// Starts `RESTORE DATABASE … WITH RECOVERY` for `database` as a job that refreshes the server's tree. Returns why it could not start, or none.
+pub fn mssql_recover_started(state: ui.Signal[Shell], server: str, database: str) -> str? {
+    let name = text.trim(database)
+    if name == "" {
+        return some(mssql_restore_no_recover)
+    }
+    let job = MssqlJob { title: "Recover {name}", statements: [mssql.recover(name)], refresh: some(JobRefresh { server, path: core.Path.Server }) }
+    mssql_job_started(state, server, job)
+}
+
+/// Recovers the database named as the target and closes `w`; a refusal stays in the status.
+pub fn mssql_restore_recovered(state: ui.Signal[Shell], pane: MssqlRestorePane, window: ui.Window) {
+    let refused = mssql_recover_started(state, pane.server, ui.get(pane.draft).target)
+    match refused {
+        some(reason) => mssql_restore_noted(pane, reason, true)
+        none => ui.close_window(window)
+    }
+}
+
+fn mssql_restore_menus_of(cx: ui.Context) -> islands.OpenMenu[] {
+    [
+        islands.open_menu_below(cx, "mssql-restore-source-menu", "mssql-restore-source")
+        islands.open_menu_below(cx, "mssql-restore-target-menu", "mssql-restore-target")
+        islands.open_menu_below(cx, "mssql-restore-mark-menu", "mssql-restore-mark")
+        islands.open_menu_below(cx, "mssql-restore-credential-menu", "mssql-restore-credential")
+        islands.open_menu_below(cx, "mssql-restore-device-menu", "mssql-restore-device")
+    ]
+}
+
+fn mssql_restore_closed(pane: MssqlRestorePane) -> fn() {
+    fn() {
+        let _ = mssql_restore_bumped(pane.session)
+        let _ = mssql_restore_bumped(pane.history)
+        let _ = mssql_restore_bumped(pane.target)
+        mssql_restore_bumped(pane.listing)
+    }
+}
+
+/// Opens a window of its own for `pane` under `key`, with its menus made on the window and its body focused. Returns false when the window could not open.
+pub fn mssql_restore_window_opened(state: ui.Signal[Shell], key: str, pane: MssqlRestorePane) -> bool {
+    let opening = islands.ToolWindow { title: pane.title, width: mssql_restore_window_width, height: mssql_restore_window_height }
+    let view = mssql_restore_view(state, pane)
+    let window = tool_opened_closing(state, key, opening, view, mssql_restore_closed(pane)) ?? return false
+    let cx = ui.window_context(window)
+    ui.set(pane.menus, mssql_restore_menus_of(cx))
+    ui.set_focus(cx, mssql_restore_body_id)
+    true
+}
+
+/// Opens the Restore window of `mode` for `database` on the connection `server`, or brings the one that is open forward, and reads what the server holds.
+pub fn mssql_restore_opened(state: ui.Signal[Shell], server: str, mode: MssqlRestoreMode, database: str?) {
+    let shell = ui.get(state)
+    let key = mssql_restore_key(server, mode, database)
+    match tool_shown(shell, key) {
+        some(window) => {
+            ui.activate_window(window)
+            return
+        }
+        none => {}
+    }
+    let cx = shell.host.context ?? return
+    let title = mssql_restore_window_title(server, mode, database)
+    let pane = mssql_restore_pane_made(cx, server, title, mode, database)
+    if mssql_restore_window_opened(state, key, pane) {
+        mssql_restore_loaded(state, pane)
+    }
+}

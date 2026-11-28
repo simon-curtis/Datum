@@ -1,0 +1,226 @@
+import core
+import profiles
+import sql
+import std/text
+import std/time
+import std/ui
+
+pub const no_engine_notice: str = "No engine is attached to this build, so nothing was run."
+pub const no_target_notice: str = "Choose a connection in Servers before running."
+pub const running_notice: str = "A run is already in progress."
+pub const no_statement_notice: str = "There is no statement at the caret"
+const engine_watch_tick: i64 = 1000
+
+pub struct RunRequest {
+    pub script: str
+    pub work: EngineWork
+    pub target: Target
+    pub dialect: sql.Dialect
+    pub cancel: *core.Cancel
+    pub profile: profiles.Profile? = none
+    pub store: profiles.Profiles? = none
+    pub endpoint: profiles.Endpoint? = none
+    pub tab: i64 = 0
+    pub autocommit: bool = true
+    pub transactions: chan[i64]? = none
+    pub plan_option: str? = none
+    pub explained: bool = false
+}
+
+pub struct Runner {
+    pub start: fn(RunRequest, *core.Output)
+}
+
+pub struct Host {
+    pub post: ui.Handle? = none
+    pub context: ui.Context? = none
+    pub runner: Runner? = none
+    pub prompts: Prompts? = none
+    pub recycler: Recycler? = none
+    pub directory: str = ""
+    pub engine: *Engine? = none
+    pub links: i64 = 0
+    pub psql: *PsqlRegistry? = none
+    pub altgr: fn(i64) -> bool = host_without_altgr
+    pub watcher: Watcher? = none
+}
+
+fn host_without_altgr(digit: i64) -> bool {
+    false
+}
+
+pub fn with_host(shell: Shell, host: Host) -> Shell {
+    var next = shell
+    next.host = host
+    next
+}
+
+pub fn tab_running(tab: Tab) -> bool {
+    match tab.run {
+        some(run) => run.counting || run_phase(core.with_log(tab.output, core.log_summary)) != RunPhase.Finished
+        none => false
+    }
+}
+
+fn run_finished(output: *core.Output) -> bool {
+    let summary = core.with_log(output, core.log_summary)
+    match summary.outcome {
+        some(_) => true
+        none => false
+    }
+}
+
+fn watch(post: ui.Handle, state: ui.Signal[Shell], id: i64, output: *core.Output, remembered: Remembered, engine: *Engine?, transactions: chan[i64]?, reading: PlanReading) {
+    for {
+        select {
+            <-core.woken(output) => {}
+            after(engine_watch_tick) => {}
+        }
+        let now = time.monotonic()
+        let finished = output.run_finished()
+        var found: PlanFound? = none
+        if finished {
+            found = plan_read(output, reading)
+        }
+        let planned = found
+        ui.post(post, fn() {
+            ui.update(state, fn(shell: Shell) -> Shell {
+                let observed = tabs_observed(shell.tabs, id, output, now)
+                let shown = tabs_planned(observed, id, output, planned)
+                with_tabs(shell, shown)
+            })
+        })
+        if finished {
+            ui.post(post, fn() { editing_checked(post, state, id, output) })
+            ui.post(post, fn() {
+                ui.update(state, fn(shell: Shell) -> Shell { completion_session_forgotten_in(shell, id) })
+            })
+            history_remember(post, state, id, remembered, output, now)
+            transactions_awaited(post, state, engine, id, output, transactions)
+            return
+        }
+    }
+}
+
+fn noticed(state: ui.Signal[Shell], message: str) {
+    ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, tabs_noticed(shell.tabs, message)) })
+}
+
+fn run_request(before: Shell, tab: Tab, target: Target, part: EngineSelected?, analyze: bool?) -> RunRequest {
+    let asked = analyze ?? return engine_request(before, tab, target, part)
+    let chosen = part ?? return engine_request(before, tab, target, part)
+    engine_explain_request(before, tab, target, chosen, asked)
+}
+
+fn run_requested(before: Shell, tab: Tab, target: Target, part: EngineSelected?, analyze: bool?, saving: bool) -> RunRequest {
+    let chosen = part ?? return run_request(before, tab, target, part, analyze)
+    if saving {
+        return engine_saving_request(before, tab, target, chosen.text)
+    }
+    run_request(before, tab, target, part, analyze)
+}
+
+pub fn run_active(state: ui.Signal[Shell]) {
+    let before = ui.get(state)
+    let tab = tabs_active(before.tabs) ?? return
+    run_part(state, engine_selected(before, tab))
+}
+
+fn explain_part(state: ui.Signal[Shell]) -> EngineSelected? {
+    let before = ui.get(state)
+    let tab = tabs_active(before.tabs) ?? return none
+    let part = engine_selected(before, tab) ?? engine_statement(before, tab) ?? {
+        noticed(state, no_statement_notice)
+        return none
+    }
+    if text.trim(part.text).len == 0 {
+        noticed(state, no_statement_notice)
+        return none
+    }
+    some(part)
+}
+
+fn explain_started(state: ui.Signal[Shell], analyze: bool) {
+    let part = explain_part(state) ?? return
+    run_launched(state, some(part), some(analyze))
+}
+
+/// Shows the plan of the selection, or of the statement at the caret: the estimated plan, which does not run the statement on SQL Server.
+pub fn explain_active(state: ui.Signal[Shell]) {
+    explain_started(state, false)
+}
+
+/// Runs the selection, or the statement at the caret, and shows the plan it ran with.
+pub fn explain_analyze_active(state: ui.Signal[Shell]) {
+    explain_started(state, true)
+}
+
+pub fn run_statement_active(state: ui.Signal[Shell]) {
+    let before = ui.get(state)
+    let tab = tabs_active(before.tabs) ?? return
+    let part = engine_selected(before, tab) ?? engine_statement(before, tab) ?? {
+        noticed(state, no_statement_notice)
+        return
+    }
+    run_part(state, some(part))
+}
+
+fn run_part(state: ui.Signal[Shell], part: EngineSelected?) {
+    run_launched(state, part, none)
+}
+
+fn run_launched(state: ui.Signal[Shell], part: EngineSelected?, analyze: bool?) {
+    run_launching(state, part, analyze, none)
+}
+
+/// Runs `script`, which writes the grid's changes and then runs `query`, as one batch on the active tab. The run keeps `query` as its text and history records it, so the rows that come back can be edited again.
+pub fn run_saving(state: ui.Signal[Shell], script: str, query: str) {
+    run_launching(state, some(EngineSelected { text: script, line: 1 }), none, some(query))
+}
+
+fn run_launching(state: ui.Signal[Shell], part: EngineSelected?, analyze: bool?, kept: str?) {
+    let before = ui.get(state)
+    let tab = tabs_active(before.tabs) ?? return
+    let runner = before.host.runner ?? {
+        noticed(state, no_engine_notice)
+        return
+    }
+    let post = before.host.post ?? {
+        noticed(state, no_engine_notice)
+        return
+    }
+    let target = tab.target ?? {
+        noticed(state, no_target_notice)
+        return
+    }
+    if tab.tab_running() {
+        noticed(state, running_notice)
+        return
+    }
+    engine_tabs_pruned(before)
+    core.release_output(tab.output)
+    let request = run_requested(before, tab, target, part, analyze, kept != none)
+    let text = kept ?? request.script
+    let read_only = request_read_only(request)
+    let dialect = tab_dialect(tab)
+    let batches = engine_work_batches(request.work)
+    let batch_lines = if kept == none { engine_work_lines(request.work) } else { [] }
+    let cancel = request.cancel
+    let explained = request.explained
+    let began = time.monotonic()
+    ui.update(state, fn(shell: Shell) -> Shell {
+        let started = engine_tabs_started(shell.tabs, began, batches, batch_lines, cancel, text, read_only, target, dialect)
+        if explained {
+            return with_tabs(shell, tabs_explaining(started))
+        }
+        with_tabs(shell, started)
+    })
+    let started = tabs_active(ui.get(state).tabs) ?? return
+    let start = runner.start
+    let sql_server = dialect != sql.Dialect.Postgres
+    let reading = PlanReading { sql_server, requested: explained }
+    var remembered = request
+    remembered.script = text
+    spawn watch(post, state, started.id, started.output, history_remembering(before.host.directory, remembered, began), before.host.engine, request.transactions, reading)
+    spawn start(request, started.output)
+}

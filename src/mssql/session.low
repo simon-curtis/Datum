@@ -1,0 +1,590 @@
+import core
+import std/sql
+import std/sql/sqlserver
+import std/text
+import std/tls
+
+const refused_code = "50000"
+const refused_class: u8 = 16
+const closed_reason = "the server closed the connection"
+
+pub enum SessionError {
+    Unusable(reason: str)
+    Unreachable(reason: str)
+    Failed(reason: str)
+}
+
+struct Address {
+    host: str
+    port: i64
+}
+
+struct State {
+    database: str
+    read_only: bool
+    implicit: bool
+    plan_option: str?
+    output: *core.Output?
+    batch: Batch
+    columns: sql.Column[]
+    statement_failed: bool
+    lost: str?
+    fatal: bool
+    noting: bool
+    note: fn(str)
+    errors: u32
+}
+
+pub struct Session {
+    connection: sql.Connection
+    state: *State
+}
+
+pub fn describe_session_error(error: SessionError) -> str {
+    match error {
+        Unusable(reason) => reason
+        Unreachable(reason) => reason
+        Failed(reason) => reason
+    }
+}
+
+fn ignore_note(line: str) {
+}
+
+fn new_state(read_only: bool) -> *State {
+    new(State {
+        database: ""
+        read_only
+        implicit: false
+        plan_option: none
+        output: none
+        batch: Batch { text: "", line: 1, repeat: 1 }
+        columns: []
+        statement_failed: false
+        lost: none
+        fatal: false
+        noting: false
+        note: ignore_note
+        errors: 0
+    })
+}
+
+fn address_of(server: str) -> Address ! SessionError {
+    let bare = text.strip_prefix(server, "tcp:") ?? server
+    let split = text.last_cut(bare, ",")
+    if !split.found {
+        return Address { host: text.trim(bare), port: 0 }
+    }
+    let named = text.trim(split.after)
+    let port = text.parse_int(named) catch {
+        _ => fail SessionError.Unusable("{server} names the port {named}, which is not a number")
+    }
+    if port < 1 || port > 65535 {
+        fail SessionError.Unusable("{server} names the port {port}, which is outside 1 to 65535")
+    }
+    Address { host: text.trim(split.before), port }
+}
+
+fn options_of(target: Target) -> sql.Options ! SessionError {
+    let address = address_of(target.server)?
+    sql.Options {
+        host: address.host
+        port: address.port
+        user: target.user
+        password: target.password
+        database: target.database
+        application: "Datum"
+        timeout: 0
+        server_text: true
+    }
+}
+
+fn connect_encrypted(options: sql.Options, config: sqlserver.Config) -> sql.Connection ! sql.Error {
+    var secured = config
+    secured.tls = tls.Config { verify: false }
+    sqlserver.connect_with(options, secured)
+}
+
+fn connect_driver(options: sql.Options, config: sqlserver.Config) -> sql.Connection ! sql.Error {
+    using connection = sqlserver.connect_with(options, config) catch {
+        Unsupported => return connect_encrypted(options, config)
+        other => fail other
+    }
+    connection
+}
+
+fn connect_session(target: Target, options: sql.Options) -> sql.Connection ! SessionError {
+    let config = sqlserver.Config { tls: none, integrated: target.user == "", read_only: target.read_only }
+    using connection = connect_driver(options, config) catch {
+        error => fail SessionError.Unreachable("{target.server} could not be reached: {core.describe_sql_error(error)}")
+    }
+    connection
+}
+
+fn failed(error: sql.Error) -> SessionError {
+    SessionError.Failed(core.describe_sql_error(error))
+}
+
+fn scalar(handle: sql.ConnectionHandle, statement: str) -> str ! SessionError {
+    let rows = handle.query(statement, []) catch failed
+    if rows.rows.len == 0 || rows.rows[0].len == 0 || rows.columns.len == 0 {
+        fail SessionError.Failed("the server returned nothing for {statement}")
+    }
+    let shown = display(rows.rows[0][0], rows.columns[0]) ?? fail SessionError.Failed("the server returned null for {statement}")
+    shown
+}
+
+fn statement(handle: sql.ConnectionHandle, text: str) ! SessionError {
+    handle.execute(text, []) catch failed
+}
+
+/// Starts a session on the connection that `connect` opens.
+pub fn session_through(connect: fn() -> sql.Connection ! SessionError, read_only: bool) -> Session ! SessionError {
+    using connection = connect()?
+    let state = new_state(read_only)
+    connection.handle.on_notice(fn(notice: sql.Notice) {
+        state.session_notice(notice)
+    })
+    state.database = scalar(connection.handle, "SELECT DB_NAME()")?
+    Session { connection, state }
+}
+
+pub fn session_open(target: Target) -> Session ! SessionError {
+    let options = options_of(target)?
+    session_through(fn() -> sql.Connection ! SessionError {
+        connect_session(target, options)
+    }, target.read_only)
+}
+
+pub fn session_database(session: Session) -> str {
+    session.state.database
+}
+
+fn emit(state: *State, entry: core.Entry) {
+    let output = state.output ?? return
+    core.record(output, entry) catch {
+        error => state.keep_lost(core.describe_output_error(error))
+    }
+}
+
+fn keep_lost(state: *State, reason: str) {
+    if state.lost == none {
+        state.lost = reason
+    }
+}
+
+fn class_of(diagnostic: sql.Diagnostic) -> u8 {
+    if diagnostic.class < 0 || diagnostic.class > 255 {
+        return 255
+    }
+    u8(diagnostic.class)
+}
+
+fn procedure_of(diagnostic: sql.Diagnostic) -> str? {
+    if diagnostic.procedure == "" {
+        return none
+    }
+    diagnostic.procedure
+}
+
+fn note_performed(state: *State, diagnostic: sql.Diagnostic) {
+    match diagnostic.level {
+        Failure => {
+            state.errors += 1
+            state.note("Msg {diagnostic.code}, Level {diagnostic.class}, State {diagnostic.state}: {diagnostic.message}")
+        }
+        Fatal => {
+            state.errors += 1
+            state.note("Msg {diagnostic.code}, Level {diagnostic.class}, State {diagnostic.state}: {diagnostic.message}")
+        }
+        _ => state.note(diagnostic.message)
+    }
+}
+
+fn note_message(state: *State, diagnostic: sql.Diagnostic) {
+    match diagnostic.level {
+        Fatal => {
+            state.fatal = true
+            state.statement_failed = true
+        }
+        Failure => {
+            state.statement_failed = true
+        }
+        _ => {}
+    }
+    if state.noting {
+        state.note_performed(diagnostic)
+        return
+    }
+    let procedure = procedure_of(diagnostic)
+    let line = file_line(state.batch, procedure, diagnostic.line)
+    let class = class_of(diagnostic)
+    let entry = core.Entry.Message(line, procedure, diagnostic.code, class, diagnostic.message)
+    state.emit(entry)
+}
+
+fn note_setting(state: *State, name: str, value: str) {
+    if name != "database" || value == state.database {
+        return
+    }
+    state.database = value
+    let output = state.output ?? return
+    if !state.noting {
+        core.record_database(output, value)
+    }
+}
+
+fn session_notice(state: *State, notice: sql.Notice) {
+    match notice {
+        Message(diagnostic) => state.note_message(diagnostic)
+        Setting(name, value) => state.note_setting(name, value)
+        Notification(_, _, _) => {}
+    }
+}
+
+fn shown_cell(value: sql.Value, column: sql.Column) -> core.Cell {
+    let shown = display(value, column)
+    core.Cell { value: shown }
+}
+
+fn cells_of(values: sql.Value[], columns: sql.Column[]) -> core.Cell[] {
+    var row: core.Cell[] = []
+    for index, value in values {
+        let column = if index < columns.len { columns[index] } else { sql.Column { name: "", kind: "" } }
+        let cell = shown_cell(value, column)
+        row.push(cell)
+    }
+    row
+}
+
+fn column_names(columns: sql.Column[]) -> str[] {
+    var names: str[] = []
+    for column in columns {
+        names.push(column.name)
+    }
+    names
+}
+
+fn close_rows(state: *State, writer: *core.Writer) {
+    let rows = core.writer_close(writer) catch {
+        error => {
+            state.keep_lost(core.describe_output_error(error))
+            return
+        }
+    }
+    state.emit(core.Entry.Rows(rows))
+}
+
+fn close_open_rows(state: *State, writer: *core.Writer) {
+    if core.writer_is_open(writer) {
+        state.close_rows(writer)
+    }
+}
+
+fn finish_statement(state: *State, writer: *core.Writer, count: i64?) {
+    let failed = state.statement_failed
+    state.statement_failed = false
+    if core.writer_is_open(writer) {
+        state.close_rows(writer)
+        return
+    }
+    if failed {
+        return
+    }
+    match count {
+        some(affected) => {
+            let entry = core.Entry.Affected(u64(affected))
+            state.emit(entry)
+        }
+        none => {}
+    }
+}
+
+fn stream_event(state: *State, writer: *core.Writer, event: sql.Event) -> bool {
+    match event {
+        Columns(columns) => {
+            state.close_open_rows(writer)
+            state.columns = columns
+            state.statement_failed = false
+            let names = column_names(columns)
+            core.writer_open(writer, names)
+        }
+        Row(values) => {
+            let cells = cells_of(values, state.columns)
+            core.writer_push(writer, cells) catch {
+                error => state.keep_lost(core.describe_output_error(error))
+            }
+        }
+        Done(count) => state.finish_statement(writer, count)
+    }
+    state.lost == none
+}
+
+fn lost_by_sql(error: sql.Error) -> core.Outcome {
+    let reason = core.describe_sql_error(error)
+    core.Outcome.Lost(reason)
+}
+
+fn lost_by_output(error: core.OutputError) -> core.Outcome {
+    let reason = core.describe_output_error(error)
+    core.Outcome.Lost(reason)
+}
+
+fn stopped(state: *State, error: sql.Error) -> core.Outcome? {
+    match error {
+        Cancelled => core.Outcome.Cancelled(state.batch.line)
+        Server(_) => if state.fatal { core.Outcome.Lost(closed_reason) } else { none }
+        _ => lost_by_sql(error)
+    }
+}
+
+fn execute_batch(session: Session, batch: Batch, output: *core.Output) -> core.Outcome? {
+    let state = session.state
+    let writer = core.new_writer(output)
+    state.batch = batch
+    state.columns = []
+    state.fatal = false
+    state.statement_failed = false
+    state.lost = none
+    var failure: sql.Error? = none
+    session.connection.handle.stream(batch.text, [], fn(event: sql.Event) -> bool {
+        state.stream_event(writer, event)
+    }) catch {
+        error => {
+            failure = error
+        }
+    }
+    state.close_open_rows(writer)
+    match state.lost {
+        some(reason) => return core.Outcome.Lost(reason)
+        none => {}
+    }
+    match failure {
+        some(error) => stopped(state, error)
+        none => none
+    }
+}
+
+fn run_once(session: Session, batch: Batch, number: i64, output: *core.Output, cancel: *core.Cancel) -> core.Outcome? {
+    if core.cancel_requested(cancel) {
+        return core.Outcome.Cancelled(batch.line)
+    }
+    core.record(output, core.Entry.Batch(number, batch.line)) catch {
+        error => return lost_by_output(error)
+    }
+    execute_batch(session, batch, output)
+}
+
+fn run_repeats(session: Session, batch: Batch, number: i64, output: *core.Output, cancel: *core.Cancel) -> core.Outcome? {
+    for _ in 0..i64(batch.repeat) {
+        let outcome = run_once(session, batch, number, output, cancel)
+        if outcome != none {
+            return outcome
+        }
+    }
+    none
+}
+
+fn run_batches(session: Session, batches: Batch[], output: *core.Output, cancel: *core.Cancel) -> core.Outcome {
+    for index, batch in batches {
+        let outcome = run_repeats(session, batch, index + 1, output, cancel)
+        match outcome {
+            some(ended) => return ended
+            none => {}
+        }
+    }
+    core.Outcome.Completed
+}
+
+fn refused(batches: Batch[]) -> core.Entry? {
+    for batch in batches {
+        let found = refusal(batch.text) ?? continue
+        return core.Entry.Message(batch.line + found.line_offset, none, refused_code, refused_class, found.reason)
+    }
+    none
+}
+
+fn finished(output: *core.Output, outcome: core.Outcome) -> core.Outcome {
+    core.record(output, core.Entry.Finished(outcome)) or {}
+    outcome
+}
+
+fn refuse_all(output: *core.Output, entry: core.Entry) -> core.Outcome {
+    core.record(output, entry) or {}
+    output.finished(core.Outcome.Completed)
+}
+
+fn plan_restored(session: Session) {
+    let option = session.state.plan_option ?? return
+    statement(session.connection.handle, "SET {option} OFF") or return
+    session.state.plan_option = none
+}
+
+fn run_session(session: Session, batches: Batch[], output: *core.Output, cancel: *core.Cancel) -> core.Outcome {
+    let state = session.state
+    if state.read_only {
+        match refused(batches) {
+            some(entry) => return output.refuse_all(entry)
+            none => {}
+        }
+    }
+    core.cancel_attach(cancel, session.connection.handle)
+    state.output = output
+    let outcome = run_batches(session, batches, output, cancel)
+    state.output = none
+    core.cancel_detach(cancel)
+    output.finished(outcome)
+}
+
+/// Runs the batches on the session. A showplan setting an earlier planned run left on is switched off first, as it is before every other statement the session sends.
+pub fn session_run(session: Session, batches: Batch[], output: *core.Output, cancel: *core.Cancel) -> core.Outcome {
+    session.plan_restored()
+    run_session(session, batches, output, cancel)
+}
+
+/// Runs batches that switch the showplan setting `option` on and off themselves. When the run ends before the batch that switches it off has run, the session switches it off, or tries again at the start of its next run.
+pub fn session_run_planned(session: Session, option: str, batches: Batch[], output: *core.Output, cancel: *core.Cancel) -> core.Outcome {
+    session.plan_restored()
+    session.state.plan_option = some(option)
+    let outcome = run_session(session, batches, output, cancel)
+    match outcome {
+        Completed => {
+            session.state.plan_option = none
+        }
+        _ => session.plan_restored()
+    }
+    outcome
+}
+
+pub fn session_id(session: Session) -> i64 ! SessionError {
+    session.plan_restored()
+    let shown = scalar(session.connection.handle, "SELECT @@SPID")?
+    text.parse_int(shown) catch {
+        _ => fail SessionError.Failed("the server did not name its session")
+    }
+}
+
+pub fn session_perform(session: Session, sql_text: str, cancel: *core.Cancel, note: fn(str)) -> u32 ! SessionError {
+    if core.cancel_requested(cancel) {
+        fail SessionError.Failed("it was cancelled")
+    }
+    session.plan_restored()
+    let state = session.state
+    state.noting = true
+    state.note = note
+    state.errors = 0
+    state.fatal = false
+    core.cancel_attach(cancel, session.connection.handle)
+    var failure: sql.Error? = none
+    session.connection.handle.stream(sql_text, [], fn(event: sql.Event) -> bool { true }) catch {
+        error => {
+            failure = error
+        }
+    }
+    core.cancel_detach(cancel)
+    state.noting = false
+    state.note = ignore_note
+    match failure {
+        some(error) => match error {
+            Server(_) => if state.fatal {
+                fail SessionError.Failed(closed_reason)
+            }
+            _ => fail failed(error)
+        }
+        none => {}
+    }
+    state.errors
+}
+
+pub fn session_transaction_count(session: Session) -> i64 ! SessionError {
+    session.plan_restored()
+    let shown = scalar(session.connection.handle, "SELECT CAST(@@TRANCOUNT AS bigint)")?
+    text.parse_int(shown) catch {
+        _ => fail SessionError.Failed("the server did not count its transactions")
+    }
+}
+
+pub fn session_implicit_transactions(session: Session, on: bool) ! SessionError {
+    session.plan_restored()
+    if session.state.implicit == on {
+        return
+    }
+    let setting = if on { "SET IMPLICIT_TRANSACTIONS ON" } else { "SET IMPLICIT_TRANSACTIONS OFF" }
+    statement(session.connection.handle, setting)?
+    session.state.implicit = on
+}
+
+pub fn session_use_database(session: Session, database: str) ! SessionError {
+    session.plan_restored()
+    let target = identifier(database)
+    statement(session.connection.handle, "USE {target}")?
+}
+
+pub fn session_end_transaction(session: Session, commit: bool) ! SessionError {
+    session.plan_restored()
+    let ending = if commit { "WHILE @@TRANCOUNT > 0 COMMIT TRANSACTION" } else { "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION" }
+    statement(session.connection.handle, ending)?
+}
+
+struct Lookup {
+    tables: core.Table[]
+    failure: SessionError?
+}
+
+fn lookup_tables(handle: sql.ConnectionHandle, sql_text: str) -> Lookup {
+    let tables = query_tables(handle, sql_text, core.unlimited_rows) catch {
+        error => return Lookup { tables: [], failure: some(error) }
+    }
+    Lookup { tables, failure: none }
+}
+
+fn temporary_columns_sql(table: str) -> str {
+    let object = literal("tempdb..{identifier(table)}")
+    "SELECT c.name, {column_type} FROM tempdb.sys.columns c JOIN tempdb.sys.types t ON t.user_type_id = c.user_type_id WHERE c.object_id = OBJECT_ID({object}) ORDER BY c.column_id"
+}
+
+fn temporary_columns_of(tables: core.Table[]) -> core.TemporaryColumn[] {
+    var columns: core.TemporaryColumn[] = []
+    if tables.len == 0 {
+        return columns
+    }
+    for row in tables[0].rows {
+        if row.len < 2 {
+            continue
+        }
+        let name = row[0].value ?? continue
+        let kind = row[1].value ?? continue
+        columns.push(core.TemporaryColumn { name, kind })
+    }
+    columns
+}
+
+/// The columns of a `#` table that only this session can see. Implicit transactions are switched off for the lookup and back on after it, so asking never opens a transaction.
+fn temporary_columns(handle: sql.ConnectionHandle, table: str) -> core.TemporaryColumn[] ! SessionError {
+    let options = scalar(handle, "SELECT CAST(@@OPTIONS & 2 AS int)")?
+    let implicit = options != "0"
+    if implicit {
+        statement(handle, "SET IMPLICIT_TRANSACTIONS OFF")?
+    }
+    let looked = lookup_tables(handle, temporary_columns_sql(table))
+    if implicit {
+        statement(handle, "SET IMPLICIT_TRANSACTIONS ON")?
+    }
+    match looked.failure {
+        some(error) => fail error
+        none => {}
+    }
+    temporary_columns_of(looked.tables)
+}
+
+/// A lookup of temporary table columns on the session's connection, usable for as long as the session is open.
+pub fn session_columns(session: Session) -> fn(str) -> core.Answer[core.TemporaryColumn[]] {
+    let handle = session.connection.handle
+    let reader = fn(table: str) -> core.Answer[core.TemporaryColumn[]] {
+        let columns = temporary_columns(handle, table) catch {
+            error => return core.unanswered_by[core.TemporaryColumn[]](describe_session_error(error))
+        }
+        core.answered(columns)
+    }
+    reader
+}

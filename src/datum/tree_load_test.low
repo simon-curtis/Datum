@@ -1,0 +1,201 @@
+import core
+import mssql
+import profiles
+import std/testing
+import std/text
+
+const tree_state_server: str = "ts"
+
+fn tree_state_endpoint() -> profiles.Endpoint {
+    profiles.Endpoint.SqlServer(mssql.Target { server: "127.0.0.1,1", database: "master", user: "nobody", password: "none", read_only: false })
+}
+
+fn tree_state_shell() -> Shell {
+    let serve = fn(endpoint: profiles.Endpoint, link: *EngineLink) {
+        engine_link_routed(link, endpoint)
+        engine_link_opened(link)
+    }
+    let engine = engine_new(serve, fn(e: *Engine) {})
+    let link = engine_link_for_endpoint(engine, engine_server_key(tree_state_server), "source", tree_state_endpoint())
+    let waited = engine_awaited(link)
+    if waited != none {
+        panic("the link did not open")
+    }
+    let shell = engine_listing_shell([engine_profile_of(tree_state_server, profiles.Kind.SqlServer)])
+    var host = shell.host
+    host.engine = some(engine)
+    with_host(shell, host)
+}
+
+fn tree_state_link(s: Shell) -> *EngineLink {
+    tree_link(s, tree_state_server) ?? panic("no link")
+}
+
+fn tree_state_asked(s: Shell) -> TreeRequest {
+    let tree = s.servers.tree
+    tree.queued[tree.queued.len - 1]
+}
+
+fn tree_state_requested(s: Shell, path: core.Path) -> Shell {
+    tree_with(s, tree_requested(s.servers.tree, tree_state_server, path, some(tree_state_link(s)), false))
+}
+
+fn tree_state_drained(s: Shell) -> Shell {
+    tree_with(s, tree_drained(s.servers.tree))
+}
+
+fn tree_state_names(s: Shell, path: core.Path) -> str[] {
+    var names: str[] = []
+    let load = tree_load_of(s.servers.tree, tree_state_server, path) ?? return ["no load"]
+    match load {
+        Loaded(nodes) => {
+            for node in nodes {
+                names.push(core.path_name(node.path))
+            }
+        }
+        Loading(_) => names.push("loading")
+        Failed(reason) => names.push(reason)
+    }
+    names
+}
+
+fn tree_state_databases(names: str[]) -> core.Node[] {
+    var nodes: core.Node[] = []
+    for name in names {
+        nodes.push(tree_test_database(name))
+    }
+    nodes
+}
+
+fn tree_state_node_row(path: core.Path) -> ServerRow {
+    ServerRow { kind: RowKind.Node, depth: 2, key: tree_key_path(tree_state_server, path), label: core.path_name(path), detail: "", expanded: false, id: tree_state_server, path: some(path) }
+}
+
+fn test_a_read_started_before_a_refresh_cannot_overwrite_the_refreshs_answer(t: *testing.T) {
+    var s = tree_state_requested(tree_state_shell(), core.Path.Server)
+    let stalled = tree_state_asked(s)
+    s = tree_state_drained(s)
+    s = tree_with(s, tree_reloaded(s.servers.tree, tree_state_server, core.Path.Server, some(tree_state_link(s))))
+    let refreshed = tree_state_asked(s)
+    s = tree_state_drained(s)
+    t.not_equal(stalled.ticket, refreshed.ticket)
+    s = tree_answered_in(s, refreshed, TreeLoad.Loaded(tree_state_databases(["Fresh"])))
+    t.equal_slice(tree_state_names(s, core.Path.Server), ["Fresh"])
+    s = tree_answered_in(s, stalled, TreeLoad.Loaded(tree_state_databases(["Stale"])))
+    t.equal_slice(tree_state_names(s, core.Path.Server), ["Fresh"])
+}
+
+fn test_a_stalled_read_that_answers_first_leaves_the_path_waiting_for_the_refresh(t: *testing.T) {
+    var s = tree_state_requested(tree_state_shell(), core.Path.Server)
+    let stalled = tree_state_asked(s)
+    s = tree_state_drained(s)
+    s = tree_with(s, tree_reloaded(s.servers.tree, tree_state_server, core.Path.Server, some(tree_state_link(s))))
+    let refreshed = tree_state_asked(s)
+    s = tree_state_drained(s)
+    s = tree_answered_in(s, stalled, TreeLoad.Loaded(tree_state_databases(["Stale"])))
+    t.equal_slice(tree_state_names(s, core.Path.Server), ["loading"])
+    s = tree_answered_in(s, refreshed, TreeLoad.Loaded(tree_state_databases(["Fresh"])))
+    t.equal_slice(tree_state_names(s, core.Path.Server), ["Fresh"])
+}
+
+fn test_a_read_started_before_the_system_toggle_cannot_overwrite_the_reload_it_caused(t: *testing.T) {
+    var s = tree_state_requested(tree_state_shell(), core.Path.Server)
+    let stalled = tree_state_asked(s)
+    s = tree_state_drained(s)
+    s = tree_with(s, tree_system_in(s))
+    let reloaded = tree_state_asked(s)
+    s = tree_state_drained(s)
+    s = tree_answered_in(s, reloaded, TreeLoad.Loaded(tree_state_databases(["Fresh"])))
+    s = tree_answered_in(s, stalled, TreeLoad.Loaded(tree_state_databases(["Stale"])))
+    t.equal_slice(tree_state_names(s, core.Path.Server), ["Fresh"])
+}
+
+fn test_an_answer_for_a_connection_that_was_forgotten_and_read_again_is_dropped(t: *testing.T) {
+    var s = tree_state_requested(tree_state_shell(), core.Path.Server)
+    let earlier = tree_state_asked(s)
+    s = tree_with(s, tree_forgotten(s.servers.tree, tree_state_server))
+    t.is_false(tree_held(s.servers.tree, tree_state_server))
+    s = tree_answered_in(s, earlier, TreeLoad.Loaded(tree_state_databases(["Stale"])))
+    t.is_false(tree_held(s.servers.tree, tree_state_server))
+    s = tree_state_requested(s, core.Path.Server)
+    s = tree_answered_in(s, earlier, TreeLoad.Loaded(tree_state_databases(["Stale"])))
+    t.equal_slice(tree_state_names(s, core.Path.Server), ["loading"])
+}
+
+fn test_a_database_reads_its_children_the_first_time_it_opens_and_not_again_on_collapse(t: *testing.T) {
+    let sales = core.Path.Database("Sales")
+    let entry = tree_state_node_row(sales)
+    var s = tree_state_shell()
+    s = tree_with(s, tree_node_toggle(s, entry))
+    t.equal(s.servers.tree.queued.len, 1)
+    t.is_true(core.paths_equal(s.servers.tree.queued[0].path, sales))
+    s = tree_answered_in(tree_state_drained(s), s.servers.tree.queued[0], TreeLoad.Loaded(core.path_fixed(sales) ?? []))
+    var opened = entry
+    opened.expanded = true
+    s = tree_with(s, tree_node_toggle(s, opened))
+    s = tree_with(s, tree_node_toggle(s, entry))
+    t.equal(s.servers.tree.queued.len, 0)
+    t.is_true(tree_is_open(s.servers.tree, entry.key))
+}
+
+fn test_refreshing_a_database_reads_it_and_what_is_open_below_it_again_and_nothing_else(t: *testing.T) {
+    let sales = core.Path.Database("Sales")
+    let tables = core.Path.Folder("Sales", core.Folder.Tables)
+    let other = core.Path.Database("Archive")
+    var tree = ServerTree {}
+    tree = tree_test_filled(tree, tree_state_server, core.Path.Server, TreeLoad.Loaded(tree_state_databases(["Sales", "Archive"])))
+    tree = tree_test_filled(tree, tree_state_server, sales, TreeLoad.Loaded(core.path_fixed(sales) ?? []))
+    tree = tree_test_filled(tree, tree_state_server, tables, TreeLoad.Loaded([]))
+    tree = tree_test_filled(tree, tree_state_server, other, TreeLoad.Loaded([]))
+    tree = tree_opened(tree, tree_key_path(tree_state_server, sales), TreeOpen { server: tree_state_server, path: some(sales) })
+    tree = tree_opened(tree, tree_key_path(tree_state_server, tables), TreeOpen { server: tree_state_server, path: some(tables) })
+    let shell = tree_state_shell()
+    let reloaded = tree_reloaded(tree, tree_state_server, sales, some(tree_state_link(shell)))
+    var paths: str[] = []
+    for request in reloaded.queued {
+        paths.push(core.path_name(request.path))
+    }
+    t.equal(paths.len, 2)
+    t.is_true(core.paths_equal(reloaded.queued[0].path, sales))
+    t.is_true(core.paths_equal(reloaded.queued[1].path, tables))
+    t.equal_slice(tree_state_names(tree_with(shell, reloaded), core.Path.Server), ["Sales", "Archive"])
+    t.is_true(tree_load_of(reloaded, tree_state_server, other) != none)
+}
+
+fn test_a_server_that_was_listed_keeps_its_folders_while_it_is_listed_again(t: *testing.T) {
+    let source = tree_test_source()
+    var tree = tree_test_connected()
+    t.is_true(tree_verified(tree, tree_test_server))
+    let link: *EngineLink? = some(tree_state_link(tree_state_shell()))
+    tree = tree_reloaded(tree, tree_test_server, core.Path.Server, link)
+    t.is_true(tree_verified(tree, tree_test_server))
+    let names = tree_test_names(tree_test_rows(tree, source))
+    t.equal_slice(tree_test_span(names, 0, 4), ["Databases", "  System Databases", "  Loading…", "Security"])
+    t.is_false(text.contains(text.join(names, "|"), "Connecting…"))
+}
+
+fn test_a_server_that_was_never_listed_shows_connecting_until_its_first_list_arrives(t: *testing.T) {
+    let source = tree_test_source()
+    let link: *EngineLink? = some(tree_state_link(tree_state_shell()))
+    let asked = tree_requested(ServerTree {}, tree_test_server, core.Path.Server, link, true)
+    t.is_false(tree_verified(asked, tree_test_server))
+    t.equal_slice(tree_test_names(tree_test_rows(asked, source)), ["Connecting…"])
+    let again = tree_reloaded(asked, tree_test_server, core.Path.Server, link)
+    t.equal_slice(tree_test_names(tree_test_rows(again, source)), ["Connecting…"])
+    let settled = tree_settled(again, again.queued[again.queued.len - 1], TreeLoad.Loaded([])) ?? panic("the list was refused")
+    t.is_true(tree_verified(settled, tree_test_server))
+}
+
+fn test_a_connection_row_is_the_subject_of_refresh_and_a_group_row_is_the_subject_of_nothing(t: *testing.T) {
+    let connection = ServerRow { kind: RowKind.Connection, depth: 0, key: "connection:ts", label: "Profile", detail: "", expanded: false, id: tree_state_server }
+    let group = ServerRow { kind: RowKind.Group, depth: 0, key: "group:Prod", label: "Prod", detail: "", expanded: false }
+    let node = tree_state_node_row(core.Path.Database("Sales"))
+    var s = tree_state_shell()
+    s = tree_with(s, tree_with_selected(s.servers.tree, some(tree_subject_of(node))))
+    s = tree_row_picked(s, connection)
+    let subject = s.servers.tree.selected ?? panic("the connection row selected nothing")
+    t.is_true(core.paths_equal(subject.refresh ?? core.Path.Database("none"), core.Path.Server))
+    t.equal(subject.server, tree_state_server)
+    s = tree_row_picked(s, group)
+    t.is_true(s.servers.tree.selected == none)
+}

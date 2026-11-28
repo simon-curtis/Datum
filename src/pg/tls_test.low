@@ -1,0 +1,151 @@
+import std/crypto/ecdsa
+import std/crypto/x509
+import std/file
+import std/testing
+import std/tls
+import std/text
+
+fn root_pem() -> str {
+    let lines = [
+        "-----BEGIN CERTIFICATE-----"
+        "MIIBizCCATGgAwIBAgIUcBIL76PS1+JEgg2KFei2nC8z+QswCgYIKoZIzj0EAwIw"
+        "GjEYMBYGA1UEAwwPZGF0dW0tdGVzdC1yb290MCAXDTI2MTExNjIyNTgzMloYDzIx"
+        "MjYxMDIzMjI1ODMyWjAaMRgwFgYDVQQDDA9kYXR1bS10ZXN0LXJvb3QwWTATBgcq"
+        "hkjOPQIBBggqhkjOPQMBBwNCAATWDwKLtj6gkeDYcO6moXOZJZ4qJ6CFqGrkye0N"
+        "mB3FWqqCySTmcanZyg2bIzkzOHBJGIm6dy2WIjmCqaqZ5RoWo1MwUTAdBgNVHQ4E"
+        "FgQUtgQkMU4uXA8G+CISiiqQyKHyICIwHwYDVR0jBBgwFoAUtgQkMU4uXA8G+CIS"
+        "iiqQyKHyICIwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiEA2Ji8"
+        "/ltpAXiGooR3trzhBEVCBaJmbPcy7k3bRZP0wnsCIH/KTOzdN29nxcTy6AaS7tUp"
+        "s/B/yxu5oPQT7TOwdOhm"
+        "-----END CERTIFICATE-----"
+    ]
+    text.join(lines, "\n")
+}
+
+fn key_pem() -> str {
+    let private = ecdsa.generate(ecdsa.Curve.P256)
+    let public = ecdsa.public_key(ecdsa.Curve.P256, private) or return ""
+    let key = x509.PrivateKey.Ecdsa(ecdsa.Key { curve: ecdsa.Curve.P256, private, public })
+    x509.private_key_pem(key) or return ""
+}
+
+fn crl_pem() -> str {
+    text.join(["-----BEGIN X509 CRL-----", "AAAA", "-----END X509 CRL-----"], "\n")
+}
+
+fn scratch_folder(t: *testing.T) -> str {
+    file.temp_dir("datum-pg-tls") catch { e => t.unexpected(e, "") }
+}
+
+fn written(t: *testing.T, folder: str, name: str, contents: str) -> str {
+    let path = file.child_path(folder, name)
+    file.write_text(path, contents) catch { e => t.error("{path} was not written: {e}") }
+    text.replace(path, "\\", "/")
+}
+
+fn endpoint_for(t: *testing.T, conninfo: str) -> Endpoint {
+    endpoint_parse(target_new(conninfo)) catch {
+        e => t.unexpected(describe_endpoint_error(e), Endpoint { conninfo: Conninfo { settings: [] }, ssl_mode: SslMode.Prefer, verify: false, files: Files { root: none, crl: none, certificate: none, key: none }, read_only: false, setup: "", addresses: [], startup: [], application: "" })
+    }
+}
+
+fn is_off(revocation: x509.Revocation) -> bool {
+    match revocation.mode {
+        Off => true
+        _ => false
+    }
+}
+
+fn is_hard_fail(revocation: x509.Revocation) -> bool {
+    match revocation.mode {
+        HardFail => true
+        _ => false
+    }
+}
+
+fn test_verifying_modes_trust_the_named_roots_or_the_system(t: *testing.T) {
+    let folder = scratch_folder(t)
+    defer file.remove_all(folder) or {}
+    let root = written(t, folder, "root.crt", root_pem())
+    let named = endpoint_for(t, "host=db sslmode=verify-full sslrootcert={root}")
+    let config = tls_config_of(named) catch { e => t.unexpected(describe_endpoint_error(e), tls.Config {}) }
+    t.is_true(config.verify)
+    t.equal(config.roots.len, 1)
+    t.is_true(is_off(config.revocation))
+    let system = endpoint_for(t, "host=db sslmode=verify-ca")
+    let trusted = tls_config_of(system) catch { e => t.unexpected(describe_endpoint_error(e), tls.Config {}) }
+    t.is_true(trusted.verify)
+    t.equal(trusted.roots.len, 0)
+    let loose = endpoint_for(t, "host=db sslmode=require")
+    let unverified = tls_config_of(loose) catch { e => t.unexpected(describe_endpoint_error(e), tls.Config {}) }
+    t.is_false(unverified.verify)
+}
+
+fn test_a_revocation_list_makes_every_status_hard(t: *testing.T) {
+    let folder = scratch_folder(t)
+    defer file.remove_all(folder) or {}
+    let root = written(t, folder, "root.crt", root_pem())
+    let list = written(t, folder, "root.crl", crl_pem())
+    let endpoint = endpoint_for(t, "host=db sslmode=verify-full sslrootcert={root} sslcrl={list}")
+    let revocation = revocation_of(endpoint.files) catch { e => t.unexpected(describe_endpoint_error(e), x509.Revocation {}) }
+    t.is_true(is_hard_fail(revocation))
+    match revocation.fetcher {
+        some(fetcher) => {
+            let bytes = fetcher.crl("http://crl.example/root.crl") catch { e => t.unexpected(e, [u8(9)]) }
+            t.equal_slice(bytes, [u8(0), u8(0), u8(0)])
+        }
+        none => t.fatal("the list is served through a fetcher")
+    }
+    let without = endpoint_for(t, "host=db sslmode=verify-full sslrootcert={root}")
+    t.is_true(is_off(revocation_of(without.files) catch { e => t.unexpected(describe_endpoint_error(e), x509.Revocation {}) }))
+}
+
+fn test_a_root_file_without_certificates_cannot_verify_a_server(t: *testing.T) {
+    let folder = scratch_folder(t)
+    defer file.remove_all(folder) or {}
+    let root = written(t, folder, "empty.crt", "nothing to trust")
+    let endpoint = endpoint_for(t, "host=db sslmode=verify-full sslrootcert={root}")
+    var reason = ""
+    tls_config_of(endpoint) catch {
+        e => {
+            reason = describe_endpoint_error(e)
+            return
+        }
+    }
+    t.contains(reason, "cannot verify a server")
+}
+
+fn config_failure(endpoint: Endpoint) -> str {
+    var reason = ""
+    tls_config_of(endpoint) catch {
+        e => {
+            reason = describe_endpoint_error(e)
+            return reason
+        }
+    }
+    reason
+}
+
+fn test_a_client_certificate_and_key_are_loaded_into_the_configuration(t: *testing.T) {
+    let folder = scratch_folder(t)
+    defer file.remove_all(folder) or {}
+    let certificate = written(t, folder, "client.crt", root_pem())
+    let key = written(t, folder, "client.key", key_pem())
+    let endpoint = endpoint_for(t, "host=db sslmode=require sslcert={certificate} sslkey={key}")
+    let config = tls_config_of(endpoint) catch { e => t.unexpected(describe_endpoint_error(e), tls.Config {}) }
+    t.equal(config.certificates.len, 1)
+    t.is_some(config.key)
+}
+
+fn test_a_client_certificate_or_key_that_cannot_be_read_is_refused(t: *testing.T) {
+    let folder = scratch_folder(t)
+    defer file.remove_all(folder) or {}
+    let certificate = written(t, folder, "client.crt", root_pem())
+    let empty = written(t, folder, "empty.crt", "nothing to present")
+    let key = written(t, folder, "client.key", key_pem())
+    let bad_key = written(t, folder, "bad.key", "not a key")
+    let without = endpoint_for(t, "host=db sslmode=require sslcert={empty} sslkey={key}")
+    t.contains(config_failure(without), "the client certificate {empty} could not be read")
+    let unreadable = endpoint_for(t, "host=db sslmode=require sslcert={certificate} sslkey={bad_key}")
+    t.contains(config_failure(unreadable), "must be an unencrypted PEM key")
+}

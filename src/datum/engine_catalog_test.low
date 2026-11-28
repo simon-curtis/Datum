@@ -1,0 +1,82 @@
+import core
+import mssql
+import pg
+import profiles
+import std/testing
+
+fn catalog_unreachable_link(t: *testing.T) -> *EngineLink {
+    let engine = engine_new(fn(endpoint: profiles.Endpoint, link: *EngineLink) {}, fn(e: *Engine) {})
+    let link = engine_link_new(engine, "server:catalog", "catalog")
+    engine_link_routed(link, profiles.Endpoint.Postgres(pg.target_new("postgres://nobody@127.0.0.1:1/none"), "catalog"))
+    engine_link_opened(link)
+    link
+}
+
+fn catalog_failure(answer: core.Answer[core.Node[]]) -> str {
+    answer.failure ?? ""
+}
+
+fn test_lookups_and_describe_on_a_link_that_is_still_opening_say_so(t: *testing.T) {
+    let engine = engine_new(fn(endpoint: profiles.Endpoint, link: *EngineLink) {}, fn(e: *Engine) {})
+    let link = engine_link_new(engine, "server:opening", "opening")
+    t.equal(catalog_failure(engine_lookup(link, EngineLookup.Names)), engine_opening_reason)
+    t.equal(engine_describe(link, "", "SELECT 1").failure, some(engine_opening_reason))
+}
+
+fn test_lookups_and_describe_on_a_closed_link_say_the_connection_was_closed(t: *testing.T) {
+    let link = catalog_unreachable_link(t)
+    engine_link_close(link)
+    t.equal(catalog_failure(engine_lookup(link, EngineLookup.Children(core.Path.Server))), engine_closed_reason)
+    t.equal(engine_describe(link, "", "SELECT 1").failure, some(engine_closed_reason))
+}
+
+fn test_a_postgres_link_reads_another_databases_catalog_only_on_a_connection_to_it(t: *testing.T) {
+    let link = catalog_unreachable_link(t)
+    t.equal(catalog_failure(engine_lookup(link, EngineLookup.NamesIn("sales"))), "Postgres reads sales's catalog only on a connection to it")
+    engine_link_close(link)
+}
+
+fn test_a_postgres_link_that_cannot_reach_its_server_says_why_for_every_lookup_and_search(t: *testing.T) {
+    let link = catalog_unreachable_link(t)
+    let names = catalog_failure(engine_lookup(link, EngineLookup.Names))
+    t.is_true(names != "")
+    t.is_true(catalog_failure(engine_lookup(link, EngineLookup.Children(core.Path.Server))) != "")
+    t.is_true(catalog_failure(engine_lookup(link, EngineLookup.Columns(core.Path.Object("a", core.Folder.Tables, "s", "t")))) != "")
+    t.is_true(catalog_failure(engine_search(link, "", "orders", none)) != "")
+    engine_link_close(link)
+}
+
+fn test_a_postgres_link_answers_what_a_database_holds_without_connecting(t: *testing.T) {
+    let link = catalog_unreachable_link(t)
+    let groups = engine_lookup(link, EngineLookup.Children(core.Path.Database("sales")))
+    t.is_none(groups.failure)
+    t.equal((groups.value ?? []).len, core.database_kinds().len)
+    engine_link_close(link)
+}
+
+fn test_describing_on_a_postgres_link_that_cannot_reach_its_server_says_why(t: *testing.T) {
+    let link = catalog_unreachable_link(t)
+    let described = engine_describe(link, "", "SELECT 1")
+    t.is_true((described.failure ?? "") != "")
+    engine_link_close(link)
+}
+
+fn test_only_a_postgres_link_searches(t: *testing.T) {
+    let target = mssql.Target { server: "127.0.0.1,1", database: "master", user: "nobody", password: "none", read_only: false }
+    let held = EngineCatalog.SqlServer(mssql.catalog_new(target))
+    t.equal(engine_catalog_searched(held, "", "orders", none, false).failure, some("This is not available for SQL Server yet."))
+}
+
+fn test_lookups_run_on_the_tree_lane_and_describe_on_the_tools_lane(t: *testing.T) {
+    let link = catalog_unreachable_link(t)
+    engine_lookup(link, EngineLookup.Names)
+    let lanes = link.lanes ?? {
+        t.fatal("the link has no lanes")
+        return
+    }
+    t.equal(core.lanes_idle(lanes, core.Lane.Tree), 1)
+    t.equal(core.lanes_idle(lanes, core.Lane.Tools), 0)
+    engine_describe(link, "", "SELECT 1")
+    t.equal(core.lanes_idle(lanes, core.Lane.Tools), 1)
+    engine_link_close(link)
+}

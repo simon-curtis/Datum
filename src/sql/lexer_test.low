@@ -1,0 +1,237 @@
+import std/testing
+import std/text
+
+struct EndCase {
+    line: str
+    start: State
+    end: State
+}
+
+fn check_end_states(t: *testing.T, dialect: Dialect, cases: EndCase[]) {
+    for c in cases {
+        t.equal(end_state(c.line, c.start, dialect), c.end)
+    }
+}
+
+fn kinds(lexed: Lexed) -> Token[] {
+    var tokens: Token[] = []
+    for span in lexed.spans {
+        tokens.push(span.token)
+    }
+    tokens
+}
+
+fn test_line_start_states_follow_comments_strings_and_identifiers_across_lines(t: *testing.T) {
+    check_end_states(t, Dialect.TSql, [
+        EndCase { line: "/* outer /* inner */ still", start: State.Code, end: State.Comment(1) },
+        EndCase { line: "done */ SELECT 1", start: State.Comment(1), end: State.Code },
+        EndCase { line: "PRINT 'it''s", start: State.Code, end: State.String },
+        EndCase { line: "continued' -- trailing", start: State.String, end: State.Code },
+        EndCase { line: "SELECT [col]]umn", start: State.Code, end: State.Bracket },
+        EndCase { line: "SELECT \"name", start: State.Code, end: State.Quoted },
+        EndCase { line: "N'text' -- 'not a string", start: State.Code, end: State.Code },
+    ])
+}
+
+fn test_postgres_dollar_bodies_escaped_strings_and_subscripts_carry_across_lines(t: *testing.T) {
+    let body = State.Dollar(tag_hash("$$"))
+    let named = State.Dollar(tag_hash("$fn$"))
+    check_end_states(t, Dialect.Postgres, [
+        EndCase { line: "CREATE FUNCTION f() RETURNS int AS $$", start: State.Code, end: body },
+        EndCase { line: "  SELECT 'it''s $fn$ not closed';", start: body, end: body },
+        EndCase { line: "END; $$ LANGUAGE sql;", start: body, end: State.Code },
+        EndCase { line: "DO $fn$ BEGIN RAISE NOTICE '$$'; END", start: State.Code, end: named },
+        EndCase { line: "$fn$;", start: named, end: State.Code },
+        EndCase { line: "SELECT $1, E'it\\'s", start: State.Code, end: State.Escaped },
+        EndCase { line: "still\\\\' AS x", start: State.Escaped, end: State.Code },
+        EndCase { line: "SELECT a[1] FROM t", start: State.Code, end: State.Code },
+        EndCase { line: "SELECT a$b$ FROM t", start: State.Code, end: State.Code },
+    ])
+}
+
+fn test_spans_classify_keywords_variables_numbers_and_strings(t: *testing.T) {
+    let sql_server = spans("select @i = 10 + N'x'", State.Code, Dialect.TSql)
+    t.equal_slice(kinds(sql_server), [Token.Keyword, Token.Variable, Token.Punctuation, Token.Number, Token.Punctuation, Token.String])
+    let postgres = spans("select $1 || $q$x$q$ returning", State.Code, Dialect.Postgres)
+    t.equal_slice(kinds(postgres), [Token.Keyword, Token.Variable, Token.Punctuation, Token.Punctuation, Token.String, Token.Keyword])
+}
+
+fn test_spans_mark_a_merge_source_as_keywords(t: *testing.T) {
+    let lexed = spans("MERGE t USING (VALUES (1)) AS s WHEN MATCHED THEN", State.Code, Dialect.TSql)
+    t.equal_slice(kinds(lexed), [
+        Token.Keyword, Token.Identifier, Token.Keyword, Token.Punctuation, Token.Keyword, Token.Punctuation, Token.Number, Token.Punctuation, Token.Punctuation,
+        Token.Keyword, Token.Identifier, Token.Keyword, Token.Keyword, Token.Keyword,
+    ])
+}
+
+fn test_spans_carry_byte_offsets_and_the_end_state(t: *testing.T) {
+    let lexed = spans("select 1 -- tail", State.Code, Dialect.TSql)
+    t.equal_slice(lexed.spans, [
+        Span { start: 0, end: 6, token: Token.Keyword },
+        Span { start: 7, end: 8, token: Token.Number },
+        Span { start: 9, end: 16, token: Token.Comment },
+    ])
+    t.equal(lexed.end, State.Code)
+    let open = spans("x /* a", State.Code, Dialect.TSql)
+    t.equal_slice(open.spans, [Span { start: 0, end: 1, token: Token.Identifier }, Span { start: 2, end: 6, token: Token.Comment }])
+    t.equal(open.end, State.Comment(1))
+}
+
+fn test_spans_use_byte_offsets_on_non_ascii_input(t: *testing.T) {
+    let lexed = spans("SELECT 'é' AS ünï, [日本] -- ß", State.Code, Dialect.TSql)
+    t.equal_slice(lexed.spans, [
+        Span { start: 0, end: 6, token: Token.Keyword },
+        Span { start: 7, end: 11, token: Token.String },
+        Span { start: 12, end: 14, token: Token.Keyword },
+        Span { start: 15, end: 20, token: Token.Identifier },
+        Span { start: 20, end: 21, token: Token.Punctuation },
+        Span { start: 22, end: 30, token: Token.Identifier },
+        Span { start: 31, end: 36, token: Token.Comment },
+    ])
+    t.equal(lexed.end, State.Code)
+}
+
+fn test_non_ascii_bytes_continue_words_but_never_match_keywords(t: *testing.T) {
+    let lexed = spans("seléct ſelect", State.Code, Dialect.TSql)
+    t.equal_slice(kinds(lexed), [Token.Identifier, Token.Identifier])
+    t.equal(lexed.spans[1].start, 8)
+}
+
+fn test_form_feed_is_whitespace_but_vertical_tab_is_a_word_break(t: *testing.T) {
+    let lexed = spans("a\x0cb\x0bc", State.Code, Dialect.TSql)
+    t.equal_slice(lexed.spans, [
+        Span { start: 0, end: 1, token: Token.Identifier },
+        Span { start: 2, end: 3, token: Token.Identifier },
+        Span { start: 3, end: 4, token: Token.Punctuation },
+        Span { start: 4, end: 5, token: Token.Identifier },
+    ])
+}
+
+fn test_comments_nest_and_unterminated_strings_report_their_state(t: *testing.T) {
+    check_end_states(t, Dialect.TSql, [
+        EndCase { line: "/* a /* b /* c */ d */", start: State.Code, end: State.Comment(1) },
+        EndCase { line: "*/", start: State.Comment(2), end: State.Comment(1) },
+        EndCase { line: "*/ x", start: State.Comment(1), end: State.Code },
+        EndCase { line: "'abc", start: State.Code, end: State.String },
+        EndCase { line: "n'abc", start: State.Code, end: State.String },
+        EndCase { line: "-- /* not a comment", start: State.Code, end: State.Code },
+    ])
+}
+
+fn test_postgres_dialect_changes_brackets_variables_and_escaped_strings(t: *testing.T) {
+    let postgres = spans("a[1] @x E'q' e'r'", State.Code, Dialect.Postgres)
+    t.equal_slice(kinds(postgres), [Token.Identifier, Token.Punctuation, Token.Number, Token.Punctuation, Token.Punctuation, Token.Identifier, Token.String, Token.String])
+    let sql_server = spans("a[1] @x E'q'", State.Code, Dialect.TSql)
+    t.equal_slice(kinds(sql_server), [Token.Identifier, Token.Identifier, Token.Variable, Token.Identifier, Token.String])
+}
+
+fn test_dollar_tags_need_a_name_that_does_not_start_with_a_digit(t: *testing.T) {
+    check_end_states(t, Dialect.Postgres, [
+        EndCase { line: "SELECT $1$ FROM t", start: State.Code, end: State.Code },
+        EndCase { line: "SELECT $é$ body", start: State.Code, end: State.Dollar(tag_hash("$é$")) },
+        EndCase { line: "SELECT $_a1$ body", start: State.Code, end: State.Dollar(tag_hash("$_a1$")) },
+    ])
+}
+
+fn test_terminators_report_semicolon_offsets_outside_strings_and_comments(t: *testing.T) {
+    let found = terminators("SELECT 'é;' ; -- ;", State.Code, Dialect.TSql)
+    t.equal_slice(found.positions, [13])
+    t.equal(found.end, State.Code)
+    let carried = terminators("a; /* b;", State.Code, Dialect.TSql)
+    t.equal_slice(carried.positions, [1])
+    t.equal(carried.end, State.Comment(1))
+}
+
+fn test_batch_separators_are_go_lines_outside_comments_and_strings(t: *testing.T) {
+    t.is_true(is_batch_separator("  go", State.Code, Dialect.TSql))
+    t.is_true(is_batch_separator("GO 5 -- repeat", State.Code, Dialect.TSql))
+    t.is_false(is_batch_separator("GO", State.Comment(1), Dialect.TSql))
+    t.is_false(is_batch_separator("GOTO label", State.Code, Dialect.TSql))
+    t.is_false(is_batch_separator("GO;", State.Code, Dialect.TSql))
+    t.is_false(is_batch_separator("GO", State.Code, Dialect.Postgres))
+}
+
+fn test_batch_separators_trim_unicode_whitespace_and_accept_glued_counts(t: *testing.T) {
+    t.is_true(is_batch_separator("\u3000Go\u00a0", State.Code, Dialect.TSql))
+    t.is_true(is_batch_separator("GO12", State.Code, Dialect.TSql))
+    t.is_true(is_batch_separator("go --x", State.Code, Dialect.TSql))
+    t.is_true(is_batch_separator("GO\t\u20037\u2003", State.Code, Dialect.TSql))
+    t.is_false(is_batch_separator("G", State.Code, Dialect.TSql))
+    t.is_false(is_batch_separator("", State.Code, Dialect.TSql))
+    t.is_false(is_batch_separator("GO 1x", State.Code, Dialect.TSql))
+    t.is_false(is_batch_separator("GO", State.String, Dialect.TSql))
+}
+
+fn describe(lexed: Lexed) -> str {
+    var parts: str[] = []
+    for span in lexed.spans {
+        parts.push("{span.start}-{span.end}:{span.token}")
+    }
+    text.join(parts, " ")
+}
+
+struct SpanCase {
+    line: str
+    start: State
+    dialect: Dialect
+    spans: str
+    end: State
+}
+
+fn test_spans_agree_with_the_reference_lexer_on_mixed_input(t: *testing.T) {
+    let cases = [
+        SpanCase {
+            line: "x 1.5e3 0xFF 12abc.def $a$b$a$ $ $$ $1",
+            start: State.Code,
+            dialect: Dialect.Postgres,
+            spans: "0-1:Identifier 2-7:Number 8-12:Number 13-22:Number 23-30:String 31-32:Identifier 33-38:String",
+            end: State.Dollar(556216577306087061),
+        },
+        SpanCase {
+            line: "x #tmp @@ROWCOUNT [a]]b] \"q\"\"r\" N'x''y' 1.2.3",
+            start: State.Code,
+            dialect: Dialect.TSql,
+            spans: "0-1:Identifier 2-6:Identifier 7-17:Variable 18-24:Identifier 25-31:Identifier 32-39:String 40-45:Number",
+            end: State.Code,
+        },
+        SpanCase {
+            line: "E'a\\\\\\'b' e'x\\",
+            start: State.Code,
+            dialect: Dialect.Postgres,
+            spans: "0-9:String 10-14:String",
+            end: State.Escaped,
+        },
+        SpanCase {
+            line: "\\ ' \\ '",
+            start: State.Escaped,
+            dialect: Dialect.Postgres,
+            spans: "0-3:String 4-5:Punctuation 6-7:String",
+            end: State.String,
+        },
+        SpanCase {
+            line: "SELECT $1$ FROM t",
+            start: State.Code,
+            dialect: Dialect.Postgres,
+            spans: "0-6:Keyword 7-9:Variable 9-10:Identifier 11-15:Keyword 16-17:Identifier",
+            end: State.Code,
+        },
+        SpanCase {
+            line: "a[1] @x E'q' e'r'",
+            start: State.Code,
+            dialect: Dialect.Postgres,
+            spans: "0-1:Identifier 1-2:Punctuation 2-3:Number 3-4:Punctuation 5-6:Punctuation 6-7:Identifier 8-12:String 13-17:String",
+            end: State.Code,
+        },
+    ]
+    for c in cases {
+        let lexed = spans(c.line, c.start, c.dialect)
+        t.equal(describe(lexed), c.spans)
+        t.equal(lexed.end, c.end)
+    }
+}
+
+fn test_tag_hashes_are_fnv_1a_over_the_tag_bytes(t: *testing.T) {
+    t.equal(tag_hash("$é$"), 10072457050382670861)
+    t.equal(tag_hash("$_a1$"), 242953297257467466)
+    t.equal(tag_hash(""), 0xcbf2_9ce4_8422_2325)
+}

@@ -1,0 +1,191 @@
+import core
+import islands = std/ui/islands
+import std/text
+import std/ui
+
+pub const search_objects_window_id: str = "search-objects"
+pub const search_objects_words_id: str = "search-objects-words"
+pub const search_objects_kind_id: str = "search-objects-kind"
+pub const search_objects_idle_note: str = "Type part of a name and press Enter"
+pub const search_objects_searching_note: str = "Searching…"
+pub const search_objects_empty_note: str = "Nothing matches"
+pub const search_objects_all_label: str = "All types"
+
+/// What a search has found so far.
+pub enum SearchFound {
+    Idle
+    Failed(reason: str)
+    Hits(nodes: core.Node[])
+}
+
+/// The state of one open Search objects window: what was typed, the type chosen, and the answer of the search last made.
+pub struct SearchPane {
+    pub server: str
+    pub database: str
+    pub words: ui.Signal[str]
+    pub kind: ui.Signal[i64]
+    pub found: ui.Signal[SearchFound]
+    pub searching: ui.Signal[bool]
+    pub ticket: ui.Signal[i64]
+    pub menu: islands.OpenMenu
+}
+
+/// The kinds a search can be limited to, in the order the type menu lists them.
+pub fn search_objects_kinds() -> core.Kind[] {
+    [
+        core.Kind.Schema,
+        core.Kind.Table,
+        core.Kind.PartitionedTable,
+        core.Kind.View,
+        core.Kind.MaterializedView,
+        core.Kind.ForeignTable,
+        core.Kind.Sequence,
+        core.Kind.Function,
+        core.Kind.Procedure,
+        core.Kind.TriggerFunction,
+        core.Kind.Aggregate,
+        core.Kind.Type,
+        core.Kind.Domain,
+        core.Kind.Column,
+        core.Kind.Constraint,
+        core.Kind.Index,
+        core.Kind.Trigger,
+        core.Kind.Policy,
+        core.Kind.Rule,
+    ]
+}
+
+pub fn search_objects_title(database: str) -> str {
+    "Search objects · {database}"
+}
+
+/// The kind the type menu's entry at `index` limits a search to, or none for every type.
+pub fn search_objects_kind_at(index: i64) -> core.Kind? {
+    let kinds = search_objects_kinds()
+    if index < 0 || index >= kinds.len {
+        return none
+    }
+    kinds[index]
+}
+
+pub fn search_objects_kind_label(index: i64) -> str {
+    let kind = search_objects_kind_at(index) ?? return search_objects_all_label
+    core.kind_plural(kind)
+}
+
+pub fn search_objects_summary(count: i64) -> str {
+    if count == core.search_limit {
+        return "Showing the first {core.search_limit} matches"
+    }
+    "{count} matches"
+}
+
+/// The schema a hit sits in, with the table, view or other object it hangs under when it is not directly in the schema.
+pub fn search_objects_location(path: core.Path) -> str {
+    let schema = core.path_schema(path) ?? ""
+    let group = core.path_parent(path) ?? return schema
+    let holder = core.path_parent(group) ?? return schema
+    match holder {
+        Entry(_, kind, _, _, _) => {
+            if kind == core.Kind.Schema {
+                return schema
+            }
+            "{schema}.{core.path_name(holder)}"
+        }
+        _ => "{schema}.{core.path_name(holder)}"
+    }
+}
+
+pub fn search_objects_name(node: core.Node) -> str {
+    let name = core.path_name(node.path)
+    match node.detail {
+        some(detail) => "{name}({detail})"
+        none => name
+    }
+}
+
+pub fn search_objects_kind_name(node: core.Node) -> str {
+    let entry = core.path_entry(node.path) ?? return ""
+    core.kind_singular(entry.kind)
+}
+
+pub fn search_found_of(answer: core.Answer[core.Node[]]) -> SearchFound {
+    match answer.failure {
+        some(reason) => SearchFound.Failed(reason)
+        none => SearchFound.Hits(answer.value ?? [])
+    }
+}
+
+/// Keeps the answer of a search when it is the one last asked for.
+pub fn search_objects_settled(pane: SearchPane, ticket: i64, answer: core.Answer[core.Node[]]) {
+    if ui.get(pane.ticket) != ticket {
+        return
+    }
+    ui.set(pane.found, search_found_of(answer))
+    ui.set(pane.searching, false)
+}
+
+/// What a search asks the catalog for.
+pub struct SearchRequest {
+    pub database: str
+    pub words: str
+    pub kind: core.Kind?
+}
+
+/// The request the pane's fields make, or none while the words are blank.
+pub fn search_objects_asked(pane: SearchPane) -> SearchRequest? {
+    let words = text.trim(ui.get(pane.words))
+    if words.len == 0 {
+        return none
+    }
+    some(SearchRequest { database: pane.database, words, kind: search_objects_kind_at(ui.get(pane.kind)) })
+}
+
+fn search_objects_job(post: ui.Handle, pane: SearchPane, link: *EngineLink, request: SearchRequest, ticket: i64) {
+    let answer = engine_search(link, request.database, request.words, request.kind)
+    ui.post(post, fn() { search_objects_settled(pane, ticket, answer) })
+}
+
+fn search_objects_lost(pane: SearchPane) {
+    ui.set(pane.found, SearchFound.Failed(engine_closed_reason))
+    ui.set(pane.searching, false)
+}
+
+/// Searches the database for the words typed, limited to the chosen type. Nothing is searched for blank words, and a connection that is gone is reported in the window.
+pub fn search_objects_run(state: ui.Signal[Shell], pane: SearchPane) {
+    let request = search_objects_asked(pane) ?? return
+    let shell = ui.get(state)
+    let link = tree_link(shell, pane.server) ?? return search_objects_lost(pane)
+    let post = shell.host.post ?? return
+    let ticket = ui.get(pane.ticket) + 1
+    ui.set(pane.ticket, ticket)
+    ui.set(pane.searching, true)
+    spawn search_objects_job(post, pane, link, request, ticket)
+}
+
+fn search_objects_kind_chosen(state: ui.Signal[Shell], pane: SearchPane, index: i64) -> fn() {
+    fn() {
+        ui.set(pane.kind, index)
+        search_objects_run(state, pane)
+    }
+}
+
+/// The items of the type menu: every type, then one per kind.
+pub fn search_objects_kind_items(state: ui.Signal[Shell], pane: SearchPane) -> islands.MenuItem[] {
+    var items: islands.MenuItem[] = [islands.plain(search_objects_all_label, "layers", search_objects_kind_chosen(state, pane, -1))]
+    for at in 0..search_objects_kinds().len {
+        items.push(islands.plain(search_objects_kind_label(at), "box", search_objects_kind_chosen(state, pane, at)))
+    }
+    items
+}
+
+fn search_objects_revealed(state: ui.Signal[Shell], pane: SearchPane, path: core.Path) {
+    let cx = ui.get(state).host.context ?? return
+    ui.close_overlay(cx, search_objects_window_id)
+    tree_reveal(state, pane.server, path)
+}
+
+/// Closes the window and shows the hit in the Servers tree.
+pub fn search_objects_hit_chosen(state: ui.Signal[Shell], pane: SearchPane, path: core.Path) -> fn() {
+    fn() { search_objects_revealed(state, pane, path) }
+}

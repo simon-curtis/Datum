@@ -1,0 +1,366 @@
+import core
+import mssql
+import std/testing
+import std/ui
+
+fn sec_login_tables() -> core.Table[] {
+    [
+        sec_rows([["app", "S", "0", "master", "us_english", "1", "0", "0"]]),
+        sec_rows([["dbcreator"]]),
+        sec_rows([["Harbour", "app", "db_datareader"], ["Harbour", "app", "db_datawriter"], ["Depot", "app", ""]]),
+        sec_rows([["sysadmin", "1"], ["dbcreator", "1"], ["ops", "0"]]),
+        sec_rows([["Depot"], ["Harbour"], ["master"]]),
+        sec_rows([["Depot", "db_owner", "1"], ["Depot", "db_datareader", "1"], ["Harbour", "db_datareader", "1"], ["Harbour", "db_datawriter", "1"], ["Harbour", "clerks", "0"], ["master", "db_owner", "1"]])
+    ]
+}
+
+fn sec_new_login_tables() -> core.Table[] {
+    [
+        sec_rows([["sysadmin", "1"], ["ops", "0"]]),
+        sec_rows([["Harbour"], ["master"]]),
+        sec_rows([["Harbour", "db_datareader", "1"], ["master", "db_owner", "1"]])
+    ]
+}
+
+fn sec_edit_model() -> SecurityLoginModel {
+    security_login_model(false, sec_login_tables()) ?? panic("no login model")
+}
+
+fn sec_new_model() -> SecurityLoginModel {
+    security_login_model(true, sec_new_login_tables()) ?? panic("no login model")
+}
+
+fn test_security_login_the_model_reads_the_login_its_server_roles_and_its_users_by_database(t: *testing.T) {
+    let model = sec_edit_model()
+    t.is_false(model.creating)
+    t.is_false(model.is_sa)
+    t.equal(model.original.name, "app")
+    t.is_true(model.original.kind == mssql.LoginKind.Sql)
+    t.equal(model.original.default_database, "master")
+    t.is_true(model.original.check_policy)
+    t.is_false(model.original.check_expiration)
+    t.equal_slice(model.original.server_roles, ["dbcreator"])
+    t.equal(model.original.mappings.len, 2)
+    t.equal(model.original.mappings[0].database, "Harbour")
+    t.equal_slice(model.original.mappings[0].roles, ["db_datareader", "db_datawriter"])
+    t.equal(model.original.mappings[1].database, "Depot")
+    t.equal_slice(model.original.mappings[1].roles, [])
+    t.equal_slice(model.roles, ["sysadmin", "dbcreator", "ops"])
+    t.equal_slice(model.databases, ["Depot", "Harbour", "master"])
+    t.equal_slice(model.database_roles[1], ["db_datareader", "db_datawriter", "clerks"])
+}
+
+fn test_security_login_the_model_flags_sa_by_its_sid_and_is_none_for_a_login_that_is_gone(t: *testing.T) {
+    var tables = sec_login_tables()
+    tables[0] = sec_rows([["renamed", "S", "0", "master", "us_english", "1", "0", "1"]])
+    let model = security_login_model(false, tables) ?? panic("no login model")
+    t.is_true(model.is_sa)
+    tables[0] = sec_rows([])
+    t.is_true(security_login_model(false, tables) == none)
+}
+
+fn test_security_login_a_windows_group_is_a_windows_login(t: *testing.T) {
+    var tables = sec_login_tables()
+    tables[0] = sec_rows([["WORK\\ops", "G", "1", "master", "", "0", "0", "0"]])
+    let model = security_login_model(false, tables) ?? panic("no login model")
+    t.is_true(model.original.kind == mssql.LoginKind.Windows)
+    t.is_true(model.original.disabled)
+}
+
+fn test_security_login_the_values_start_from_the_server_and_never_hold_its_password(t: *testing.T) {
+    let values = security_login_values(sec_edit_model())
+    t.equal(values.password, "")
+    t.equal(values.confirm, "")
+    t.equal(values.database, "master")
+    t.equal_slice(values.roles, [false, true, false])
+    t.equal_slice(values.mapped, [true, true, false])
+    t.equal_slice(values.mapped_roles[1], [true, true, false])
+    let fresh = security_login_values(sec_new_model())
+    t.equal(fresh.database, "master")
+    t.is_true(fresh.policy)
+    t.is_true(fresh.expiration)
+    t.is_false(fresh.must_change)
+    t.is_false(fresh.windows)
+    t.equal_slice(fresh.mapped, [false, false])
+}
+
+fn test_security_login_expiration_stays_behind_the_policy_and_a_forced_change_behind_both(t: *testing.T) {
+    var values = security_login_values(sec_new_model())
+    values.must_change = true
+    let policy_off = security_login_flipped(values, SecurityLoginFlag.Policy)
+    t.is_false(policy_off.policy)
+    t.is_false(policy_off.expiration)
+    t.is_false(policy_off.must_change)
+    let expiration_on = security_login_flipped(policy_off, SecurityLoginFlag.Expiration)
+    t.is_true(expiration_on.policy)
+    t.is_true(expiration_on.expiration)
+    let expiration_off = security_login_flipped(values, SecurityLoginFlag.Expiration)
+    t.is_false(expiration_off.expiration)
+    t.is_false(expiration_off.must_change)
+    t.is_true(expiration_off.policy)
+    let forced = security_login_flipped(policy_off, SecurityLoginFlag.MustChange)
+    t.is_true(forced.must_change)
+    t.is_true(forced.policy)
+    t.is_true(forced.expiration)
+    t.is_true(security_login_flipped(values, SecurityLoginFlag.Disabled).disabled)
+}
+
+fn test_security_login_unmapping_a_database_clears_its_roles_and_choosing_a_role_maps_it(t: *testing.T) {
+    let model = sec_edit_model()
+    let values = security_login_values(model)
+    let unmapped = security_login_database_flipped(values, model, 1)
+    t.is_false(unmapped.mapped[1])
+    t.equal_slice(unmapped.mapped_roles[1], [false, false, false])
+    t.is_true(values.mapped[1])
+    t.equal_slice(values.mapped_roles[1], [true, true, false])
+    let chosen = security_login_role_flipped(security_login_values(sec_new_model()), 0, 0)
+    t.is_true(chosen.mapped[0])
+    t.equal_slice(chosen.mapped_roles[0], [true])
+}
+
+fn test_security_login_the_plan_of_a_new_login_waits_for_a_name_and_matching_passwords(t: *testing.T) {
+    let model = sec_new_model()
+    var values = security_login_values(model)
+    t.equal(security_login_plan(model, values).problem ?? "", "The login needs a name")
+    values.name = " app "
+    values.password = "pw1"
+    values.confirm = "other"
+    t.equal(security_login_plan(model, values).problem ?? "", "The passwords do not match")
+    values.confirm = "pw1"
+    let plan = security_login_plan(model, values)
+    t.is_true(plan.problem == none)
+    t.equal(plan.steps[0].run, "CREATE LOGIN [app] WITH PASSWORD = N'pw1', DEFAULT_DATABASE = [master], CHECK_POLICY = ON, CHECK_EXPIRATION = ON")
+    t.equal(plan.steps[0].shown, "CREATE LOGIN [app] WITH PASSWORD = N'********', DEFAULT_DATABASE = [master], CHECK_POLICY = ON, CHECK_EXPIRATION = ON")
+}
+
+fn test_security_login_a_default_database_the_connection_cannot_open_is_refused_but_an_unchanged_one_is_kept(t: *testing.T) {
+    let model = sec_new_model()
+    var values = security_login_values(model)
+    values.name = "app"
+    values.password = "pw1"
+    values.confirm = "pw1"
+    values.database = "Elsewhere"
+    t.equal(security_login_plan(model, values).problem ?? "", "The default database Elsewhere is not open to this connection")
+    var tables = sec_login_tables()
+    tables[0] = sec_rows([["app", "S", "0", "Offline", "us_english", "1", "0", "0"]])
+    let existing = security_login_model(false, tables) ?? panic("no login model")
+    let kept = security_login_plan(existing, security_login_values(existing))
+    t.is_true(kept.problem == none)
+    t.equal(kept.steps.len, 0)
+}
+
+fn sec_step_runs(steps: mssql.SecurityStep[]) -> str[] {
+    var found: str[] = []
+    for step in steps {
+        found.push(step.run)
+    }
+    found
+}
+
+fn test_security_login_the_plan_of_an_existing_login_states_only_the_differences_and_keeps_a_blank_password(t: *testing.T) {
+    let model = sec_edit_model()
+    var values = security_login_values(model)
+    t.equal(security_login_plan(model, values).steps.len, 0)
+    values.language = "British"
+    values.disabled = true
+    values.roles = [false, false, true]
+    t.equal_slice(sec_step_runs(security_login_plan(model, values).steps), [
+        "ALTER LOGIN [app] WITH DEFAULT_LANGUAGE = [British]",
+        "ALTER LOGIN [app] DISABLE",
+        "ALTER SERVER ROLE [dbcreator] DROP MEMBER [app]",
+        "ALTER SERVER ROLE [ops] ADD MEMBER [app]"
+    ])
+    values.password = "pw2"
+    t.equal(security_login_plan(model, values).problem ?? "", "The passwords do not match")
+}
+
+fn test_security_login_an_existing_login_cannot_be_renamed_or_changed_to_another_kind_through_its_values(t: *testing.T) {
+    let model = sec_edit_model()
+    var values = security_login_values(model)
+    values.name = "other"
+    values.windows = true
+    let spec = security_login_spec(model, values)
+    t.equal(spec.name, "app")
+    t.is_true(spec.kind == mssql.LoginKind.Sql)
+}
+
+fn test_security_login_sa_keeps_its_server_roles_whatever_the_form_holds(t: *testing.T) {
+    var tables = sec_login_tables()
+    tables[0] = sec_rows([["sa", "S", "0", "master", "us_english", "1", "0", "1"]])
+    tables[1] = sec_rows([["sysadmin"]])
+    let model = security_login_model(false, tables) ?? panic("no login model")
+    var values = security_login_values(model)
+    values.roles = [false, false, false]
+    t.equal_slice(security_login_spec(model, values).server_roles, ["sysadmin"])
+    t.equal(security_login_plan(model, values).steps.len, 0)
+}
+
+fn test_security_login_mappings_group_the_roles_of_each_database_under_the_first_user_seen(t: *testing.T) {
+    let mappings = security_mappings_of(sec_rows([["Harbour", "app", "db_datareader"], ["Harbour", "app", "db_datawriter"], ["Depot", "app2", ""]]))
+    t.equal(mappings.len, 2)
+    t.equal(mappings[0].user, "app")
+    t.equal_slice(mappings[0].roles, ["db_datareader", "db_datawriter"])
+    t.equal(mappings[1].user, "app2")
+    t.equal(mappings[1].roles.len, 0)
+}
+
+fn test_security_login_a_dropped_login_names_the_users_it_leaves_without_one(t: *testing.T) {
+    t.is_none(security_login_orphans([]))
+    let mappings = security_mappings_of(sec_rows([["Harbour", "app", ""], ["Depot", "app2", ""]]))
+    t.equal(security_login_orphans(mappings) ?? "", "These database users are left without a login: app in Harbour, app2 in Depot")
+}
+
+fn sec_owner_login_tables() -> core.Table[] {
+    var tables = sec_login_tables()
+    tables[2] = sec_rows([["Depot", "dbo", "db_owner", "1"], ["Harbour", "app", "db_datareader"]])
+    tables
+}
+
+fn sec_owner_model() -> SecurityLoginModel {
+    security_login_model(false, sec_owner_login_tables()) ?? panic("no login model")
+}
+
+fn test_security_login_the_dbo_of_a_database_the_login_owns_is_read_as_an_owner_mapping_that_no_change_touches(t: *testing.T) {
+    let model = sec_owner_model()
+    t.equal(model.original.mappings.len, 2)
+    t.is_true(model.original.mappings[0].owner)
+    t.equal(model.original.mappings[0].database, "Depot")
+    t.is_false(model.original.mappings[1].owner)
+    var values = security_login_values(model)
+    t.equal_slice(values.mapped, [true, true, false])
+    t.equal(security_login_plan(model, values).steps.len, 0)
+    values.mapped = [false, true, false]
+    values.mapped_roles = slice_replaced(values.mapped_roles, 0, [false, false])
+    t.equal(security_login_plan(model, values).steps.len, 0)
+    let spec = security_login_spec(model, values)
+    t.equal(spec.mappings.len, 2)
+    t.is_true(spec.mappings[0].owner)
+}
+
+fn test_security_login_a_login_that_owns_a_database_cannot_be_dropped_and_the_status_names_the_database(t: *testing.T) {
+    let id = "sl5"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    let r = tr.r
+    let seen = sec_recorder(r)
+    let login = sec_item(none, core.Section.Logins, "app")
+    let tables = [sec_rows([["app", "S", "0", "master", "us_english", "1", "0", "0"]]), sec_rows([["master", "dbo", "db_owner", "1"], ["Harbour", "app", ""]])]
+    security_login_drop_shown(r.state, sec_runner(seen), "s1", login, tables)
+    shot(r)
+    t.is_false(sec_open(r, security_login_drop_dialog_id))
+    t.equal(sec_status(r).text, "app owns master. Change the owner before dropping the login")
+    t.is_true(sec_status(r).failed)
+    t.equal(ui.get(seen).len, 0)
+}
+
+fn test_security_login_the_form_leaves_the_owned_database_out_of_the_mapping_choices_and_acts_on_the_one_clicked(t: *testing.T) {
+    let id = "sl6"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    let r = tr.r
+    let seen = sec_recorder(r)
+    let login = sec_item(none, core.Section.Logins, "app")
+    security_login_shown(r.state, sec_runner(seen), "s1", login, sec_owner_model())
+    shot(r)
+    t.is_some(ui.bounds_of(r.cx, "security-login-map-1"))
+    t.is_none(ui.bounds_of(r.cx, "security-login-map-2"))
+    click_centre(r, "security-login-map-0")
+    click_centre(r, "dialog-save")
+    t.is_false(sec_open(r, security_login_dialog_id))
+    let statements = ui.get(seen)
+    t.equal(statements.len, 1)
+    t.equal(statements[0].sql, "EXEC [Harbour].sys.sp_executesql N'DROP USER [app]';")
+}
+
+fn test_security_login_a_new_login_form_saves_once_it_has_a_name_and_a_password_and_hands_the_runner_a_script_that_holds_the_password_only_in_its_run_text(t: *testing.T) {
+    let id = "sl1"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    let r = tr.r
+    let seen = sec_recorder(r)
+    let logins = core.Path.Section(none, core.Section.Logins)
+    security_login_shown(r.state, sec_runner(seen), "s1", logins, sec_new_model())
+    shot(r)
+    t.is_true(sec_open(r, security_login_dialog_id))
+    click_centre(r, "dialog-save")
+    t.is_true(sec_open(r, security_login_dialog_id))
+    t.equal(ui.get(seen).len, 0)
+    ui.set_focus(r.cx, "{security_login_name_id}-entry")
+    typed(r, "app")
+    ui.set_focus(r.cx, "security-login-password")
+    typed(r, "pw1")
+    ui.set_focus(r.cx, "security-login-confirm")
+    typed(r, "pw1")
+    click_centre(r, "dialog-save")
+    t.is_false(sec_open(r, security_login_dialog_id))
+    let statements = ui.get(seen)
+    t.equal(statements.len, 1)
+    t.equal(statements[0].sql, "CREATE LOGIN [app] WITH PASSWORD = N'pw1', DEFAULT_DATABASE = [master], CHECK_POLICY = ON, CHECK_EXPIRATION = ON;")
+    t.equal(statements[0].shown ?? "", "Saved login [app]")
+    t.equal(statements[0].server, "s1")
+    t.is_true(statements[0].after == TreeAfter.Added)
+    t.is_true(core.paths_equal(statements[0].path, logins))
+}
+
+fn test_security_login_an_existing_login_form_saves_a_change_against_its_own_node(t: *testing.T) {
+    let id = "sl2"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    let r = tr.r
+    let seen = sec_recorder(r)
+    let login = sec_item(none, core.Section.Logins, "app")
+    security_login_shown(r.state, sec_runner(seen), "s1", login, sec_edit_model())
+    shot(r)
+    click_centre(r, "dialog-save")
+    t.is_true(sec_open(r, security_login_dialog_id))
+    t.equal(ui.get(seen).len, 0)
+    click_centre(r, "security-login-disabled")
+    click_centre(r, "dialog-save")
+    t.is_false(sec_open(r, security_login_dialog_id))
+    let statements = ui.get(seen)
+    t.equal(statements.len, 1)
+    t.equal(statements[0].sql, "ALTER LOGIN [app] DISABLE;")
+    t.is_true(statements[0].after == TreeAfter.Changed)
+    t.is_true(core.paths_equal(statements[0].path, login))
+}
+
+fn test_security_login_a_drop_waits_for_its_confirm_and_then_runs_against_its_node(t: *testing.T) {
+    let id = "sl3"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    let r = tr.r
+    let seen = sec_recorder(r)
+    let login = sec_item(none, core.Section.Logins, "app")
+    let tables = [sec_rows([["app", "S", "0", "master", "us_english", "1", "0", "0"]]), sec_rows([["Harbour", "app", ""]])]
+    security_login_drop_shown(r.state, sec_runner(seen), "s1", login, tables)
+    shot(r)
+    t.is_true(sec_open(r, security_login_drop_dialog_id))
+    t.equal(ui.get(seen).len, 0)
+    click_centre(r, "dialog-save")
+    t.is_false(sec_open(r, security_login_drop_dialog_id))
+    let statements = ui.get(seen)
+    t.equal(statements.len, 1)
+    t.equal(statements[0].sql, "DROP LOGIN [app];")
+    t.is_true(statements[0].after == TreeAfter.Removed)
+}
+
+fn test_security_login_sa_and_a_login_that_is_gone_cannot_be_dropped_and_the_status_says_why(t: *testing.T) {
+    let id = "sl4"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    let r = tr.r
+    let seen = sec_recorder(r)
+    let sa = sec_item(none, core.Section.Logins, "sa")
+    security_login_drop_shown(r.state, sec_runner(seen), "s1", sa, [sec_rows([["sa", "S", "0", "master", "us_english", "1", "0", "1"]]), sec_rows([])])
+    shot(r)
+    t.is_false(sec_open(r, security_login_drop_dialog_id))
+    t.equal(sec_status(r).text, "sa is the sa login and cannot be dropped")
+    t.is_true(sec_status(r).failed)
+    let gone = sec_item(none, core.Section.Logins, "ghost")
+    security_login_drop_shown(r.state, sec_runner(seen), "s1", gone, [sec_rows([]), sec_rows([])])
+    shot(r)
+    t.is_false(sec_open(r, security_login_drop_dialog_id))
+    t.equal(sec_status(r).text, "ghost no longer exists")
+    t.equal(ui.get(seen).len, 0)
+}
+

@@ -1,0 +1,302 @@
+import core
+import islands = std/ui/islands
+import std/os
+import std/slices
+import std/testing
+import std/time
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+import std/ui/scene
+
+const million: i64 = 1000000
+const batch_rows: i64 = 20000
+const grid_visible_least: f32 = 8.0
+
+struct GridFrame {
+    band_y: f32
+    header_top: f32
+    gutter_edge: f32
+    gutter_top: f32
+    cell_top: f32
+    dividers: f32[]
+    quads: i64
+    sprites: i64
+}
+
+fn grid_big_rows(t: *testing.T, output: *core.Output, columns: str[], count: i64) -> *core.Results {
+    let results = core.begin(output, columns)
+    var done: i64 = 0
+    for done < count {
+        let take = if count - done < batch_rows { count - done } else { batch_rows }
+        var rows: core.Cell[][] = []
+        for n in 0..take {
+            var cells: core.Cell[] = []
+            for column in 0..columns.len {
+                cells.push(core.Cell { value: "{done + n + 1}" })
+            }
+            rows.push(cells)
+        }
+        core.store_rows(output, results, mut rows) catch { e => t.fatal(core.describe_output_error(e)) }
+        done += take
+    }
+    core.finish(results)
+    results
+}
+
+fn grid_columns(count: i64) -> str[] {
+    var names: str[] = []
+    for n in 0..count {
+        names.push("col{n}")
+    }
+    names
+}
+
+fn grid_bounds(r: Rig) -> geometry.Rect {
+    ui.bounds_of(r.cx, grid_id) ?? geometry.Rect {}
+}
+
+fn grid_top_of(sprites: scene.Sprite[]) -> f32 {
+    var top: f32 = 100000.0
+    for sprite in sprites {
+        if sprite.bounds.y < top {
+            top = sprite.bounds.y
+        }
+    }
+    top
+}
+
+fn grid_glyphs(sc: scene.Scene, colour: geometry.Color, left: f32, right: f32, low: f32, high: f32) -> scene.Sprite[] {
+    var found: scene.Sprite[] = []
+    for sprite in sc.sprites {
+        let x = sprite.bounds.x
+        let y = sprite.bounds.y
+        if is_colour(sprite.color, colour) && x >= left && x < right && y >= low && y < high {
+            found.push(sprite)
+        }
+    }
+    found
+}
+
+fn grid_right_edge(sprites: scene.Sprite[]) -> f32 {
+    var edge: f32 = -1000.0
+    for sprite in sprites {
+        let right = sprite.bounds.x + sprite.bounds.width
+        if right > edge {
+            edge = right
+        }
+    }
+    edge
+}
+
+fn grid_framed(r: Rig, gutter: f32) -> GridFrame {
+    let sc = shot(r)
+    shot(r)
+    let look = islands.default_theme()
+    let at = grid_bounds(r)
+    var band_y: f32 = -1.0
+    var dividers: f32[] = []
+    var line = geometry.rgba(0xffffff0c)
+    for q in sc.quads {
+        if is_colour(q.background, look.raised) && near(q.bounds.height, islands.sheet_header_height) && q.bounds.x >= at.x - 1.0 {
+            band_y = q.bounds.y
+        }
+        if is_colour(q.background, line) && near(q.bounds.width, 1.0) && q.bounds.height > 100.0 {
+            dividers.push(q.bounds.x)
+        }
+    }
+    let header = grid_glyphs(sc, look.muted, at.x, at.x + at.width, at.y, at.y + islands.sheet_header_height)
+    let numbers = grid_glyphs(sc, look.faint, at.x, at.x + gutter, at.y, at.y + at.height)
+    let cells = grid_glyphs(sc, look.text, at.x + gutter, at.x + at.width, at.y + islands.sheet_header_height - islands.sheet_row_height, at.y + at.height)
+    GridFrame { band_y, header_top: grid_top_of(header), gutter_edge: grid_right_edge(numbers), gutter_top: grid_top_of(numbers), cell_top: grid_top_of(cells), dividers, quads: sc.quads.len, sprites: sc.sprites.len }
+}
+
+fn grid_wheeled(r: Rig, dx: f32, dy: f32) {
+    let at = grid_bounds(r)
+    ui.dispatch(r.cx, platform.Event.PointerMoved(at.x + at.width / 2.0, at.y + at.height / 2.0))
+    ui.dispatch(r.cx, platform.Event.Scrolled(dx, dy, platform.Modifiers {}))
+}
+
+fn grid_expect_frozen(t: *testing.T, label: str, got: GridFrame, rest: GridFrame, shift: f32) {
+    if !near(got.band_y, rest.band_y) {
+        t.error("{label}: the header band moved from {rest.band_y} to {got.band_y}")
+    }
+    if !near(got.header_top, rest.header_top) {
+        t.error("{label}: the header text moved from {rest.header_top} to {got.header_top}")
+    }
+    if got.gutter_edge < rest.gutter_edge - 1.5 || got.gutter_edge > rest.gutter_edge + 1.5 {
+        t.error("{label}: the row numbers moved from {rest.gutter_edge} to {got.gutter_edge}")
+    }
+    if !near(got.gutter_top, got.cell_top) {
+        t.error("{label}: the row numbers start at {got.gutter_top} but the cells at {got.cell_top}")
+    }
+    if !near(got.gutter_top, rest.gutter_top + shift) {
+        t.error("{label}: the rows start at {got.gutter_top}, the scroll puts them at {rest.gutter_top + shift}")
+    }
+    if got.quads > 500 || got.sprites > 3000 {
+        t.error("{label}: {got.quads} quads and {got.sprites} glyphs drawn")
+    }
+}
+
+fn grid_gutter(digits: i64) -> f32 {
+    islands.ruler_width(islands.ruler(), "0", islands.sheet_text_size) * f32(digits) + islands.sheet_cell_padding * 2.0
+}
+
+fn grid_shift(r: Rig) -> f32 {
+    let grid = run_of(ui.get(r.state)).grid
+    let shift = f32(f64(islands.sheet_first_row(grid)) * f64(islands.sheet_row_height) - grid.top)
+    if shift + islands.sheet_row_height < grid_visible_least {
+        return shift + islands.sheet_row_height
+    }
+    shift
+}
+
+fn grid_copied(r: Rig) -> bool {
+    for _ in 0..400 {
+        shot(r)
+        if (ui.clipboard(r.cx) ?? "").len > 0 {
+            return true
+        }
+        sleep(5)
+    }
+    false
+}
+
+fn grid_chrome_of(r: Rig) -> islands.OpenMenu {
+    let chrome = ui.get(r.state).grid ?? panic("the grid chrome is installed by render")
+    chrome.menu
+}
+
+fn test_a_million_rows_keep_the_header_and_the_row_numbers_in_place_while_scrolling(t: *testing.T) {
+    let s = running_shell("select 1")
+    grid_big_rows(t, output_of(s), grid_columns(1), million)
+    let r = rig(s)
+    let gutter = grid_gutter(7)
+    shot(r)
+    let rest = grid_framed(r, gutter)
+    t.is_true(rest.band_y >= 0.0)
+    t.is_true(rest.gutter_edge > 0.0)
+    t.is_true(rest.dividers.len > 0)
+    grid_wheeled(r, 0.0, 22.0 * 500000.0 + 7.0)
+    t.equal(run_of(ui.get(r.state)).grid.top, 22.0 * 500000.0 + 7.0)
+    grid_expect_frozen(t, "half way and 7 px", grid_framed(r, gutter), rest, grid_shift(r))
+    grid_wheeled(r, 0.0, 999999999999.0)
+    grid_expect_frozen(t, "last row", grid_framed(r, gutter), rest, grid_shift(r))
+}
+
+fn test_a_wide_result_draws_only_the_rows_and_columns_in_view(t: *testing.T) {
+    let s = running_shell("select 1")
+    grid_big_rows(t, output_of(s), grid_columns(200), 100000)
+    let r = rig(s)
+    let gutter = grid_gutter(6)
+    shot(r)
+    let rest = grid_framed(r, gutter)
+    grid_wheeled(r, 5000.0, 22.0 * 75000.0)
+    grid_expect_frozen(t, "deep and wide", grid_framed(r, gutter), rest, grid_shift(r))
+    t.is_true(run_of(ui.get(r.state)).grid.left > 0.0)
+}
+
+fn test_the_copy_button_copies_every_row_with_the_column_names(t: *testing.T) {
+    let s = running_shell("select 1")
+    fill_rows(t, output_of(s), ["id", "name"], 3)
+    let r = rig(s)
+    press_output(r, "grid-copy-headers")
+    t.is_true(grid_copied(r))
+    t.equal(ui.clipboard(r.cx) ?? "", "id\tname\r\n0\t0\r\n1\t1\r\n2\t2")
+    let tab = tabs_active(ui.get(r.state).tabs) ?? ui.get(r.state).tabs.items[0]
+    t.equal(tab.notice ?? "", "Copied 3 rows with headers")
+}
+
+fn test_control_c_copies_the_selected_cells_and_names_the_rows_copied(t: *testing.T) {
+    let s = running_shell("select 1")
+    fill_rows(t, output_of(s), ["id", "name"], 5)
+    let r = rig(s)
+    shot(r)
+    let at = grid_bounds(r)
+    let x = at.x + grid_gutter(1) + 6.0
+    let y = at.y + islands.sheet_header_height + islands.sheet_row_height * 2.0 + 6.0
+    ui.dispatch(r.cx, platform.Event.PointerMoved(x, y))
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Left, x, y, clicks: 1 }))
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Left, x, y, clicks: 1 }))
+    shot(r)
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Character("c"), modifiers: platform.Modifiers { control: true } }))
+    t.is_true(grid_copied(r))
+    t.equal(ui.clipboard(r.cx) ?? "", "2")
+    let tab = tabs_active(ui.get(r.state).tabs) ?? ui.get(r.state).tabs.items[0]
+    t.equal(tab.notice ?? "", "Copied 1 row")
+}
+
+fn test_a_right_click_on_a_column_header_opens_the_grid_menu(t: *testing.T) {
+    let s = running_shell("select 1")
+    fill_rows(t, output_of(s), ["id", "name"], 5)
+    let r = rig(s)
+    shot(r)
+    let at = grid_bounds(r)
+    let x = at.x + grid_gutter(1) + 10.0
+    let y = at.y + 12.0
+    ui.dispatch(r.cx, platform.Event.PointerMoved(x, y))
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Right, x, y }))
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Right, x, y }))
+    shot(r)
+    t.is_true(islands.menu_is_open(grid_chrome_of(r)))
+    let grid = run_of(ui.get(r.state)).grid
+    let menu = grid.menu ?? panic("the menu is recorded in the grid state")
+    t.is_true(menu.kind == islands.SheetMenuKind.Header)
+    t.equal(menu.column, 0)
+}
+
+const perf_variable: str = "DATUM_PERF_GRID"
+const perf_steps: i64 = 300
+
+fn perf_millis(nanos: i64) -> str {
+    let whole = nanos / 1000000
+    let tenths = (nanos / 100000) % 10
+    "{whole}.{tenths}"
+}
+
+fn perf_report(t: *testing.T, label: str, samples: i64[]) {
+    var ordered = samples[0..]
+    slices.sort(mut ordered)
+    let p50 = ordered[ordered.len / 2]
+    let p99 = ordered[(ordered.len * 99) / 100]
+    t.log("{label}: {ordered.len} frames, p50 {perf_millis(p50)} ms, p99 {perf_millis(p99)} ms, max {perf_millis(ordered[ordered.len - 1])} ms")
+}
+
+fn perf_step(r: Rig, event: platform.Event) -> i64 {
+    let begun = time.monotonic()
+    ui.dispatch(r.cx, event)
+    shot(r)
+    time.monotonic() - begun
+}
+
+fn test_frame_times_in_the_shell_over_a_wide_result(t: *testing.T) {
+    if (os.env(perf_variable) ?? "") == "" {
+        t.skip("needs {perf_variable}")
+    }
+    let s = running_shell("select 1")
+    let ingest = time.monotonic()
+    grid_big_rows(t, output_of(s), grid_columns(200), 100000)
+    t.log("ingest of 100000 rows by 200 columns: {perf_millis(time.monotonic() - ingest)} ms")
+    let r = rig(s)
+    shot(r)
+    shot(r)
+    let at = grid_bounds(r)
+    ui.dispatch(r.cx, platform.Event.PointerMoved(at.x + at.width / 2.0, at.y + at.height / 2.0))
+    var wheel: i64[] = []
+    for step in 0..perf_steps {
+        wheel.push(perf_step(r, platform.Event.Scrolled(0.0, 66.0, platform.Modifiers {})))
+    }
+    perf_report(t, "wheel down, 3 rows a notch", wheel)
+    var sideways: i64[] = []
+    for step in 0..perf_steps {
+        sideways.push(perf_step(r, platform.Event.Scrolled(80.0, 0.0, platform.Modifiers {})))
+    }
+    perf_report(t, "wheel sideways across 200 columns", sideways)
+    var idle: i64[] = []
+    for step in 0..perf_steps {
+        let begun = time.monotonic()
+        shot(r)
+        idle.push(time.monotonic() - begun)
+    }
+    perf_report(t, "frames with nothing changed", idle)
+}

@@ -1,0 +1,100 @@
+import std/file
+import std/testing
+import std/text
+
+struct Branched {
+    scratch: Scratch
+    root: str
+    side: str
+    merged: str
+}
+
+fn head_id(t: *testing.T, repository: Repository) -> str {
+    text.trim(git(t, repository.root, ["rev-parse", "HEAD"]))
+}
+
+fn committed(t: *testing.T, repository: Repository, message: str) -> str {
+    commit(repository, message, true) catch { e => t.error(describe(e)) }
+    head_id(t, repository)
+}
+
+fn branched(t: *testing.T) -> Branched {
+    let scratch = scratch(t)
+    let repository = scratch.repository
+    write(t, repository, "Orders.sql", "select 1\n")
+    let root = committed(t, repository, "First")
+    git(t, repository.root, ["tag", "-a", "v1", "-m", "Release one"])
+    git(t, repository.root, ["switch", "--quiet", "-c", "dev"])
+    git(t, repository.root, ["mv", "Orders.sql", "Sales.sql"])
+    let side = committed(t, repository, "Rename on dev")
+    git(t, repository.root, ["switch", "--quiet", "main"])
+    write(t, repository, "Totals.sql", "select 2\n")
+    committed(t, repository, "Totals on main")
+    git(t, repository.root, ["merge", "--quiet", "--no-edit", "dev"])
+    Branched { scratch, root, side, merged: head_id(t, repository) }
+}
+
+fn listed_refs(t: *testing.T, repository: Repository) -> Ref[] {
+    let nothing: Ref[] = []
+    refs(repository) catch { e => t.unexpected(describe(e), nothing) }
+}
+
+fn logged(t: *testing.T, repository: Repository, revisions: str[]) -> Commit[] {
+    paged(t, repository, revisions, 0, 50)
+}
+
+fn paged(t: *testing.T, repository: Repository, revisions: str[], skip: i64, count: i64) -> Commit[] {
+    let nothing: Commit[] = []
+    log(repository, revisions, skip, count) catch { e => t.unexpected(describe(e), nothing) }
+}
+
+fn subjects(commits: Commit[]) -> str[] {
+    var found: str[] = []
+    for c in commits {
+        found.push(c.subject)
+    }
+    found
+}
+
+fn files_of(t: *testing.T, repository: Repository, commits: Commit[], subject: str) -> CommitFile[] {
+    let nothing: CommitFile[] = []
+    for c in commits {
+        if c.subject == subject {
+            return commit_files(repository, c) catch { e => t.unexpected(describe(e), nothing) }
+        }
+    }
+    t.fatal("no commit {subject}")
+    nothing
+}
+
+fn test_refs_name_each_branch_and_tag_with_the_commit_it_points_at(t: *testing.T) {
+    let b = branched(t)
+    defer file.remove_all(b.scratch.folder) or {}
+    t.equal_slice(listed_refs(t, b.scratch.repository), [
+        Ref { name: "refs/heads/dev", short: "dev", kind: RefKind.Branch, commit: b.side },
+        Ref { name: "refs/heads/main", short: "main", kind: RefKind.Branch, commit: b.merged, current: true },
+        Ref { name: "refs/tags/v1", short: "v1", kind: RefKind.Tag, commit: b.root },
+    ])
+}
+
+fn test_the_log_lists_children_before_parents_across_the_branches_asked_for(t: *testing.T) {
+    let b = branched(t)
+    defer file.remove_all(b.scratch.folder) or {}
+    let repository = b.scratch.repository
+    let everything = logged(t, repository, ["refs/heads/main"])
+    t.equal_slice(subjects(everything), ["Merge branch 'dev'", "Rename on dev", "Totals on main", "First"])
+    t.equal(everything[0].parents.len, 2)
+    t.equal(everything[0].author, "Datum")
+    t.equal_slice(subjects(logged(t, repository, ["refs/heads/dev"])), ["Rename on dev", "First"])
+    t.equal_slice(subjects(paged(t, repository, ["refs/heads/main"], 1, 2)), ["Rename on dev", "Totals on main"])
+}
+
+fn test_a_commit_lists_its_files_against_its_first_parent(t: *testing.T) {
+    let b = branched(t)
+    defer file.remove_all(b.scratch.folder) or {}
+    let repository = b.scratch.repository
+    let commits = logged(t, repository, ["refs/heads/main"])
+    t.equal_slice(files_of(t, repository, commits, "First"), [CommitFile { status: Status.Added, path: "Orders.sql" }])
+    t.equal_slice(files_of(t, repository, commits, "Rename on dev"), [CommitFile { status: Status.Renamed, path: "Sales.sql", original: some("Orders.sql") }])
+    t.equal_slice(files_of(t, repository, commits, "Merge branch 'dev'"), [CommitFile { status: Status.Renamed, path: "Sales.sql", original: some("Orders.sql") }])
+}

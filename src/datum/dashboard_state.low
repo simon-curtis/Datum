@@ -1,0 +1,442 @@
+import core
+import islands = std/ui/islands
+import mssql
+import pg
+import profiles
+import std/slices
+import std/text
+
+const dashboard_pressure_samples: i64 = 6
+const dashboard_pressure_gap_ms: i64 = 2 * dashboard_tick_ms
+
+/// One reading of the activity counters and the millisecond clock at which it was taken.
+pub struct DashboardSample {
+    pub sample: mssql.Sample
+    pub at: i64
+}
+
+/// One table of a dashboard page: what the server answered or why it did not, the rows the filter keeps, and the state of the sheet that shows them.
+pub struct DashboardSection {
+    pub table: core.Table?
+    pub failure: str?
+    pub fixes: str?[]
+    pub rows: DashboardRows
+    pub sheet: islands.SheetState
+}
+
+/// A dashboard window: the connection and database it watches, its page, filter and order, the tables of its page, and the state of its poll.
+pub struct Dashboard {
+    pub server: str
+    pub title: str
+    pub kind: profiles.Kind
+    pub database: str?
+    pub page: DashboardPage
+    pub order: DashboardOrder = DashboardOrder.Cpu
+    pub filter: str = ""
+    pub sections: DashboardSection[] = []
+    pub menus: islands.OpenMenu[] = []
+    pub arrangements: [str: islands.SheetState] = [:]
+    pub pressure: DashboardSample[] = []
+    pub status: str? = none
+    pub failed: bool = false
+    pub waiting: bool = false
+    pub stalled: bool = false
+    pub requested: bool = false
+    pub ticks: i64 = 0
+    pub chosen: i64 = 0
+    pub unix: bool = false
+    pub log_file: str? = none
+}
+
+/// What one poll asks of the server.
+pub enum DashboardJob {
+    Statements(sql: str[])
+    Health
+    Indexes(database: str)
+    Deadlocks
+}
+
+/// One poll: the page and choice it answers for, the database to ask, what to read for the page, and whether to take a sample for the performance check.
+pub struct DashboardPlan {
+    pub page: DashboardPage
+    pub chosen: i64
+    pub database: str
+    pub job: DashboardJob?
+    pub sample: bool
+}
+
+/// A table the server answered for a page, or why it could not, and for the findings pages the fix of each row.
+pub struct DashboardResult {
+    pub table: core.Table? = none
+    pub failure: str? = none
+    pub fixes: str?[] = []
+}
+
+/// Everything one poll read, with the page and choice it was begun for.
+pub struct DashboardPolled {
+    pub page: DashboardPage
+    pub chosen: i64
+    pub results: DashboardResult[]
+    pub sample: mssql.Sample?
+    pub taken: i64 = 0
+}
+
+/// The dashboard after a tick began, and the poll to run, or none while the previous poll has not answered, the server stopped answering, or the page has nothing to read.
+pub struct DashboardTick {
+    pub next: Dashboard
+    pub plan: DashboardPlan?
+}
+
+/// A dashboard that has read nothing yet, opened on `page`.
+pub fn dashboard_new(server: str, title: str, kind: profiles.Kind, database: str?, page: DashboardPage) -> Dashboard {
+    Dashboard { server, title, kind, database, page }
+}
+
+fn dashboard_blank_rows() -> DashboardRows {
+    DashboardRows { table: islands.SheetTable { columns: [], numeric: [], rows: [] }, kept: [] }
+}
+
+fn dashboard_blank_section() -> DashboardSection {
+    DashboardSection { table: none, failure: none, fixes: [], rows: dashboard_blank_rows(), sheet: islands.sheet_state() }
+}
+
+fn dashboard_arrangement_key(page: DashboardPage, index: i64) -> str {
+    "{dashboard_page_label(page)}:{index}"
+}
+
+fn dashboard_sql_server_statements(dashboard: Dashboard) -> str[] {
+    match dashboard.page {
+        Sessions => [mssql.dashboard_sessions(dashboard.database)]
+        Blocking => [mssql.dashboard_blocking()]
+        Waits => mssql.dashboard_waits(dashboard.database)
+        Files => [mssql.dashboard_files(dashboard.database)]
+        Queries => [mssql.dashboard_queries(dashboard.database, dashboard_order_column(dashboard.order))]
+        Configuration => [mssql.dashboard_configuration]
+        Log => [mssql.dashboard_log]
+        _ => []
+    }
+}
+
+fn dashboard_postgres_statements(dashboard: Dashboard) -> str[] {
+    match dashboard.page {
+        Sessions => [pg.dashboard_sessions(dashboard.database)]
+        Locks => [pg.dashboard_locks(dashboard.database)]
+        Prepared => [pg.dashboard_prepared]
+        Configuration => [pg.dashboard_configuration]
+        Replication => pg.dashboard_replication()
+        System => pg.dashboard_system(dashboard.unix)
+        Log => [pg.dashboard_log]
+        _ => []
+    }
+}
+
+/// The statements a page reads its tables with, one table each, none for a page that reads findings or draws no table.
+pub fn dashboard_statements(dashboard: Dashboard) -> str[] {
+    match dashboard.kind {
+        SqlServer => dashboard_sql_server_statements(dashboard)
+        Postgres => dashboard_postgres_statements(dashboard)
+    }
+}
+
+fn dashboard_due(dashboard: Dashboard) -> bool {
+    match dashboard.page {
+        Configuration => !dashboard.requested
+        Queries => !dashboard.requested
+        Health => !dashboard.requested
+        Indexes => !dashboard.requested
+        Deadlocks => !dashboard.requested
+        Files => !dashboard.requested || dashboard.ticks % 3 == 0
+        System => !dashboard.requested || dashboard.ticks % 2 == 0
+        _ => true
+    }
+}
+
+fn dashboard_detached(page: DashboardPage) -> bool {
+    match page {
+        Health => true
+        Indexes => true
+        Deadlocks => true
+        _ => false
+    }
+}
+
+fn dashboard_job_of(dashboard: Dashboard) -> DashboardJob? {
+    if dashboard.kind == profiles.Kind.SqlServer {
+        match dashboard.page {
+            Health => return some(DashboardJob.Health)
+            Deadlocks => return some(DashboardJob.Deadlocks)
+            Indexes => {
+                let database = dashboard.database ?? return none
+                return some(DashboardJob.Indexes(database))
+            }
+            _ => {}
+        }
+    }
+    let statements = dashboard_statements(dashboard)
+    if statements.len == 0 {
+        return none
+    }
+    some(DashboardJob.Statements(statements))
+}
+
+/// Begins a tick. While a poll is out, or after the server stopped answering until a page is chosen, nothing is asked, so two polls never overlap. A page that reads once is asked again only when chosen. The health check, the index review and the deadlock read can run for minutes, so they are not waited for: choosing another page asks that page at once, and the answer of one read that is late is dropped.
+pub fn dashboard_ticked(dashboard: Dashboard) -> DashboardTick {
+    if dashboard.waiting || dashboard.stalled {
+        return DashboardTick { next: dashboard, plan: none }
+    }
+    var next = dashboard
+    next.ticks = dashboard.ticks + 1
+    let due = dashboard_due(next)
+    next.requested = true
+    var job: DashboardJob? = none
+    if due {
+        job = dashboard_job_of(next)
+    }
+    let sample = dashboard.kind == profiles.Kind.SqlServer && dashboard.page == DashboardPage.Activity
+    if job == none && !sample {
+        return DashboardTick { next, plan: none }
+    }
+    next.waiting = !dashboard_detached(dashboard.page)
+    let plan = DashboardPlan { page: dashboard.page, chosen: dashboard.chosen, database: dashboard.database ?? "", job, sample }
+    DashboardTick { next, plan: some(plan) }
+}
+
+/// The dashboard after the person chose `page`: the tables of the page left are dropped, the sort and widths of each are kept for when it is shown again, and the next tick reads the page at once.
+pub fn dashboard_chosen(dashboard: Dashboard, page: DashboardPage) -> Dashboard {
+    var next = dashboard
+    for at, section in dashboard.sections {
+        next.arrangements[dashboard_arrangement_key(dashboard.page, at)] = dashboard_arranged(section.sheet)
+    }
+    next.page = page
+    next.chosen = dashboard.chosen + 1
+    next.stalled = false
+    next.pressure = []
+    next.sections = []
+    next.log_file = none
+    next.requested = false
+    next
+}
+
+/// The dashboard with the expensive queries page shown ordered by `order`.
+pub fn dashboard_ordered(dashboard: Dashboard, order: DashboardOrder) -> Dashboard {
+    var next = dashboard
+    next.order = order
+    dashboard_chosen(next, DashboardPage.Queries)
+}
+
+/// The dashboard with a message for the status strip.
+pub fn dashboard_noticed(dashboard: Dashboard, message: str, failed: bool) -> Dashboard {
+    var next = dashboard
+    next.status = some(message)
+    next.failed = failed
+    next
+}
+
+fn dashboard_section_filtered(dashboard: Dashboard, section: DashboardSection) -> DashboardSection {
+    let table = section.table ?? return section
+    let rows = dashboard_rows(table, dashboard.filter)
+    let sheet = dashboard_relocated(section.sheet, table, table, rows, section.rows, dashboard_key_columns(dashboard.page))
+    DashboardSection { table: section.table, failure: section.failure, fixes: section.fixes, rows, sheet }
+}
+
+/// The dashboard with its tables narrowed to the rows that hold every word of `filter`.
+pub fn dashboard_filtered(dashboard: Dashboard, filter: str) -> Dashboard {
+    var next = dashboard
+    next.filter = filter
+    var sections: DashboardSection[] = []
+    for section in dashboard.sections {
+        sections.push(dashboard_section_filtered(next, section))
+    }
+    next.sections = sections
+    next
+}
+
+/// The dashboard with the sheet of table `index` changed by `change`.
+pub fn dashboard_sheet_edited(dashboard: Dashboard, index: i64, change: fn(islands.SheetState) -> islands.SheetState) -> Dashboard {
+    if index < 0 || index >= dashboard.sections.len {
+        return dashboard
+    }
+    let next = dashboard
+    var section = dashboard.sections[index]
+    section.sheet = change(section.sheet)
+    next.sections[index] = section
+    next
+}
+
+fn dashboard_log_lines(dashboard: Dashboard, table: core.Table) -> core.Table {
+    var body = ""
+    if table.rows.len > 0 {
+        let row = table.rows[0]
+        if row.len > 1 {
+            body = row[1].value ?? ""
+        }
+    }
+    var lines: core.Cell[][] = []
+    let all = text.lines(body)
+    var at = all.len - 1
+    for at >= 0 {
+        if text.trim(all[at]) != "" {
+            lines.push([core.Cell { value: some(all[at]) }])
+        }
+        at -= 1
+    }
+    core.Table { columns: ["line"], rows: lines, truncated: false }
+}
+
+fn dashboard_log_file(table: core.Table) -> str? {
+    if table.rows.len == 0 || table.rows[0].len == 0 {
+        return none
+    }
+    table.rows[0][0].value
+}
+
+fn dashboard_section_of(dashboard: Dashboard, at: i64, result: DashboardResult, before: DashboardSection?) -> DashboardSection {
+    let table = result.table ?? {
+        var failed = dashboard_blank_section()
+        match before {
+            some(held) => {
+                failed.sheet = held.sheet
+            }
+            none => {}
+        }
+        failed.failure = result.failure
+        return failed
+    }
+    let rows = dashboard_rows(table, dashboard.filter)
+    var sheet = dashboard.arrangements[dashboard_arrangement_key(dashboard.page, at)] ?? islands.sheet_state()
+    match before {
+        some(held) => {
+            let earlier = held.table ?? table
+            if slices.equal(earlier.columns, table.columns) {
+                sheet = dashboard_relocated(held.sheet, earlier, table, rows, held.rows, dashboard_key_columns(dashboard.page))
+            }
+        }
+        none => {}
+    }
+    DashboardSection { table: some(table), failure: none, fixes: result.fixes, rows, sheet }
+}
+
+fn dashboard_unix_of(results: DashboardResult[]) -> bool {
+    let table = results[0].table ?? return false
+    if table.rows.len == 0 {
+        return false
+    }
+    var parts: str[] = []
+    for cell in table.rows[0] {
+        let value = cell.value ?? continue
+        parts.push(value)
+    }
+    pg.dashboard_is_unix(text.join(parts, " "))
+}
+
+fn dashboard_unanswered(results: DashboardResult[]) -> str? {
+    for result in results {
+        let reason = result.failure ?? continue
+        if core.is_unanswered(reason) {
+            return some(reason)
+        }
+    }
+    none
+}
+
+fn dashboard_log_read(dashboard: Dashboard, results: DashboardResult[]) -> DashboardResult[] {
+    var read: DashboardResult[] = []
+    for result in results {
+        let table = result.table ?? {
+            read.push(result)
+            continue
+        }
+        read.push(DashboardResult { table: some(dashboard_log_lines(dashboard, table)), failure: none, fixes: [] })
+    }
+    read
+}
+
+fn dashboard_sectioned(dashboard: Dashboard, results: DashboardResult[]) -> Dashboard {
+    var next = dashboard
+    var sections: DashboardSection[] = []
+    for at, result in results {
+        var before: DashboardSection? = none
+        if at < dashboard.sections.len {
+            before = dashboard.sections[at]
+        }
+        sections.push(dashboard_section_of(dashboard, at, result, before))
+    }
+    next.sections = sections
+    next
+}
+
+/// The dashboard after a poll answered. An answer to a page that was left since is dropped, with its tables and its sample. The answer of a read that is not waited for leaves the wait of the poll that is out as it is.
+pub fn dashboard_applied(dashboard: Dashboard, polled: DashboardPolled) -> Dashboard {
+    var next = dashboard
+    if !dashboard_detached(polled.page) {
+        next.waiting = false
+    }
+    let sample = polled.sample ?? {
+        return dashboard_answered(next, polled)
+    }
+    if polled.page != dashboard.page || polled.chosen != dashboard.chosen {
+        return next
+    }
+    next.pressure = dashboard_pressured(dashboard.pressure, DashboardSample { sample, at: polled.taken })
+    dashboard_answered(next, polled)
+}
+
+fn dashboard_pressured(held: DashboardSample[], taken: DashboardSample) -> DashboardSample[] {
+    var samples = held
+    if samples.len > 0 && taken.at - samples[samples.len - 1].at > dashboard_pressure_gap_ms {
+        samples = []
+    }
+    samples.push(taken)
+    if samples.len > dashboard_pressure_samples {
+        samples = slices.skip(samples, samples.len - dashboard_pressure_samples)
+    }
+    samples
+}
+
+fn dashboard_answered(dashboard: Dashboard, polled: DashboardPolled) -> Dashboard {
+    if polled.page != dashboard.page || polled.chosen != dashboard.chosen {
+        return dashboard
+    }
+    var next = dashboard
+    if polled.results.len == 0 {
+        next.sections = []
+        return next
+    }
+    var results = polled.results
+    if dashboard.page == DashboardPage.System && dashboard.kind == profiles.Kind.Postgres {
+        next.unix = dashboard_unix_of(results)
+    }
+    if dashboard.page == DashboardPage.Log && dashboard.kind == profiles.Kind.Postgres {
+        let table = results[0].table
+        match table {
+            some(held) => {
+                next.log_file = dashboard_log_file(held)
+            }
+            none => {}
+        }
+        results = dashboard_log_read(dashboard, results)
+    }
+    let unanswered = dashboard_unanswered(results)
+    match unanswered {
+        some(reason) => {
+            next.stalled = true
+            next = dashboard_noticed(next, "{reason}; refreshing has stopped until a page is chosen", true)
+        }
+        none => {}
+    }
+    dashboard_sectioned(next, results)
+}
+
+/// The pressure findings of the performance check: what the samples of the last seconds say about the server, or none until there are two samples.
+pub fn dashboard_pressure(dashboard: Dashboard) -> mssql.Finding[]? {
+    if dashboard.pressure.len < 2 {
+        return none
+    }
+    let earlier = dashboard.pressure[0]
+    let later = dashboard.pressure[dashboard.pressure.len - 1]
+    let seconds = f64(later.at - earlier.at) / 1000.0
+    if seconds <= 0.0 {
+        return none
+    }
+    some(mssql.sample_findings(later.sample, earlier.sample, seconds))
+}

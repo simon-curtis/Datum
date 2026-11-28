@@ -1,0 +1,276 @@
+import app
+import editor
+import profiles
+import rope
+import std/atomic
+import std/file
+import std/testing
+import std/text
+import std/ui
+
+fn keep_scratch(t: *testing.T) -> str {
+    file.temp_dir("datum-keep-") catch { e => t.unexpected(e, "") }
+}
+
+fn keep_profile(id: str, server: str) -> profiles.Profile {
+    profiles.Profile { id, name: server, kind: profiles.Kind.Postgres, server, port: none, database: "d", user: "u" }
+}
+
+fn keep_servers(items: profiles.Profile[]) -> ServerList {
+    var list = list_initial()
+    list.loaded = true
+    list.items = items
+    list
+}
+
+fn keep_edit(tabs: Tabs, id: i64, text: str) -> Tabs {
+    let place = ui.TextPosition {}
+    tabs_text_edited(tabs, id, ui.TextEdit { start: place, end: place, text }, editor.Selection { anchor: 0, head: 0 })
+}
+
+fn keep_file(t: *testing.T, directory: str, name: str, content: str) -> app.Opened {
+    let location = file.child_path(directory, name)
+    file.write_text(location, content) catch { e => t.fatal("{location} was not written: {app.describe_io(e)}") }
+    app.open_document(location) catch { e => t.unexpected(failure_message(e), app.untitled_document("", "")) }
+}
+
+fn keep_environment(t: *testing.T, read: EnvironmentRead) -> Environment {
+    match read.environment {
+        some(environment) => environment
+        none => panic("the connection string was not read")
+    }
+}
+
+fn keep_resumed_keeper(directory: str) -> *Keeper {
+    let keeper = keeper_new(directory)
+    app.session_resume(mut keeper.session, [])
+    keeper
+}
+
+fn keep_job(t: *testing.T, keeper: *Keeper, s: Shell) -> app.Job {
+    match keeper_job(keeper, s) {
+        some(job) => job
+        none => panic("the keeper had nothing to write")
+    }
+}
+
+fn keep_written(t: *testing.T, keeper: *Keeper, s: Shell) {
+    let job = keep_job(t, keeper, s)
+    app.write_job(job) catch { e => t.fatal(failure_message(e)) }
+}
+
+fn keep_loaded(t: *testing.T, directory: str) -> app.Loaded {
+    let found = startup_found(directory, keeper_new(directory))
+    t.is_none(found.session_failure)
+    found.session
+}
+
+fn test_a_keeper_that_has_not_resumed_has_nothing_to_write(t: *testing.T) {
+    let directory = keep_scratch(t)
+    defer file.remove_all(directory) or {}
+    let s = with_tabs(initial(), tabs_untitled(Tabs {}, "select 1", none))
+    t.is_none(keeper_job(keeper_new(directory), s))
+}
+
+fn test_the_tabs_a_session_wrote_come_back_with_their_text_dirty_flag_and_connection(t: *testing.T) {
+    let directory = keep_scratch(t)
+    defer file.remove_all(directory) or {}
+    let list = keep_servers([keep_profile("keep-1", "db01")])
+    let target = target_of(list.items[0])
+    let opened = keep_file(t, directory, "saved.sql", "select 2")
+    var tabs = tabs_untitled(Tabs {}, "select 1", some(target))
+    tabs = tabs_opened(tabs, opened.document, "select 2", none)
+    tabs = keep_edit(tabs, 2, "-- ")
+    tabs = tabs_selected(tabs, 0)
+    keep_written(t, keep_resumed_keeper(directory), with_tabs(with_servers(initial(), list), tabs))
+    let loaded = keep_loaded(t, directory)
+    let restored = tabs_restored(Tabs {}, list, loaded)
+    t.equal(restored.tabs.items.len, 2)
+    t.equal(restored.tabs.active, 0)
+    t.equal(restored.tabs.last_id, 2)
+    t.equal(restored.unlinked.len, 0)
+    let first = restored.tabs.items[0]
+    t.equal(first.id, 1)
+    t.equal(first.document.title, "SQLQuery1.sql")
+    t.equal(tab_body(first), "select 1")
+    t.equal((first.target ?? target).id, "keep-1")
+    t.equal((first.target ?? target).label, profiles.profile_label(list.items[0]))
+    let second = restored.tabs.items[1]
+    t.equal(second.id, 2)
+    t.is_true(second.dirty)
+    t.is_false(editor.is_saved(*second.history))
+    t.is_true(editor.is_saved(*first.history))
+    t.equal(tab_body(second), "-- select 2")
+    t.equal(second.document.path ?? "", opened.document.path ?? "-")
+    t.equal((second.target ?? target).id, "keep-1")
+}
+
+fn test_the_recent_files_are_kept_with_the_session(t: *testing.T) {
+    let directory = keep_scratch(t)
+    defer file.remove_all(directory) or {}
+    keep_written(t, keep_resumed_keeper(directory), with_tabs(initial(), tabs_file_recorded(Tabs {}, "C:\\a.sql")))
+    t.equal_slice(keep_loaded(t, directory).recent, ["C:\\a.sql"])
+}
+
+fn test_files_opened_before_the_session_lands_stay_ahead_of_its_recent_files(t: *testing.T) {
+    let loaded = app.Loaded { recent: ["C:\\a.sql", "C:\\b.sql"] }
+    let before = tabs_file_recorded(Tabs {}, "C:\\b.sql")
+    t.equal_slice(tabs_restored(before, keep_servers([]), loaded).tabs.recent_files, ["C:\\b.sql", "C:\\a.sql"])
+}
+
+fn test_a_tab_linked_to_a_connection_that_is_gone_reopens_unlinked_and_is_reported(t: *testing.T) {
+    let directory = keep_scratch(t)
+    defer file.remove_all(directory) or {}
+    let list = keep_servers([keep_profile("keep-1", "db01")])
+    let tabs = tabs_untitled(Tabs {}, "select 1", some(target_of(list.items[0])))
+    keep_written(t, keep_resumed_keeper(directory), with_tabs(with_servers(initial(), list), tabs))
+    let loaded = keep_loaded(t, directory)
+    let restored = tabs_restored(Tabs {}, keep_servers([]), loaded)
+    t.is_none(restored.tabs.items[0].target)
+    t.equal(restored.unlinked.len, 1)
+    t.is_true(text.contains(restored.unlinked[0], "SQLQuery1.sql"))
+}
+
+fn test_a_tab_on_the_environment_connection_relinks_by_label_and_keeps_its_database(t: *testing.T) {
+    let directory = keep_scratch(t)
+    defer file.remove_all(directory) or {}
+    let read = environment_read("postgres://reader:x@db.example:5433/sales")
+    let environment = keep_environment(t, read)
+    var linked = environment.target
+    linked.database = "other"
+    var list = keep_servers([])
+    list.environment = some(environment)
+    let tabs = tabs_untitled(Tabs {}, "select 1", some(linked))
+    keep_written(t, keep_resumed_keeper(directory), with_tabs(with_servers(initial(), list), tabs))
+    let loaded = keep_loaded(t, directory)
+    t.is_none(loaded.tabs[0].tab.profile)
+    t.equal(loaded.tabs[0].tab.connection ?? "", "reader@db.example")
+    let restored = tabs_restored(Tabs {}, list, loaded)
+    let back = restored.tabs.items[0].target ?? environment.target
+    t.equal(back.id, environment_id)
+    t.equal(back.database ?? "", "other")
+    let without = tabs_restored(Tabs {}, keep_servers([]), loaded)
+    t.is_none(without.tabs.items[0].target)
+    t.equal(without.unlinked.len, 1)
+}
+
+fn test_restored_tabs_follow_the_tabs_already_open_which_are_renumbered_clear_of_them(t: *testing.T) {
+    let directory = keep_scratch(t)
+    defer file.remove_all(directory) or {}
+    let kept = tabs_untitled(tabs_untitled(Tabs {}, "a", none), "b", none)
+    keep_written(t, keep_resumed_keeper(directory), with_tabs(initial(), kept))
+    let loaded = keep_loaded(t, directory)
+    let open = tabs_untitled(Tabs {}, "c", none)
+    let restored = tabs_restored(open, keep_servers([]), loaded)
+    t.equal(restored.first, 1)
+    t.equal(restored.tabs.items.len, 3)
+    t.equal(restored.tabs.items[0].id, 3)
+    t.equal(restored.tabs.items[1].id, 1)
+    t.equal(restored.tabs.items[2].id, 2)
+    t.equal(restored.tabs.active, 1 + loaded.active)
+    t.equal(restored.tabs.last_id, 3)
+}
+
+fn test_a_selection_is_written_as_character_offsets_and_comes_back_as_the_same_place(t: *testing.T) {
+    let directory = keep_scratch(t)
+    defer file.remove_all(directory) or {}
+    let r = rig(initial())
+    let tabs = tabs_untitled(Tabs {}, "é\nbcd", none)
+    ui.update(r.state, fn(s: Shell) -> Shell { with_host(with_tabs(s, tabs), Host { context: some(r.cx), directory }) })
+    shot(r)
+    ui.set_text_area_selection(r.cx, editor_key(1), ui.TextPosition { line: 0, column: 2 }, ui.TextPosition { line: 1, column: 2 })
+    keep_written(t, keep_resumed_keeper(directory), ui.get(r.state))
+    let loaded = keep_loaded(t, directory)
+    t.equal(loaded.tabs[0].tab.selection[0], 1)
+    t.equal(loaded.tabs[0].tab.selection[1], 4)
+    let tab = ui.get(r.state).tabs.items[0]
+    t.equal(tab_place(tab, 1).column, 2)
+    t.equal(tab_place(tab, 4).line, 1)
+    t.equal(tab_place(tab, 4).column, 2)
+    t.equal(tab_place(tab, 900).line, 1)
+    t.equal(tab_offset(tab, tab_place(tab, 3)), 3)
+}
+
+fn test_resuming_restores_the_tabs_the_selection_and_the_notice_and_starts_the_session(t: *testing.T) {
+    let directory = keep_scratch(t)
+    defer file.remove_all(directory) or {}
+    let writer = rig(initial())
+    let tabs = tabs_untitled(Tabs {}, "abc\ndef", none)
+    ui.update(writer.state, fn(s: Shell) -> Shell { with_host(with_tabs(s, tabs), Host { context: some(writer.cx), directory }) })
+    shot(writer)
+    ui.set_text_area_selection(writer.cx, editor_key(1), ui.TextPosition { line: 0, column: 1 }, ui.TextPosition { line: 1, column: 2 })
+    keep_written(t, keep_resumed_keeper(directory), ui.get(writer.state))
+    let r = rig(initial())
+    ui.update(r.state, fn(s: Shell) -> Shell { with_host(s, Host { context: some(r.cx), directory }) })
+    let keeper = keeper_new(directory)
+    let loaded = keep_loaded(t, directory)
+    t.is_none(keeper_job(keeper, ui.get(r.state)))
+    keeper_resumed(r.state, keeper, loaded)
+    shot(r)
+    let s = ui.get(r.state)
+    t.equal(s.tabs.items.len, 1)
+    t.equal(tab_body(s.tabs.items[0]), "abc\ndef")
+    t.is_none(s.notice)
+    let selection = ui.text_area_selection(r.cx, editor_key(1))
+    t.equal(selection.anchor.line, 0)
+    t.equal(selection.anchor.column, 1)
+    t.equal(selection.caret.line, 1)
+    t.equal(selection.caret.column, 2)
+    keep_written(t, keeper, s)
+    t.is_none(keeper_job(keeper, s))
+    let edited = with_tabs(s, keep_edit(s.tabs, 1, "x"))
+    t.is_some(keeper_job(keeper, edited))
+}
+
+fn test_a_session_that_cannot_be_read_is_reported_and_never_written_over(t: *testing.T) {
+    let directory = keep_scratch(t)
+    defer file.remove_all(directory) or {}
+    let folder = file.child_path(directory, "session")
+    file.mkdir_all(folder) catch { e => t.fatal(app.describe_io(e)) }
+    file.write_text(file.child_path(folder, "session.json"), "not json") catch { e => t.fatal(app.describe_io(e)) }
+    let keeper = keeper_new(directory)
+    let found = startup_found(directory, keeper)
+    let failure = found.session_failure ?? t.unexpected("the damaged session was read", "")
+    let r = rig(initial())
+    keeper_unreadable(r.state, failure)
+    t.is_true(text.ends_with(ui.get(r.state).notice ?? "", "Open tabs are not kept until it is repaired or removed."))
+    t.is_none(keeper_job(keeper, ui.get(r.state)))
+}
+
+fn test_a_write_that_fails_forgets_what_was_written_and_reports_it(t: *testing.T) {
+    let directory = keep_scratch(t)
+    defer file.remove_all(directory) or {}
+    file.write_text(file.child_path(directory, "session"), "in the way") catch { e => t.fatal(app.describe_io(e)) }
+    let r = rig(initial())
+    let handle = ui.handle(r.cx)
+    ui.update(r.state, fn(s: Shell) -> Shell { with_host(with_tabs(s, tabs_untitled(Tabs {}, "x", none)), Host { post: some(handle), context: some(r.cx), directory }) })
+    let keeper = keep_resumed_keeper(directory)
+    let job = keep_job(t, keeper, ui.get(r.state))
+    let done = chan[bool](1)
+    spawn keep_written_then(handle, r.state, keeper, job, done)
+    <-done
+    shot(r)
+    t.is_some(ui.get(r.state).notice)
+    t.is_some(keeper_job(keeper, ui.get(r.state)))
+}
+
+fn keep_written_then(post: ui.Handle, state: ui.Signal[Shell], keeper: *Keeper, job: app.Job, done: chan[bool]) {
+    keeper_written(post, state, keeper, job)
+    done <- true
+}
+
+fn test_the_quit_save_writes_even_when_the_last_write_already_covered_the_tabs(t: *testing.T) {
+    let directory = keep_scratch(t)
+    defer file.remove_all(directory) or {}
+    let r = rig(initial())
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, tabs_untitled(Tabs {}, "x", none)) })
+    let keeper = keep_resumed_keeper(directory)
+    keep_written(t, keeper, ui.get(r.state))
+    t.is_none(keeper_job(keeper, ui.get(r.state)))
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, keep_edit(s.tabs, 1, "y")) })
+    t.is_none(keeper_saved(r.state, keeper))
+    let loaded = keep_loaded(t, directory)
+    t.equal(loaded.tabs.len, 1)
+    t.equal(rope.to_string(loaded.tabs[0].opened.text), "yx")
+    t.is_true(atomic.is_set(keeper.stopped))
+}

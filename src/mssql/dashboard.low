@@ -1,0 +1,176 @@
+import std/text
+
+fn benign_waits() -> str[] {
+    [
+    "BROKER_EVENTHANDLER",
+    "CHECKPOINT_QUEUE",
+    "CLR_AUTO_EVENT",
+    "CLR_MANUAL_EVENT",
+    "DIRTY_PAGE_POLL",
+    "DISPATCHER_QUEUE_SEMAPHORE",
+    "FT_IFTSHC_MUTEX",
+    "KSOURCE_WAKEUP",
+    "LAZYWRITER_SLEEP",
+    "LOGMGR_QUEUE",
+    "ONDEMAND_TASK_QUEUE",
+    "PWAIT_EXTENSIBILITY_CLEANUP_TASK",
+    "REQUEST_FOR_DEADLOCK_SEARCH",
+    "SOS_WORK_DISPATCHER",
+    "SP_SERVER_DIAGNOSTICS_SLEEP",
+    "WAITFOR"
+    ]
+}
+
+fn dashboard_database_id(database: str?) -> str {
+    match database {
+        some(name) => "DB_ID({literal(name)})"
+        none => "NULL"
+    }
+}
+
+fn dashboard_session_scope(database: str?) -> str {
+    match database {
+        some(name) => " AND s.database_id = DB_ID({literal(name)})"
+        none => ""
+    }
+}
+
+fn dashboard_query_scope(database: str?) -> str {
+    match database {
+        some(name) => " WHERE t.dbid = DB_ID({literal(name)})"
+        none => ""
+    }
+}
+
+fn dashboard_benign_list() -> str {
+    var quoted: str[] = []
+    for wait in benign_waits() {
+        quoted.push("N'{wait}'")
+    }
+    text.join(quoted, ", ")
+}
+
+/// The sessions page: every user session with its request, waits, transaction, memory and query, the running ones first, scoped to `database` when given.
+pub fn dashboard_sessions(database: str?) -> str {
+    let sessions = dashboard_session_scope(database)
+    let columns = "SELECT s.session_id, DB_NAME(s.database_id) AS [database], s.login_name AS login, s.host_name AS host, s.program_name AS application, ISNULL(r.status, s.status) AS status, r.command, r.wait_type, r.wait_time AS wait_ms, NULLIF(r.blocking_session_id, 0) AS blocked_by, r.total_elapsed_time / 1000 AS running_seconds, s.cpu_time AS cpu_ms, s.open_transaction_count AS open_transactions, "
+    let transaction = "DATEDIFF(second, (SELECT MIN(a.transaction_begin_time) FROM sys.dm_tran_session_transactions st JOIN sys.dm_tran_active_transactions a ON a.transaction_id = st.transaction_id WHERE st.session_id = s.session_id), GETDATE()) AS transaction_seconds, "
+    let memory = "(SELECT SUM(g.granted_memory_kb) FROM sys.dm_exec_query_memory_grants g WHERE g.session_id = s.session_id) AS memory_grant_kb, "
+    let tempdb = "(SELECT SUM(u.user_objects_alloc_page_count + u.internal_objects_alloc_page_count) * 8 FROM sys.dm_db_session_space_usage u WHERE u.session_id = s.session_id) AS tempdb_kb, LEFT(ISNULL(t.text, b.event_info), 300) AS query "
+    let source = "FROM sys.dm_exec_sessions s LEFT JOIN sys.dm_exec_requests r ON r.session_id = s.session_id OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) t OUTER APPLY sys.dm_exec_input_buffer(s.session_id, NULL) b "
+    let filter = "WHERE s.is_user_process = 1 AND s.session_id <> @@SPID{sessions} ORDER BY CASE WHEN r.session_id IS NULL THEN 1 ELSE 0 END, r.total_elapsed_time DESC, s.session_id"
+    "{columns}{transaction}{memory}{tempdb}{source}{filter}"
+}
+
+/// The blocking page: each chain of sessions that wait on one another, from its head down, with what each waits for.
+pub fn dashboard_blocking() -> str {
+    let requests = "WITH r AS (SELECT s.session_id, ISNULL(q.blocking_session_id, 0) AS blocker, q.wait_type, q.wait_time, q.wait_resource, q.sql_handle FROM sys.dm_exec_sessions s LEFT JOIN sys.dm_exec_requests q ON q.session_id = s.session_id WHERE s.is_user_process = 1), "
+    let chain = "chain AS (SELECT r.session_id, r.blocker, CAST(r.session_id AS nvarchar(400)) AS path FROM r WHERE r.blocker = 0 AND r.session_id IN (SELECT x.blocker FROM r x) UNION ALL SELECT r.session_id, r.blocker, CAST(c.path + N' > ' + CAST(r.session_id AS nvarchar(10)) AS nvarchar(400)) FROM r JOIN chain c ON r.blocker = c.session_id) "
+    let columns = "SELECT c.session_id, c.path AS chain, NULLIF(c.blocker, 0) AS blocked_by, s.login_name AS login, s.program_name AS application, s.open_transaction_count AS open_transactions, r.wait_type, r.wait_time AS wait_ms, r.wait_resource AS resource, "
+    let source = "LEFT(ISNULL(t.text, b.event_info), 300) AS query FROM chain c JOIN r ON r.session_id = c.session_id JOIN sys.dm_exec_sessions s ON s.session_id = c.session_id OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) t OUTER APPLY sys.dm_exec_input_buffer(c.session_id, NULL) b ORDER BY c.path OPTION (MAXRECURSION 100)"
+    "{requests}{chain}{columns}{source}"
+}
+
+/// The resource waits page: what the sessions wait on right now, and the heaviest waits since the server started.
+pub fn dashboard_waits(database: str?) -> str[] {
+    let sessions = dashboard_session_scope(database)
+    let current = "SELECT w.wait_type, COUNT(*) AS waiting_tasks, SUM(w.wait_duration_ms) AS total_wait_ms, MAX(w.wait_duration_ms) AS longest_wait_ms, MAX(w.resource_description) AS resource FROM sys.dm_os_waiting_tasks w JOIN sys.dm_exec_sessions s ON s.session_id = w.session_id WHERE s.is_user_process = 1{sessions} GROUP BY w.wait_type ORDER BY total_wait_ms DESC"
+    let columns = "SELECT TOP (25) w.wait_type, w.waiting_tasks_count AS waits, w.wait_time_ms, w.wait_time_ms / NULLIF(w.waiting_tasks_count, 0) AS average_ms, w.max_wait_time_ms AS longest_ms, w.signal_wait_time_ms AS signal_ms FROM sys.dm_os_wait_stats w WHERE w.wait_time_ms > 0 AND w.wait_type NOT LIKE N'%SLEEP%' AND w.wait_type NOT LIKE N'%IDLE%' AND w.wait_type NOT LIKE N'%QUEUE%' AND w.wait_type NOT LIKE N'XE[_]%' "
+    let kinds = "AND w.wait_type NOT LIKE N'BROKER[_]%' AND w.wait_type NOT LIKE N'QDS[_]%' AND w.wait_type NOT LIKE N'PREEMPTIVE[_]%' AND w.wait_type NOT LIKE N'HADR[_]%' AND w.wait_type NOT IN ({dashboard_benign_list()}) ORDER BY w.wait_time_ms DESC"
+    [current, "{columns}{kinds}"]
+}
+
+/// The data file I/O page: reads, writes and latency of every database file, ordered by the time spent stalled.
+pub fn dashboard_files(database: str?) -> str {
+    let id = dashboard_database_id(database)
+    let columns = "SELECT DB_NAME(f.database_id) AS [database], m.name AS [file], m.type_desc AS type, f.num_of_reads AS reads, f.num_of_bytes_read / 1048576 AS read_mb, f.io_stall_read_ms / NULLIF(f.num_of_reads, 0) AS read_latency_ms, "
+    let writes = "f.num_of_writes AS writes, f.num_of_bytes_written / 1048576 AS written_mb, f.io_stall_write_ms / NULLIF(f.num_of_writes, 0) AS write_latency_ms, f.size_on_disk_bytes / 1048576 AS size_mb, m.physical_name AS path "
+    let source = "FROM sys.dm_io_virtual_file_stats({id}, NULL) f JOIN sys.master_files m ON m.database_id = f.database_id AND m.file_id = f.file_id ORDER BY f.io_stall DESC"
+    "{columns}{writes}{source}"
+}
+
+fn dashboard_warnings() -> str {
+    let first = "CONCAT_WS(N', ', CASE WHEN CHARINDEX(N'<MissingIndexes>', x.text) > 0 THEN N'missing index' END, CASE WHEN CHARINDEX(N'PlanAffectingConvert', x.text) > 0 THEN N'implicit conversion' END, "
+    let second = "CASE WHEN CHARINDEX(N'Lookup=\"1\"', x.text) > 0 THEN N'key lookup' END, CASE WHEN CHARINDEX(N'PhysicalOp=\"Table Scan\"', x.text) > 0 THEN N'table scan' END, "
+    let third = "CASE WHEN CHARINDEX(N'<UserDefinedFunction', x.text) > 0 THEN N'scalar function' END, CASE WHEN r.reason NOT LIKE N'EstimatedDOPIsOne\"%' AND r.reason NOT LIKE N'MaxDOPSetToOne\"%' AND r.reason NOT LIKE N'NoParallelPlansInDesktopOrExpressEdition\"%' THEN N'forced serial' END, "
+    let fourth = "CASE WHEN CHARINDEX(N'<NoJoinPredicate', x.text) > 0 OR CHARINDEX(N'<ColumnsWithNoStatistics', x.text) > 0 THEN N'plan warning' END, CASE WHEN q.total_spills > 0 THEN N'spills to tempdb' END, "
+    let fifth = "CASE WHEN q.execution_count > 1 AND q.max_elapsed_time > 10 * NULLIF(q.min_elapsed_time, 0) THEN N'duration varies' END, "
+    let sixth = "CASE WHEN q.max_grant_kb > 10240 AND q.max_used_grant_kb < q.max_grant_kb / 10 THEN N'unused memory grant' END) AS warnings, "
+    "{first}{second}{third}{fourth}{fifth}{sixth}"
+}
+
+/// The expensive queries page: the fifty cached statements heaviest by `order`, a column of `sys.dm_exec_query_stats` aliased `q`, with what their plans warn about and a hidden `_plan` that names the cached plan.
+pub fn dashboard_queries(database: str?, order: str) -> str {
+    let filter = dashboard_query_scope(database)
+    let statement = "SELECT LEFT(SUBSTRING(q.text, q.statement_start_offset / 2 + 1, (CASE q.statement_end_offset WHEN -1 THEN DATALENGTH(q.text) ELSE q.statement_end_offset END - q.statement_start_offset) / 2 + 1), 300) AS query, "
+    let measures = "DB_NAME(q.dbid) AS [database], q.execution_count AS executions, q.total_worker_time / 1000 / q.execution_count AS cpu_ms_each, q.total_elapsed_time / 1000 / q.execution_count AS elapsed_ms_each, "
+    let totals = "q.total_logical_reads / q.execution_count AS reads_each, q.max_grant_kb AS grant_kb, q.total_worker_time / 1000 AS cpu_ms_total, CONVERT(nvarchar(19), q.last_execution_time, 120) AS last_run, "
+    let handle = "CONVERT(varchar(130), q.plan_handle, 1) + ',' + CAST(q.statement_start_offset AS varchar(11)) + ',' + CAST(q.statement_end_offset AS varchar(11)) AS _plan "
+    let inner = "FROM (SELECT TOP (50) q.*, t.text, t.dbid FROM sys.dm_exec_query_stats q CROSS APPLY sys.dm_exec_sql_text(q.sql_handle) t{filter} ORDER BY {order} DESC) q "
+    let plans = "OUTER APPLY sys.dm_exec_text_query_plan(q.plan_handle, q.statement_start_offset, q.statement_end_offset) p CROSS APPLY (SELECT p.query_plan COLLATE Latin1_General_BIN2 AS text) x "
+    let reason = "CROSS APPLY (SELECT CHARINDEX(N'NonParallelPlanReason=\"', x.text) AS at) s CROSS APPLY (SELECT CASE WHEN s.at > 0 THEN SUBSTRING(x.text, s.at + 23, 48) END AS reason) r ORDER BY {order} DESC"
+    "{statement}{dashboard_warnings()}{measures}{totals}{handle}{inner}{plans}{reason}"
+}
+
+/// The configuration page: every server option, what it is set to, what it runs at, and whether a change applies now.
+pub const dashboard_configuration: str = "SELECT c.name, CAST(c.value AS nvarchar(100)) AS configured, CAST(c.value_in_use AS nvarchar(100)) AS running, CASE WHEN c.is_dynamic = 1 THEN N'now' ELSE N'after restart' END AS applies, c.description FROM sys.configurations c ORDER BY c.name"
+
+/// The server log page: the current error log, newest first.
+pub const dashboard_log: str = "EXEC sys.xp_readerrorlog 0, 1, NULL, NULL, NULL, NULL, N'desc'"
+
+/// A query whose one value is the XML plan of `source`, which `expression` reads from.
+pub fn dashboard_plan_query(expression: str, source: str) -> str {
+    "SELECT CAST({expression} AS nvarchar(max)) AS [Microsoft SQL Server 2005 XML Showplan]\nFROM {source};"
+}
+
+/// The live plan of what session `session` is running.
+pub fn dashboard_session_plan(session: str) -> str {
+    let source = "sys.dm_exec_requests r OUTER APPLY sys.dm_exec_query_statistics_xml(r.session_id) x OUTER APPLY sys.dm_exec_query_plan(r.plan_handle) q\nWHERE r.session_id = {session}"
+    dashboard_plan_query("ISNULL(x.query_plan, q.query_plan)", source)
+}
+
+/// The cached plan of the statement at `start` to `end` in the plan `handle`.
+pub fn dashboard_cached_plan(handle: str, start: str, end: str) -> str {
+    dashboard_plan_query("p.query_plan", "sys.dm_exec_text_query_plan({handle}, {start}, {end}) p")
+}
+
+fn dashboard_hex(value: str) -> bool {
+    let digits = text.strip_prefix(value, "0x") ?? return false
+    if digits == "" {
+        return false
+    }
+    text.decode_hex(digits) catch {
+        error => return false
+    }
+    true
+}
+
+fn dashboard_offset(value: str) -> bool {
+    let digits = text.trim_prefix(value, "-")
+    digits != "" && text.is_digits(digits)
+}
+
+/// The query that shows the cached plan a row names, written `0x<plan handle>,<start offset>,<end offset>`, or none while the text is not that: the three parts reach SQL as they stand, so each is checked.
+pub fn dashboard_plan_of(plan: str) -> str? {
+    let parts = text.split(plan, ',')
+    if parts.len != 3 || !dashboard_hex(parts[0]) || !dashboard_offset(parts[1]) || !dashboard_offset(parts[2]) {
+        return none
+    }
+    some(dashboard_cached_plan(parts[0], parts[1], parts[2]))
+}
+
+/// The query that shows the live plan of the session in `session`, or none while the text is not a session number.
+pub fn dashboard_session_plan_of(session: str) -> str? {
+    if session == "" || !text.is_digits(session) {
+        return none
+    }
+    some(dashboard_session_plan(session))
+}
+
+/// The statement that ends session `session`, or none while the text is not a session number.
+pub fn dashboard_kill(session: str) -> str? {
+    if session == "" || !text.is_digits(session) {
+        return none
+    }
+    some("KILL {session}")
+}

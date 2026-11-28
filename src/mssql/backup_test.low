@@ -1,0 +1,368 @@
+import core
+import std/big
+import std/testing
+import std/text
+
+fn fixture_set(kind: SetKind, position: u32, first: i64, last: i64, checkpoint: i64, base: i64, finish: str) -> BackupSet {
+    BackupSet {
+        name: "",
+        description: "",
+        kind,
+        position,
+        database: "Harbour",
+        server: "SQL01",
+        user: "shop",
+        size: 0,
+        first_lsn: big.from_i64(first),
+        last_lsn: big.from_i64(last),
+        checkpoint_lsn: big.from_i64(checkpoint),
+        database_backup_lsn: big.from_i64(base),
+        start: finish,
+        finish,
+        expires: "",
+        copy_only: false,
+        snapshot: false,
+        recovery_model: "FULL",
+        media: [Medium.Disk("D:\\b\\{position}.bak")],
+        unusable: none
+    }
+}
+
+fn fixture_history() -> BackupSet[] {
+    [
+        fixture_set(SetKind.Database, 1, 100, 120, 110, 0, "2026-11-01 00:00:00.000"),
+        fixture_set(SetKind.Log, 2, 90, 130, 110, 110, "2026-11-01 01:00:00.000"),
+        fixture_set(SetKind.Differential, 3, 125, 140, 135, 110, "2026-11-01 01:30:00.000"),
+        fixture_set(SetKind.Log, 4, 130, 150, 135, 110, "2026-11-01 02:00:00.000"),
+        fixture_set(SetKind.Log, 5, 150, 170, 135, 110, "2026-11-01 03:00:00.000")
+    ]
+}
+
+fn planned(t: *testing.T, sets: BackupSet[], stop: Stop) -> i64[] {
+    plan(sets, stop) catch {
+        Unreachable(reason) => {
+            t.fatal("expected a plan: {reason}")
+            return []
+        }
+    }
+}
+
+fn plan_refusal(sets: BackupSet[], stop: Stop) -> str {
+    var reason = ""
+    plan(sets, stop) catch {
+        Unreachable(failed) => {
+            reason = failed
+            var empty: i64[] = []
+            empty
+        }
+    }
+    reason
+}
+
+fn planned_logs(t: *testing.T, sets: BackupSet[], from: i64, stop: Stop) -> i64[] {
+    plan_logs(sets, big.from_i64(from), stop) catch {
+        Unreachable(reason) => {
+            t.fatal("expected a log plan: {reason}")
+            return []
+        }
+    }
+}
+
+fn log_plan_refusal(sets: BackupSet[], from: i64, stop: Stop) -> str {
+    var reason = ""
+    plan_logs(sets, big.from_i64(from), stop) catch {
+        Unreachable(failed) => {
+            reason = failed
+            var empty: i64[] = []
+            empty
+        }
+    }
+    reason
+}
+
+fn data_file(logical: str, physical: str, kind: FileKind) -> DataFile {
+    DataFile { logical, physical, kind, filegroup: "", size: 0 }
+}
+
+fn logicals(moves: FileMove[]) -> str[] {
+    var found: str[] = []
+    for move in moves {
+        found.push(move.logical)
+    }
+    found
+}
+
+fn physicals(moves: FileMove[]) -> str[] {
+    var found: str[] = []
+    for move in moves {
+        found.push(move.physical)
+    }
+    found
+}
+
+fn history_table(columns: str[], rows: str[][]) -> core.Table {
+    var cells: core.Cell[][] = []
+    for row in rows {
+        cells.push(row_of(row))
+    }
+    core.Table { columns, rows: cells, truncated: false }
+}
+
+fn test_a_full_backup_states_every_option_ssms_offers(t: *testing.T) {
+    var backup = backup_new("Harbour", BackupKind.Full, [Medium.Disk("D:\\b\\one.bak"), Medium.Disk("D:\\b\\two.bak")])
+    backup.copy_only = true
+    backup.media_set = MediaSet.Format("Weekly", "Stripes")
+    backup.description = "Before 7.9"
+    backup.expiry = Expiry.Days(7)
+    backup.compression = Compression.On
+    backup.encryption = Encryption { algorithm: "AES_256", encryptor: Encryptor.Certificate("Backups") }
+    backup.checksum = true
+    backup.continue_after_error = true
+    t.equal_slice(backup_statements(backup), ["BACKUP DATABASE [Harbour] TO DISK = N'D:\\b\\one.bak', DISK = N'D:\\b\\two.bak' WITH COPY_ONLY, FORMAT, INIT, MEDIANAME = N'Weekly', MEDIADESCRIPTION = N'Stripes', NAME = N'Harbour-Full Database Backup', DESCRIPTION = N'Before 7.9', RETAINDAYS = 7, COMPRESSION, ENCRYPTION (ALGORITHM = AES_256, SERVER CERTIFICATE = [Backups]), CHECKSUM, CONTINUE_AFTER_ERROR, STATS = 10"])
+}
+
+fn test_differential_file_and_log_backups_name_their_target_and_how_the_log_ends(t: *testing.T) {
+    var differential = backup_new("Har]bour", BackupKind.Differential, [Medium.Url("https://store/c/h.bak")])
+    differential.pieces = [Piece.Filegroup("PRIMARY"), Piece.File("Archive")]
+    differential.media_set = MediaSet.Overwrite
+    differential.check_media = "Nightly"
+    differential.compression = Compression.Algorithm("QAT_DEFLATE")
+    differential.expiry = Expiry.Date("2026-12-31")
+    differential.credential = "store"
+    t.equal_slice(backup_statements(differential), ["BACKUP DATABASE [Har]]bour] FILEGROUP = N'PRIMARY', FILE = N'Archive' TO URL = N'https://store/c/h.bak' WITH DIFFERENTIAL, NOFORMAT, INIT, MEDIANAME = N'Nightly', NAME = N'Har]bour-Differential Database Backup', NOSKIP, EXPIREDATE = N'2026-12-31', COMPRESSION (ALGORITHM = QAT_DEFLATE), CREDENTIAL = N'store', STATS = 10"])
+    var tail = backup_new("Harbour", BackupKind.Log, [Medium.Device("Tape'One")])
+    tail.pieces = [Piece.File("ignored")]
+    tail.log_end = LogEnd.Tail
+    tail.compression = Compression.Off
+    tail.verify = true
+    tail.checksum = true
+    let statements = backup_statements(tail)
+    t.equal(statements[0], "BACKUP LOG [Harbour] TO [Tape'One] WITH NOFORMAT, NOINIT, NAME = N'Harbour-Transaction Log Backup', SKIP, NO_COMPRESSION, CHECKSUM, NORECOVERY, STATS = 10")
+    t.is_true(text.contains(statements[1], "database_name = N'Harbour' AND type = 'L'") && text.ends_with(statements[1], "RESTORE VERIFYONLY FROM [Tape'One] WITH FILE = @position, CHECKSUM"))
+}
+
+fn test_the_latest_restore_takes_the_full_its_differential_and_every_later_log(t: *testing.T) {
+    t.equal_slice(planned(t, fixture_history(), Stop.Latest), [0, 2, 3, 4])
+}
+
+fn test_a_point_in_time_stops_at_the_first_log_reaching_it(t: *testing.T) {
+    let sets = fixture_history()
+    t.equal_slice(planned(t, sets, Stop.At("2026-11-01 00:30:00")), [0, 1])
+    t.equal_slice(planned(t, sets, Stop.At("2026-11-01 01:45:00")), [0, 2, 3])
+    t.equal_slice(planned(t, sets, Stop.Mark(big.from_i64(160), true)), [0, 2, 3, 4])
+    t.equal(plan_refusal(sets, Stop.At("2026-11-02 00:00:00")), "The log backups reach only to 2026-11-01 03:00:00.000, so that point cannot be restored")
+    t.equal(plan_refusal(sets, Stop.At("2026-10-01 00:00:00")), "No full backup was taken before that point")
+}
+
+fn test_snapshots_cannot_be_restored_and_a_broken_log_chain_stops_the_plan(t: *testing.T) {
+    var sets = fixture_history()
+    sets.push(fixture_set(SetKind.Database, 6, 175, 180, 178, 0, "2026-11-01 04:00:00.000"))
+    sets[5].snapshot = true
+    sets[5].unusable = "snapshot"
+    sets.push(fixture_set(SetKind.Differential, 7, 185, 190, 186, 178, "2026-11-01 05:00:00.000"))
+    sets.push(fixture_set(SetKind.Log, 8, 200, 210, 186, 178, "2026-11-01 06:00:00.000"))
+    t.equal_slice(planned(t, sets, Stop.Latest), [0, 2, 3, 4])
+    t.equal_slice(planned_logs(t, sets, 150, Stop.Latest), [4])
+    t.equal(log_plan_refusal(sets, 175, Stop.Latest), "No log backup continues from LSN 175, where the database stopped")
+    t.equal(log_plan_refusal(sets, 150, Stop.At("2027-01-01 00:00:00")), "The log backups end before that point")
+}
+
+fn test_file_restores_start_from_the_latest_file_backup(t: *testing.T) {
+    var sets = fixture_history()
+    sets.push(fixture_set(SetKind.File, 6, 140, 155, 145, 110, "2026-11-01 02:30:00.000"))
+    t.equal_slice(plan_files(sets), [5, 4])
+    t.equal(plan_files(fixture_history()).len, 0)
+}
+
+fn test_a_restore_moves_files_replaces_and_recovers_only_on_its_last_statement(t: *testing.T) {
+    let sets = fixture_history()
+    var restore = restore_new("Harbour_copy", Scope.Database)
+    restore.sets = [sets[0], sets[2], sets[4]]
+    restore.moves = [FileMove { logical: "Harbour", physical: "E:\\data\\Harbour_copy.mdf" }]
+    restore.replace = true
+    restore.keep_replication = true
+    restore.restricted = true
+    restore.stop = Stop.At("2026-11-01 02:30:00")
+    restore.close_connections = true
+    restore.tail = Tail { medium: Medium.Disk("D:\\b\\tail.trn"), stamp: "2026_11_10_120000" }
+    t.equal_slice(restore_statements(restore), [
+        "IF DATABASEPROPERTYEX(N'Harbour_copy', 'Status') = N'ONLINE' ALTER DATABASE [Harbour_copy] SET SINGLE_USER WITH ROLLBACK IMMEDIATE",
+        "BACKUP LOG [Harbour_copy] TO DISK = N'D:\\b\\tail.trn' WITH NOFORMAT, NOINIT, NAME = N'Harbour_copy_LogBackup_2026_11_10_120000', NOSKIP, NORECOVERY, STATS = 10",
+        "RESTORE DATABASE [Harbour_copy] FROM DISK = N'D:\\b\\1.bak' WITH FILE = 1, MOVE N'Harbour' TO N'E:\\data\\Harbour_copy.mdf', REPLACE, NORECOVERY, STATS = 10",
+        "RESTORE DATABASE [Harbour_copy] FROM DISK = N'D:\\b\\3.bak' WITH FILE = 3, NORECOVERY, STATS = 10",
+        "RESTORE LOG [Harbour_copy] FROM DISK = N'D:\\b\\5.bak' WITH FILE = 5, KEEP_REPLICATION, RESTRICTED_USER, RECOVERY, STOPAT = N'2026-11-01T02:30:00', STATS = 10",
+        "IF DATABASEPROPERTYEX(N'Harbour_copy', 'Status') = N'ONLINE' ALTER DATABASE [Harbour_copy] SET MULTI_USER"
+    ])
+}
+
+fn test_file_restores_name_their_files_and_standby_keeps_the_database_readable(t: *testing.T) {
+    var file = fixture_set(SetKind.File, 6, 140, 155, 145, 110, "2026-11-01 02:30:00.000")
+    file.media = [Medium.Url("https://store/c/f.bak")]
+    var restore = restore_new("Harbour", Scope.Files([Piece.File("Archive")]))
+    restore.sets = [file, fixture_history()[4]]
+    restore.recovery = Recovery.Standby("D:\\b\\undo.dat")
+    restore.checksum = true
+    restore.credential = "store"
+    restore.stop = Stop.Mark(big.from_i64(160), false)
+    t.equal_slice(restore_statements(restore), [
+        "RESTORE DATABASE [Harbour] FILE = N'Archive' FROM URL = N'https://store/c/f.bak' WITH FILE = 6, CHECKSUM, CREDENTIAL = N'store', NORECOVERY, STATS = 10",
+        "RESTORE LOG [Harbour] FROM DISK = N'D:\\b\\5.bak' WITH FILE = 5, CHECKSUM, CREDENTIAL = N'store', STANDBY = N'D:\\b\\undo.dat', STOPBEFOREMARK = N'lsn:160', STATS = 10"
+    ])
+}
+
+fn test_files_take_the_new_name_in_the_chosen_folders_or_the_existing_databases_files(t: *testing.T) {
+    let files = [data_file("Harbour", "C:\\old\\Harbour.mdf", FileKind.Data), data_file("Archive", "C:\\old\\archive.ndf", FileKind.Data), data_file("Harbour_log", "C:\\old\\Harbour_log.ldf", FileKind.Log)]
+    let placement = Placement { source: "Harbour", target: "Quay", data_folder: "E:\\data\\", log_folder: "F:\\log", existing: [] }
+    let moved = relocate(files, placement)
+    t.equal_slice(logicals(moved), ["Harbour", "Archive", "Harbour_log"])
+    t.equal_slice(physicals(moved), ["E:\\data\\Quay.mdf", "E:\\data\\Quay_archive.ndf", "F:\\log\\Quay_log.ldf"])
+    let kept = Placement { source: "Harbour", target: "Harbour", data_folder: none, log_folder: none, existing: [] }
+    let first = relocate([files[0]], kept)
+    t.equal_slice(logicals(first), ["Harbour"])
+    t.equal_slice(physicals(first), ["C:\\old\\Harbour.mdf"])
+    let existing = [data_file("Quay", "G:\\q\\Quay.mdf", FileKind.Data), data_file("Quay_log", "G:\\q\\Quay_log.ldf", FileKind.Log)]
+    let over = Placement { source: "Harbour", target: "Quay", data_folder: "E:\\data", log_folder: "F:\\log", existing }
+    let overlaid = physicals(relocate(files, over))
+    t.equal(overlaid[0], "G:\\q\\Quay.mdf")
+    t.equal(overlaid[1], "E:\\data\\Quay_archive.ndf")
+    t.equal(overlaid[2], "G:\\q\\Quay_log.ldf")
+}
+
+fn test_headers_and_history_rows_read_into_sets_with_their_media(t: *testing.T) {
+    let columns = ["BackupName", "BackupType", "Position", "DatabaseName", "FirstLSN", "LastLSN", "CheckpointLSN", "DatabaseBackupLSN", "BackupFinishDate", "IsSnapshot", "Media"]
+    let table = history_table(columns, [
+        ["Nightly", "1", "2", "Harbour", "37000000012800001", "37000000014400001", "37000000012800001", "0", "2026-11-01 00:00:00.000", "0", "disk:D:\\a.bak|device:Vault"],
+        ["Snap", "1", "1", "Harbour", "1", "2", "1", "0", "2026-11-02 00:00:00.000", "1", "other:{{GUID}}"],
+        ["Unknown", "3", "1", "Harbour", "1", "2", "1", "0", "", "0", ""]
+    ])
+    let sets = read_sets(table, [])
+    t.equal(sets.len, 2)
+    t.is_true(is_database_set(sets[0].kind))
+    t.equal(sets[0].position, 2)
+    t.equal(big.to_str(sets[0].first_lsn, 10), "37000000012800001")
+    t.equal(media_list(sets[0].media), "DISK = N'D:\\a.bak', [Vault]")
+    t.is_true(set_usable(sets[0]) && !set_usable(sets[1]))
+    let narrow = history_table(["BackupType", "Position"], [["2", "3"]])
+    let read_back = read_sets(narrow, [Medium.Disk("x.trn")])
+    t.is_true(is_log_set(read_back[0].kind))
+    t.equal(media_list(read_back[0].media), "DISK = N'x.trn'")
+}
+
+fn test_unreadable_media_and_wide_log_sequence_numbers_are_kept_apart(t: *testing.T) {
+    let columns = ["BackupType", "FirstLSN", "LastLSN", "Media", "BackupSize", "Position"]
+    let table = history_table(columns, [
+        ["1", "1234567890123456789012345", "1234567890123456789012346.0", "other:{{GUID}}|disk:D:\\a.bak", "9000000000", "5000000000"],
+        ["1", "-4", "x", "", "", ""],
+        ["2", "+7", "", "", "", ""]
+    ])
+    let sets = read_sets(table, [])
+    t.equal(sets.len, 3)
+    t.equal(big.to_str(sets[0].first_lsn, 10), "1234567890123456789012345")
+    t.equal(big.to_str(sets[0].last_lsn, 10), "1234567890123456789012346")
+    t.equal(sets[0].unusable ?? "", "kept on media Datum cannot read: other:{{GUID}}")
+    t.equal(sets[0].size, 9000000000)
+    t.equal(sets[0].position, 1)
+    t.equal(sets[1].unusable ?? "", "its media are not recorded")
+    t.equal(big.to_str(sets[1].first_lsn, 10), "0")
+    t.equal(big.to_str(sets[1].last_lsn, 10), "0")
+    t.equal(big.to_str(sets[2].first_lsn, 10), "7")
+    var wide = fixture_set(SetKind.Database, 1, 100, 120, 110, 0, "2026-11-01 00:00:00.000")
+    wide.last_lsn = big.parse("1234567890123456789012345", 10) catch {
+        _ => big.zero()
+    }
+    t.equal(plan_refusal([wide], Stop.Mark(big.from_i64(5), true)), "No full backup was taken before that point")
+    t.equal_slice(planned(t, [wide], Stop.Latest), [0])
+}
+
+fn test_labels_names_and_files_use_the_server_defaults_and_the_chosen_folder(t: *testing.T) {
+    t.equal(default_name("Harbour", BackupKind.Log), "Harbour-Transaction Log Backup")
+    t.equal(default_name("Harbour", BackupKind.Differential), "Harbour-Differential Database Backup")
+    t.equal(default_file("D:\\b", "Harbour", BackupKind.Full), "D:\\b\\Harbour.bak")
+    t.equal(default_file("D:\\b\\", "Harbour", BackupKind.Log), "D:\\b\\Harbour.trn")
+    t.equal(default_file("", "Harbour", BackupKind.Full), "Harbour.bak")
+    t.equal(default_file("/mnt/b", "Harbour", BackupKind.Full), "/mnt/b\\Harbour.bak")
+    t.equal(backup_kind_label(BackupKind.Log), "Transaction log")
+    t.equal(set_kind_label(SetKind.PartialDifferential), "Partial differential")
+    t.equal(file_kind_label(FileKind.Filestream), "FILESTREAM")
+    t.equal(medium_shown(Medium.Device("Vault")), "Vault")
+    t.equal_slice(algorithms(), ["AES_128", "AES_192", "AES_256", "TRIPLE_DES_3KEY"])
+    var scoped = backup_new("Harbour", BackupKind.Differential, [Medium.Disk("a")])
+    scoped.pieces = [Piece.File("Archive")]
+    scoped.verify = true
+    t.is_true(text.contains(backup_statements(scoped)[1], "AND type = 'G'"))
+}
+
+fn test_server_database_label_and_file_rows_read_with_their_defaults(t: *testing.T) {
+    let server = read_server(history_table(["DataPath", "LogPath", "BackupPath", "Major", "Compressed", "ServerName"], [["E:\\data\\", "F:\\log/", "", "16", "1", "SQL01"]]))
+    t.equal(server.data_path, "E:\\data")
+    t.equal(server.log_path, "F:\\log")
+    t.equal(server.backup_path, "")
+    t.equal(server.major, 16)
+    t.is_true(server.compressed)
+    t.equal(server.name, "SQL01")
+    t.equal(read_server(history_table(["DataPath"], [])).major, 0)
+    let found = read_database(history_table(["a", "b", "c", "d", "e", "f", "g"], [["Harbour", "SIMPLE", "ONLINE", "MULTI_USER", "", "D:\\f.bak", ""]])) ?? return
+    t.equal(found.name, "Harbour")
+    t.equal(found.last_full, "")
+    t.equal(found.last_file, "D:\\f.bak")
+    t.is_true(database_simple(found))
+    t.is_none(read_database(history_table(["a"], [])))
+    let label = read_label(history_table(["MediaSetId", "FamilyCount", "FamilySequenceNumber"], [["abc", "3", ""]])) ?? return
+    t.equal(label.media_set, "abc")
+    t.equal(label.families, 3)
+    t.equal(label.sequence, 0)
+    let files = read_data_files(history_table(["LogicalName", "PhysicalName", "Type", "FileGroupName", "Size"], [["Harbour", "C:\\Harbour.mdf", "D", "PRIMARY", "8192"], ["Harbour_log", "C:\\Harbour.ldf", "L", "", "x"]]))
+    t.equal(files.len, 2)
+    t.equal(file_kind_label(files[0].kind), "Rows data")
+    t.equal(file_kind_label(files[1].kind), "Log")
+    t.equal(files[0].size, 8192)
+    t.equal(files[1].size, 0)
+    t.equal(files[0].filegroup, "PRIMARY")
+    let redo = redo_start(history_table(["RedoStart"], [["0"], [""], ["300.0"], ["200"], ["abc"]])) ?? return
+    t.equal(big.to_str(redo, 10), "200")
+    t.is_none(redo_start(history_table(["RedoStart"], [["0"]])))
+}
+
+fn test_statements_that_look_things_up_quote_names_and_choose_their_options(t: *testing.T) {
+    let set = fixture_set(SetKind.Database, 3, 1, 2, 1, 0, "2026-11-01 00:00:00.000")
+    t.equal(verify(set, true, "store"), "RESTORE VERIFYONLY FROM DISK = N'D:\\b\\3.bak' WITH FILE = 3, CHECKSUM, CREDENTIAL = N'store'")
+    t.equal(verify(set, false, none), "RESTORE VERIFYONLY FROM DISK = N'D:\\b\\3.bak' WITH FILE = 3")
+    t.equal(file_list(set, "store"), "RESTORE FILELISTONLY FROM DISK = N'D:\\b\\3.bak' WITH FILE = 3, CREDENTIAL = N'store'")
+    t.equal(file_list(set, none), "RESTORE FILELISTONLY FROM DISK = N'D:\\b\\3.bak' WITH FILE = 3")
+    t.equal(headers([Medium.Url("https://s/h.bak")], "store"), "RESTORE HEADERONLY FROM URL = N'https://s/h.bak' WITH CREDENTIAL = N'store'")
+    t.equal(label(Medium.Device("Vault"), none), "RESTORE LABELONLY FROM [Vault]")
+    t.equal(recover("Har]bour"), "RESTORE DATABASE [Har]]bour] WITH RECOVERY")
+    t.equal(listing("D:"), "EXEC master.sys.xp_dirtree N'D:\\', 1, 1")
+    t.equal(listing("D:\\b"), "EXEC master.sys.xp_dirtree N'D:\\b', 1, 1")
+    t.equal(add_device("Tape'One", "D:\\t.bak", false), "EXEC master.dbo.sp_addumpdevice @devtype = N'disk', @logicalname = N'Tape''One', @physicalname = N'D:\\t.bak'")
+    t.equal(add_device("Blob", "https://s/b", true), "EXEC master.dbo.sp_addumpdevice @devtype = N'url', @logicalname = N'Blob', @physicalname = N'https://s/b'")
+    t.equal(progress(57), "SELECT CAST(percent_complete AS float), CAST(estimated_completion_time AS bigint), command FROM sys.dm_exec_requests WHERE session_id = 57")
+    t.is_true(text.contains(history("Har'bour"), "WHERE b.database_name = N'Har''bour' ORDER BY b.backup_set_id DESC) h ORDER BY h.backup_set_id"))
+    t.is_true(text.contains(history("x"), "STUFF((SELECT N'|' + CASE WHEN f.logical_device_name IS NOT NULL"))
+    t.is_true(text.contains(master_files("Harbour"), "WHERE f.database_id = DB_ID(N'Harbour') ORDER BY f.type, f.file_id"))
+    t.is_true(text.contains(database_files("Har]bour"), "FROM [Har]]bour].sys.database_files f LEFT JOIN [Har]]bour].sys.filegroups g"))
+    t.is_true(text.contains(files_and_filegroups("Harbour"), "FROM [Harbour].sys.filegroups g UNION ALL"))
+    t.is_true(text.contains(marks("Harbour"), "WHERE database_name = N'Harbour' ORDER BY mark_time DESC"))
+    t.is_true(text.contains(database_summary_query("Harbour"), "WHERE d.name = N'Harbour'"))
+    t.is_true(text.contains(server_query, "N'Software\\Microsoft\\MSSQLServer\\MSSQLServer'"))
+    t.is_true(text.ends_with(encryptors_query, "ORDER BY 1, 2"))
+    let range = earliest_and_latest(fixture_history(), [0, 2, 4]) ?? return
+    t.equal(range.earliest, "2026-11-01 00:00:00.000")
+    t.equal(range.latest, "2026-11-01 03:00:00.000")
+    t.is_none(earliest_and_latest(fixture_history(), []))
+}
+
+fn test_a_server_path_joins_splits_and_climbs_to_the_drive_list(t: *testing.T) {
+    t.equal(join_path("D:\\", "datum"), "D:\\datum")
+    t.equal(join_path("D:\\datum", "a.bak"), "D:\\datum\\a.bak")
+    t.equal(join_path("", "a.bak"), "a.bak")
+    t.equal(parent_path("D:\\datum\\daily"), "D:\\datum")
+    t.equal(parent_path("D:\\datum\\"), "D:\\")
+    t.equal(parent_path("D:\\datum"), "D:\\")
+    t.equal(parent_path("D:\\"), "")
+    t.equal(parent_path("//share/folder"), "//share")
+    let parts = split_path("D:\\datum\\a.bak")
+    t.equal(parts.folder, "D:\\datum")
+    t.equal(parts.name, "a.bak")
+    t.equal(split_path("a.bak").folder, "")
+}

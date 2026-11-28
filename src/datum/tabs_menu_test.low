@@ -1,0 +1,434 @@
+import app
+import islands = std/ui/islands
+import std/file
+import std/testing
+import std/ui
+import std/ui/platform
+
+const sample_path: str = "C:\\work\\reports.sql"
+
+fn pathed_tabs() -> Tabs {
+    var document = app.untitled_document("reports.sql", "").document
+    app.place_document(mut document, sample_path)
+    var tabs = tabs_new_query(tabs_new_query(Tabs {}))
+    tabs = tabs_added(tabs, document, "", none)
+    tabs_selected(tabs, 0)
+}
+
+fn dirtied(tabs: Tabs, index: i64) -> Tabs {
+    var next = tabs
+    var tab = tabs.items[index]
+    tab.dirty = true
+    var items: Tab[] = []
+    for at, existing in tabs.items {
+        items.push(if at == index { tab } else { existing })
+    }
+    next.items = items
+    next
+}
+
+fn tabs_rig(tabs: Tabs) -> Rig {
+    var s = initial()
+    s.tabs = tabs
+    let r = rig(s)
+    shot(r)
+    r
+}
+
+fn tabs_now(r: Rig) -> Tabs {
+    ui.get(r.state).tabs
+}
+
+fn tab_menu_open(r: Rig) -> bool {
+    islands.menu_is_open(chrome_of(r).tab_menu)
+}
+
+fn chip_click(r: Rig, index: i64, button: platform.Button, clicks: i64) {
+    let at = chrome_centre(r, "tab-{index}")
+    click_with(r, button, at.x - 20.0, at.y, clicks)
+    shot(r)
+}
+
+fn menu_items_of(r: Rig, index: i64) -> islands.MenuItem[] {
+    tab_menu_items(r.state, chrome_of(r), tabs_now(r).items[index])
+}
+
+fn chip_titles(r: Rig) -> str[] {
+    titles(tabs_now(r))
+}
+
+fn drag_chip(r: Rig, index: i64, to_x: f32, to_y: f32) {
+    let from = chrome_centre(r, "tab-{index}")
+    shot(r)
+    move_to(r, from.x, from.y)
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Left, x: from.x, y: from.y }))
+    move_to(r, from.x + 5.0, from.y)
+    shot(r)
+    move_to(r, to_x, to_y)
+    shot(r)
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Left, x: to_x, y: to_y }))
+    shot(r)
+}
+
+fn test_an_untitled_tab_menu_has_rename_and_close(t: *testing.T) {
+    let r = tabs_rig(blank_tabs(2))
+    let items = menu_items_of(r, 0)
+    t.equal(items.len, 2)
+    t.equal(items[0].label, "Rename…")
+    t.equal(items[0].icon, "pencil")
+    t.equal(items[1].label, "Close")
+    t.equal(items[1].icon, "x")
+    for item in items {
+        t.is_none(item.hint)
+        t.is_false(item.danger)
+    }
+}
+
+fn test_a_saved_tab_menu_has_copy_path_reveal_rename_and_close(t: *testing.T) {
+    let r = tabs_rig(pathed_tabs())
+    let items = menu_items_of(r, 2)
+    t.equal(items.len, 4)
+    t.equal(items[0].label, "Copy path")
+    t.equal(items[0].icon, "copy")
+    t.equal(items[1].label, "Reveal in File Explorer")
+    t.equal(items[1].icon, "external-link")
+    t.equal(items[2].label, "Rename…")
+    t.equal(items[2].icon, "pencil")
+    t.equal(items[3].label, "Close")
+    t.equal(items[3].icon, "x")
+    for item in items {
+        t.is_none(item.hint)
+        t.is_false(item.danger)
+        t.is_false(item.separated)
+    }
+}
+
+fn test_a_saved_tab_inside_the_workspace_offers_reveal_in_files_after_reveal_in_file_explorer(t: *testing.T) {
+    var s = initial()
+    s.tabs = pathed_tabs()
+    s.files.tree = files_opened(app.folder_workspace("C:\\work"))
+    let r = rig(s)
+    shot(r)
+    var labels: str[] = []
+    for item in menu_items_of(r, 2) {
+        labels.push(item.label)
+    }
+    t.equal_slice(labels, ["Copy path", "Reveal in File Explorer", "Reveal in Files", "Rename…", "Close"])
+    t.equal(menu_items_of(r, 2)[2].icon, "folder-tree")
+}
+
+fn test_copy_path_puts_the_path_on_the_clipboard(t: *testing.T) {
+    let r = tabs_rig(pathed_tabs())
+    let items = menu_items_of(r, 2)
+    items[0].action()
+    t.equal(ui.clipboard(r.cx) ?? "", sample_path)
+}
+
+fn test_right_clicking_a_chip_opens_its_menu_and_names_the_tab(t: *testing.T) {
+    let r = tabs_rig(pathed_tabs())
+    chip_click(r, 2, platform.Button.Right, 1)
+    t.is_true(tab_menu_open(r))
+    t.equal(tabs_now(r).menu, tabs_now(r).items[2].id)
+    t.is_some(ui.bounds_of(r.cx, "tab-menu-0"))
+    t.is_some(ui.bounds_of(r.cx, "tab-menu-3"))
+    t.is_none(ui.bounds_of(r.cx, "tab-menu-4"))
+}
+
+fn test_right_clicking_an_untitled_chip_lists_rename_and_close(t: *testing.T) {
+    let r = tabs_rig(pathed_tabs())
+    chip_click(r, 1, platform.Button.Right, 1)
+    t.is_true(tab_menu_open(r))
+    t.is_some(ui.bounds_of(r.cx, "tab-menu-1"))
+    t.is_none(ui.bounds_of(r.cx, "tab-menu-2"))
+}
+
+fn test_the_menu_close_item_closes_the_tab_it_was_opened_on(t: *testing.T) {
+    let r = tabs_rig(pathed_tabs())
+    chip_click(r, 1, platform.Button.Right, 1)
+    let at = chrome_centre(r, "tab-menu-1")
+    click(r, at.x, at.y)
+    shot(r)
+    t.equal(tabs_now(r).items.len, 2)
+    same_texts(t, chip_titles(r), ["SQLQuery1.sql", "reports.sql"])
+    t.is_false(tab_menu_open(r))
+}
+
+fn test_the_menu_close_item_on_a_dirty_tab_asks_first(t: *testing.T) {
+    let r = tabs_rig(dirtied(blank_tabs(2), 0))
+    chip_click(r, 0, platform.Button.Right, 1)
+    let at = chrome_centre(r, "tab-menu-1")
+    click(r, at.x, at.y)
+    shot(r)
+    t.is_true(ui.overlay_open(r.cx, tab_close_dialog_id))
+    t.equal(tabs_now(r).items.len, 2)
+}
+
+fn test_a_middle_click_closes_a_clean_tab(t: *testing.T) {
+    let r = tabs_rig(blank_tabs(3))
+    chip_click(r, 1, platform.Button.Middle, 1)
+    same_texts(t, chip_titles(r), ["SQLQuery1.sql", "SQLQuery3.sql"])
+    t.is_false(tab_menu_open(r))
+}
+
+fn test_a_middle_click_does_not_select_the_tab_it_closes(t: *testing.T) {
+    let r = tabs_rig(tabs_selected(blank_tabs(3), 0))
+    chip_click(r, 2, platform.Button.Middle, 1)
+    t.equal(tabs_now(r).items.len, 2)
+    t.equal(tabs_now(r).active, 0)
+}
+
+fn test_a_left_click_selects_and_does_not_close(t: *testing.T) {
+    let r = tabs_rig(tabs_selected(blank_tabs(3), 2))
+    chip_click(r, 0, platform.Button.Left, 1)
+    t.equal(tabs_now(r).items.len, 3)
+    t.equal(tabs_now(r).active, 0)
+}
+
+fn test_a_middle_click_on_a_dirty_tab_asks_and_cancel_keeps_it(t: *testing.T) {
+    let r = tabs_rig(dirtied(blank_tabs(2), 1))
+    chip_click(r, 1, platform.Button.Middle, 1)
+    t.is_true(ui.overlay_open(r.cx, tab_close_dialog_id))
+    t.equal(tabs_now(r).items.len, 2)
+    let cancel = chrome_centre(r, "dialog-cancel")
+    click(r, cancel.x, cancel.y)
+    shot(r)
+    t.is_false(ui.overlay_open(r.cx, tab_close_dialog_id))
+    t.equal(tabs_now(r).items.len, 2)
+}
+
+fn test_confirming_the_close_of_a_dirty_tab_closes_it(t: *testing.T) {
+    let r = tabs_rig(dirtied(blank_tabs(2), 1))
+    chip_click(r, 1, platform.Button.Middle, 1)
+    let confirm = chrome_centre(r, "dialog-confirm")
+    click(r, confirm.x, confirm.y)
+    shot(r)
+    t.is_false(ui.overlay_open(r.cx, tab_close_dialog_id))
+    same_texts(t, chip_titles(r), ["SQLQuery1.sql"])
+}
+
+fn test_the_close_button_of_a_dirty_tab_asks_and_a_clean_one_closes_at_once(t: *testing.T) {
+    let r = tabs_rig(dirtied(blank_tabs(3), 0))
+    let clean = chrome_centre(r, "tab-1-close")
+    move_to(r, clean.x, clean.y)
+    shot(r)
+    click(r, clean.x, clean.y)
+    shot(r)
+    t.is_false(ui.overlay_open(r.cx, tab_close_dialog_id))
+    same_texts(t, chip_titles(r), ["SQLQuery1.sql", "SQLQuery3.sql"])
+    let dirty = chrome_centre(r, "tab-0-close")
+    move_to(r, dirty.x, dirty.y)
+    shot(r)
+    click(r, dirty.x, dirty.y)
+    shot(r)
+    t.is_true(ui.overlay_open(r.cx, tab_close_dialog_id))
+    t.equal(tabs_now(r).items.len, 2)
+}
+
+fn test_a_dirty_tab_shows_a_dot_that_gives_way_to_the_close_button_on_hover(t: *testing.T) {
+    let look = islands.default_theme()
+    let r = tabs_rig(dirtied(blank_tabs(2), 0))
+    move_to(r, 900.0, 700.0)
+    let resting = count_with(shot(r), look.muted)
+    let chip = chrome_centre(r, "tab-0")
+    move_to(r, chip.x, chip.y)
+    let hovered = count_with(shot(r), look.muted)
+    t.is_true(hovered != resting)
+}
+
+fn test_a_double_click_on_the_empty_strip_opens_a_new_query(t: *testing.T) {
+    let r = tabs_rig(blank_tabs(2))
+    let strip = ui.bounds_of(r.cx, "tabs") ?? panic("the tab strip is missing")
+    click_with(r, platform.Button.Left, strip.x + strip.width - 10.0, strip.y + strip.height / 2.0, 2)
+    shot(r)
+    same_texts(t, chip_titles(r), ["SQLQuery1.sql", "SQLQuery2.sql", "SQLQuery3.sql"])
+    t.equal(tabs_now(r).active, 2)
+}
+
+fn test_a_single_click_on_the_empty_strip_opens_nothing(t: *testing.T) {
+    let r = tabs_rig(blank_tabs(2))
+    let strip = ui.bounds_of(r.cx, "tabs") ?? panic("the tab strip is missing")
+    click_with(r, platform.Button.Left, strip.x + strip.width - 10.0, strip.y + strip.height / 2.0, 1)
+    shot(r)
+    t.equal(tabs_now(r).items.len, 2)
+}
+
+fn test_a_double_click_on_a_chip_does_not_open_a_query(t: *testing.T) {
+    let r = tabs_rig(blank_tabs(2))
+    chip_click(r, 0, platform.Button.Left, 2)
+    t.equal(tabs_now(r).items.len, 2)
+}
+
+fn test_dragging_a_chip_onto_the_right_half_of_a_later_chip_moves_it_after_that_chip(t: *testing.T) {
+    let r = tabs_rig(blank_tabs(3))
+    let target = ui.bounds_of(r.cx, "tab-1") ?? panic("the chip is missing")
+    drag_chip(r, 0, target.x + target.width - 4.0, target.y + target.height / 2.0)
+    same_texts(t, chip_titles(r), ["SQLQuery2.sql", "SQLQuery1.sql", "SQLQuery3.sql"])
+    t.is_none(tabs_now(r).insertion)
+}
+
+fn test_dragging_a_chip_onto_the_left_half_of_an_earlier_chip_moves_it_before_that_chip(t: *testing.T) {
+    let r = tabs_rig(blank_tabs(3))
+    let target = ui.bounds_of(r.cx, "tab-0") ?? panic("the chip is missing")
+    drag_chip(r, 2, target.x + 4.0, target.y + target.height / 2.0)
+    same_texts(t, chip_titles(r), ["SQLQuery3.sql", "SQLQuery1.sql", "SQLQuery2.sql"])
+}
+
+fn test_dragging_a_chip_onto_the_empty_strip_moves_it_to_the_end(t: *testing.T) {
+    let r = tabs_rig(blank_tabs(3))
+    let strip = ui.bounds_of(r.cx, "tabs") ?? panic("the tab strip is missing")
+    drag_chip(r, 0, strip.x + strip.width - 10.0, strip.y + strip.height / 2.0)
+    same_texts(t, chip_titles(r), ["SQLQuery2.sql", "SQLQuery3.sql", "SQLQuery1.sql"])
+}
+
+fn test_a_reorder_keeps_the_active_tab_active(t: *testing.T) {
+    let r = tabs_rig(tabs_selected(blank_tabs(3), 2))
+    let target = ui.bounds_of(r.cx, "tab-1") ?? panic("the chip is missing")
+    drag_chip(r, 0, target.x + target.width - 4.0, target.y + target.height / 2.0)
+    t.equal(tabs_now(r).active, 2)
+    t.equal(tabs_now(r).items[2].document.title, "SQLQuery3.sql")
+}
+
+fn test_the_insertion_line_shows_on_the_hovered_chip_only_while_dragging(t: *testing.T) {
+    let look = islands.default_theme()
+    let r = tabs_rig(blank_tabs(3))
+    let resting = count_with(shot(r), look.accent)
+    let from = chrome_centre(r, "tab-0")
+    let target = ui.bounds_of(r.cx, "tab-2") ?? panic("the chip is missing")
+    move_to(r, from.x, from.y)
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Left, x: from.x, y: from.y }))
+    move_to(r, from.x + 5.0, from.y)
+    shot(r)
+    move_to(r, target.x + target.width - 4.0, target.y + target.height / 2.0)
+    t.is_true(count_with(shot(r), look.accent) > resting)
+    let at = tabs_now(r).insertion ?? panic("the drag left no insertion")
+    t.equal(at.id, tabs_now(r).items[2].id)
+    t.is_true(at.after)
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Left, x: target.x + target.width - 4.0, y: target.y + 5.0 }))
+    shot(r)
+    t.equal(count_with(shot(r), look.accent), resting)
+}
+
+fn test_dropping_a_tab_beside_itself_changes_nothing(t: *testing.T) {
+    let tabs = blank_tabs(3)
+    let id = tabs.items[1].id
+    let dropped = tabs_dropped(tabs, id, TabInsertion { id, after: true })
+    same_texts(t, titles(dropped), titles(tabs))
+}
+
+fn test_dropping_after_the_last_tab_moves_the_tab_to_the_end(t: *testing.T) {
+    let tabs = blank_tabs(3)
+    let dropped = tabs_dropped(tabs, tabs.items[0].id, TabInsertion { id: tabs.items[2].id, after: true })
+    same_texts(t, titles(dropped), ["SQLQuery2.sql", "SQLQuery3.sql", "SQLQuery1.sql"])
+}
+
+fn test_dropping_before_an_earlier_tab_moves_the_tab_up(t: *testing.T) {
+    let tabs = blank_tabs(3)
+    let dropped = tabs_dropped(tabs, tabs.items[2].id, TabInsertion { id: tabs.items[1].id, after: false })
+    same_texts(t, titles(dropped), ["SQLQuery1.sql", "SQLQuery3.sql", "SQLQuery2.sql"])
+}
+
+fn test_dropping_with_no_anchor_moves_the_tab_to_the_end(t: *testing.T) {
+    let tabs = blank_tabs(3)
+    let dropped = tabs_dropped(tabs, tabs.items[0].id, none)
+    same_texts(t, titles(dropped), ["SQLQuery2.sql", "SQLQuery3.sql", "SQLQuery1.sql"])
+}
+
+fn test_dropping_an_unknown_tab_changes_nothing_and_clears_the_insertion(t: *testing.T) {
+    var tabs = blank_tabs(2)
+    tabs.insertion = TabInsertion { id: tabs.items[0].id, after: false }
+    let dropped = tabs_dropped(tabs, 99, none)
+    same_texts(t, titles(dropped), titles(tabs))
+    t.is_none(dropped.insertion)
+}
+
+fn rename_typed(r: Rig, entered: str) {
+    let entry = islands.name_dialog_entry(tab_rename_dialog_id)
+    ui.set_focus(r.cx, entry)
+    ui.set_field_selection(r.cx, entry, 0, 1000)
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Character(entered), text: entered }))
+    shot(r)
+}
+
+fn rename_confirmed(r: Rig) {
+    let at = chrome_centre(r, "dialog-confirm")
+    click(r, at.x, at.y)
+    shot(r)
+}
+
+fn test_renaming_an_untitled_tab_from_its_menu_retitles_it(t: *testing.T) {
+    let r = tabs_rig(blank_tabs(2))
+    chip_click(r, 0, platform.Button.Right, 1)
+    let at = chrome_centre(r, "tab-menu-0")
+    click(r, at.x, at.y)
+    shot(r)
+    t.is_true(ui.overlay_open(r.cx, tab_rename_dialog_id))
+    rename_typed(r, "orders.sql")
+    rename_confirmed(r)
+    t.is_false(ui.overlay_open(r.cx, tab_rename_dialog_id))
+    same_texts(t, chip_titles(r), ["orders.sql", "SQLQuery2.sql"])
+}
+
+fn test_an_untitled_tab_refuses_an_empty_invalid_or_open_name(t: *testing.T) {
+    let r = tabs_rig(pathed_tabs())
+    let id = tabs_now(r).items[0].id
+    t.equal(tab_renamed_to(r.state, id, "") ?? "", files_name_needed)
+    t.equal(tab_renamed_to(r.state, id, "a:b.sql") ?? "", "a:b.sql is not a valid file name.")
+    t.equal(tab_renamed_to(r.state, id, "Reports.SQL") ?? "", "Reports.SQL is already open.")
+    t.is_none(tab_renamed_to(r.state, id, "SQLQuery1.sql"))
+    same_texts(t, chip_titles(r), ["SQLQuery1.sql", "SQLQuery2.sql", "reports.sql"])
+}
+
+fn test_renaming_a_file_tab_renames_its_file_on_disk(t: *testing.T) {
+    let folder = files_scratch(t)
+    defer file.remove_all(folder) or {}
+    let old = files_at(folder, "draft.sql")
+    files_put(t, old, "select 1")
+    let opened = app.open_document(old) catch { e => t.unexpected(failure_message(e), app.untitled_document("", "")) }
+    let r = tabs_rig(tabs_added(Tabs {}, opened.document, "select 1", none))
+    let id = tabs_now(r).items[0].id
+    t.is_none(tab_renamed_to(r.state, id, "final.sql"))
+    let renamed = files_at(folder, "final.sql")
+    t.is_true(file.is_file(renamed))
+    t.is_false(file.exists(old))
+    t.equal(tabs_now(r).items[0].document.path ?? "", renamed)
+    t.equal(tabs_now(r).items[0].document.title, "final.sql")
+}
+
+fn strip_offset(r: Rig) -> f32 {
+    ui.scroll_offset(r.cx, "tabs").x
+}
+
+fn test_the_wheel_over_a_crowded_tab_strip_scrolls_it_sideways(t: *testing.T) {
+    let r = tabs_rig(blank_tabs(30))
+    ui.update(r.state, fn(s: Shell) -> Shell { with_host(s, Host { post: some(ui.handle(r.cx)), context: some(r.cx) }) })
+    let strip = ui.bounds_of(r.cx, "tabs") ?? panic("the tab strip is missing")
+    ui.dispatch(r.cx, platform.Event.PointerMoved(strip.x + 40.0, strip.y + strip.height / 2.0))
+    ui.dispatch(r.cx, platform.Event.Scrolled(0.0, 100000.0, platform.Modifiers {}))
+    shot(r)
+    t.is_true(strip_offset(r) > 0.0)
+}
+
+fn test_dragging_the_tab_strip_scrollbar_thumb_to_the_end_scrolls_it_sideways(t: *testing.T) {
+    let r = tabs_rig(blank_tabs(30))
+    let strip = ui.bounds_of(r.cx, "tabs") ?? panic("the tab strip is missing")
+    let down = strip.y + strip.height - 4.0
+    ui.dispatch(r.cx, platform.Event.PointerMoved(strip.x + 20.0, down))
+    shot(r)
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Left, x: strip.x + 20.0, y: down, clicks: 1 }))
+    ui.dispatch(r.cx, platform.Event.PointerMoved(strip.x + strip.width * 4.0, down))
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Left, x: strip.x + strip.width * 4.0, y: down, clicks: 1 }))
+    shot(r)
+    t.is_true(strip_offset(r) > 0.0)
+}
+
+fn test_each_tab_chip_has_six_pixels_around_it_in_a_band_41_pixels_high(t: *testing.T) {
+    let r = tabs_rig(blank_tabs(2))
+    let strip = ui.bounds_of(r.cx, "tabs") ?? panic("the tab strip is missing")
+    let first = ui.bounds_of(r.cx, "tab-0") ?? panic("no first chip")
+    let second = ui.bounds_of(r.cx, "tab-1") ?? panic("no second chip")
+    t.equal(strip.height + 1.0, 41.0)
+    t.equal(first.y - strip.y, 6.0)
+    t.equal(strip.y + strip.height - (first.y + first.height), 6.0)
+    t.equal(first.x - strip.x, 6.0)
+    t.equal(second.x - (first.x + first.width), 6.0)
+}

@@ -1,0 +1,130 @@
+import editor
+import rope
+import std/builder
+import std/testing
+import std/text
+
+fn occurrence_pieces() -> str[] {
+    ["select", "SELECT", "Select", "from", "aaaa", "a", "ab", "AB", "aab", " ", "  ", "id", "x y", "__", "0", "e", "dbo.Payment", "-- summarises"]
+}
+
+fn occurrence_wide() -> str[] {
+    ["é", "日本", "😀", "ß"]
+}
+
+fn occurrence_body(lines: i64, wide: i64) -> str {
+    let pieces = occurrence_pieces()
+    let wides = occurrence_wide()
+    var seed = 12345
+    var out = builder.builder()
+    for line in 0..lines {
+        let count = 3 + line % 11
+        for piece in 0..count {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let pick = seed / 65536
+            if wide > 0 && pick % wide == 0 {
+                builder.write(mut out, wides[(pick / 7) % wides.len])
+            } else {
+                builder.write(mut out, pieces[pick % pieces.len])
+            }
+        }
+        if line < lines - 1 {
+            builder.write(mut out, if line % 3 == 0 { "\r\n" } else { "\n" })
+        }
+    }
+    builder.to_str(out)
+}
+
+fn occurrence_listing(hits: editor.Hit[]) -> str {
+    var parts: str[] = []
+    for hit in hits {
+        parts.push("{hit.start}-{hit.end}")
+    }
+    text.join(parts, " ")
+}
+
+fn occurrence_oracle(document: rope.Rope, needle: str, from: i64, to: i64, limit: i64, accept: fn(editor.Hit) -> bool) -> editor.Hit[] {
+    var found: editor.Hit[] = []
+    let matcher = find_compiled(needle, editor.Options {}).matcher ?? return found
+    let total = rope.len_lines(document)
+    let past = rope.char_to_line(document, to) + 1
+    let first = rope.char_to_line(document, from)
+    let last = if past < total { past } else { total }
+    for hit in editor.matcher_hits(matcher, find_slice_text(document, first, last), rope.line_to_char(document, first)) {
+        if found.len < limit && hit.start >= from && hit.end <= to && accept(hit) {
+            found.push(hit)
+        }
+    }
+    found
+}
+
+fn occurrence_agree(t: *testing.T, document: rope.Rope, needle: str, from: i64, to: i64, limit: i64, thirds: bool) {
+    let accept = fn(hit: editor.Hit) -> bool { !thirds || hit.start % 3 != 0 }
+    let scanned = occurrences_between(document, needle, from, to, limit, accept)
+    let expected = occurrence_oracle(document, needle, from, to, limit, accept)
+    if occurrence_listing(scanned) != occurrence_listing(expected) {
+        t.fatal("'{needle}' from {from} to {to} limit {limit} thirds {thirds}: scanned {occurrence_listing(scanned)} expected {occurrence_listing(expected)}")
+    }
+}
+fn occurrence_agree_everywhere(t: *testing.T, document: rope.Rope) {
+    let needles = ["a", "aa", "aaa", "aaaa", "ab", "AB", "aab", "select", "SELECT f", "x y", "e", "id", "__0", "select from", "0", "  ", "-- summarises", "dbo.Payment", "ng -", "é", "日本", "ß ", "ÉT", "e日"]
+    let ranges = [[0, rope.len_chars(document)], [rope.line_to_char(document, 100), rope.line_to_char(document, 300)], [0, rope.line_to_char(document, 40)], [rope.line_to_char(document, 5), rope.line_to_char(document, 6)]]
+    for needle in needles {
+        for range in ranges {
+            occurrence_agree(t, document, needle, range[0], range[1], 1000000, false)
+            occurrence_agree(t, document, needle, range[0], range[1], 1000000, true)
+            occurrence_agree(t, document, needle, range[0], range[1], 7, false)
+        }
+    }
+}
+
+fn test_occurrences_agree_with_the_line_scan_on_ascii_text(t: *testing.T) {
+    occurrence_agree_everywhere(t, rope.from_str(occurrence_body(600, 0)))
+}
+
+fn test_occurrences_agree_with_the_line_scan_on_text_with_some_wide_characters(t: *testing.T) {
+    occurrence_agree_everywhere(t, rope.from_str(occurrence_body(600, 40)))
+}
+
+fn test_occurrences_agree_with_the_line_scan_on_mostly_wide_text(t: *testing.T) {
+    occurrence_agree_everywhere(t, rope.from_str(occurrence_body(600, 3)))
+}
+
+fn test_occurrences_agree_with_the_line_scan_after_edits_cut_the_chunks_apart(t: *testing.T) {
+    var document = rope.from_str(occurrence_body(600, 0))
+    var at = 37
+    for step in 0..60 {
+        rope.insert(mut document, at, if step % 2 == 0 { "s" } else { "ELECT" })
+        at = (at * 7 + 131) % (rope.len_chars(document) - 1)
+    }
+    occurrence_agree_everywhere(t, document)
+}
+
+fn test_occurrences_between_find_a_text_split_across_a_chunk_boundary(t: *testing.T) {
+    let body = "{text.repeat("x", 1500)}Select Id{text.repeat("y", 1500)}"
+    let document = rope.from_str(body)
+    let found = occurrences_between(document, "select id", 0, rope.len_chars(document), 10, fn(hit: editor.Hit) -> bool { true })
+    t.equal(occurrence_listing(found), "1500-1509")
+}
+
+fn test_occurrences_between_stop_at_the_limit_and_keep_to_the_range(t: *testing.T) {
+    let document = rope.from_str("ab ab ab ab\nab ab")
+    let every = fn(hit: editor.Hit) -> bool { true }
+    t.equal(occurrence_listing(occurrences_between(document, "AB", 0, rope.len_chars(document), 3, every)), "0-2 3-5 6-8")
+    t.equal(occurrence_listing(occurrences_between(document, "ab", 3, 9, 10, every)), "3-5 6-8")
+    t.equal(occurrence_listing(occurrences_between(document, "ab", 4, 8, 10, every)), "6-8")
+    t.equal(occurrence_listing(occurrences_between(document, "ab", 5, 5, 10, every)), "")
+}
+
+fn test_occurrences_between_compare_text_outside_ascii_exactly(t: *testing.T) {
+    let document = rope.from_str("un Été, un été\nÉTÉ")
+    let every = fn(hit: editor.Hit) -> bool { true }
+    t.equal(occurrence_listing(occurrences_between(document, "été", 0, rope.len_chars(document), 10, every)), "11-14")
+    t.equal(occurrence_listing(occurrences_between(document, "Été", 0, rope.len_chars(document), 10, every)), "3-6")
+}
+
+fn test_occurrences_between_count_characters_after_wide_ones(t: *testing.T) {
+    let document = rope.from_str("日本語 select\n😀 Select")
+    let every = fn(hit: editor.Hit) -> bool { true }
+    t.equal(occurrence_listing(occurrences_between(document, "SELECT", 0, rope.len_chars(document), 10, every)), "4-10 13-19")
+}

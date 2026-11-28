@@ -1,0 +1,156 @@
+import std/testing
+
+fn row(values: str[]) -> Cell[] {
+    cells(values)
+}
+
+fn names(nodes: Node[]) -> str[] {
+    var out: str[] = []
+    for node in nodes {
+        out.push(path_name(node.path))
+    }
+    out
+}
+
+fn test_entries_nest_under_their_groups_and_know_their_collections(t: *testing.T) {
+    let schemas = path_group(Path.Database("sales"), Kind.Schema)
+    let public = expect_node(t, node_entry(schemas, row(["schema", "2200", "public"])))
+    let collections = path_collections(public.path) ?? []
+    t.is_true(collections.len > 0)
+    var tables = new_node(Path.Server, none)
+    for node in collections {
+        if path_name(node.path) == "Tables" {
+            tables = node
+        }
+    }
+    t.equal(path_name(tables.path), "Tables")
+    let orders = expect_node(t, node_entry(tables.path, row(["partitioned-table", "16410", "orders", ""])))
+    t.equal(path_database(orders.path), "sales")
+    t.equal(path_schema(orders.path), "public")
+    t.equal(path_owner(orders.path), 16410)
+    t.is_none(orders.detail)
+    t.is_true(path_is_within(orders.path, public.path))
+    t.is_false(path_is_leaf(orders.path))
+    let order_groups = path_collections(orders.path) ?? []
+    t.contains_item(names(order_groups), "Partitions")
+    t.is_none(node_entry(tables.path, row(["nonsense", "1", "x"])))
+    var round_trips = true
+    for kind in all_kinds() {
+        if kind_from_code(kind_code(kind)) != kind {
+            round_trips = false
+        }
+    }
+    t.is_true(round_trips)
+    for kind in schema_kinds() {
+        t.equal(kind_from_code(kind_code(kind)), kind)
+    }
+    for kind in database_kinds() {
+        t.equal(kind_from_code(kind_code(kind)), kind)
+    }
+    for kind in server_kinds() {
+        t.equal(kind_from_code(kind_code(kind)), kind)
+    }
+}
+
+fn test_paths_know_their_ancestry_and_leaves(t: *testing.T) {
+    let table = Path.Object("shop", Folder.Tables, "dbo", "Class")
+    let column = expect_path(t, path_child(table, "Id"))
+    let procedure = Path.Object("shop", Folder.Procedures, "dbo", "Load")
+    t.is_true(path_is_within(column, Path.Database("shop")))
+    t.is_false(path_is_within(column, Path.Database("other")))
+    t.is_true(path_is_leaf(column))
+    t.is_false(path_is_leaf(procedure))
+    t.is_false(path_is_leaf(table))
+    t.is_none(path_child(procedure, "x"))
+    let columns_part = Path.Part(new(table), Part.Columns)
+    let parent = expect_path(t, path_parent(column))
+    t.is_true(paths_equal(parent, columns_part))
+    let database_children = path_fixed(Path.Database("shop")) ?? []
+    t.equal(database_children.len, 9)
+    let parameters_group = path_fixed(procedure) ?? []
+    t.is_true(parameters_group.len > 0)
+    let parameters = parameters_group[0].path
+    let parameter = expect_path(t, path_child(parameters, "@id"))
+    t.is_true(path_is_leaf(parameter))
+    t.is_true(path_is_within(parameter, procedure))
+    t.equal(path_schema(parameter), "dbo")
+    let logins = Path.Section(none, Section.Logins)
+    let security_parent = expect_path(t, path_parent(logins))
+    let server_parent = expect_path(t, path_parent(security_parent))
+    t.is_true(paths_equal(server_parent, Path.Server))
+    let users = Path.Section("shop", Section.Users)
+    t.is_true(path_is_within(users, Path.Database("shop")))
+    t.equal(path_database(users), "shop")
+    let security = path_fixed(Path.Section(none, Section.Security)) ?? []
+    t.equal_slice(names(security), ["Logins", "Server Roles", "Credentials"])
+}
+
+fn test_object_rows_carry_their_folder_and_an_optional_detail(t: *testing.T) {
+    let detailed = [Cell { value: "shop" }, Cell { value: "dbo" }, Cell { value: "Load" }, Cell { value: "F" }, Cell { value: "a int" }]
+    let blank = [Cell { value: "shop" }, Cell { value: "dbo" }, Cell { value: "Load" }, Cell { value: "F" }, Cell { value: "" }]
+    let with_detail = expect_node(t, node_object(detailed))
+    let without_detail = expect_node(t, node_object(blank))
+    t.equal(with_detail.detail, "a int")
+    t.is_none(without_detail.detail)
+    t.is_true(paths_equal(with_detail.path, Path.Object("shop", Folder.Functions, "dbo", "Load")))
+}
+
+fn test_malformed_rows_are_rejected(t: *testing.T) {
+    let group = path_group(Path.Database("sales"), Kind.Schema)
+    t.is_none(node_entry(group, row(["schema", "2200"])))
+    t.is_none(node_entry(group, row(["schema", "-1", "public"])))
+    t.is_none(node_entry(group, row(["schema", "4294967296", "public"])))
+    t.is_none(node_entry(group, row(["schema", "", "public"])))
+    t.is_none(node_entry(group, [Cell { value: "schema" }, Cell { value: none }, Cell { value: "public" }]))
+    t.is_some(node_entry(group, row(["schema", "+7", "public"])))
+    t.is_some(node_entry(group, row(["schema", "4294967295", "public"])))
+    t.is_none(node_object(row(["shop", "dbo", "Load", "Q"])))
+    t.is_none(node_object(row(["shop", "dbo", "Load"])))
+}
+
+fn test_parents_and_sections_walk_to_the_server(t: *testing.T) {
+    let jobs = Path.Section(none, Section.Jobs)
+    let agent = expect_path(t, path_parent(jobs))
+    t.is_true(paths_equal(agent, Path.Section(none, Section.Agent)))
+    let root = expect_path(t, path_parent(agent))
+    t.is_true(paths_equal(root, Path.Server))
+    t.is_none(path_parent(Path.Server))
+    let sequences = Path.Section("shop", Section.Sequences)
+    let home = expect_path(t, path_parent(sequences))
+    t.is_true(paths_equal(home, Path.Database("shop")))
+    t.is_none(path_fixed(sequences))
+    let database_security = path_fixed(Path.Section("shop", Section.Security)) ?? []
+    t.equal_slice(names(database_security), ["Users", "Roles", "Schemas"])
+    let agent_children = path_fixed(Path.Section(none, Section.Agent)) ?? []
+    t.equal_slice(names(agent_children), ["Jobs", "Alerts", "Operators"])
+}
+
+fn test_labels_and_codes_match_their_variants(t: *testing.T) {
+    for folder in all_folders() {
+        t.equal(folder_from_code(folder_code(folder)), folder)
+    }
+    t.is_none(folder_from_code("X"))
+    t.equal(folder_label(Folder.Procedures), "Procedures")
+    t.equal(kind_plural(Kind.Policy), "RLS Policies")
+    t.equal(kind_singular(Kind.FtsConfiguration), "FTS configuration")
+    t.equal(kind_plural(Kind.Role), "Login/Group Roles")
+    t.equal(aspect_label(Aspect.Sql), "SQL")
+    t.equal(all_aspects().len, 5)
+    t.equal(all_kinds().len, 37)
+    t.is_true(kind_holds_rows(Kind.MaterializedView))
+    t.is_false(kind_holds_rows(Kind.Index))
+    t.equal(server_sections().len, 2)
+}
+
+fn test_group_ownership_and_entries(t: *testing.T) {
+    let schemas = path_group(Path.Database("sales"), Kind.Schema)
+    let public = expect_node(t, node_entry(schemas, row(["schema", "2200", "public", "owner"])))
+    t.equal(public.detail, "owner")
+    t.equal(path_owner(schemas), 0)
+    let key = path_entry(public.path) ?? EntryKey { kind: Kind.Role, oid: 0 }
+    t.equal(key.kind, Kind.Schema)
+    t.equal(key.oid, 2200)
+    t.is_none(path_entry(schemas))
+    t.is_true(nodes_equal(public, public))
+    t.is_false(nodes_equal(public, new_node(public.path, none)))
+}

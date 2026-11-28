@@ -1,0 +1,171 @@
+import core
+import islands = std/ui/islands
+import std/testing
+import std/ui
+
+struct MssqlFilesRig {
+    r: Rig
+    files: MssqlFiles
+    chosen: ui.Signal[str[]]
+}
+
+fn mfiles_cells(values: str[]) -> core.Cell[] {
+    var row: core.Cell[] = []
+    for value in values {
+        row.push(core.Cell { value: some(value) })
+    }
+    row
+}
+
+fn mfiles_table(rows: str[][]) -> core.Table {
+    var made: core.Cell[][] = []
+    for row in rows {
+        made.push(mfiles_cells(row))
+    }
+    core.Table { columns: [], rows: made, truncated: false }
+}
+
+fn mfiles_names(entries: islands.PathEntry[]) -> str[] {
+    var names: str[] = []
+    for entry in entries {
+        let mark = if entry.directory { "/" } else { "" }
+        names.push("{entry.name}{mark}")
+    }
+    names
+}
+
+fn mfiles_rig() -> MssqlFilesRig {
+    let r = rig(initial())
+    shot(r)
+    let files = mssql_files_made(r.cx, "sql1")
+    let no_paths: str[] = []
+    MssqlFilesRig { r, files, chosen: ui.signal(r.cx, no_paths) }
+}
+
+fn mfiles_open(g: MssqlFilesRig, purpose: MssqlFilesPurpose, start: str) {
+    let log = g.chosen
+    let chosen = fn(path: str) {
+        ui.update(log, fn(held: str[]) -> str[] {
+            var next = held[0..]
+            next.push(path)
+            next
+        })
+    }
+    mssql_files_opened(g.r.state, g.r.cx, islands.default_theme(), g.files, purpose, "Backup file", start, chosen)
+    shot(g.r)
+}
+
+fn mfiles_answered(g: MssqlFilesRig, rows: str[][]) {
+    mssql_files_settled(g.files, ui.get(g.files.ticket), false, core.answered(mfiles_table(rows)))
+    shot(g.r)
+}
+
+fn mfiles_click(g: MssqlFilesRig, id: str) {
+    shot(g.r)
+    let at = ui.bounds_of(g.r.cx, id) ?? panic("{id} is not on screen")
+    click(g.r, at.x + at.width / 2.0, at.y + at.height / 2.0)
+    shot(g.r)
+}
+
+fn test_mssql_files_a_folder_listing_puts_folders_first_and_sorts_each_group_without_regard_to_case(t: *testing.T) {
+    let table = mfiles_table([["b.bak", "1", "1"], ["Logs", "1", "0"], ["alpha", "1", "0"], ["A.trn", "1", "1"]])
+    t.equal_slice(mfiles_names(mssql_files_entries(table, false)), ["alpha/", "Logs/", "A.trn", "b.bak"])
+}
+
+fn test_mssql_files_a_drive_listing_names_each_drives_root_as_a_folder(t: *testing.T) {
+    t.equal_slice(mfiles_names(mssql_files_entries(mfiles_table([["D", "10240"], ["C", "51200"]]), true)), ["C:\\/", "D:\\/"])
+}
+
+fn test_mssql_files_choosing_a_file_joins_its_name_to_the_folder_unless_the_name_has_a_separator(t: *testing.T) {
+    t.equal(mssql_files_choice(MssqlFilesPurpose.File, "D:\\backups", "sales.bak").path, some("D:\\backups\\sales.bak"))
+    t.equal(mssql_files_choice(MssqlFilesPurpose.File, "D:\\", " sales.bak ").path, some("D:\\sales.bak"))
+    t.equal(mssql_files_choice(MssqlFilesPurpose.File, "D:\\backups", "E:\\other\\a.bak").path, some("E:\\other\\a.bak"))
+    t.equal(mssql_files_choice(MssqlFilesPurpose.File, "D:\\backups", "  ").status, some("Name the file"))
+}
+
+fn test_mssql_files_choosing_a_folder_drops_its_closing_separator_and_needs_a_folder(t: *testing.T) {
+    t.equal(mssql_files_choice(MssqlFilesPurpose.Folder, "D:\\backups\\", "").path, some("D:\\backups"))
+    t.equal(mssql_files_choice(MssqlFilesPurpose.Folder, "", "").status, some("Choose a folder"))
+}
+
+fn test_mssql_files_a_failed_listing_clears_the_rows_and_says_the_server_could_not_list_the_folder(t: *testing.T) {
+    let g = mfiles_rig()
+    mfiles_open(g, MssqlFilesPurpose.Folder, "D:\\backups")
+    mfiles_answered(g, [["old", "1", "0"]])
+    t.equal(ui.get(g.files.entries).len, 1)
+    let ticket = ui.get(g.files.ticket)
+    ui.set(g.files.loading, true)
+    mssql_files_settled(g.files, ticket, false, core.unanswered_by[core.Table]("Access is denied"))
+    t.equal(ui.get(g.files.status), some("The server could not list this folder: Access is denied"))
+    t.equal(ui.get(g.files.entries).len, 0)
+    t.is_false(ui.get(g.files.loading))
+}
+
+fn test_mssql_files_a_reply_for_a_folder_the_person_has_left_is_dropped(t: *testing.T) {
+    let g = mfiles_rig()
+    mfiles_open(g, MssqlFilesPurpose.Folder, "D:\\backups")
+    let stale = ui.get(g.files.ticket) - 1
+    mssql_files_settled(g.files, stale, false, core.answered(mfiles_table([["late", "1", "0"]])))
+    t.equal(ui.get(g.files.entries).len, 0)
+}
+
+fn test_mssql_files_opening_on_a_file_starts_in_its_folder_with_its_name_and_a_lost_connection_is_reported(t: *testing.T) {
+    let g = mfiles_rig()
+    mfiles_open(g, MssqlFilesPurpose.File, "D:\\backups\\sales.bak")
+    t.equal(ui.get(g.files.folder), "D:\\backups")
+    t.equal(ui.get(g.files.name), "sales.bak")
+    t.equal(ui.get(g.files.status), some("The server could not list this folder: the server is not connected"))
+    t.is_some(ui.bounds_of(g.r.cx, "server-files-card"))
+    t.is_some(ui.bounds_of(g.r.cx, "server-files-file-entry"))
+}
+
+fn test_mssql_files_a_folder_card_has_no_file_name_field(t: *testing.T) {
+    let g = mfiles_rig()
+    mfiles_open(g, MssqlFilesPurpose.Folder, "D:\\backups")
+    t.is_none(ui.bounds_of(g.r.cx, "server-files-file-entry"))
+}
+
+fn test_mssql_files_opening_a_folder_climbing_and_showing_the_drives_move_the_listing(t: *testing.T) {
+    let g = mfiles_rig()
+    mfiles_open(g, MssqlFilesPurpose.Folder, "D:\\backups")
+    mfiles_answered(g, [["daily", "1", "0"], ["old.bak", "1", "1"]])
+    mfiles_click(g, islands.path_browser_row_id("server-files", 0))
+    t.equal(ui.get(g.files.folder), "D:\\backups\\daily")
+    mfiles_click(g, "server-files-up")
+    t.equal(ui.get(g.files.folder), "D:\\backups")
+    mfiles_click(g, "server-files-up")
+    t.equal(ui.get(g.files.folder), "D:\\")
+    mfiles_click(g, "server-files-up")
+    t.equal(ui.get(g.files.folder), "")
+    mfiles_click(g, "server-files-drives")
+    t.equal(ui.get(g.files.folder), "")
+}
+
+fn test_mssql_files_choosing_a_file_row_fills_the_name_and_choose_closes_the_card_with_the_path(t: *testing.T) {
+    let g = mfiles_rig()
+    mfiles_open(g, MssqlFilesPurpose.File, "D:\\backups\\new.bak")
+    mfiles_answered(g, [["daily", "1", "0"], ["old.bak", "1", "1"]])
+    mfiles_click(g, islands.path_browser_row_id("server-files", 1))
+    t.equal(ui.get(g.files.name), "old.bak")
+    t.equal_slice(ui.get(g.chosen), [])
+    mfiles_click(g, "server-files-choose")
+    t.equal_slice(ui.get(g.chosen), ["D:\\backups\\old.bak"])
+    t.is_none(ui.bounds_of(g.r.cx, "server-files-card"))
+}
+
+fn test_mssql_files_choose_with_no_name_keeps_the_card_open_and_says_so(t: *testing.T) {
+    let g = mfiles_rig()
+    mfiles_open(g, MssqlFilesPurpose.File, "D:\\backups\\")
+    mfiles_click(g, "server-files-choose")
+    t.equal(ui.get(g.files.status), some("Name the file"))
+    t.equal_slice(ui.get(g.chosen), [])
+    t.is_some(ui.bounds_of(g.r.cx, "server-files-card"))
+}
+
+fn test_mssql_files_cancel_closes_the_card_without_choosing(t: *testing.T) {
+    let g = mfiles_rig()
+    mfiles_open(g, MssqlFilesPurpose.Folder, "D:\\backups")
+    mfiles_click(g, "server-files-cancel")
+    t.is_none(ui.bounds_of(g.r.cx, "server-files-card"))
+    t.equal_slice(ui.get(g.chosen), [])
+}

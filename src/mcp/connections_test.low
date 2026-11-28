@@ -1,0 +1,125 @@
+import app
+import profiles
+import std/file
+import std/json
+import std/testing
+import std/text
+
+fn saved_profile(id: str, name: str, kind: profiles.Kind, database: str) -> profiles.Profile {
+    profiles.Profile { id, name, kind, server: "secret-host", port: none, database, user: "secret-user" }
+}
+
+fn connections_saved(t: *testing.T, directory: str, items: profiles.Profile[]) {
+    write_file(t, file.child_path(directory, "connections.json"), profiles.profiles_text(items))
+}
+
+fn agents_saved(t: *testing.T, directory: str, allowed: str[]) {
+    let agents = app.Agents { connections: allowed, masked: app.agents_default_masked(), row_limit: app.agents_default_row_limit }
+    app.save_agents(agents, directory) catch { e => t.fatal(profiles.failure_text(e)) }
+}
+
+fn connections_server(directory: str) -> Server {
+    server_of([connections_tool(directory)])
+}
+
+fn listing(t: *testing.T, directory: str) -> json.Value {
+    reply_of(t, connections_server(directory), "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"list_connections\",\"arguments\":{{}}}}}}")
+}
+
+fn test_agents_see_only_the_connections_the_user_allowed(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    connections_saved(t, directory, [saved_profile("a", "Reports", profiles.Kind.SqlServer, "one"), saved_profile("b", "Reports", profiles.Kind.SqlServer, "two"), saved_profile("c", "Hidden", profiles.Kind.SqlServer, "three")])
+    agents_saved(t, directory, ["a", "b"])
+    let reply = listing(t, directory)
+    t.is_true(!call_failed(reply))
+    t.equal(call_text(reply), "Reports (one): SQL Server, database one\nReports (two): SQL Server, database two")
+}
+
+fn test_the_listing_names_no_server_or_login(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    connections_saved(t, directory, [saved_profile("a", "Reports", profiles.Kind.Postgres, "one")])
+    agents_saved(t, directory, ["a"])
+    let shown = call_text(listing(t, directory))
+    t.equal(shown, "Reports: Postgres, database one")
+    t.is_true(!text.contains(shown, "secret"))
+}
+
+fn test_profiles_that_share_a_name_and_a_database_are_told_apart_by_id(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    connections_saved(t, directory, [saved_profile("x1", "Shared", profiles.Kind.SqlServer, "d"), saved_profile("x2", "Shared", profiles.Kind.Postgres, "d"), saved_profile("x3", "Shared", profiles.Kind.SqlServer, "e"), saved_profile("x4", "Solo", profiles.Kind.Postgres, "d")])
+    agents_saved(t, directory, ["x1", "x2", "x3", "x4"])
+    t.equal(call_text(listing(t, directory)), "Shared (d, x1): SQL Server, database d\nShared (d, x2): Postgres, database d\nShared (e): SQL Server, database e\nSolo: Postgres, database d")
+}
+
+fn test_a_name_that_repeats_only_among_hidden_connections_stays_plain(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    connections_saved(t, directory, [saved_profile("a", "Twin", profiles.Kind.SqlServer, "one"), saved_profile("b", "Twin", profiles.Kind.SqlServer, "two")])
+    agents_saved(t, directory, ["b"])
+    t.equal(call_text(listing(t, directory)), "Twin: SQL Server, database two")
+}
+
+fn test_every_connection_starts_off(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    connections_saved(t, directory, [saved_profile("a", "Reports", profiles.Kind.SqlServer, "one")])
+    let reply = listing(t, directory)
+    t.is_true(!call_failed(reply))
+    t.equal(call_text(reply), "No connections are available to agents. The user can make one available in Datum under Settings, AI agents.")
+}
+
+fn test_a_folder_without_settings_lists_nothing(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    let reply = listing(t, directory)
+    t.is_true(!call_failed(reply))
+    t.equal(call_text(reply), "No connections are available to agents. The user can make one available in Datum under Settings, AI agents.")
+}
+
+fn test_the_settings_are_read_again_on_every_call(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    connections_saved(t, directory, [saved_profile("a", "Reports", profiles.Kind.SqlServer, "one"), saved_profile("b", "Orders", profiles.Kind.Postgres, "two")])
+    let server = connections_server(directory)
+    let line = "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"list_connections\"}}}}"
+    agents_saved(t, directory, ["a"])
+    t.equal(call_text(reply_of(t, server, line)), "Reports: SQL Server, database one")
+    agents_saved(t, directory, ["b"])
+    t.equal(call_text(reply_of(t, server, line)), "Orders: Postgres, database two")
+    agents_saved(t, directory, [])
+    t.equal(call_text(reply_of(t, server, line)), "No connections are available to agents. The user can make one available in Datum under Settings, AI agents.")
+}
+
+fn test_an_unreadable_connections_file_is_reported_to_the_agent(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    write_file(t, file.child_path(directory, "connections.json"), "{{ not json")
+    let reply = listing(t, directory)
+    t.is_true(call_failed(reply))
+    t.equal(call_text(reply), "connections.json is not a valid connection list: expected a property name at byte 2")
+    t.is_true(!text.contains(call_text(reply), directory))
+}
+
+fn test_an_unreadable_agents_file_is_reported_to_the_agent(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    connections_saved(t, directory, [saved_profile("a", "Reports", profiles.Kind.SqlServer, "one")])
+    write_file(t, app.agents_path(directory), "{{\"connections\":\"a\"}}")
+    let reply = listing(t, directory)
+    t.is_true(call_failed(reply))
+    t.equal(call_text(reply), "agents.json is not valid agent settings: expected array at byte 16")
+    t.is_true(!text.contains(call_text(reply), directory))
+}
+
+fn test_a_short_data_directory_is_cut_only_from_the_front_of_a_problem(t: *testing.T) {
+    t.equal(without_directory(".", ".\\connections.json is not a valid connection list: expected a property name at byte 2"), "connections.json is not a valid connection list: expected a property name at byte 2")
+}
+
+fn test_the_tool_takes_no_arguments(t: *testing.T) {
+    let tool = connections_tool("")
+    t.equal(tool.name, "list_connections")
+    t.equal(json.stringify(tool.input, 0), "{{\"type\":\"object\",\"properties\":{{}}}}")
+}

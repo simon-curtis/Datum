@@ -1,0 +1,310 @@
+import core
+import islands = std/ui/islands
+import mssql
+import std/text
+import std/ui
+
+pub const tree_mssql_maintain_dialog_id: str = "tree-mssql-maintain-dialog"
+pub const tree_mssql_maintain_label: str = "Maintenance…"
+const tree_mssql_maintain_note: str = "The statement runs in a query tab on the object's database, where its messages appear and Cancel stops it."
+
+/// The statement a SQL Server maintenance form makes, or the reason its fields cannot make one.
+pub struct TreeMssqlMaintainPlan {
+    pub sql: str? = none
+    pub problem: str = ""
+}
+
+struct TreeMssqlMaintainFields {
+    operation: ui.Signal[mssql.MaintainOperation]
+    no_info: ui.Signal[bool]
+    all_errors: ui.Signal[bool]
+    physical: ui.Signal[bool]
+    purity: ui.Signal[bool]
+    extended: ui.Signal[bool]
+    scan: ui.Signal[mssql.MaintainScan]
+    sample: ui.Signal[str]
+    fill: ui.Signal[str]
+    dop: ui.Signal[str]
+    sort: ui.Signal[bool]
+    online: ui.Signal[bool]
+    compression: ui.Signal[str]
+    lob: ui.Signal[bool]
+    fragmentation: ui.Signal[str]
+    pages: ui.Signal[str]
+}
+
+/// What the Maintenance item of the object at `path` aims at: a database, a table or indexed view, or an index. None for any other object.
+pub fn tree_mssql_maintain_target(path: core.Path) -> mssql.MaintainTarget? {
+    match path {
+        Database(name) => some(mssql.MaintainTarget { scope: mssql.MaintainScope.Database, database: name })
+        Object(database, folder, schema, name) => {
+            if folder == core.Folder.Tables || folder == core.Folder.Views {
+                return some(mssql.MaintainTarget { scope: mssql.MaintainScope.Table, database, schema, object: name })
+            }
+            none
+        }
+        Item(parent, name) => tree_mssql_maintain_index_target(*parent, name)
+        _ => none
+    }
+}
+
+fn tree_mssql_maintain_index_target(parent: core.Path, name: str) -> mssql.MaintainTarget? {
+    match parent {
+        Part(object, part) => {
+            if part != core.Part.Indexes {
+                return none
+            }
+            match *object {
+                Object(database, _, schema, table) => some(mssql.MaintainTarget { scope: mssql.MaintainScope.Index, database, schema, object: table, index: name })
+                _ => none
+            }
+        }
+        _ => none
+    }
+}
+
+/// The Maintenance item of the database, table, view or index at `path`, or nothing for any other object.
+pub fn tree_mssql_maintain_entries(path: core.Path) -> TreeMenuEntry[] {
+    match tree_mssql_maintain_target(path) {
+        some(_) => [tree_entry_tool(tree_mssql_maintain_label, "wrench", tree_mssql_maintain_opened)]
+        none => []
+    }
+}
+
+/// The title of the form that maintains `target`.
+pub fn tree_mssql_maintain_title(target: mssql.MaintainTarget) -> str {
+    match target.scope {
+        Database => "Maintain {target.database}"
+        Table => "Maintain {target.schema}.{target.object}"
+        Index => "Maintain {target.index}"
+    }
+}
+
+/// The statement for `operation` on `target` with the fields in `input`, or why `input` cannot make one.
+pub fn tree_mssql_maintain_plan(server: mssql.MaintainServer, target: mssql.MaintainTarget, operation: mssql.MaintainOperation, input: mssql.MaintainInput) -> TreeMssqlMaintainPlan {
+    let sql = mssql.maintain_statement(server, target, operation, input) catch {
+        Message(reason) => return TreeMssqlMaintainPlan { problem: reason }
+    }
+    TreeMssqlMaintainPlan { sql: some(sql) }
+}
+
+fn tree_mssql_maintain_input(fields: TreeMssqlMaintainFields) -> mssql.MaintainInput {
+    mssql.MaintainInput {
+        no_info_messages: ui.get(fields.no_info)
+        all_error_messages: ui.get(fields.all_errors)
+        physical_only: ui.get(fields.physical)
+        data_purity: ui.get(fields.purity)
+        extended_logical: ui.get(fields.extended)
+        scan: ui.get(fields.scan)
+        sample_percent: ui.get(fields.sample)
+        fill_factor: ui.get(fields.fill)
+        sort_in_tempdb: ui.get(fields.sort)
+        max_dop: ui.get(fields.dop)
+        online: ui.get(fields.online)
+        compression: ui.get(fields.compression)
+        lob_compaction: ui.get(fields.lob)
+        fragmentation: ui.get(fields.fragmentation)
+        minimum_pages: ui.get(fields.pages)
+    }
+}
+
+fn tree_mssql_maintain_planned(context: mssql.MaintainContext, target: mssql.MaintainTarget, fields: TreeMssqlMaintainFields) -> TreeMssqlMaintainPlan {
+    tree_mssql_maintain_plan(context.server, target, ui.get(fields.operation), tree_mssql_maintain_input(fields))
+}
+
+fn tree_mssql_maintain_saved(state: ui.Signal[Shell], server: str, context: mssql.MaintainContext, target: mssql.MaintainTarget, fields: TreeMssqlMaintainFields) -> fn() {
+    fn() {
+        let cx = ui.get(state).host.context ?? return
+        let plan = tree_mssql_maintain_planned(context, target, fields)
+        let sql = plan.sql ?? return
+        ui.close_overlay(cx, tree_mssql_maintain_dialog_id)
+        tree_query_opened_with(state, server, some(target.database), sql, true)
+    }
+}
+
+fn tree_mssql_maintain_segments(look: islands.Theme, scope: mssql.MaintainScope, operation: ui.Signal[mssql.MaintainOperation]) -> ui.Element {
+    var segments: ui.Element[] = []
+    for each in mssql.maintain_operations(scope) {
+        let label = mssql.maintain_operation_label(each)
+        let chosen = fn() { ui.set(operation, each) }
+        segments.push(islands.segment(look, "mssql-maintenance-{text.lower(label)}", label, ui.get(operation) == each, chosen))
+    }
+    islands.segmented(look, segments)
+}
+
+fn tree_mssql_maintain_boxes(boxes: ui.Element[]) -> ui.Element {
+    ui.row(ui.div()).flex_wrap().gap(islands.step(3.0)).children(boxes)
+}
+
+fn tree_mssql_maintain_check(look: islands.Theme, context: mssql.MaintainContext, fields: TreeMssqlMaintainFields) -> ui.Element[] {
+    var boxes = [tree_admin_toggle(look, "mssql-maintenance-no-info", "No info messages", fields.no_info), tree_admin_toggle(look, "mssql-maintenance-all-errors", "All error messages", fields.all_errors), tree_admin_toggle(look, "mssql-maintenance-physical", "Physical only", fields.physical)]
+    if !ui.get(fields.physical) {
+        boxes.push(tree_admin_toggle(look, "mssql-maintenance-purity", "Data purity", fields.purity))
+        if context.server.extended_checks {
+            boxes.push(tree_admin_toggle(look, "mssql-maintenance-extended", "Extended logical checks", fields.extended))
+        }
+    }
+    [tree_mssql_maintain_boxes(boxes)]
+}
+
+fn tree_mssql_maintain_scans(look: islands.Theme, fields: TreeMssqlMaintainFields) -> ui.Element {
+    var segments: ui.Element[] = []
+    let scans = [mssql.MaintainScan.Default, mssql.MaintainScan.Full, mssql.MaintainScan.Sample]
+    let labels = ["Server decides", "Full scan", "Sample"]
+    for at, each in scans {
+        let chosen = fn() { ui.set(fields.scan, each) }
+        segments.push(islands.segment(look, "mssql-maintenance-scan-{at}", labels[at], ui.get(fields.scan) == each, chosen))
+    }
+    ui.row(ui.div()).items_center().gap(islands.step(2.0)).child(islands.form_caption(look, "Read")).child(islands.segmented(look, segments))
+}
+
+fn tree_mssql_maintain_statistics(look: islands.Theme, tree_mssql_maintain_fields: TreeMssqlMaintainFields) -> ui.Element[] {
+    var fields = [tree_mssql_maintain_scans(look, tree_mssql_maintain_fields)]
+    if ui.get(tree_mssql_maintain_fields.scan) == mssql.MaintainScan.Sample {
+        fields.push(tree_admin_input(look, "mssql-maintenance-sample", "Percent of rows to sample", "10", tree_mssql_maintain_fields.sample))
+    }
+    fields
+}
+
+fn tree_mssql_maintain_compressions(look: islands.Theme, context: mssql.MaintainContext, fields: TreeMssqlMaintainFields) -> ui.Element {
+    var segments = [islands.segment(look, "mssql-maintenance-compression-keep", "Unchanged", ui.get(fields.compression) == "", fn() { ui.set(fields.compression, "") })]
+    for each in mssql.maintain_compressions(context.server.columnstore) {
+        let chosen = fn() { ui.set(fields.compression, each) }
+        segments.push(islands.segment(look, "mssql-maintenance-compression-{text.lower(each)}", each, ui.get(fields.compression) == each, chosen))
+    }
+    ui.row(ui.div()).items_center().gap(islands.step(2.0)).child(islands.form_caption(look, "Data compression")).child(islands.segmented(look, segments))
+}
+
+fn tree_mssql_maintain_threshold(look: islands.Theme, fields: TreeMssqlMaintainFields) -> ui.Element {
+    tree_admin_row([
+        tree_admin_input(look, "mssql-maintenance-fragmentation", "Fragmentation of at least (%)", "30 to rebuild, 10 to reorganize, 0 for every index", fields.fragmentation),
+        tree_admin_input(look, "mssql-maintenance-pages", "Pages of at least", "1000", fields.pages),
+    ])
+}
+
+fn tree_mssql_maintain_rebuild(look: islands.Theme, context: mssql.MaintainContext, target: mssql.MaintainTarget, tree_mssql_maintain_fields: TreeMssqlMaintainFields) -> ui.Element[] {
+    var fields = [tree_admin_row([tree_admin_input(look, "mssql-maintenance-fill", "Fill factor", "1 to 100 (optional)", tree_mssql_maintain_fields.fill), tree_admin_input(look, "mssql-maintenance-dop", "Max degree of parallelism", "0 to use every processor (optional)", tree_mssql_maintain_fields.dop)])]
+    var boxes = [tree_admin_toggle(look, "mssql-maintenance-sort", "Sort in tempdb", tree_mssql_maintain_fields.sort)]
+    if target.scope != mssql.MaintainScope.Database && context.server.online_indexes {
+        boxes.push(tree_admin_toggle(look, "mssql-maintenance-online", "Online", tree_mssql_maintain_fields.online))
+    }
+    fields.push(tree_mssql_maintain_boxes(boxes))
+    if target.scope == mssql.MaintainScope.Index {
+        fields.push(tree_mssql_maintain_compressions(look, context, tree_mssql_maintain_fields))
+    }
+    if target.scope == mssql.MaintainScope.Database {
+        fields.push(tree_mssql_maintain_threshold(look, tree_mssql_maintain_fields))
+    }
+    fields
+}
+
+fn tree_mssql_maintain_reorganize(look: islands.Theme, target: mssql.MaintainTarget, tree_mssql_maintain_fields: TreeMssqlMaintainFields) -> ui.Element[] {
+    var fields = [tree_mssql_maintain_boxes([tree_admin_toggle(look, "mssql-maintenance-lob", "Compact large objects", tree_mssql_maintain_fields.lob)])]
+    if target.scope == mssql.MaintainScope.Database {
+        fields.push(tree_mssql_maintain_threshold(look, tree_mssql_maintain_fields))
+    }
+    fields
+}
+
+fn tree_mssql_maintain_options(look: islands.Theme, context: mssql.MaintainContext, target: mssql.MaintainTarget, fields: TreeMssqlMaintainFields) -> ui.Element[] {
+    match ui.get(fields.operation) {
+        Check => tree_mssql_maintain_check(look, context, fields)
+        Statistics => tree_mssql_maintain_statistics(look, fields)
+        Rebuild => tree_mssql_maintain_rebuild(look, context, target, fields)
+        Reorganize => tree_mssql_maintain_reorganize(look, target, fields)
+    }
+}
+
+fn tree_mssql_maintain_card(cx: ui.Context, look: islands.Theme, context: mssql.MaintainContext, target: mssql.MaintainTarget, tree_mssql_maintain_fields: TreeMssqlMaintainFields, save: fn()) -> ui.Element {
+    let plan = tree_mssql_maintain_planned(context, target, tree_mssql_maintain_fields)
+    let ready = plan.sql != none
+    let preview = plan.sql ?? "-- {plan.problem}"
+    let card = islands.FormCard { id: tree_mssql_maintain_dialog_id, title: tree_mssql_maintain_title(target), verb: "Run", verb_id: "dialog-save", ready, preview }
+    var fields = [tree_mssql_maintain_segments(look, target.scope, tree_mssql_maintain_fields.operation)]
+    for each in tree_mssql_maintain_options(look, context, target, tree_mssql_maintain_fields) {
+        fields.push(each)
+    }
+    fields.push(islands.form_note(look, tree_mssql_maintain_note))
+    islands.form_card(cx, look, card, fields, save, dialog_kept).focusable()
+}
+
+fn tree_mssql_maintain_fields_new(cx: ui.Context, target: mssql.MaintainTarget) -> TreeMssqlMaintainFields {
+    let first = mssql.maintain_operations(target.scope)[0]
+    let defaults = mssql.MaintainInput {}
+    TreeMssqlMaintainFields {
+        operation: ui.signal(cx, first)
+        no_info: ui.signal(cx, defaults.no_info_messages)
+        all_errors: ui.signal(cx, defaults.all_error_messages)
+        physical: ui.signal(cx, defaults.physical_only)
+        purity: ui.signal(cx, defaults.data_purity)
+        extended: ui.signal(cx, defaults.extended_logical)
+        scan: ui.signal(cx, defaults.scan)
+        sample: ui.signal(cx, defaults.sample_percent)
+        fill: ui.signal(cx, defaults.fill_factor)
+        dop: ui.signal(cx, defaults.max_dop)
+        sort: ui.signal(cx, defaults.sort_in_tempdb)
+        online: ui.signal(cx, defaults.online)
+        compression: ui.signal(cx, defaults.compression)
+        lob: ui.signal(cx, defaults.lob_compaction)
+        fragmentation: ui.signal(cx, defaults.fragmentation)
+        pages: ui.signal(cx, defaults.minimum_pages)
+    }
+}
+
+/// Opens the form that picks a maintenance for `target` and its options, from what the server answered, and opens the statement it builds in a query tab on the target's database and runs it.
+pub fn tree_mssql_maintain_shown(state: ui.Signal[Shell], subject: TreeSubject, target: mssql.MaintainTarget, context: mssql.MaintainContext) {
+    let cx = ui.get(state).host.context ?? return
+    let _ = tree_form_asked(state)
+    let fields = tree_mssql_maintain_fields_new(cx, target)
+    let save = tree_mssql_maintain_saved(state, subject.server, context, target, fields)
+    tree_admin_shown(state, tree_mssql_maintain_dialog_id, "", fn(host: ui.Context, look: islands.Theme) -> ui.Element { tree_mssql_maintain_card(host, look, context, target, fields, save) })
+}
+
+fn tree_mssql_maintain_gone(target: mssql.MaintainTarget) -> str {
+    match target.scope {
+        Database => "{target.database} no longer exists"
+        Table => "{target.object} no longer exists"
+        Index => "{target.index} no longer exists"
+    }
+}
+
+fn tree_mssql_maintain_failed(state: ui.Signal[Shell], reason: str) {
+    ui.update(state, fn(shell: Shell) -> Shell { tree_failure_reported(shell, reason) })
+}
+
+/// Opens the maintenance form for `target` from what the server answered, or reports why it cannot: a failed read, an object that is gone, or a view with no index. An answer is dropped when another form was asked for or opened since `ticket` was given.
+pub fn tree_mssql_maintain_loaded(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path, target: mssql.MaintainTarget, ticket: i64, answer: core.Answer[core.Table]) {
+    if !tree_form_awaited(state, ticket) {
+        return
+    }
+    match answer.failure {
+        some(reason) => return tree_mssql_maintain_failed(state, reason)
+        none => {}
+    }
+    let table = answer.value ?? return
+    let context = mssql.maintain_context_read(table) ?? return tree_mssql_maintain_failed(state, tree_mssql_maintain_gone(target))
+    if !context.present {
+        return tree_mssql_maintain_failed(state, tree_mssql_maintain_gone(target))
+    }
+    if target.scope == mssql.MaintainScope.Table && !context.indexed && tree_mssql_maintain_is_view(path) {
+        return tree_mssql_maintain_failed(state, "{target.object} has no index, so there is nothing to maintain")
+    }
+    tree_mssql_maintain_shown(state, subject, target, context)
+}
+
+fn tree_mssql_maintain_is_view(path: core.Path) -> bool {
+    match path {
+        Object(_, folder, _, _) => folder == core.Folder.Views
+        _ => false
+    }
+}
+
+/// Reads the server's edition and version and whether the object at `path` is still there off the window thread, then opens its maintenance form.
+pub fn tree_mssql_maintain_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let target = tree_mssql_maintain_target(path) ?? return
+    let sql = mssql.maintain_context_query(target)
+    let ticket = tree_form_asked(state)
+    let work = fn(link: *EngineLink) -> core.Answer[core.Table] { engine_table(link, "", sql) }
+    let done = fn(answer: core.Answer[core.Table]) { tree_mssql_maintain_loaded(state, subject, path, target, ticket, answer) }
+    tree_sql(state, subject.server, work, done)
+}

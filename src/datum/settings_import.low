@@ -1,0 +1,186 @@
+import app
+import profiles
+import std/os
+import std/text
+import std/ui
+import win32
+
+const ads_name: str = "Azure Data Studio"
+const pgadmin_name: str = "pgAdmin"
+const pgadmin_file: str = "servers.json"
+const pgadmin_import_label: str = "Import"
+const ads_missing_folder: str = "Windows did not report an application data folder, so Azure Data Studio's settings cannot be found."
+const ads_started: str = "Importing from Azure Data Studio…"
+const store_missing: str = "The saved connections are not loaded."
+
+struct ImportRead {
+    offer: profiles.Import? = none
+    failure: str = ""
+}
+
+struct ImportApplied {
+    list: ServerList
+    message: str
+}
+
+pub fn plural(count: i64, noun: str) -> str {
+    var ending = "s"
+    if count == 1 {
+        ending = ""
+    }
+    "{grouped(u64(count))} {noun}{ending}"
+}
+
+fn import_left_out(offered: i64, added: i64, unsupported: i64) -> str {
+    var reasons: str[] = []
+    if offered - added > 0 {
+        reasons.push("{offered - added} already in Datum")
+    }
+    if unsupported > 0 {
+        reasons.push("{unsupported} with a sign-in or provider Datum does not support")
+    }
+    if reasons.len == 0 {
+        return ""
+    }
+    if reasons.len == 1 {
+        return " Left out {reasons[0]}."
+    }
+    let last = reasons[reasons.len - 1]
+    let first = text.join(reasons[0..reasons.len - 1], ", ")
+    " Left out {first} and {last}."
+}
+
+fn import_without_password(count: i64) -> str {
+    match count {
+        0 => ""
+        1 => " 1 has no saved password; edit it to add one."
+        _ => " {count} have no saved password; edit them to add one."
+    }
+}
+
+fn import_message(counts: profiles.ImportCounts, groups: i64, offer: profiles.Import, source: str) -> str {
+    let imported = "Imported {plural(counts.added, "connection")} and {plural(groups, "group")} from {source}."
+    let left_out = import_left_out(offer.connections.len, counts.added, offer.unsupported)
+    "{imported}{left_out}{import_without_password(counts.without_password)}"
+}
+
+fn import_applied(list: ServerList, offer: profiles.Import, source: str) -> ImportApplied {
+    var store = list.store ?? return ImportApplied { list, message: store_missing }
+    let groups_before = store.groups.len
+    let counts = profiles.profiles_import(mut store, offer.connections, offer.groups) catch {
+        error => return ImportApplied { list: list_stored(list, store, none), message: "The import stopped: {profiles.failure_text(error)}" }
+    }
+    let next = list_stored(list, store, none)
+    ImportApplied { list: next, message: import_message(counts, store.groups.len - groups_before, offer, source) }
+}
+
+fn settings_import_finished(state: ui.Signal[Shell], source: str, read: ImportRead) {
+    match read.offer {
+        some(offer) => {
+            ui.update(state, fn(shell: Shell) -> Shell {
+                let applied = import_applied(shell.servers, offer, source)
+                settings_failed(with_servers(shell, applied.list), some(applied.message))
+            })
+        }
+        none => settings_said(state, read.failure)
+    }
+}
+
+fn settings_import_job(post: ui.Handle, state: ui.Signal[Shell], source: str, read: fn() -> ImportRead) {
+    let found = read()
+    ui.post(post, fn() { settings_import_finished(state, source, found) })
+}
+
+fn settings_import_run(state: ui.Signal[Shell], source: str, read: fn() -> ImportRead) {
+    match ui.get(state).host.post {
+        some(post) => {
+            spawn settings_import_job(post, state, source, read)
+        }
+        none => settings_import_finished(state, source, read())
+    }
+}
+
+fn import_refused(error: app.SettingsError) -> ImportRead {
+    ImportRead { failure: profiles.failure_text(error) }
+}
+
+fn ads_read(path: str, credentials: fn() -> profiles.AdsCredentials ! app.SettingsError) -> ImportRead {
+    let held = credentials() catch { error => return import_refused(error) }
+    let offer = profiles.ads_import_file(path, held) catch { error => return import_refused(error) }
+    ImportRead { offer: some(offer) }
+}
+
+fn settings_ads_native_credentials() -> profiles.AdsCredentials ! app.SettingsError {
+    profiles.ads_credentials_native()?
+}
+
+fn settings_import_ads_from(state: ui.Signal[Shell], path: str, credentials: fn() -> profiles.AdsCredentials ! app.SettingsError) {
+    settings_said(state, ads_started)
+    settings_import_run(state, ads_name, fn() -> ImportRead { ads_read(path, credentials) })
+}
+
+pub fn settings_import_ads_clicked(state: ui.Signal[Shell]) -> fn() {
+    fn() {
+        let path = profiles.ads_settings_path() ?? {
+            settings_said(state, ads_missing_folder)
+            return
+        }
+        settings_import_ads_from(state, path, settings_ads_native_credentials)
+    }
+}
+
+fn pgadmin_read(path: str) -> ImportRead {
+    let offer = profiles.pgadmin_import_file(path) catch { error => return import_refused(error) }
+    ImportRead { offer: some(offer) }
+}
+
+fn settings_import_pgadmin_chosen(state: ui.Signal[Shell]) -> fn(str[]) {
+    fn(paths: str[]) {
+        let path = paths[0]
+        settings_import_run(state, pgadmin_name, fn() -> ImportRead { pgadmin_read(path) })
+    }
+}
+
+pub fn settings_import_pgadmin_clicked(state: ui.Signal[Shell]) -> fn() {
+    fn() {
+        let request = PathsRequest { label: pgadmin_import_label, folders: false, multiple: false }
+        prompts_ask_paths(state, request, settings_import_pgadmin_chosen(state), fn(message: str) { settings_said(state, message) })
+    }
+}
+
+fn pgadmin_exported_message(path: str, count: i64) -> str {
+    "Exported {plural(count, "Postgres connection")} to {path} for pgAdmin's Import/Export Servers. Passwords are not exported."
+}
+
+fn pgadmin_export_message(items: profiles.Profile[], path: str) -> str {
+    let count = profiles.pgadmin_export_file(items, path) catch { error => return profiles.failure_text(error) }
+    pgadmin_exported_message(path, count)
+}
+
+fn settings_export_job(post: ui.Handle, state: ui.Signal[Shell], items: profiles.Profile[], path: str) {
+    let message = pgadmin_export_message(items, path)
+    ui.post(post, fn() { settings_said(state, message) })
+}
+
+fn settings_export_chosen(state: ui.Signal[Shell]) -> fn(str) {
+    fn(path: str) {
+        let items = ui.get(state).servers.items
+        match ui.get(state).host.post {
+            some(post) => {
+                spawn settings_export_job(post, state, items, path)
+            }
+            none => settings_said(state, pgadmin_export_message(items, path))
+        }
+    }
+}
+
+fn settings_export_folder() -> str {
+    win32.documents_folder() ?? os.home_dir() ?? ""
+}
+
+pub fn settings_export_pgadmin_clicked(state: ui.Signal[Shell]) -> fn() {
+    fn() {
+        let request = NewPathRequest { directory: settings_export_folder(), name: pgadmin_file }
+        prompts_ask_new_path(state, request, settings_export_chosen(state), fn(message: str) { settings_said(state, message) })
+    }
+}

@@ -1,0 +1,170 @@
+import std/testing
+import std/text
+
+fn caret(offset: i64) -> Selection {
+    Selection { anchor: offset, head: offset }
+}
+
+fn typed(mut history: History, at: i64, value: str) {
+    let after = at + text.char_count(value)
+    record(mut history, Edit { start: at, removed: "", inserted: value }, caret(at), caret(after))
+}
+
+fn insertion_at(start: i64) -> Edit {
+    Edit { start, removed: "", inserted: "x" }
+}
+
+fn erasure(start: i64, value: str) -> Edit {
+    Edit { start, removed: value, inserted: "" }
+}
+
+fn undone(t: *testing.T, mut history: History) -> Change {
+    match undo(mut history) {
+        some(change) => change
+        none => {
+            t.fatal("one step to undo")
+            Change { edits: [], selections: [caret(0)] }
+        }
+    }
+}
+
+fn can_undo(mut history: History) -> bool {
+    undo(mut history) != none
+}
+
+fn test_typing_merges_into_one_step_that_undoes_and_redoes_whole(t: *testing.T) {
+    var history = History {}
+    typed(mut history, 0, "a")
+    typed(mut history, 1, "b")
+    typed(mut history, 2, "c")
+    let change = undone(t, mut history)
+    t.equal_slice(change.edits, [erasure(2, "c"), erasure(1, "b"), erasure(0, "a")])
+    t.equal_slice(change.selections, [caret(0)])
+    t.is_false(can_undo(mut history))
+    let redone = redo(mut history) ?? Change { edits: [], selections: [caret(-1)] }
+    t.equal(redone.edits.len, 3)
+    t.equal_slice(redone.selections, [caret(3)])
+}
+
+fn test_a_moved_caret_a_newline_or_a_save_starts_a_new_step(t: *testing.T) {
+    var history = History {}
+    typed(mut history, 0, "a")
+    typed(mut history, 5, "b")
+    typed(mut history, 6, "\r\n")
+    typed(mut history, 8, "c")
+    let point = checkpoint(mut history)
+    typed(mut history, 9, "d")
+    var steps = 0
+    for can_undo(mut history) {
+        steps += 1
+    }
+    t.equal(steps, 5)
+    t.is_true(point != none)
+}
+
+fn test_typing_at_several_cursors_merges_into_one_step(t: *testing.T) {
+    var history = History {}
+    record_step(mut history, [insertion_at(4), insertion_at(0)], [caret(0), caret(4)], [caret(1), caret(6)])
+    record_step(mut history, [insertion_at(6), insertion_at(1)], [caret(1), caret(6)], [caret(2), caret(8)])
+    let change = undone(t, mut history)
+    t.equal_slice(change.edits, [erasure(0, "xx"), erasure(4, "xx")])
+    t.equal_slice(change.selections, [caret(0), caret(4)])
+    t.is_false(can_undo(mut history))
+    let redone = redo(mut history) ?? Change { edits: [], selections: [caret(-1)] }
+    t.equal_slice(redone.selections, [caret(2), caret(8)])
+}
+
+fn test_erasing_at_several_cursors_merges_into_one_step(t: *testing.T) {
+    var history = History {}
+    record_step(mut history, [erasure(5, "d"), erasure(1, "b")], [caret(2), caret(6)], [caret(1), caret(4)])
+    record_step(mut history, [erasure(3, "c"), erasure(0, "a")], [caret(1), caret(4)], [caret(0), caret(2)])
+    let change = undone(t, mut history)
+    t.equal_slice(change.edits, [
+        Edit { start: 0, removed: "", inserted: "ab" },
+        Edit { start: 4, removed: "", inserted: "cd" },
+    ])
+    t.equal_slice(change.selections, [caret(2), caret(6)])
+    t.is_false(can_undo(mut history))
+}
+
+fn test_replacements_never_merge(t: *testing.T) {
+    var history = History {}
+    record_replacement(mut history, [erasure(4, "b"), erasure(1, "b")], [caret(0)], [caret(0)])
+    record_replacement(mut history, [erasure(3, "c"), erasure(1, "c")], [caret(0)], [caret(0)])
+    t.is_true(can_undo(mut history))
+    t.is_true(can_undo(mut history))
+    t.is_false(can_undo(mut history))
+}
+
+fn test_typing_at_cursors_that_moved_starts_a_new_step(t: *testing.T) {
+    var history = History {}
+    record_step(mut history, [insertion_at(4), insertion_at(0)], [caret(0), caret(4)], [caret(1), caret(6)])
+    record_step(mut history, [insertion_at(7), insertion_at(1)], [caret(1), caret(6)], [caret(2), caret(8)])
+    t.is_true(can_undo(mut history))
+    t.is_true(can_undo(mut history))
+    t.is_false(can_undo(mut history))
+}
+
+fn test_typing_after_the_cursors_changed_starts_a_new_step(t: *testing.T) {
+    var history = History {}
+    record_step(mut history, [insertion_at(4), insertion_at(0)], [caret(0), caret(4)], [caret(1), caret(6)])
+    record_step(mut history, [insertion_at(6), insertion_at(1)], [caret(1)], [caret(2), caret(8)])
+    t.is_true(can_undo(mut history))
+    t.is_true(can_undo(mut history))
+    t.is_false(can_undo(mut history))
+}
+
+fn test_typing_over_a_selection_undoes_as_one_step(t: *testing.T) {
+    var history = History {}
+    let selected = Selection { anchor: 0, head: 1 }
+    record(mut history, Edit { start: 0, removed: "a", inserted: "c" }, selected, caret(1))
+    typed(mut history, 1, "o")
+    typed(mut history, 2, "l")
+    let change = undone(t, mut history)
+    t.equal(change.edits.len, 3)
+    t.equal_slice(change.selections, [selected])
+    t.is_false(can_undo(mut history))
+}
+
+fn test_undoing_back_to_the_save_is_clean_and_a_new_edit_after_undo_drops_redo(t: *testing.T) {
+    var history = History {}
+    t.is_true(is_saved(history))
+    typed(mut history, 0, "a")
+    let point = checkpoint(mut history)
+    mark_saved(mut history, point)
+    typed(mut history, 1, "b")
+    t.is_false(is_saved(history))
+    t.is_true(can_undo(mut history))
+    t.is_true(is_saved(history))
+    t.is_true(can_undo(mut history))
+    t.is_false(is_saved(history))
+    typed(mut history, 0, "x")
+    t.is_true(redo(mut history) == none)
+}
+
+fn test_forgetting_keeps_a_dirty_buffer_dirty_and_a_clean_one_clean(t: *testing.T) {
+    var history = History {}
+    typed(mut history, 0, "a")
+    forget(mut history)
+    t.is_false(is_saved(history))
+    t.equal(history_step(history), 0)
+    var clean = History {}
+    typed(mut clean, 0, "a")
+    let point = checkpoint(mut clean)
+    mark_saved(mut clean, point)
+    forget(mut clean)
+    t.is_true(is_saved(clean))
+}
+
+fn test_a_history_marked_unsaved_is_not_saved_until_marked_saved_again(t: *testing.T) {
+    var history = new_history()
+    t.is_true(is_saved(history))
+    mark_unsaved(mut history)
+    t.is_false(is_saved(history))
+    typed(mut history, 0, "a")
+    t.is_false(is_saved(history))
+    undone(t, mut history)
+    t.is_false(is_saved(history))
+    mark_saved(mut history, checkpoint(mut history))
+    t.is_true(is_saved(history))
+}

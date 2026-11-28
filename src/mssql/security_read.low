@@ -1,0 +1,184 @@
+import std/text
+
+const security_login_types: str = "'S', 'U', 'G', 'E', 'X'"
+const security_user_types: str = "'S', 'U', 'G', 'E', 'X', 'C', 'K'"
+/// The user a database's owner is, whatever the owner's login is called.
+pub const security_database_owner: str = "dbo"
+const security_reserved_users: str = "N'dbo', N'sys', N'INFORMATION_SCHEMA'"
+const security_database_filter: str = "d.state = 0 AND HAS_DBACCESS(d.name) = 1"
+
+enum SecurityPiece {
+    Sql(sql: str)
+    DatabaseIdentifier
+    DatabaseLiteral
+}
+
+fn security_piece_expression(piece: SecurityPiece) -> str {
+    match piece {
+        Sql(sql) => literal(sql)
+        DatabaseIdentifier => "QUOTENAME(d.name)"
+        DatabaseLiteral => "N'N' + QUOTENAME(d.name, '''')"
+    }
+}
+
+fn security_across_databases(pieces: SecurityPiece[], order: str) -> str {
+    var parts: str[] = ["CAST(N' UNION ALL ' AS nvarchar(max))"]
+    for piece in pieces {
+        parts.push(security_piece_expression(piece))
+    }
+    let joined = text.join(parts, " + ")
+    let gathered = "STUFF((SELECT {joined} FROM sys.databases d WHERE {security_database_filter} ORDER BY d.name FOR XML PATH(N''), TYPE).value(N'.', N'nvarchar(max)'), 1, 11, N'')"
+    "DECLARE @sql nvarchar(max) = {gathered};\nSET @sql = @sql + N' ORDER BY {order}';\nEXEC sys.sp_executesql @sql"
+}
+
+/// The databases that are online and open to the connection: one column, the name.
+pub fn security_databases_statement() -> str {
+    "SELECT d.name FROM sys.databases d WHERE {security_database_filter} ORDER BY d.name"
+}
+
+/// The logins that can be chosen for a member or a user: name, type and whether it is `sa`, which is the login with SID 0x01 whatever it is called.
+pub fn security_logins_statement() -> str {
+    "SELECT p.name, p.type, CASE WHEN p.sid = 0x01 THEN 1 ELSE 0 END FROM sys.server_principals p WHERE p.type IN ({security_login_types}) AND p.name NOT LIKE N'##%' ORDER BY p.name"
+}
+
+/// The server roles that take members: name and whether it is fixed. `public` takes none.
+pub const security_server_roles_statement: str = "SELECT p.name, CAST(p.is_fixed_role AS int) FROM sys.server_principals p WHERE p.type = 'R' AND p.name <> N'public' ORDER BY p.is_fixed_role DESC, p.name"
+
+/// The database roles that take members in each open database: database, role and whether it is fixed. `public` takes none.
+pub fn security_database_roles_statement() -> str {
+    let pieces = [
+        SecurityPiece.Sql("SELECT "),
+        SecurityPiece.DatabaseLiteral,
+        SecurityPiece.Sql(" AS d, p.name COLLATE DATABASE_DEFAULT AS r, CAST(p.is_fixed_role AS int) AS f FROM "),
+        SecurityPiece.DatabaseIdentifier,
+        SecurityPiece.Sql(".sys.database_principals p WHERE p.type = 'R' AND p.name <> N'public'"),
+    ]
+    security_across_databases(pieces, "1, 3 DESC, 2")
+}
+
+/// What the login called `name` is: name, type, disabled, default database, default language, password policy, password expiration and whether it is `sa`. A login that does not exist answers no row.
+pub fn security_login_statement(name: str) -> str {
+    "SELECT p.name, p.type, CAST(p.is_disabled AS int), ISNULL(p.default_database_name, N''), ISNULL(p.default_language_name, N''), ISNULL(CAST(l.is_policy_checked AS int), 0), ISNULL(CAST(l.is_expiration_checked AS int), 0), CASE WHEN p.sid = 0x01 THEN 1 ELSE 0 END FROM sys.server_principals p LEFT JOIN sys.sql_logins l ON l.principal_id = p.principal_id WHERE p.name = {literal(name)} AND p.type IN ({security_login_types})"
+}
+
+/// The server roles the login called `name` belongs to.
+pub fn security_login_roles_statement(name: str) -> str {
+    "SELECT r.name FROM sys.server_role_members m JOIN sys.server_principals r ON r.principal_id = m.role_principal_id JOIN sys.server_principals p ON p.principal_id = m.member_principal_id WHERE p.name = {literal(name)} ORDER BY r.name"
+}
+
+/// The users the login called `name` has in each open database, matched by SID, with the database roles of each: database, user, role and whether the user is `dbo`, which is what a login that owns the database maps to. The role is blank for a user in none.
+pub fn security_login_mappings_statement(name: str) -> str {
+    let owner = "CAST(CASE WHEN u.principal_id = 1 THEN 1 ELSE 0 END AS int) AS o"
+    let pieces = [
+        SecurityPiece.Sql("SELECT "),
+        SecurityPiece.DatabaseLiteral,
+        SecurityPiece.Sql(" AS d, u.name COLLATE DATABASE_DEFAULT AS u, r.name COLLATE DATABASE_DEFAULT AS r, {owner} FROM "),
+        SecurityPiece.DatabaseIdentifier,
+        SecurityPiece.Sql(".sys.database_principals u LEFT JOIN "),
+        SecurityPiece.DatabaseIdentifier,
+        SecurityPiece.Sql(".sys.database_role_members m ON m.member_principal_id = u.principal_id LEFT JOIN "),
+        SecurityPiece.DatabaseIdentifier,
+        SecurityPiece.Sql(".sys.database_principals r ON r.principal_id = m.role_principal_id WHERE u.type IN ({security_login_types}) AND u.sid = (SELECT sid FROM sys.server_principals WHERE name = {literal(name)} AND type IN ({security_login_types}))"),
+    ]
+    security_across_databases(pieces, "1, 2, 3")
+}
+
+/// The server role called `name`: name, owner and whether it is fixed. A role that does not exist answers no row.
+pub fn security_server_role_statement(name: str) -> str {
+    "SELECT r.name, ISNULL(o.name, N''), CAST(r.is_fixed_role AS int) FROM sys.server_principals r LEFT JOIN sys.server_principals o ON o.principal_id = r.owning_principal_id WHERE r.type = 'R' AND r.name = {literal(name)}"
+}
+
+/// The members of the server role called `name`.
+pub fn security_server_role_members_statement(name: str) -> str {
+    "SELECT m.name FROM sys.server_role_members rm JOIN sys.server_principals r ON r.principal_id = rm.role_principal_id JOIN sys.server_principals m ON m.principal_id = rm.member_principal_id WHERE r.name = {literal(name)} ORDER BY m.name"
+}
+
+/// The schemas of `database` that a user can own, with their owners: name and owner.
+pub fn security_schemas_statement(database: str) -> str {
+    let scope = identifier(database)
+    "SELECT s.name, ISNULL(p.name, N'') FROM {scope}.sys.schemas s LEFT JOIN {scope}.sys.database_principals p ON p.principal_id = s.principal_id WHERE s.schema_id < 16384 AND s.name NOT IN (N'sys', N'INFORMATION_SCHEMA') ORDER BY s.name"
+}
+
+/// The user called `name` in `database`: name, type, authentication type, default schema, the login it maps to and whether the login is missing.
+pub fn security_user_statement(database: str, name: str) -> str {
+    let scope = identifier(database)
+    "SELECT p.name, p.type, p.authentication_type, ISNULL(p.default_schema_name, N''), ISNULL(l.name, N''), CASE WHEN p.type IN ('S', 'U', 'G') AND p.authentication_type = 1 AND l.sid IS NULL THEN 1 ELSE 0 END FROM {scope}.sys.database_principals p LEFT JOIN sys.server_principals l ON l.sid = p.sid AND l.type IN ({security_login_types}) WHERE p.name = {literal(name)} AND p.type IN ({security_user_types})"
+}
+
+/// The schemas the principal called `name` owns in `database`.
+pub fn security_owned_schemas_statement(database: str, name: str) -> str {
+    let scope = identifier(database)
+    "SELECT s.name FROM {scope}.sys.schemas s JOIN {scope}.sys.database_principals p ON p.principal_id = s.principal_id WHERE p.name = {literal(name)} ORDER BY s.name"
+}
+
+/// The database roles the principal called `name` belongs to in `database`.
+pub fn security_member_roles_statement(database: str, name: str) -> str {
+    let scope = identifier(database)
+    "SELECT r.name FROM {scope}.sys.database_role_members m JOIN {scope}.sys.database_principals r ON r.principal_id = m.role_principal_id JOIN {scope}.sys.database_principals p ON p.principal_id = m.member_principal_id WHERE p.name = {literal(name)} ORDER BY r.name"
+}
+
+/// Whether `database` is contained: one value, 0 or 1 or 2, of `containment`.
+pub fn security_containment_statement(database: str) -> str {
+    "SELECT CAST(d.containment AS int) FROM sys.databases d WHERE d.name = {literal(database)}"
+}
+
+/// The database roles of `database` that take members: name and whether it is fixed. `public` takes none.
+pub fn security_roles_statement(database: str) -> str {
+    "SELECT p.name, CAST(p.is_fixed_role AS int) FROM {identifier(database)}.sys.database_principals p WHERE p.type = 'R' AND p.name <> N'public' ORDER BY p.is_fixed_role DESC, p.name"
+}
+
+/// The database role called `name` in `database`: name, owner and whether it is fixed. A role that does not exist answers no row.
+pub fn security_role_statement(database: str, name: str) -> str {
+    let scope = identifier(database)
+    "SELECT r.name, ISNULL(o.name, N''), CAST(r.is_fixed_role AS int) FROM {scope}.sys.database_principals r LEFT JOIN {scope}.sys.database_principals o ON o.principal_id = r.owning_principal_id WHERE r.type = 'R' AND r.name = {literal(name)}"
+}
+
+/// The members of the database role called `name` in `database`.
+pub fn security_role_members_statement(database: str, name: str) -> str {
+    let scope = identifier(database)
+    "SELECT p.name FROM {scope}.sys.database_role_members m JOIN {scope}.sys.database_principals r ON r.principal_id = m.role_principal_id JOIN {scope}.sys.database_principals p ON p.principal_id = m.member_principal_id WHERE r.name = {literal(name)} ORDER BY p.name"
+}
+
+/// The principals of `database` that can join a role: users, and database roles that are not fixed. Name only.
+pub fn security_role_candidates_statement(database: str) -> str {
+    let scope = identifier(database)
+    "SELECT p.name FROM {scope}.sys.database_principals p WHERE (p.type IN ({security_user_types}) AND p.name NOT IN ({security_reserved_users})) OR (p.type = 'R' AND p.is_fixed_role = 0 AND p.name <> N'public') ORDER BY p.name"
+}
+
+/// The securables of `kind` in `database` that permissions can be held on: schema and name, the schema blank for a schema.
+pub fn security_securables_statement(database: str, kind: SecurableKind) -> str {
+    let scope = identifier(database)
+    let objects = "SELECT s.name, o.name FROM {scope}.sys.objects o JOIN {scope}.sys.schemas s ON s.schema_id = o.schema_id WHERE o.is_ms_shipped = 0 AND o.type IN"
+    match kind {
+        Schema => "SELECT N'', s.name FROM {scope}.sys.schemas s WHERE s.schema_id < 16384 AND s.name NOT IN (N'sys', N'INFORMATION_SCHEMA') ORDER BY s.name"
+        Table => "{objects} ('U') ORDER BY 1, 2"
+        View => "{objects} ('V') ORDER BY 1, 2"
+        Procedure => "{objects} ('P', 'PC', 'RF') ORDER BY 1, 2"
+        Function => "{objects} ('FN', 'FS') ORDER BY 1, 2"
+        TableFunction => "{objects} ('IF', 'TF', 'FT') ORDER BY 1, 2"
+        Sequence => "{objects} ('SO') ORDER BY 1, 2"
+        Type => "SELECT s.name, t.name FROM {scope}.sys.types t JOIN {scope}.sys.schemas s ON s.schema_id = t.schema_id WHERE t.is_user_defined = 1 ORDER BY 1, 2"
+        _ => "SELECT N'', N'' WHERE 1 = 0"
+    }
+}
+
+/// The columns of the table or view `schema`.`name` in `database`, in order.
+pub fn security_columns_statement(database: str, schema: str, name: str) -> str {
+    let scope = identifier(database)
+    "SELECT c.name FROM {scope}.sys.columns c JOIN {scope}.sys.objects o ON o.object_id = c.object_id JOIN {scope}.sys.schemas s ON s.schema_id = o.schema_id WHERE s.name = {literal(schema)} AND o.name = {literal(name)} ORDER BY c.column_id"
+}
+
+/// What `grantee` holds on the securable: permission, state letter and column, the column blank for the whole securable.
+pub fn security_permissions_statement(securable: Securable, grantee: str) -> str {
+    let scope = identifier(securable.database)
+    let named = literal(grantee)
+    let qualified = "{scope}.{identifier(securable.schema)}.{identifier(securable.name)}"
+    let object_name = literal(qualified)
+    match securable.kind {
+        Server => "SELECT pe.permission_name, pe.state, N'' FROM sys.server_permissions pe JOIN sys.server_principals g ON g.principal_id = pe.grantee_principal_id WHERE g.name = {named} AND pe.class = 100 ORDER BY pe.permission_name"
+        Database => "SELECT pe.permission_name, pe.state, N'' FROM {scope}.sys.database_permissions pe JOIN {scope}.sys.database_principals g ON g.principal_id = pe.grantee_principal_id WHERE g.name = {named} AND pe.class = 0 ORDER BY pe.permission_name"
+        Schema => "SELECT pe.permission_name, pe.state, N'' FROM {scope}.sys.database_permissions pe JOIN {scope}.sys.database_principals g ON g.principal_id = pe.grantee_principal_id WHERE g.name = {named} AND pe.class = 3 AND pe.major_id = (SELECT s.schema_id FROM {scope}.sys.schemas s WHERE s.name = {literal(securable.name)}) ORDER BY pe.permission_name"
+        Type => "SELECT pe.permission_name, pe.state, N'' FROM {scope}.sys.database_permissions pe JOIN {scope}.sys.database_principals g ON g.principal_id = pe.grantee_principal_id WHERE g.name = {named} AND pe.class = 6 AND pe.major_id = (SELECT t.user_type_id FROM {scope}.sys.types t JOIN {scope}.sys.schemas s ON s.schema_id = t.schema_id WHERE s.name = {literal(securable.schema)} AND t.name = {literal(securable.name)}) ORDER BY pe.permission_name"
+        _ => "SELECT pe.permission_name, pe.state, ISNULL(c.name, N'') FROM {scope}.sys.database_permissions pe JOIN {scope}.sys.database_principals g ON g.principal_id = pe.grantee_principal_id LEFT JOIN {scope}.sys.columns c ON c.object_id = pe.major_id AND c.column_id = pe.minor_id AND pe.minor_id > 0 WHERE g.name = {named} AND pe.class = 1 AND pe.major_id = OBJECT_ID({object_name}) ORDER BY pe.permission_name, 3"
+    }
+}

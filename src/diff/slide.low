@@ -1,0 +1,282 @@
+const max_indent: i64 = 200
+const max_blanks: i64 = 20
+const max_sliding: i64 = 100
+const start_of_file_penalty: i64 = 1
+const end_of_file_penalty: i64 = 21
+const total_blank_weight: i64 = -30
+const post_blank_weight: i64 = 6
+const relative_indent_penalty: i64 = -4
+const relative_indent_with_blank_penalty: i64 = 10
+const relative_outdent_penalty: i64 = 24
+const relative_outdent_with_blank_penalty: i64 = 17
+const relative_dedent_penalty: i64 = 23
+const relative_dedent_with_blank_penalty: i64 = 17
+const indent_weight: i64 = 60
+const blank: i64 = -1
+
+fn indent_of(line: str) -> i64 {
+    var columns = 0
+    for at in 0..line.len {
+        match line[at] {
+            ' ' => { columns += 1 }
+            '\t' => { columns += 8 - columns % 8 }
+            '\n' => {}
+            '\r' => {}
+            _ => return columns
+        }
+        if columns >= max_indent {
+            return max_indent
+        }
+    }
+    blank
+}
+
+struct Group {
+    start: i64
+    end: i64
+}
+
+fn first_group(changed: bool[]) -> Group {
+    var end = 0
+    for end < changed.len && changed[end] {
+        end += 1
+    }
+    Group { start: 0, end }
+}
+
+fn is_empty(group: Group) -> bool {
+    group.start == group.end
+}
+
+fn next_group(mut group: Group, changed: bool[]) -> bool {
+    if group.end == changed.len {
+        return false
+    }
+    group.start = group.end + 1
+    group.end = group.start
+    for group.end < changed.len && changed[group.end] {
+        group.end += 1
+    }
+    true
+}
+
+fn previous_group(mut group: Group, changed: bool[]) -> bool {
+    if group.start == 0 {
+        return false
+    }
+    group.end = group.start - 1
+    group.start = group.end
+    for group.start > 0 && changed[group.start - 1] {
+        group.start -= 1
+    }
+    true
+}
+
+fn slide_down(mut group: Group, changed: bool[], tokens: i64[]) -> bool {
+    if group.end >= changed.len || tokens[group.start] != tokens[group.end] {
+        return false
+    }
+    changed[group.start] = false
+    changed[group.end] = true
+    group.start += 1
+    group.end += 1
+    for group.end < changed.len && changed[group.end] {
+        group.end += 1
+    }
+    true
+}
+
+fn slide_up(mut group: Group, changed: bool[], tokens: i64[]) -> bool {
+    if group.start == 0 || tokens[group.start - 1] != tokens[group.end - 1] {
+        return false
+    }
+    group.start -= 1
+    group.end -= 1
+    changed[group.start] = true
+    changed[group.end] = false
+    for group.start > 0 && changed[group.start - 1] {
+        group.start -= 1
+    }
+    true
+}
+
+struct Score {
+    effective_indent: i64 = 0
+    penalty: i64 = 0
+}
+
+fn add_split(mut score: Score, lines: str[], split: i64) {
+    let end_of_file = split >= lines.len
+    var indent = if end_of_file { blank } else { indent_of(lines[split]) }
+    var pre_blank = 0
+    var pre_indent = blank
+    var limit = split
+    if limit > lines.len {
+        limit = lines.len
+    }
+    var above = limit - 1
+    for above >= 0 {
+        pre_indent = indent_of(lines[above])
+        if pre_indent != blank {
+            break
+        }
+        pre_blank += 1
+        if pre_blank == max_blanks {
+            pre_indent = 0
+            break
+        }
+        above -= 1
+    }
+    var post_blank = 0
+    var post_indent = blank
+    for at in split + 1..lines.len {
+        post_indent = indent_of(lines[at])
+        if post_indent != blank {
+            break
+        }
+        post_blank += 1
+        if post_blank == max_blanks {
+            post_indent = 0
+            break
+        }
+    }
+    if pre_indent == blank && pre_blank == 0 {
+        score.penalty += start_of_file_penalty
+    }
+    if end_of_file {
+        score.penalty += end_of_file_penalty
+    }
+    let trailing_blank = if indent == blank { 1 + post_blank } else { 0 }
+    let total_blank = pre_blank + trailing_blank
+    score.penalty += total_blank_weight * total_blank + post_blank_weight * trailing_blank
+    if indent == blank {
+        indent = post_indent
+    }
+    let any_blanks = total_blank != 0
+    score.effective_indent += indent
+    if indent == blank || pre_indent == blank || indent == pre_indent {
+        return
+    }
+    score.penalty += if indent > pre_indent {
+        if any_blanks { relative_indent_with_blank_penalty } else { relative_indent_penalty }
+    } else if post_indent != blank && post_indent > indent {
+        if any_blanks { relative_outdent_with_blank_penalty } else { relative_outdent_penalty }
+    } else if any_blanks {
+        relative_dedent_with_blank_penalty
+    } else {
+        relative_dedent_penalty
+    }
+}
+
+fn score_at(lines: str[], shift: i64, size: i64) -> Score {
+    var score = Score {}
+    score.add_split(lines, shift)
+    score.add_split(lines, shift - size)
+    score
+}
+
+fn sign(value: i64) -> i64 {
+    match value {
+        > 0 => 1
+        < 0 => -1
+        _ => 0
+    }
+}
+
+fn versus(left: Score, score: Score) -> i64 {
+    indent_weight * sign(left.effective_indent - score.effective_indent) + (left.penalty - score.penalty)
+}
+
+fn best_shift(lines: str[], earliest_end: i64, end: i64, size: i64) -> i64 {
+    var lowest = earliest_end
+    if end - size - 1 > lowest {
+        lowest = end - size - 1
+    }
+    if end - max_sliding > lowest {
+        lowest = end - max_sliding
+    }
+    var best_at: i64? = none
+    var best = Score {}
+    for shift in lowest..end + 1 {
+        let candidate = score_at(lines, shift, size)
+        if best_at == none || versus(candidate, best) <= 0 {
+            best_at = shift
+            best = candidate
+        }
+    }
+    best_at ?? end
+}
+
+struct Side {
+    tokens: i64[]
+    changed: bool[]
+}
+
+fn compact(own: Side, other: Side, text: str[]?, rediff: *Myers?) {
+    let tokens = own.tokens
+    let changed = own.changed
+    let other_tokens = other.tokens
+    let other_changed = other.changed
+    var group = first_group(changed)
+    var go = first_group(other_changed)
+    for {
+        if !is_empty(group) {
+            let original = group
+            var earliest_end = 0
+            var end_matching_other: i64? = none
+            var size = 0
+            for {
+                size = group.end - group.start
+                end_matching_other = none
+                for group.slide_up(changed, tokens) {
+                    let _ = go.previous_group(other_changed)
+                }
+                earliest_end = group.end
+                if !is_empty(go) {
+                    end_matching_other = group.end
+                }
+                for group.slide_down(changed, tokens) {
+                    let _ = go.next_group(other_changed)
+                    if !is_empty(go) {
+                        end_matching_other = group.end
+                    }
+                }
+                if size == group.end - group.start {
+                    break
+                }
+            }
+            if group.end != earliest_end {
+                let target: i64? = match end_matching_other {
+                    some(_) => none
+                    none => match text {
+                        some(lines) => best_shift(lines, earliest_end, group.end, size)
+                        none => group.end
+                    }
+                }
+                for {
+                    let more = match target {
+                        some(wanted) => group.end > wanted
+                        none => is_empty(go)
+                    }
+                    if !more {
+                        break
+                    }
+                    let _ = group.slide_up(changed, tokens)
+                    let _ = go.previous_group(other_changed)
+                }
+            }
+            match rediff {
+                some(myers) => {
+                    if !is_empty(go) && (group.start != original.start || group.end != original.end) {
+                        myers.myers_diff(tokens[group.start..group.end], other_tokens[go.start..go.end], changed[group.start..group.end], other_changed[go.start..go.end])
+                    }
+                }
+                none => {}
+            }
+        }
+        if !group.next_group(changed) {
+            break
+        }
+        let _ = go.next_group(other_changed)
+    }
+}

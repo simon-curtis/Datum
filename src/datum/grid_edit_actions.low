@@ -1,0 +1,139 @@
+import core
+import islands = std/ui/islands
+import std/text
+import std/ui
+
+pub const grid_not_a_column_notice: str = "That column is not a column of the table, so it cannot be changed"
+pub const grid_nothing_to_paste_notice: str = "The clipboard holds no rows to paste"
+
+fn grid_editing_run(state: ui.Signal[Shell]) -> Run? {
+    let tab = tabs_active(ui.get(state).tabs) ?? return none
+    tab.run
+}
+
+/// Applies `change` to the edits and closes any cell being edited, whose row or column the change may have moved or cleared.
+fn grid_edits_changed(state: ui.Signal[Shell], change: fn(Edits) -> Edits) {
+    ui.update(state, fn(shell: Shell) -> Shell {
+        with_tabs(shell, tabs_run_changed(shell.tabs, fn(run: Run) -> Run {
+            if run_editable(run) == none {
+                return run
+            }
+            var next = run
+            next.edits = change(run.edits)
+            next.grid = islands.sheet_entry_closed(run.grid)
+            next
+        }))
+    })
+}
+
+fn grid_edit_original(results: *core.Results, row: i64, column: i64) -> str? {
+    let cells = grid_stored_row(results, row) ?? return none
+    if column >= cells.len {
+        return none
+    }
+    cells[column]
+}
+
+/// The text to start editing a cell from, which is its edited value when it has one, or none when it cannot be edited: its column is not a column of the table, or the rows are not editable. A column that is not the table's says so.
+pub fn grid_edit_begin(state: ui.Signal[Shell], results: *core.Results, row: i64, column: i64) -> str? {
+    let run = grid_editing_run(state) ?? return none
+    let editable = run_editable(run) ?? return none
+    if !editable_column(editable, column) {
+        noticed(state, grid_not_a_column_notice)
+        return none
+    }
+    let shown = edits_value(run.edits, row, column, grid_stored_count(results))
+    match shown {
+        some(edited) => return some(edited.value ?? "")
+        none => {}
+    }
+    some(grid_edit_original(results, row, column) ?? "")
+}
+
+/// Keeps the text typed into a cell as its edit, or drops the edit when the text is what the cell was read as.
+pub fn grid_edit_commit(state: ui.Signal[Shell], results: *core.Results, row: i64, column: i64, typed: str) {
+    let stored = grid_stored_count(results)
+    var original: str? = none
+    if row < stored {
+        original = grid_edit_original(results, row, column)
+    }
+    grid_edits_changed(state, fn(edits: Edits) -> Edits { edits_committed(edits, stored, row, column, typed, original) })
+}
+
+/// Sets the selected cells that are columns of the table to NULL.
+pub fn grid_edit_null(state: ui.Signal[Shell], results: *core.Results) {
+    let run = grid_editing_run(state) ?? return
+    let editable = run_editable(run) ?? return
+    let block = islands.sheet_block(run.grid) ?? return
+    var columns: i64[] = []
+    for column in block.first_column..block.end_column {
+        if editable_column(editable, column) {
+            columns.push(column)
+        }
+    }
+    let stored = grid_stored_count(results)
+    grid_edits_changed(state, fn(edits: Edits) -> Edits { edits_nulled(edits, stored, block.first_row, block.end_row, columns) })
+}
+
+/// Marks the selected rows for deletion, unmarks the ones already marked, and takes out the added rows among them.
+pub fn grid_edit_delete(state: ui.Signal[Shell], results: *core.Results) {
+    let run = grid_editing_run(state) ?? return
+    let block = islands.sheet_block(run.grid) ?? return
+    if run_editable(run) == none {
+        return
+    }
+    let stored = grid_stored_count(results)
+    grid_edits_changed(state, fn(edits: Edits) -> Edits { edits_rows_deleted(edits, stored, block.first_row, block.end_row) })
+}
+
+/// Drops every unsaved edit and any cell being edited.
+pub fn grid_edit_discard(state: ui.Signal[Shell]) {
+    ui.update(state, fn(shell: Shell) -> Shell {
+        with_tabs(shell, tabs_run_changed(shell.tabs, fn(run: Run) -> Run {
+            if run_editable(run) == none {
+                return run
+            }
+            var next = run
+            next.edits = Edits {}
+            next.grid = islands.sheet_entry_closed(run.grid)
+            next
+        }))
+    })
+}
+
+fn grid_edit_selected(frame: islands.SheetFrame, from: islands.SheetAt, to: islands.SheetAt) {
+    frame.host.edit(fn(sheet: islands.SheetState) -> islands.SheetState {
+        islands.sheet_revealed(islands.sheet_selected(sheet, from, to), islands.sheet_layout_in(frame, sheet))
+    })
+}
+
+/// Adds an empty row after the others and selects its first cell. `frame_of` makes the sheet frame for the rows as they stand once the row is in.
+pub fn grid_edit_add_row(state: ui.Signal[Shell], frame_of: fn() -> islands.SheetFrame, stored: i64) {
+    let run = grid_editing_run(state) ?? return
+    let editable = run_editable(run) ?? return
+    grid_edits_changed(state, fn(edits: Edits) -> Edits { edits_added_blank(edits, editable.columns.len) })
+    let row = stored + run.edits.added.len
+    let first = islands.SheetAt { row, column: 0 }
+    grid_edit_selected(frame_of(), first, first)
+}
+
+/// Adds the rows copied from a grid, which are on the clipboard as tab separated lines, as new rows and selects them.
+pub fn grid_edit_paste(state: ui.Signal[Shell], cx: ui.Context, results: *core.Results, frame_of: fn() -> islands.SheetFrame) {
+    let run = grid_editing_run(state) ?? return
+    let editable = run_editable(run) ?? return
+    let copied = ui.clipboard(cx) ?? ""
+    if text.trim(copied).len == 0 {
+        noticed(state, grid_nothing_to_paste_notice)
+        return
+    }
+    let rows = pasted_rows(copied, grid_header_line(results), editable.columns)
+    grid_edits_changed(state, fn(edits: Edits) -> Edits { edits_added_with(edits, rows) })
+    if rows.len == 0 {
+        noticed(state, grid_nothing_to_paste_notice)
+        return
+    }
+    let stored = grid_stored_count(results)
+    let last = stored + run.edits.added.len + rows.len - 1
+    grid_edit_selected(frame_of(), islands.SheetAt { row: last + 1 - rows.len, column: 0 }, islands.SheetAt { row: last, column: editable.columns.len - 1 })
+    noticed(state, "Pasted {rows_text(u64(rows.len))} to insert; Save (F6) writes them")
+}

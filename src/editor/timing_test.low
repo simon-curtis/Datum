@@ -1,0 +1,121 @@
+import std/file
+import std/os
+import std/testing
+import std/text
+import std/time
+
+fn trace_folder(t: *testing.T) -> str {
+    file.temp_dir("datum-timing-") catch { e => t.unexpected(e, "") }
+}
+
+fn point_trace_at(t: *testing.T, location: str) {
+    os.set_env("DATUM_TRACE", location) catch { e => t.fatal("DATUM_TRACE was not set") }
+}
+
+fn clear_trace(t: *testing.T) {
+    os.unset_env("DATUM_TRACE") catch { e => t.fatal("DATUM_TRACE was not cleared") }
+}
+
+fn remove_folder(folder: str) {
+    file.remove_all(folder) or return
+}
+
+fn read_trace(t: *testing.T, location: str) -> str {
+    file.read_text(location) catch { e => t.unexpected(e, "") }
+}
+
+fn summarise_deterministic_frames() -> str[] {
+    using var timing = new_timing(time.monotonic())
+    record_frame(mut timing, 50_000, 0, 4, 9)
+    record_frame(mut timing, 250_000, 1, 1, 1)
+    record_frame(mut timing, 900_000, 2, 2, 2)
+    timing_found(mut timing, 2_500_000, 7)
+    timing_finished(mut timing, "ok", 3, none, 0)
+    timing_finished(mut timing, "cancelled", 2, 1_500_000, -1)
+    timing_summary(timing)
+}
+
+fn summarise_overflow_frame() -> str[] {
+    using var timing = new_timing(time.monotonic())
+    record_frame(mut timing, 500_000_000, 0, 0, 0)
+    timing_summary(timing)
+}
+
+fn summarise_live_events() -> str[] {
+    using var timing = new_timing(time.monotonic())
+    let received = time.monotonic()
+    timing_seen(mut timing, received)
+    timing_indexed(mut timing)
+    timing_indexed(mut timing)
+    timing_input(mut timing)
+    timing_input(mut timing)
+    timing_output(mut timing, received)
+    timing_output(mut timing, time.monotonic())
+    timing_frame(mut timing, 2, 3, 4)
+    timing_frame(mut timing, 9, 9, 9)
+    timing_summary(timing)
+}
+
+fn summarise_without_trace() -> str[] {
+    using var timing = new_timing(time.monotonic())
+    record_frame(mut timing, 50_000, 0, 0, 0)
+    timing_summary(timing)
+}
+
+fn test_no_trace_variable_means_no_summary(t: *testing.T) {
+    clear_trace(t)
+    t.equal(summarise_without_trace().len, 0)
+}
+
+fn test_a_trace_path_that_cannot_be_created_means_no_summary(t: *testing.T) {
+    let folder = trace_folder(t)
+    point_trace_at(t, file.child_path(file.child_path(folder, "missing"), "trace.csv"))
+    let parts = summarise_without_trace()
+    clear_trace(t)
+    remove_folder(folder)
+    t.equal(parts.len, 0)
+}
+
+fn test_frames_are_bucketed_into_percentiles_and_traced(t: *testing.T) {
+    let folder = trace_folder(t)
+    let location = file.child_path(folder, "trace.csv")
+    point_trace_at(t, location)
+    let parts = summarise_deterministic_frames()
+    clear_trace(t)
+    let content = read_trace(t, location)
+    remove_folder(folder)
+    t.equal_slice(parts, ["input to frame p50 0.3 ms · p99 1.0 ms · max 0.9 ms (3)"])
+    t.equal(content, "frame,50,1,5,10\nframe,250,2,2,2\nframe,900,3,3,3\nfind,2500,7\nfinished,ok,3,,0\nfinished,cancelled,2,1500,-1\n")
+}
+
+fn test_a_frame_beyond_the_last_bucket_counts_in_it(t: *testing.T) {
+    let folder = trace_folder(t)
+    point_trace_at(t, file.child_path(folder, "trace.csv"))
+    let parts = summarise_overflow_frame()
+    clear_trace(t)
+    remove_folder(folder)
+    t.equal_slice(parts, ["input to frame p50 100.0 ms · p99 100.0 ms · max 500.0 ms (1)"])
+}
+
+fn test_events_trace_once_and_pending_input_is_consumed_by_a_frame(t: *testing.T) {
+    let folder = trace_folder(t)
+    let location = file.child_path(folder, "trace.csv")
+    point_trace_at(t, location)
+    let parts = summarise_live_events()
+    clear_trace(t)
+    let content = read_trace(t, location)
+    remove_folder(folder)
+    let lines = text.lines(content)
+    t.equal(lines.len, 5)
+    t.is_true(text.starts_with(lines[0], "seen,"))
+    t.is_true(text.starts_with(lines[1], "indexed,"))
+    t.is_true(text.starts_with(lines[2], "painted,"))
+    t.is_true(text.starts_with(lines[3], "frame,"))
+    t.is_true(text.ends_with(lines[3], ",3,4,5"))
+    t.is_true(text.starts_with(lines[4], "output,"))
+    t.equal(parts.len, 3)
+    t.is_true(text.starts_with(parts[0], "first frame "))
+    t.is_true(text.starts_with(parts[1], "indexed "))
+    t.is_true(text.starts_with(parts[2], "input to frame p50 "))
+    t.is_true(text.ends_with(parts[2], " (1)"))
+}

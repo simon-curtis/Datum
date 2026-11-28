@@ -1,0 +1,301 @@
+import complete
+import rope
+import sql
+import std/text
+import std/ui
+
+const star_listing_notice: str = "Listing the columns…"
+
+struct StarSite {
+    found: complete.StarFound
+    star: i64
+    token: i64
+    caret: i64
+    known: complete.Known
+}
+
+struct StarGathered {
+    listed: complete.StarColumn[]
+    wants: complete.Want[]
+    unresolved: complete.Looked[]
+}
+
+fn star_after(site: EditorSite) -> bool {
+    if ui.text_area_selections(site.cx, editor_key(site.tab.id)).len > 1 {
+        return false
+    }
+    let chosen = site_selection(site)
+    if chosen.anchor != chosen.head || chosen.head == 0 {
+        return false
+    }
+    rope.char(site.tab.text, chosen.head - 1) == '*'
+}
+
+fn star_unreadable(known: complete.Known, found: complete.StarFound) -> bool {
+    if known.linked {
+        return false
+    }
+    for reference in found.references {
+        let looked = complete.reference_columns(known, reference)
+        if looked.columns == none {
+            return true
+        }
+    }
+    false
+}
+
+fn star_site(shell: Shell, site: EditorSite) -> StarSite? {
+    let caret = site_selection(site).head
+    let from = if caret > completion_word_chars { caret - completion_word_chars } else { 0 }
+    let before = chars_between(site.tab.text, from, caret)
+    let statement = completion_statement(site.tab, caret - 1)
+    let found = complete.star_in(before, statement) ?? return none
+    let known = completion_known(shell, site.tab)
+    if star_unreadable(known, found) {
+        return none
+    }
+    let behind = before[found.token_start..]
+    let token = caret - text.char_count(behind)
+    some(StarSite { found, star: caret - 1, token, caret, known })
+}
+
+fn star_select_indent(document: rope.Rope, token: i64) -> str? {
+    let from = if token > completion_statement_chars { token - completion_statement_chars } else { 0 }
+    let body = chars_between(document, from, token)
+    let at = complete.last_select(body) ?? return none
+    let skipped = text.char_count(body[..at])
+    let found = from + skipped
+    let line = rope.char_to_line(document, found)
+    let start = rope.line_to_char(document, line)
+    let lead = chars_between(document, start, found)
+    some(complete.blank(lead))
+}
+
+fn star_clause_end(document: rope.Rope, caret: i64) -> i64? {
+    let line = rope.char_to_line(document, caret)
+    let end = content_end(document, line)
+    let rest = chars_between(document, caret, end)
+    let blanks = complete.clause_after(rest) ?? return none
+    some(caret + blanks)
+}
+
+fn star_failed(shell: Shell, tab: Tab, looked: complete.Looked) -> bool {
+    let want = looked.want ?? return false
+    let target = tab.target ?? return false
+    let key = completion_key(target)
+    match want {
+        Session(_) => false
+        _ => {
+            let entry = shell.completion.entries[key] ?? CompletionEntry {}
+            let load = complete.want_key(want)
+            let sent = entry.loading[load] ?? false
+            !sent && entry.failed[load] != none
+        }
+    }
+}
+
+fn star_noticed_in(shell: Shell, id: i64, change: fn(Tab) -> Tab) -> Shell {
+    let changed = tabs_changed(shell.tabs, id, change)
+    with_tabs(shell, changed)
+}
+
+fn star_notice_ended(tab: Tab) -> Tab {
+    if tab.notice != some(star_listing_notice) {
+        return tab
+    }
+    var next = tab
+    next.notice = none
+    next
+}
+
+fn star_notice_begun(tab: Tab) -> Tab {
+    var next = tab
+    next.notice = some(star_listing_notice)
+    next
+}
+
+fn star_cleared_in(shell: Shell) -> Shell {
+    let pending = shell.completion.star ?? return shell
+    var next = shell.completion
+    next.star = none
+    let quiet = with_completion(shell, next)
+    star_noticed_in(quiet, pending.tab, star_notice_ended)
+}
+
+fn star_waiting_in(shell: Shell, pending: StarPending) -> Shell {
+    var next = shell.completion
+    next.star = some(pending)
+    let waiting = with_completion(shell, next)
+    star_noticed_in(waiting, pending.tab, star_notice_begun)
+}
+
+fn star_hint_in(shell: Shell, hint: StarHint?) -> Shell {
+    var next = shell.completion
+    next.hint = hint
+    with_completion(shell, next)
+}
+
+fn star_prefix(found: complete.StarFound, reference: complete.Reference, dialect: sql.Dialect) -> str? {
+    let alias = found.qualifier
+    match alias {
+        some(written) => some(complete.quoted(written, dialect))
+        none => {
+            if found.references.len > 1 {
+                let named = reference.alias ?? reference.table
+                return some(complete.quoted(named, dialect))
+            }
+            none
+        }
+    }
+}
+
+fn star_gathered(placed: StarSite, dialect: sql.Dialect) -> StarGathered {
+    var gathered = StarGathered { listed: [], wants: [], unresolved: [] }
+    for reference in placed.found.references {
+        let prefix = star_prefix(placed.found, reference, dialect)
+        let looked = complete.reference_columns(placed.known, reference)
+        match looked.columns {
+            some(columns) => {
+                for column in columns {
+                    let written = complete.quoted(column.name, dialect)
+                    gathered.listed.push(complete.StarColumn { prefix, column: written })
+                }
+            }
+            none => {
+                gathered.unresolved.push(looked)
+                match looked.want {
+                    some(want) => gathered.wants.push(want)
+                    none => {}
+                }
+            }
+        }
+    }
+    gathered
+}
+
+fn star_readable(shell: Shell, tab: Tab) -> bool {
+    let target = tab.target ?? return false
+    completion_link(shell, tab, target) != none
+}
+
+fn star_unsettled(shell: Shell, tab: Tab, unresolved: complete.Looked[]) -> bool {
+    for looked in unresolved {
+        if !star_failed(shell, tab, looked) {
+            return true
+        }
+    }
+    false
+}
+
+fn star_replaced(state: ui.Signal[Shell], site: EditorSite, placed: StarSite, listed: complete.StarColumn[]) {
+    let document = site.tab.text
+    let ending = site.tab.document.line_ending
+    let line = rope.char_to_line(document, placed.token)
+    let start = rope.line_to_char(document, line)
+    let lead = chars_between(document, start, placed.token)
+    let indent = complete.blank(lead)
+    let qualified = placed.found.qualifier != none
+    let list = complete.star_list(listed, qualified, indent, ending)
+    var end = placed.caret
+    var replacement = list
+    if listed.len > 1 {
+        let clause = star_clause_end(document, placed.caret)
+        let aligned = star_select_indent(document, placed.token)
+        match clause {
+            some(past) => {
+                match aligned {
+                    some(blanks) => {
+                        end = past
+                        replacement = "{list}{ending}{blanks}"
+                    }
+                    none => {}
+                }
+            }
+            none => {}
+        }
+    }
+    let caret = placed.star + text.char_count(list)
+    site_spliced(state, site, placed.star, end, replacement, caret)
+}
+
+/// Replaces the star before the caret with the columns of the tables it stands for, one to a line, and returns whether there was such a star to replace. While the columns of any table it stands for are not known, including a table the catalog holds no object for, the star stays pending: the tab says so, Tab is taken, and the star expands when the columns arrive. A table whose read failed adds no columns, and a star left with none is left as it is, so that Tab indents.
+pub fn star_expanded(state: ui.Signal[Shell]) -> bool {
+    ui.update(state, star_cleared_in)
+    let site = editor_site(state) ?? return false
+    if !star_after(site) {
+        return false
+    }
+    let caret = site_selection(site).head
+    completion_scan(state, site.tab, caret)
+    let before = ui.get(state)
+    let placed = star_site(before, site) ?? return false
+    completion_names_loaded(state, site.tab)
+    let dialect = tab_dialect(site.tab)
+    let gathered = star_gathered(placed, dialect)
+    completion_wants_sent(state, site.tab, gathered.wants)
+    let after = ui.get(state)
+    if gathered.unresolved.len > 0 && !star_readable(after, site.tab) {
+        return false
+    }
+    if star_unsettled(after, site.tab, gathered.unresolved) {
+        let pending = StarPending { tab: site.tab.id, caret: placed.caret }
+        ui.update(state, fn(current: Shell) -> Shell { star_waiting_in(current, pending) })
+        return true
+    }
+    if gathered.listed.len == 0 {
+        return false
+    }
+    star_replaced(state, site, placed, gathered.listed)
+    true
+}
+
+/// Expands the star a Tab was pressed after while its columns were being read, once an answer has arrived and the caret is still after it, and brings the star hint up to date.
+pub fn star_retried(state: ui.Signal[Shell]) {
+    let pending = ui.get(state).completion.star
+    let held = pending ?? {
+        star_hinted(state)
+        return
+    }
+    let here = editor_site(state) ?? return
+    if here.tab.id == held.tab && site_selection(here).head == held.caret {
+        let _ = star_expanded(state)
+    } else {
+        ui.update(state, star_cleared_in)
+    }
+    star_hinted(state)
+}
+
+/// Gives up the star a Tab was pressed after, because the columns it waited for could not be read.
+pub fn star_abandoned(state: ui.Signal[Shell]) {
+    ui.update(state, star_cleared_in)
+}
+
+/// Works out, once for the caret of the active tab and the text it stands in, whether it stands after a star Tab would expand and which tables the star names, for the hint beside it.
+pub fn star_hinted(state: ui.Signal[Shell]) {
+    let site = editor_site(state) ?? return
+    if !star_after(site) {
+        if ui.get(state).completion.hint != none {
+            ui.update(state, fn(current: Shell) -> Shell { star_hint_in(current, none) })
+        }
+        return
+    }
+    let caret = site_selection(site).head
+    completion_scan(state, site.tab, caret)
+    let shell = ui.get(state)
+    let placed = star_site(shell, site)
+    var tables: str? = none
+    match placed {
+        some(found) => {
+            tables = some(complete.star_tables(found.found))
+        }
+        none => {}
+    }
+    let hint = StarHint { tab: site.tab.id, revision: site.tab.revision, caret, tables }
+    ui.update(state, fn(current: Shell) -> Shell { star_hint_in(current, some(hint)) })
+}
+
+/// Returns whether the star hint held was worked out for the caret `caret` of `tab` and the text it stands in now.
+pub fn star_hint_current(shell: Shell, tab: Tab, caret: i64) -> bool {
+    let hint = shell.completion.hint ?? return false
+    hint.tab == tab.id && hint.revision == tab.revision && hint.caret == caret
+}

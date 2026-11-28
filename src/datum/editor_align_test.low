@@ -1,0 +1,124 @@
+import std/testing
+import std/ui
+
+const align_title: str = "Edit: Align columns"
+const align_left_title: str = "Edit: Align column left"
+const align_right_title: str = "Edit: Align column right"
+const caret_rows: str = "INSERT INTO t (a, b)\r\nSELECT 1, 'a', x\r\n-- note\r\nUNION SELECT 22, 'bb', y\r\n\r\nUNION SELECT 3, 'c', z\r\nORDER BY 1, 2"
+
+fn align_open(body: str) -> Rig {
+    let r = untabify_open(body, 5)
+    r
+}
+
+fn align_invoked(r: Rig) {
+    align_invoked_as(r, align_title)
+}
+
+fn align_invoked_as(r: Rig, title: str) {
+    commands_invoked(r, title)
+    let settled = engine_eventually(r, fn() -> bool { commands_notice(r) != aligning_notice })
+    if !settled {
+        panic("the alignment did not finish")
+    }
+}
+
+fn caret_rows_body(first: str, third: str) -> str {
+    let second = "UNION SELECT 22{untabify_spaces(5)}, 'bb'{untabify_spaces(4)}, y"
+    "INSERT INTO t (a, b)\r\n{first}\r\n-- note\r\n{second}\r\n\r\n{third}\r\nORDER BY 1, 2"
+}
+
+fn test_align_the_selected_lines_line_up_and_the_others_stay(t: *testing.T) {
+    let r = align_open("'abc', 1\r\n'de', 22\r\nx, 3")
+    commands_select(r, ui.TextPosition { line: 0, column: 0 }, ui.TextPosition { line: 1, column: 2 })
+    align_invoked(r)
+    t.equal(ed_body(r), "'abc'     , 1\r\n'de'      , 22\r\nx, 3")
+    t.equal(commands_notice(r), "Aligned 2 lines")
+    transform_same(t, transform_selection(r), transform_at(0, 0), transform_at(1, 14))
+}
+
+fn test_align_selections_on_neighbouring_lines_align_as_one_block(t: *testing.T) {
+    let r = align_open("a, 1\r\nbbbbbb, 2")
+    cursors_set(r, [cursors_span(0, 0, 0, 1), cursors_span(1, 0, 1, 1)])
+    align_invoked(r)
+    t.equal(ed_body(r), "a         , 1\r\nbbbbbb    , 2")
+}
+
+fn test_align_a_caret_on_a_row_aligns_the_rows_around_it_across_blank_and_commented_lines(t: *testing.T) {
+    let r = align_open(caret_rows)
+    commands_select(r, ui.TextPosition { line: 3, column: 0 }, ui.TextPosition { line: 3, column: 0 })
+    align_invoked(r)
+    let first = "SELECT       1{untabify_spaces(6)}, 'a'{untabify_spaces(5)}, x"
+    let third = "UNION SELECT 3{untabify_spaces(6)}, 'c'{untabify_spaces(5)}, z"
+    t.equal(ed_body(r), caret_rows_body(first, third))
+    t.equal(commands_notice(r), "Aligned 3 lines")
+}
+
+fn test_align_column_right_ends_the_numbers_under_the_caret_together(t: *testing.T) {
+    let r = align_open(caret_rows)
+    commands_select(r, ui.TextPosition { line: 3, column: 13 }, ui.TextPosition { line: 3, column: 13 })
+    align_invoked_as(r, align_right_title)
+    let first = "SELECT        1{untabify_spaces(5)}, 'a'{untabify_spaces(5)}, x"
+    let third = "UNION SELECT  3{untabify_spaces(5)}, 'c'{untabify_spaces(5)}, z"
+    t.equal(ed_body(r), caret_rows_body(first, third))
+}
+
+fn test_align_column_left_starts_the_numbers_under_the_caret_together(t: *testing.T) {
+    let r = align_open("a    ,  1\r\nb    , 22")
+    commands_select(r, ui.TextPosition { line: 0, column: 8 }, ui.TextPosition { line: 0, column: 8 })
+    align_invoked_as(r, align_left_title)
+    t.equal(ed_body(r), "a    , 1\r\nb    , 22")
+}
+
+fn test_align_column_with_the_caret_on_a_line_without_values_changes_nothing(t: *testing.T) {
+    let r = align_open("SELECT\r\na, 1")
+    commands_select(r, ui.TextPosition { line: 0, column: 2 }, ui.TextPosition { line: 0, column: 2 })
+    align_invoked_as(r, align_right_title)
+    t.equal(commands_notice(r), no_rows_notice)
+    t.equal(ed_body(r), "SELECT\r\na, 1")
+}
+
+fn test_align_a_caret_on_a_line_without_values_changes_nothing(t: *testing.T) {
+    let r = align_open("SELECT\r\na, 1")
+    commands_select(r, ui.TextPosition { line: 0, column: 2 }, ui.TextPosition { line: 0, column: 2 })
+    align_invoked(r)
+    t.equal(commands_notice(r), no_rows_notice)
+    t.equal(ed_body(r), "SELECT\r\na, 1")
+}
+
+fn test_align_aligned_lines_record_no_step(t: *testing.T) {
+    let r = align_open("a    ,1\r\nb    ,2")
+    commands_select(r, ui.TextPosition { line: 0, column: 0 }, ui.TextPosition { line: 1, column: 1 })
+    align_invoked(r)
+    t.equal(commands_notice(r), already_aligned_notice)
+    t.equal(transform_steps(r), 0)
+}
+
+fn test_align_is_one_undo_step(t: *testing.T) {
+    let r = align_open("'abc', 1\r\n'de', 2")
+    commands_select(r, ui.TextPosition { line: 0, column: 0 }, ui.TextPosition { line: 1, column: 1 })
+    align_invoked(r)
+    t.equal(transform_steps(r), 1)
+    ui.set_focus(r.cx, editor_key(1))
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "'abc', 1\r\n'de', 2")
+}
+
+fn test_align_a_script_edited_while_it_is_aligned_is_left_as_it_is(t: *testing.T) {
+    let r = align_open("'abc', 1")
+    let tab = ed_tab(r)
+    let plan = align_planned_for(tab, [LineSpan { first: 0, end: 1 }], 5, none)
+    align_planned(r.state, tab.id, tab.revision + 1, plan)
+    t.equal(commands_notice(r), align_changed_notice)
+    t.equal(ed_body(r), "'abc', 1")
+}
+
+fn test_align_commands_are_in_the_palette_with_no_chord_and_not_in_a_menu(t: *testing.T) {
+    let r = align_open("a")
+    for title in [align_title, align_left_title, align_right_title] {
+        t.equal(commands_command(r, title).chord, "")
+    }
+    for command in commands_in_menu(commands(), "Edit") {
+        t.is_false(command.action == align_columns_action || command.action == align_column_left_action || command.action == align_column_right_action)
+    }
+}

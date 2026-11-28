@@ -1,0 +1,217 @@
+import core
+import std/testing
+import std/text
+
+fn text_of_statement(path: core.Path) -> str {
+    path_statement(path) ?? ""
+}
+
+fn unreachable_catalog() -> *Catalog {
+    catalog_new(Target { server: "127.0.0.1,1", database: "master", user: "nobody", password: "none", read_only: false })
+}
+
+fn object_path() -> core.Path {
+    core.Path.Object("Harbour", core.Folder.Tables, "shop", "orders")
+}
+
+fn part_statement_text(part: core.Part) -> str {
+    text_of_statement(core.Path.Part(new(object_path()), part))
+}
+
+struct PartView {
+    part: core.Part
+    view: str
+}
+
+fn test_names_read_the_connected_database_unless_one_is_named(t: *testing.T) {
+    let own = names_in_statement(none)
+    t.is_true(text.contains(own, "SELECT DB_NAME(), s.name, o.name"))
+    t.is_true(text.contains(own, "FROM sys.objects o JOIN sys.schemas s"))
+    t.is_true(text.contains(own, "o.name NOT LIKE '#%'"))
+    let named = names_in_statement(some("Odd]Name"))
+    t.is_true(text.contains(named, "SELECT N'Odd]Name', s.name"))
+    t.is_true(text.contains(named, "FROM [Odd]]Name].sys.objects o JOIN [Odd]]Name].sys.schemas s"))
+}
+
+fn test_a_folder_lists_only_its_object_types_and_tags_them_with_its_code(t: *testing.T) {
+    let tables = text_of_statement(core.Path.Folder("Harbour", core.Folder.Tables))
+    t.is_true(text.contains(tables, "N'Harbour', s.name, o.name, 'T' FROM [Harbour].sys.objects o"))
+    t.is_true(text.contains(tables, "o.type IN ('U')"))
+    let functions = text_of_statement(core.Path.Folder("Harbour", core.Folder.Functions))
+    t.is_true(text.contains(functions, "o.type IN ('FN', 'IF', 'TF', 'FS', 'FT')"))
+    let procedures = text_of_statement(core.Path.Folder("Harbour", core.Folder.Procedures))
+    t.is_true(text.contains(procedures, "o.type IN ('P', 'PC')"))
+}
+
+fn test_every_part_reads_its_own_catalog_view_of_the_object_in_its_database(t: *testing.T) {
+    let views = [
+        PartView { part: core.Part.Columns, view: "[Harbour].sys.columns c" },
+        PartView { part: core.Part.Keys, view: "[Harbour].sys.key_constraints k" },
+        PartView { part: core.Part.Constraints, view: "[Harbour].sys.check_constraints c" },
+        PartView { part: core.Part.Triggers, view: "[Harbour].sys.triggers t" },
+        PartView { part: core.Part.Indexes, view: "[Harbour].sys.indexes i" },
+        PartView { part: core.Part.Statistics, view: "[Harbour].sys.stats s" },
+        PartView { part: core.Part.Parameters, view: "[Harbour].sys.parameters p" }
+    ]
+    for view in views {
+        let statement = part_statement_text(view.part)
+        t.is_true(text.contains(statement, view.view))
+        t.is_true(text.contains(statement, "OBJECT_ID(N'[Harbour].[shop].[orders]')"))
+    }
+}
+
+fn test_parameters_name_their_types_from_the_parameter_row_and_columns_say_whether_they_take_null(t: *testing.T) {
+    let parameters = part_statement_text(core.Part.Parameters)
+    t.is_true(text.contains(parameters, "CAST(p.max_length AS varchar(10))"))
+    t.is_false(text.contains(parameters, "c.max_length"))
+    t.is_true(text.contains(parameters, "ELSE N', input' END"))
+    let columns = part_statement_text(core.Part.Columns)
+    t.is_true(text.contains(columns, "CAST(c.max_length AS varchar(10))"))
+    t.is_true(text.contains(columns, "ELSE ', not null' END"))
+}
+
+fn test_keys_and_indexes_list_their_columns_from_the_index_column_view(t: *testing.T) {
+    t.is_true(text.contains(part_statement_text(core.Part.Keys), "FROM [Harbour].sys.index_columns ic JOIN [Harbour].sys.columns c"))
+    let indexes = part_statement_text(core.Part.Indexes)
+    t.is_true(text.contains(indexes, "FROM [Harbour].sys.index_columns ic JOIN [Harbour].sys.columns c"))
+    t.is_true(text.contains(indexes, "ic.is_included_column = 1 OR ic.key_ordinal > 0"))
+}
+
+fn test_a_part_of_anything_but_an_object_has_no_statement(t: *testing.T) {
+    let orphan = core.Path.Part(new(core.Path.Database("Harbour")), core.Part.Columns)
+    t.is_none(path_statement(orphan))
+}
+
+fn test_sections_read_the_server_or_the_database_they_belong_to(t: *testing.T) {
+    let server = [core.Section.Logins, core.Section.ServerRoles, core.Section.Credentials, core.Section.Jobs, core.Section.Alerts, core.Section.Operators]
+    for section in server {
+        t.is_some(path_statement(core.Path.Section(none, section)))
+        t.is_none(path_statement(core.Path.Section(some("Harbour"), section)))
+    }
+    let database = [core.Section.Users, core.Section.Roles, core.Section.Schemas, core.Section.Sequences, core.Section.Types, core.Section.Synonyms, core.Section.DatabaseTriggers]
+    for section in database {
+        let statement = text_of_statement(core.Path.Section(some("Harbour"), section))
+        t.is_true(text.contains(statement, "[Harbour].sys."))
+        t.is_none(path_statement(core.Path.Section(none, section)))
+    }
+    t.is_true(text.contains(text_of_statement(core.Path.Section(none, core.Section.Jobs)), "FROM msdb.dbo.sysjobs j"))
+    t.is_true(text.contains(text_of_statement(core.Path.Section(none, core.Section.Logins)), "FROM sys.server_principals p"))
+}
+
+fn test_paths_that_are_only_groupings_have_no_statement(t: *testing.T) {
+    t.is_some(path_statement(core.Path.Server))
+    t.is_none(path_statement(core.Path.Database("Harbour")))
+    t.is_none(path_statement(object_path()))
+    t.is_none(path_statement(core.Path.Column("Harbour", core.Folder.Tables, "shop", "orders", "id")))
+    t.is_none(path_statement(core.Path.Section(none, core.Section.Security)))
+    t.is_none(path_statement(core.Path.Section(some("Harbour"), core.Section.Security)))
+    t.is_none(path_statement(core.Path.Section(none, core.Section.Agent)))
+}
+
+fn test_object_rows_become_nodes_and_rows_of_unknown_kinds_are_dropped(t: *testing.T) {
+    let table = core.Table {
+        columns: ["db", "schema", "name", "kind", "detail"]
+        rows: [
+            row_of(["Harbour", "shop", "orders", "T", "a int"]),
+            row_of(["Harbour", "shop", "totals", "V", ""]),
+            row_of(["Harbour", "shop", "odd", "?", ""]),
+            row_of(["Harbour", "shop", "load", "P"])
+        ]
+        truncated: false
+    }
+    let nodes = objects_of(table)
+    t.equal(nodes.len, 3)
+    t.is_true(core.nodes_equal(nodes[0], core.Node { path: core.Path.Object("Harbour", core.Folder.Tables, "shop", "orders"), detail: some("a int") }))
+    t.is_true(core.nodes_equal(nodes[1], core.Node { path: core.Path.Object("Harbour", core.Folder.Views, "shop", "totals"), detail: none }))
+    t.is_true(core.nodes_equal(nodes[2], core.Node { path: core.Path.Object("Harbour", core.Folder.Procedures, "shop", "load"), detail: none }))
+}
+
+fn test_listing_rows_become_children_of_the_path_and_keep_their_detail_as_read(t: *testing.T) {
+    let table = core.Table {
+        columns: ["name", "detail"]
+        rows: [
+            row_of(["alice", "sql user"]),
+            row_of(["", "no name"]),
+            row_of(["bob", ""]),
+            row_of(["carol"])
+        ]
+        truncated: false
+    }
+    let logins = core.Path.Section(none, core.Section.Logins)
+    let nodes = children_of(logins, table)
+    t.equal(nodes.len, 3)
+    t.is_true(core.paths_equal(nodes[0].path, core.Path.Item(new(logins), "alice")))
+    t.equal(nodes[0].detail, some("sql user"))
+    t.is_true(core.paths_equal(nodes[1].path, core.Path.Item(new(logins), "bob")))
+    t.is_none(nodes[2].detail)
+    let databases = children_of(core.Path.Server, table)
+    t.is_true(core.paths_equal(databases[0].path, core.Path.Database("alice")))
+    let columns = children_of(core.Path.Part(new(object_path()), core.Part.Columns), table)
+    t.is_true(core.paths_equal(columns[0].path, core.Path.Column("Harbour", core.Folder.Tables, "shop", "orders", "alice")))
+}
+
+fn test_a_path_with_no_statement_answers_its_fixed_children_without_connecting(t: *testing.T) {
+    let catalog = unreachable_catalog()
+    defer catalog_close(catalog)
+    let database = catalog_children(catalog, core.Path.Database("Harbour")) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    let expected = core.path_fixed(core.Path.Database("Harbour")) ?? []
+    t.is_true(expected.len > 0)
+    t.equal(database.len, expected.len)
+    let parts = catalog_children(catalog, object_path()) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    t.equal(parts.len, (core.path_fixed(object_path()) ?? []).len)
+    let orphan = catalog_children(catalog, core.Path.Part(new(core.Path.Server), core.Part.Columns)) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    t.equal(orphan.len, 0)
+}
+
+fn test_a_server_that_cannot_be_reached_is_reported_by_every_lookup(t: *testing.T) {
+    let catalog = unreachable_catalog()
+    defer catalog_close(catalog)
+    var failures = 0
+    catalog_names(catalog) catch {
+        e => {
+            failures += 1
+            []
+        }
+    }
+    catalog_names_in(catalog, "Harbour") catch {
+        e => {
+            failures += 1
+            []
+        }
+    }
+    catalog_children(catalog, core.Path.Server) catch {
+        e => {
+            failures += 1
+            []
+        }
+    }
+    t.equal(failures, 3)
+}
+
+fn test_describe_that_the_server_cannot_answer_says_why_the_rows_are_read_only(t: *testing.T) {
+    let catalog = unreachable_catalog()
+    defer catalog_close(catalog)
+    var reason = ""
+    catalog_describe(catalog, "", "SELECT 1") catch {
+        ReadOnly(why) => {
+            reason = why
+            core.Editable { table: "", columns: [], keys: [] }
+        }
+    }
+    t.is_true(reason.len > 0)
+}

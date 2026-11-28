@@ -1,0 +1,204 @@
+import std/builder
+import std/rand
+import std/testing
+
+struct Replica {
+    document: *Document
+    outbox: Operation[]
+    inbox: Operation[]
+    mirror: u32[]
+}
+
+struct Simulation {
+    random: rand.Rng
+    replicas: *Replica[]
+    violations: str[]
+}
+
+fn alphabet() -> u32[] {
+    ['a', 'b', 'c', 'é', '✓', ' ', '\n']
+}
+
+fn code_points(s: str) -> u32[] {
+    var out: u32[] = []
+    for c in s {
+        out.push(c)
+    }
+    out
+}
+
+fn string_of(points: u32[]) -> str {
+    var out = builder.builder()
+    for c in points {
+        out.write_char(c)
+    }
+    out.to_str()
+}
+
+fn new_simulation(seed: i64, replica_count: i64, base: str) -> *Simulation {
+    var replicas: *Replica[] = []
+    for id in 1..replica_count + 1 {
+        let replica = new(Replica { document: new_document(id, base), outbox: [], inbox: [], mirror: code_points(base) })
+        replicas.push(replica)
+    }
+    new(Simulation { random: rand.seeded(u64(seed)), replicas, violations: [] })
+}
+
+fn has_pending(s: *Simulation) -> bool {
+    for replica in s.replicas {
+        if replica.outbox.len > 0 || replica.inbox.len > 0 {
+            return true
+        }
+    }
+    false
+}
+
+fn run(s: *Simulation, steps: i64) {
+    for step in 0..steps {
+        if s.violations.len > 0 {
+            return
+        }
+        advance(s, step)
+    }
+    for s.violations.len == 0 && has_pending(s) {
+        for index in 0..s.replicas.len {
+            broadcast(s, index)
+            for s.replicas[index].inbox.len > 0 {
+                receive(s, index, "drain")
+            }
+        }
+    }
+}
+
+fn advance(s: *Simulation, step: i64) {
+    let index = rand.below(mut s.random, s.replicas.len)
+    let label = "step {step}"
+    let roll = rand.below(mut s.random, 100)
+    match roll {
+        < 40 => edit_randomly(s, index, label)
+        < 48 => {
+            let step_result = undo(s.replicas[index].document)
+            revert_step(s, index, step_result, label)
+        }
+        < 53 => {
+            let step_result = redo(s.replicas[index].document)
+            revert_step(s, index, step_result, label)
+        }
+        < 75 => broadcast(s, index)
+        _ => receive(s, index, label)
+    }
+}
+
+fn edit_randomly(s: *Simulation, index: i64, label: str) {
+    let replica = s.replicas[index]
+    let size = length(replica.document)
+    let start = rand.between(mut s.random, 0, size)
+    let reach = if size - start < 3 { size - start } else { 3 }
+    let end = start + rand.between(mut s.random, 0, reach)
+    let count = rand.below(mut s.random, 4)
+    var points: u32[] = []
+    for _ in 0..count {
+        let pick = rand.below(mut s.random, alphabet().len)
+        points.push(alphabet()[pick])
+    }
+    let typed = string_of(points)
+    let group = rand.chance(mut s.random, 0.3)
+    let operations = edit(replica.document, start, end, typed, group)
+    replica.mirror = splice(replica.mirror, start, end, points)
+    for operation in operations {
+        replica.outbox.push(operation)
+    }
+    check(s, index, "{label}: local edit {start}..{end} {typed}")
+}
+
+fn revert_step(s: *Simulation, index: i64, step: UndoStep?, label: str) {
+    let performed = step ?? return
+    let replica = s.replicas[index]
+    apply_changes(replica, performed.changes)
+    replica.outbox.push(performed.operation)
+    check(s, index, "{label}: local undo or redo")
+}
+
+fn broadcast(s: *Simulation, index: i64) {
+    let operations = s.replicas[index].outbox
+    s.replicas[index].outbox = []
+    for other, replica in s.replicas {
+        if other != index {
+            for operation in operations {
+                replica.inbox.push(operation)
+            }
+        }
+    }
+}
+
+fn receive(s: *Simulation, index: i64, label: str) {
+    let replica = s.replicas[index]
+    if replica.inbox.len == 0 {
+        return
+    }
+    let operation = replica.inbox[0]
+    replica.inbox = replica.inbox[1..]
+    let operation_id = id(operation)
+    let changes = apply(replica.document, operation) catch {
+        Invalid(reason) => {
+            s.violations.push("{label}: replica {index + 1} rejected {operation_id}: {reason}")
+            return
+        }
+    }
+    apply_changes(replica, changes)
+    check(s, index, "{label}: remote {operation_id} at replica {index + 1}")
+}
+
+fn check(s: *Simulation, index: i64, context: str) {
+    let replica = s.replicas[index]
+    let document_text = text(replica.document)
+    let mirror_text = string_of(replica.mirror)
+    if document_text != mirror_text {
+        s.violations.push("{context}: mirror {mirror_text} differs from document {document_text}")
+    }
+}
+
+fn splice(mirror: u32[], from: i64, to: i64, insert: u32[]) -> u32[] {
+    var out: u32[] = []
+    for point in mirror[..from] {
+        out.push(point)
+    }
+    for point in insert {
+        out.push(point)
+    }
+    for point in mirror[to..] {
+        out.push(point)
+    }
+    out
+}
+
+fn apply_changes(replica: *Replica, changes: TextChange[]) {
+    var index = changes.len - 1
+    for index >= 0 {
+        let change = changes[index]
+        replica.mirror = splice(replica.mirror, change.from, change.to, code_points(change.insert))
+        index -= 1
+    }
+}
+
+fn test_replicas_converge_with_exact_editor_changes_under_causal_broadcast(t: *testing.T) {
+    for seed in 0..300 {
+        let simulation = new_simulation(seed, 3, "The quick brown fox")
+
+        run(simulation, 250)
+
+        t.equal(simulation.violations.len, 0)
+        if simulation.violations.len > 0 {
+            t.fatal("seed {seed}: {simulation.violations}")
+        }
+        var texts: str[] = []
+        for replica in simulation.replicas {
+            texts.push(text(replica.document))
+        }
+        for other in texts {
+            if other != texts[0] {
+                t.fatal("seed {seed}: {texts}")
+            }
+        }
+    }
+}

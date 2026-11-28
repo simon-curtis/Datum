@@ -1,0 +1,151 @@
+import std/math
+import std/sql
+import std/text
+
+const micros_per_millisecond = 1000
+const millis_per_day = 86400000
+const micros_per_second = 1000000
+const seconds_per_day = 86400
+
+struct Civil {
+    year: i64
+    month: i64
+    day: i64
+}
+
+fn civil(days_since_1970: i64) -> Civil {
+    let shifted = days_since_1970 + 719468
+    let era = math.floor_div(shifted, 146097)
+    let day_of_era = math.floor_mod(shifted, 146097)
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let month_index = (5 * day_of_year + 2) / 153
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1
+    let month = if month_index < 10 { month_index + 3 } else { month_index - 9 }
+    let carried = if month <= 2 { 1 } else { 0 }
+    Civil { year: year_of_era + era * 400 + carried, month, day }
+}
+
+fn padded(value: i64, width: i64) -> str {
+    let negative = value < 0
+    let magnitude = if negative { -value } else { value }
+    let digits = "{magnitude}"
+    let sign = if negative { "-" } else { "" }
+    let room = width - sign.len - digits.len
+    if room <= 0 {
+        return "{sign}{digits}"
+    }
+    let zeros = text.repeat("0", room)
+    "{sign}{zeros}{digits}"
+}
+
+fn date_text(days_since_1970: i64) -> str {
+    let found = civil(days_since_1970)
+    let year = padded(found.year, 4)
+    let month = padded(found.month, 2)
+    let day = padded(found.day, 2)
+    "{year}-{month}-{day}"
+}
+
+fn seconds_text(seconds: i64) -> str {
+    let hours = padded(seconds / 3600, 2)
+    let minutes = padded(seconds / 60 % 60, 2)
+    let remainder = padded(seconds % 60, 2)
+    "{hours}:{minutes}:{remainder}"
+}
+
+fn positional(rendered: str) -> str {
+    let marker = text.index(rendered, "e")
+    if marker < 0 {
+        return rendered
+    }
+    let negative = text.starts_with(rendered, "-")
+    let mantissa = text.trim_prefix(rendered[..marker], "-")
+    let exponent = text.parse_int(text.trim_prefix(rendered[marker + 1..], "+")) catch {
+        _ => return rendered
+    }
+    let cut = text.cut(mantissa, ".")
+    let digits = "{cut.before}{cut.after}"
+    let point = cut.before.len + exponent
+    let sign = if negative { "-" } else { "" }
+    if point <= 0 {
+        let zeros = text.repeat("0", -point)
+        return "{sign}0.{zeros}{digits}"
+    }
+    if point >= digits.len {
+        let zeros = text.repeat("0", point - digits.len)
+        return "{sign}{digits}{zeros}"
+    }
+    let head = digits[..point]
+    let tail = digits[point..]
+    "{sign}{head}.{tail}"
+}
+
+fn float_text(number: f64, column: sql.Column) -> str {
+    if column.kind == "real" {
+        return positional("{f32(number)}")
+    }
+    positional("{number}")
+}
+
+fn hex_text(bytes: u8[]) -> str {
+    var pairs: str[] = []
+    for byte in bytes {
+        pairs.push("{byte:X2}")
+    }
+    text.join(pairs, "")
+}
+
+fn uuid_text(bytes: u8[]) -> str {
+    let digits = hex_text(bytes)
+    if bytes.len != 16 {
+        return digits
+    }
+    let first = digits[..8]
+    let second = digits[8..12]
+    let third = digits[12..16]
+    let fourth = digits[16..20]
+    let fifth = digits[20..]
+    "{first}-{second}-{third}-{fourth}-{fifth}"
+}
+
+fn date_time_text(micros: i64) -> str {
+    let milliseconds = math.floor_div(micros + micros_per_millisecond / 2, micros_per_millisecond)
+    let days = math.floor_div(milliseconds, millis_per_day)
+    let in_day = math.floor_mod(milliseconds, millis_per_day)
+    let date = date_text(days)
+    let clock = seconds_text(in_day / 1000)
+    let fraction = padded(in_day % 1000, 3)
+    "{date} {clock}.{fraction}"
+}
+
+fn small_date_time_text(micros: i64) -> str {
+    let days = math.floor_div(micros, micros_per_second * seconds_per_day)
+    let seconds = math.floor_mod(micros, micros_per_second * seconds_per_day) / micros_per_second
+    let date = date_text(days)
+    let clock = seconds_text(seconds)
+    "{date} {clock}"
+}
+
+fn timestamp_text(micros: i64, column: sql.Column) -> str {
+    if column.kind == "smalldatetime" {
+        return small_date_time_text(micros)
+    }
+    date_time_text(micros)
+}
+
+pub fn display(value: sql.Value, column: sql.Column) -> str? {
+    match value {
+        Null => none
+        Bool(flag) => if flag { "1" } else { "0" }
+        Int(number) => "{number}"
+        Float(number) => float_text(number, column)
+        Decimal(digits) => digits
+        Text(characters) => characters
+        Bytes(bytes) => "0x{hex_text(bytes)}"
+        Uuid(bytes) => uuid_text(bytes)
+        Date(days) => date_text(days)
+        Timestamp(micros) => timestamp_text(micros, column)
+        _ => "{value}"
+    }
+}

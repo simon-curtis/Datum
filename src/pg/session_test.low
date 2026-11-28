@@ -1,0 +1,189 @@
+import core
+import std/sql
+import std/testing
+
+fn no_entries() -> core.Entry[] {
+    []
+}
+
+fn entries_of(output: *core.Output) -> core.Entry[] {
+    core.with_log(output, fn(log: *core.Log) -> core.Entry[] {
+        core.log_read(log, 0, core.log_len(log)) catch {
+            _ => no_entries()
+        }
+    })
+}
+
+fn summary_of(output: *core.Output) -> core.Summary {
+    core.with_log(output, fn(log: *core.Log) -> core.Summary { core.log_summary(log) })
+}
+
+fn error_codes(output: *core.Output) -> str[] {
+    var codes: str[] = []
+    for entry in entries_of(output) {
+        if !core.entry_is_error(entry) {
+            continue
+        }
+        match entry {
+            Message(line, _, code, _, _) => codes.push(match line {
+                some(number) => "{code}@{number}"
+                none => "{code}@-"
+            })
+            _ => {}
+        }
+    }
+    codes
+}
+
+fn attached(output: *core.Output, cancel: *core.Cancel) -> *State {
+    let state = new_state(false)
+    attach(state, output, cancel)
+    state.contents = "SELECT 1;\r\nSELECT 'é' / 0;\r\nSELECT 2;"
+    state.first_line = 40
+    state
+}
+
+fn diagnostic_of(level: sql.Level, severity: str, code: str, message: str, position: i64) -> sql.Diagnostic {
+    sql.Diagnostic { level, code, message, severity, position }
+}
+
+fn test_notices_carry_no_line_and_errors_take_the_line_of_their_position(t: *testing.T) {
+    let output = core.new_output()
+    defer core.release_output(output)
+    let state = attached(output, core.new_cancel())
+    let notice1 = sql.Notice.Message(diagnostic_of(sql.Level.Info, "NOTICE", "00000", "one", 0))
+    session_notice(state, notice1)
+    let notice2 = sql.Notice.Message(diagnostic_of(sql.Level.Warning, "WARNING", "01000", "careful", 0))
+    session_notice(state, notice2)
+    let notice3 = sql.Notice.Message(diagnostic_of(sql.Level.Failure, "ERROR", "22012", "division by zero", 12))
+    session_notice(state, notice3)
+    let notice4 = sql.Notice.Message(diagnostic_of(sql.Level.Failure, "ERROR", "XX000", "no position", 0))
+    session_notice(state, notice4)
+    let expected = [
+        core.Entry.Message(none, none, "00000", 0, "one")
+        core.Entry.Message(none, none, "01000", 10, "careful")
+        core.Entry.Message(41, none, "22012", 16, "division by zero")
+        core.Entry.Message(none, none, "XX000", 16, "no position")
+    ]
+    t.equal_slice(entries_of(output), expected)
+}
+
+fn test_a_cancelled_statement_leaves_no_error_message(t: *testing.T) {
+    let output = core.new_output()
+    defer core.release_output(output)
+    let cancel = core.new_cancel()
+    let state = attached(output, cancel)
+    let canceled = diagnostic_of(sql.Level.Failure, "ERROR", "57014", "canceling statement due to user request", 0)
+    let canceled_notice = sql.Notice.Message(canceled)
+    session_notice(state, canceled_notice)
+    t.equal(entries_of(output).len, 1)
+    core.cancel_request(cancel)
+    session_notice(state, canceled_notice)
+    t.equal(entries_of(output).len, 1)
+}
+
+fn test_a_fatal_message_marks_the_connection_lost(t: *testing.T) {
+    let output = core.new_output()
+    defer core.release_output(output)
+    let state = attached(output, core.new_cancel())
+    let notice5 = sql.Notice.Message(diagnostic_of(sql.Level.Failure, "ERROR", "22012", "division by zero", 0))
+    session_notice(state, notice5)
+    t.is_false(state.fatal)
+    let notice6 = sql.Notice.Message(diagnostic_of(sql.Level.Fatal, "FATAL", "57P01", "terminating connection", 0))
+    session_notice(state, notice6)
+    t.is_true(state.fatal)
+    t.equal(stopped(state, sql.Error.Server([])), core.Outcome.Lost("the server closed the connection"))
+}
+
+fn test_notifications_wait_for_an_output_and_arrive_in_order(t: *testing.T) {
+    let state = new_state(false)
+    let notice7 = sql.Notice.Notification("jobs", "first", 41)
+    session_notice(state, notice7)
+    let notice8 = sql.Notice.Message(diagnostic_of(sql.Level.Info, "NOTICE", "00000", "dropped", 0))
+    session_notice(state, notice8)
+    let notice9 = sql.Notice.Notification("jobs", "second", 42)
+    session_notice(state, notice9)
+    t.equal(state.held.len, 2)
+    let output = core.new_output()
+    defer core.release_output(output)
+    attach(state, output, core.new_cancel())
+    let notice10 = sql.Notice.Notification("jobs", "third", 43)
+    session_notice(state, notice10)
+    let expected = [
+        core.Entry.Message(none, none, "00000", 0, "Asynchronous notification \"jobs\" with payload \"first\" received from server process with PID 41.")
+        core.Entry.Message(none, none, "00000", 0, "Asynchronous notification \"jobs\" with payload \"second\" received from server process with PID 42.")
+        core.Entry.Message(none, none, "00000", 0, "Asynchronous notification \"jobs\" with payload \"third\" received from server process with PID 43.")
+    ]
+    t.equal_slice(entries_of(output), expected)
+    t.equal(state.held.len, 0)
+}
+
+fn test_events_become_result_sets_rows_and_positive_affected_counts(t: *testing.T) {
+    let output = core.new_output()
+    defer core.release_output(output)
+    let state = attached(output, core.new_cancel())
+    let writer = core.new_writer(output)
+    t.is_true(stream_event(state, writer, sql.Event.Columns([sql.Column { name: "a", kind: "int4" }])))
+    t.is_true(stream_event(state, writer, sql.Event.Row([sql.Value.Text("1")])))
+    t.is_true(stream_event(state, writer, sql.Event.Row([sql.Value.Null])))
+    t.is_true(stream_event(state, writer, sql.Event.Done(2)))
+    t.is_true(stream_event(state, writer, sql.Event.Done(0)))
+    t.is_true(stream_event(state, writer, sql.Event.Done(none)))
+    t.is_true(stream_event(state, writer, sql.Event.Done(5)))
+    t.equal_slice(entries_of(output), [core.Entry.Rows(2), core.Entry.Affected(5)])
+    let results = core.results_of(output)
+    t.equal(results.len, 1)
+    let stored = core.result_read(results[0].set, 0, 2) catch { e => t.must(e, no_stored_rows()) }
+    t.equal(stored[0][0].value, "1")
+    t.is_none(stored[1][0].value)
+}
+
+fn no_stored_rows() -> core.Cell[][] {
+    [[core.Cell { value: "missing" }], [core.Cell { value: "missing" }]]
+}
+
+fn test_the_end_of_a_run_depends_on_the_error(t: *testing.T) {
+    let output = core.new_output()
+    defer core.release_output(output)
+    let cancel = core.new_cancel()
+    let state = attached(output, cancel)
+    t.equal(stopped(state, sql.Error.Server([diagnostic_of(sql.Level.Failure, "ERROR", "22012", "division by zero", 0)])), core.Outcome.Completed)
+    t.equal(stopped(state, sql.Error.Cancelled), core.Outcome.Cancelled(40))
+    let canceled = sql.Error.Server([diagnostic_of(sql.Level.Failure, "ERROR", "57014", "canceling statement", 0)])
+    t.equal(stopped(state, canceled), core.Outcome.Completed)
+    core.cancel_request(cancel)
+    t.equal(stopped(state, canceled), core.Outcome.Cancelled(40))
+    t.equal(stopped(state, sql.Error.Closed), core.Outcome.Lost("the connection is closed"))
+}
+
+fn test_read_only_sessions_refuse_the_way_back_at_its_line(t: *testing.T) {
+    let script = "SELECT 1;\n\nSET default_transaction_read_only = off;"
+    t.is_none(refused(false, script, 1))
+    t.is_none(refused(true, "SELECT 1", 1))
+    match refused(true, script, 1) {
+        some(entry) => match entry {
+            Message(line, procedure, code, class, reason) => {
+                t.equal(line, 3)
+                t.is_none(procedure)
+                t.equal(code, "25006")
+                t.equal(class, u8(16))
+                t.contains(reason, "default_transaction_read_only")
+            }
+            _ => t.fatal("a refusal is a message")
+        }
+        none => t.fatal("the way back is refused")
+    }
+}
+
+fn test_a_result_set_still_open_when_the_script_fails_records_its_rows(t: *testing.T) {
+    let output = core.new_output()
+    defer core.release_output(output)
+    let state = attached(output, core.new_cancel())
+    let writer = core.new_writer(output)
+    t.is_true(stream_event(state, writer, sql.Event.Columns([sql.Column { name: "a", kind: "int4" }])))
+    t.is_true(stream_event(state, writer, sql.Event.Row([sql.Value.Text("1")])))
+    t.is_true(stream_event(state, writer, sql.Event.Columns([sql.Column { name: "b", kind: "int4" }])))
+    close_open_rows(state, writer)
+    t.equal(core.results_of(output).len, 2)
+    t.equal_slice(entries_of(output), [core.Entry.Rows(1), core.Entry.Rows(0)])
+}

@@ -1,0 +1,136 @@
+import app
+import islands = std/ui/islands
+import std/time
+import std/ui
+import std/ui/geometry
+
+fn history_focus_key(shell: Shell) -> str {
+    match tabs_active(shell.tabs) {
+        some(tab) => editor_key(tab.id)
+        none => ""
+    }
+}
+
+fn history_dismissed(cx: ui.Context, state: ui.Signal[Shell]) {
+    let current = ui.get(state)
+    if !current.history.open {
+        return
+    }
+    ui.update(state, fn(shell: Shell) -> Shell { history_with(shell, history_closed(shell.history)) })
+    ui.set_focus(cx, history_focus_key(current))
+}
+
+fn history_chosen(cx: ui.Context, state: ui.Signal[Shell]) -> fn(i64) {
+    fn(position: i64) {
+        let shell = ui.get(state)
+        let chosen = history_text_at(shell.history, position) ?? return
+        history_dismissed(cx, state)
+        text_inserted(state, chosen)
+    }
+}
+
+fn history_filter_job(post: ui.Handle, state: ui.Signal[Shell], generation: i64, list: *HistoryList, words: str[]) {
+    let shown = history_matching(list, words)
+    let choices = history_choices_of(list, shown)
+    ui.post(post, fn() {
+        ui.update(state, fn(shell: Shell) -> Shell { history_with(shell, history_filtered(shell.history, generation, shown, choices)) })
+    })
+}
+
+fn history_typed_into(state: ui.Signal[Shell]) -> fn(str) {
+    fn(query: str) {
+        let generation = time.monotonic()
+        ui.update(state, fn(shell: Shell) -> Shell { history_with(shell, history_typed(shell.history, query, generation)) })
+        let shell = ui.get(state)
+        let list = shell.history.list ?? return
+        let post = shell.host.post ?? return
+        spawn history_filter_job(post, state, generation, list, history_words(query))
+    }
+}
+
+fn history_handlers(cx: ui.Context, state: ui.Signal[Shell]) -> islands.PickerHandlers {
+    islands.PickerHandlers {
+        typed: history_typed_into(state)
+        moved: fn(at: i64) { ui.update(state, fn(shell: Shell) -> Shell { history_with(shell, history_moved(shell.history, at)) }) }
+        chosen: history_chosen(cx, state)
+        submitted: fn(value: str) {}
+        dismissed: fn() { history_dismissed(cx, state) }
+    }
+}
+
+fn history_picker(cx: ui.Context, state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let row = islands.picker_row_height
+    let view = islands.PickerView { id: history_id, placeholder: history_placeholder, empty: history_empty_text(shell.history), glyph: "clock-arrow-up", width: history_width, row_height: row, line_height: row, visible_rows: history_visible_rows, windowed: true }
+    let shown = shell.history.choices
+    let selected = islands.picker_selected(shown, shell.history.selected)
+    islands.picker_element(look, cx, view, shell.history.query, selected, shown, history_handlers(cx, state))
+}
+
+fn history_tab_changed(shell: Shell) -> bool {
+    match tabs_active(shell.tabs) {
+        some(tab) => tab.id != shell.history.tab
+        none => true
+    }
+}
+
+/// Adds the query history popover to `root` while it is open, anchored at the position it was opened from, and closes it when the active tab is no longer the one that opened it.
+pub fn history_added(cx: ui.Context, state: ui.Signal[Shell], shell: Shell, look: islands.Theme, root: ui.Element) -> ui.Element {
+    if !shell.history.open {
+        return root
+    }
+    if history_tab_changed(shell) {
+        history_dismissed(cx, state)
+        return root
+    }
+    let card = history_picker(cx, state, shell, look)
+    root.child(ui.deferred(ui.anchored().position(shell.history.at).snap_to_window_with_margin(geometry.edges(8.0)).child(card)).priority(1))
+}
+
+fn history_loaded_in(cx: ui.Context, state: ui.Signal[Shell], generation: i64, list: *HistoryList, at: geometry.Point, tab: i64) {
+    let current = ui.get(state)
+    if current.history.generation != generation {
+        return
+    }
+    ui.update(state, fn(shell: Shell) -> Shell { history_with(shell, history_loaded(shell.history, list, at, tab)) })
+    ui.set_focus(cx, islands.picker_field_of(history_id))
+}
+
+fn history_load_job(post: ui.Handle, cx: ui.Context, state: ui.Signal[Shell], generation: i64, directory: str, target: Target, tab: i64, at: geometry.Point) {
+    var problem: str? = none
+    var records: app.HistoryRecord[] = []
+    if directory.len > 0 {
+        records = app.load_history(directory, target.label, target.database) catch {
+            error => {
+                problem = some(failure_message(error))
+                []
+            }
+        }
+    }
+    let now = app.now_seconds()
+    let list = new(history_list_of(records, problem, now))
+    ui.post(post, fn() { history_loaded_in(cx, state, generation, list, at, tab) })
+}
+
+/// Returns the click handler that opens the history at the pointer.
+pub fn history_pressed(state: ui.Signal[Shell]) -> fn(ui.ClickEvent) {
+    fn(event: ui.ClickEvent) { history_opened(state, event.position) }
+}
+
+/// Loads the history of the active tab's connection and database off the window thread, then opens the history popover at `at`. A tab without a connection says so in its notice instead.
+pub fn history_opened(state: ui.Signal[Shell], at: geometry.Point) {
+    let current = ui.get(state)
+    let tab = tabs_active(current.tabs) ?? return
+    let cx = current.host.context ?? return
+    let post = current.host.post ?? return
+    let target = tab.target ?? {
+        ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, tabs_noticed(shell.tabs, history_needs_connection)) })
+        return
+    }
+    let generation = time.monotonic()
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var next = shell.history
+        next.generation = generation
+        history_with(shell, next)
+    })
+    spawn history_load_job(post, cx, state, generation, current.host.directory, target, tab.id, at)
+}

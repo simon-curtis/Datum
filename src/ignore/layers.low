@@ -1,0 +1,198 @@
+import std/file
+import std/filepath
+import std/text
+
+/// The ignore rules of one directory, and of the repository it opens, with the names that lead from that directory down to the walk's root.
+pub struct Layer {
+    pub depth: i64
+    lead: str[]
+    pub in_repo: bool
+    has_git: bool
+    dotignore: Glob[]
+    gitignore: Glob[]
+    exclude: Glob[]
+}
+
+/// Which of the files that decide ignoring a directory holds.
+pub struct Present {
+    pub has_git: bool
+    pub has_jj: bool
+    pub has_ignore: bool
+    pub has_gitignore: bool
+}
+
+/// Returns which of the files that decide ignoring are among `entries`.
+pub fn present_in(entries: file.Entry[]) -> Present {
+    var present = Present { has_git: false, has_jj: false, has_ignore: false, has_gitignore: false }
+    for entry in entries {
+        match entry.name {
+            ".git" => { present.has_git = true }
+            ".jj" => { present.has_jj = true }
+            ".ignore" => { present.has_ignore = true }
+            ".gitignore" => { present.has_gitignore = true }
+            _ => {}
+        }
+    }
+    present
+}
+
+fn present_at(dir: str) -> Present {
+    Present {
+        has_git: file.exists(filepath.join([dir, ".git"]))
+        has_jj: file.exists(filepath.join([dir, ".jj"]))
+        has_ignore: file.exists(filepath.join([dir, ".ignore"]))
+        has_gitignore: file.exists(filepath.join([dir, ".gitignore"]))
+    }
+}
+
+fn first_line(from: str) -> str {
+    let contents = file.read_text(from) catch { error => "" }
+    let lines = text.lines(contents)
+    if lines.len == 0 {
+        return ""
+    }
+    text.trim_suffix(lines[0], "\r")
+}
+
+fn common_dir(dir: str) -> str {
+    let entry = filepath.join([dir, ".git"])
+    if file.is_dir(entry) {
+        return entry
+    }
+    let pointer = first_line(entry)
+    if !text.starts_with(pointer, "gitdir: ") {
+        return ""
+    }
+    let real = pointer[8..]
+    let common = first_line(filepath.join([real, "commondir"]))
+    if common == "" {
+        return ""
+    }
+    if text.starts_with(common, ".") {
+        return filepath.join([real, common])
+    }
+    common
+}
+
+/// Reads the `.ignore` of a directory, and its `.gitignore` and `.git/info/exclude` when it lies in a git repository. `lead` names the directories from `dir` down to the walk's root, empty for a directory inside the walk, `depth` is how many directories lie between the walk's root and `dir`, and `present` says which of the files the directory holds. A `.jj` folder marks a repository as `.git` does.
+pub fn layer_of(dir: str, depth: i64, lead: str[], above_repo: bool, present: Present) -> Layer {
+    let has_git = present.has_git || present.has_jj
+    let in_repo = above_repo || has_git
+    var dotignore: Glob[] = []
+    var gitignore: Glob[] = []
+    var exclude: Glob[] = []
+    if present.has_ignore {
+        dotignore = rules_read(filepath.join([dir, ".ignore"]))
+    }
+    if in_repo && present.has_gitignore {
+        gitignore = rules_read(filepath.join([dir, ".gitignore"]))
+    }
+    if present.has_git {
+        let common = common_dir(dir)
+        if common != "" {
+            exclude = rules_read(filepath.join([common, "info", "exclude"]))
+        }
+    }
+    Layer { depth, lead, in_repo, has_git, dotignore, gitignore, exclude }
+}
+
+/// Returns whether a layer decides nothing and opens no repository, so a walk need not consult it.
+pub fn layer_silent(layer: Layer) -> bool {
+    !layer.has_git && layer.dotignore.len == 0 && layer.gitignore.len == 0 && layer.exclude.len == 0
+}
+
+/// Reads the ignore rules of every directory above `root`, outermost first, leaving out those that decide nothing.
+pub fn ancestor_layers(root: str) -> Layer[] {
+    var dirs: str[] = []
+    var names: str[] = []
+    var current = root
+    for _ in 0..256 {
+        let parent = filepath.dir(current)
+        if parent == current {
+            break
+        }
+        dirs.push(parent)
+        names.push(filepath.base(current))
+        current = parent
+    }
+    var layers: Layer[] = []
+    var above_repo = false
+    var index = dirs.len
+    for index > 0 {
+        index -= 1
+        var lead: str[] = []
+        var down = index + 1
+        for down > 0 {
+            down -= 1
+            lead.push(names[down])
+        }
+        let layer = layer_of(dirs[index], 0, lead, above_repo, present_at(dirs[index]))
+        above_repo = layer.in_repo
+        if !layer_silent(layer) {
+            layers.push(layer)
+        }
+    }
+    layers
+}
+
+/// Returns whether any of `layers` opens a repository.
+pub fn layers_in_repo(layers: Layer[]) -> bool {
+    for layer in layers {
+        if layer.has_git {
+            return true
+        }
+    }
+    false
+}
+
+fn layer_below(layer: Layer, below_root: str[]) -> str {
+    var names: str[] = []
+    for name in layer.lead {
+        names.push(name)
+    }
+    for index in layer.depth..below_root.len {
+        names.push(below_root[index])
+    }
+    text.join(names, "/")
+}
+
+fn chosen(found: Verdict, globs: Glob[], below: str, is_dir: bool) -> Verdict {
+    if found != Verdict.Undecided {
+        return found
+    }
+    rules_verdict(globs, below, is_dir)
+}
+
+/// Returns what the ignore files say of the entry whose names below the root are `below_root`. Each kind of file is read at the nearest directory with an opinion, the `.gitignore` and exclude kinds only up to the directory that holds `.git`, and `.ignore` wins over `.gitignore`, then the exclude file, then the global one. The caller decides what an entry with no opinion is.
+pub fn entry_verdict(globals: Globals, layers: Layer[], below_root: str[], is_dir: bool) -> Verdict {
+    if layers.len == 0 {
+        return Verdict.Undecided
+    }
+    let any_git = layers_in_repo(layers)
+    var dotignore = Verdict.Undecided
+    var gitignore = Verdict.Undecided
+    var exclude = Verdict.Undecided
+    var saw_git = false
+    var index = layers.len
+    for index > 0 {
+        index -= 1
+        let layer = layers[index]
+        let below = layer_below(layer, below_root)
+        dotignore = chosen(dotignore, layer.dotignore, below, is_dir)
+        if any_git && !saw_git {
+            gitignore = chosen(gitignore, layer.gitignore, below, is_dir)
+            exclude = chosen(exclude, layer.exclude, below, is_dir)
+        }
+        saw_git = saw_git || layer.has_git
+    }
+    var global = Verdict.Undecided
+    if any_git && globals.rules.len > 0 {
+        global = globals_verdict(globals, below_root, is_dir)
+    }
+    for verdict in [dotignore, gitignore, exclude, global] {
+        if verdict != Verdict.Undecided {
+            return verdict
+        }
+    }
+    Verdict.Undecided
+}

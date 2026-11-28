@@ -1,0 +1,1297 @@
+import app
+import git
+import islands = std/ui/islands
+import std/file
+import std/filepath
+import std/process
+import std/testing
+import std/text
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+import std/ui/scene
+
+const scm_window_w: f32 = 1360.0
+const scm_window_h: f32 = 860.0
+
+struct ScmRig {
+    cx: ui.Context
+    state: ui.Signal[Shell]
+    paint: fn() -> ui.Element
+}
+
+struct ScmFixture {
+    folder: str
+    repository: git.Repository
+}
+
+fn scm_shell(folders: str[]) -> Shell {
+    var start = toggled(initial(), Panel.SourceControl)
+    if folders.len > 0 {
+        var workspace = app.folder_workspace(folders[0])
+        for more in folders[1..] {
+            app.add_root(mut workspace, more)
+        }
+        start.folder = folders[0]
+        start.files.tree = files_opened(workspace)
+    }
+    start
+}
+
+fn scm_rig_in(folders: str[]) -> ScmRig {
+    let cx = ui.headless(islands.default_theme().canvas)
+    let state = ui.signal(cx, scm_shell(folders))
+    scm_attach(state, ui.handle(cx))
+    ScmRig { cx, state, paint: render(cx, state) }
+}
+
+fn scm_rig(folder: str?) -> ScmRig {
+    match folder {
+        some(chosen) => scm_rig_in([chosen])
+        none => scm_rig_in([])
+    }
+}
+
+fn scm_shot(r: ScmRig) -> scene.Scene {
+    ui.frame(r.cx, r.paint, geometry.size(scm_window_w, scm_window_h), 1.0)
+}
+
+fn scm_idle(r: ScmRig) -> bool {
+    let panel = ui.get(r.state).source_control
+    panel.discovered && !panel.discovering && !panel.refreshing && !panel.busy
+}
+
+fn scm_settle(t: *testing.T, r: ScmRig) {
+    for _ in 0..400 {
+        scm_shot(r)
+        if scm_idle(r) {
+            scm_shot(r)
+            return
+        }
+        sleep(20)
+    }
+    t.fatal("the panel did not settle")
+}
+
+fn scm_panel_state(r: ScmRig) -> ScmState {
+    ui.get(r.state).source_control
+}
+
+fn scm_enter(r: ScmRig) {
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(platform.NamedKey.Enter) }))
+}
+
+fn scm_press(r: ScmRig, name: str) {
+    scm_shot(r)
+    ui.set_focus(r.cx, name)
+    scm_enter(r)
+}
+
+fn scm_click(r: ScmRig, x: f32, y: f32) {
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Left, x: x, y: y }))
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Left, x: x, y: y }))
+}
+
+fn scm_row_y(position: i64) -> f32 {
+    islands.title_height + 1.0 + islands.header_height + islands.control_height + scm_composer_height() + islands.step(1.0) + scm_row_height * f32(position) + scm_row_height / 2.0
+}
+
+fn scm_empty_output() -> process.Output {
+    process.Output { status: process.Exit.Exited(0), stdout: [], stderr: [] }
+}
+
+fn scm_git(t: *testing.T, directory: str, args: str[]) -> str {
+    let output = process.run(process.Command { program: "git", args, dir: directory }, []) catch {
+        e => t.unexpected(e, scm_empty_output())
+    }
+    if !process.success(output.status) {
+        t.fatal("git {args}: {str(output.stderr)}")
+    }
+    str(output.stdout)
+}
+
+fn scm_no_repository() -> git.Repository? {
+    none
+}
+
+fn scm_temporary(t: *testing.T) -> str {
+    file.temp_dir("datum-scm") catch { e => t.unexpected(e, "") }
+}
+
+fn scm_located(t: *testing.T, folder: str) -> git.Repository {
+    let discovered = git.discover(folder) catch { e => t.unexpected(git.describe(e), scm_no_repository()) }
+    match discovered {
+        some(repository) => repository
+        none => {
+            t.fatal("no repository around {folder}")
+            git.Repository { root: folder }
+        }
+    }
+}
+
+fn scm_init(t: *testing.T, folder: str) {
+    scm_git(t, folder, ["init", "--quiet", "--initial-branch=main"])
+    let hooks = "{folder}/.git/no-hooks"
+    file.mkdir_all(hooks) catch { e => t.error("{hooks} was not created: {e}") }
+    let settings = [["user.name", "Datum"], ["user.email", "datum@example.com"], ["commit.gpgsign", "false"], ["core.autocrlf", "false"], ["core.fsmonitor", "false"], ["core.hooksPath", hooks]]
+    for setting in settings {
+        scm_git(t, folder, ["config", setting[0], setting[1]])
+    }
+}
+
+fn scm_fixture(t: *testing.T) -> ScmFixture {
+    let folder = scm_temporary(t)
+    scm_init(t, folder)
+    ScmFixture { folder, repository: scm_located(t, folder) }
+}
+
+fn scm_write(t: *testing.T, repository: git.Repository, relative: str, content: str) {
+    let location = git.file_path(repository, relative)
+    let parent = filepath.dir(location)
+    file.mkdir_all(parent) catch { e => t.error("{parent} was not created: {e}") }
+    file.write_text(location, content) catch { e => t.error("{location} was not written: {e}") }
+}
+
+fn scm_staged(t: *testing.T, repository: git.Repository, paths: str[]) {
+    git.stage(repository, paths) catch { e => t.error(git.describe(e)) }
+}
+
+fn scm_dirty_fixture(t: *testing.T) -> ScmFixture {
+    let fixture = scm_fixture(t)
+    scm_write(t, fixture.repository, "readme.md", "one\n")
+    scm_write(t, fixture.repository, "Tables/Orders.sql", "select 1\n")
+    git.commit(fixture.repository, "First", true) catch { e => t.error(git.describe(e)) }
+    scm_write(t, fixture.repository, "readme.md", "two\n")
+    scm_write(t, fixture.repository, "Tables/New.sql", "select 2\n")
+    scm_write(t, fixture.repository, "staged.sql", "select 3\n")
+    scm_staged(t, fixture.repository, ["staged.sql"])
+    fixture
+}
+
+fn scm_change(area: git.Area, status: git.Status, path: str) -> git.Change {
+    git.Change { area, status, path }
+}
+
+fn scm_renamed(path: str, original: str) -> git.Change {
+    git.Change { area: git.Area.Staged, status: git.Status.Renamed, path, original: some(original) }
+}
+
+fn scm_ready(root: str, changes: git.Change[]) -> ScmTracked {
+    ScmTracked { repository: git.Repository { root }, load: ScmLoad.Ready(git.Snapshot { changes }) }
+}
+
+fn scm_with(tracked: ScmTracked[]) -> ScmState {
+    ScmState { tracked }
+}
+
+fn scm_at(path: str, change: i64) -> ScmPath {
+    ScmPath { path, change }
+}
+
+fn scm_dir(depth: i64, path: str, label: str, expanded: bool) -> ScmPlaced {
+    ScmPlaced { depth, item: ScmItem.Folder(path, label, expanded) }
+}
+
+fn scm_leaf(depth: i64, change: i64) -> ScmPlaced {
+    ScmPlaced { depth, item: ScmItem.File(change) }
+}
+
+fn scm_selected_rows(sc: scene.Scene, look: islands.Theme) -> i64 {
+    var found = 0
+    for q in sc.quads {
+        if q.background.a == look.selected.a && q.background.r == look.selected.r && q.bounds.height == scm_row_height {
+            found += 1
+        }
+    }
+    found
+}
+
+fn scm_pad(depth: i64) -> str {
+    text.repeat("  ", depth)
+}
+
+fn scm_outline(scm: ScmState) -> str[] {
+    var lines: str[] = []
+    for row in scm_rows(scm) {
+        let pad = scm_pad(row.depth)
+        let fold = if row.expanded { "" } else { " (collapsed)" }
+        match row.line {
+            Heading(index) => lines.push("{pad}{scm_repository_name(scm, index)}{fold}")
+            Group(_, area, count) => lines.push("{pad}{git.area_title(area)} ({count}){fold}")
+            Directory(_, _, _, label) => lines.push("{pad}{label}/{fold}")
+            Changed(index, at) => {
+                let found = scm_change_at(scm, index, at) ?? git.Change { area: git.Area.Changes, status: git.Status.Modified, path: "?" }
+                lines.push("{pad}{scm_file_name(found.path)} {git.status_letter(found.status)}")
+            }
+            Note(message, failed) => {
+                let kind = if failed { "failed" } else { "note" }
+                lines.push("{pad}{kind}: {message}")
+            }
+        }
+    }
+    lines
+}
+
+fn scm_position(scm: ScmState, wanted: str) -> i64 {
+    for position, line in scm_outline(scm) {
+        if text.trim(line) == wanted {
+            return position
+        }
+    }
+    -1
+}
+
+fn test_folders_come_first_and_a_chain_of_single_folders_shows_as_one_row(t: *testing.T) {
+    let paths = [scm_at("Tables/dbo/Orders.sql", 0), scm_at("Tables/dbo/Lines.sql", 1), scm_at("readme.md", 2), scm_at("Views/Reports/Monthly/a.sql", 3), scm_at("Tables/b.sql", 4), scm_at("Apply.sql", 5)]
+    let items = scm_tree(paths, fn(folder: str) -> bool { false })
+    t.equal_slice(items, [
+        scm_dir(0, "Tables", "Tables", true),
+        scm_dir(1, "Tables/dbo", "dbo", true),
+        scm_leaf(2, 1),
+        scm_leaf(2, 0),
+        scm_leaf(1, 4),
+        scm_dir(0, "Views/Reports/Monthly", "Views/Reports/Monthly", true),
+        scm_leaf(1, 3),
+        scm_leaf(0, 5),
+        scm_leaf(0, 2),
+    ])
+    let folded = scm_tree(paths, fn(folder: str) -> bool { folder == "Tables" })
+    t.equal_slice(folded[..2], [scm_dir(0, "Tables", "Tables", false), scm_dir(0, "Views/Reports/Monthly", "Views/Reports/Monthly", true)])
+}
+
+fn test_a_collapsed_chain_is_keyed_by_its_whole_path(t: *testing.T) {
+    let paths = [scm_at("Views/Reports/Monthly/a.sql", 0), scm_at("Views/Reports/Monthly/b.sql", 1)]
+    let folded = scm_tree(paths, fn(folder: str) -> bool { folder == "Views/Reports/Monthly" })
+    t.equal_slice(folded, [scm_dir(0, "Views/Reports/Monthly", "Views/Reports/Monthly", false)])
+    let opened = scm_tree(paths, fn(folder: str) -> bool { folder == "Views" })
+    t.equal(opened.len, 3)
+}
+
+fn test_names_sort_without_regard_to_case_and_equal_names_keep_their_order(t: *testing.T) {
+    let paths = [scm_at("b.sql", 0), scm_at("A.sql", 1), scm_at("a.sql", 2), scm_at("Zed/x.sql", 3), scm_at("alpha/y.sql", 4)]
+    let items = scm_tree(paths, fn(folder: str) -> bool { false })
+    t.equal_slice(items, [
+        scm_dir(0, "alpha", "alpha", true),
+        scm_leaf(1, 4),
+        scm_dir(0, "Zed", "Zed", true),
+        scm_leaf(1, 3),
+        scm_leaf(0, 1),
+        scm_leaf(0, 2),
+        scm_leaf(0, 0),
+    ])
+}
+
+fn test_a_path_helper_names_the_file_and_its_folder(t: *testing.T) {
+    t.equal(scm_file_name("Tables/dbo/Orders.sql"), "Orders.sql")
+    t.equal(scm_file_name("Orders.sql"), "Orders.sql")
+    t.equal(scm_folder_of("Tables/dbo/Orders.sql"), "Tables/dbo")
+    t.equal(scm_folder_of("Orders.sql"), "")
+}
+
+fn test_a_folder_scope_matches_whole_path_segments_only(t: *testing.T) {
+    let inside = scm_change(git.Area.Changes, git.Status.Modified, "Tables/a.sql")
+    let sibling = scm_change(git.Area.Changes, git.Status.Modified, "Tables2/a.sql")
+    t.is_true(scm_within(inside, some("Tables")))
+    t.is_false(scm_within(sibling, some("Tables")))
+    t.is_false(scm_within(inside, some("Tables/a.sql")))
+    t.is_true(scm_within(sibling, none))
+}
+
+fn test_sql_files_get_the_code_icon_and_other_files_the_plain_one(t: *testing.T) {
+    t.is_true(scm_is_sql("Tables/Orders.SQL"))
+    t.is_false(scm_is_sql("readme.md"))
+}
+
+fn test_a_row_detail_shows_the_rename_source_or_the_folder_in_list_view(t: *testing.T) {
+    let moved = scm_renamed("New/a.sql", "Old/a.sql")
+    let plain = scm_change(git.Area.Changes, git.Status.Modified, "Tables/a.sql")
+    let top = scm_change(git.Area.Changes, git.Status.Modified, "a.sql")
+    t.equal(scm_detail(moved, true), some("\u2190 Old/a.sql"))
+    t.equal(scm_detail(moved, false), some("\u2190 Old/a.sql"))
+    t.equal(scm_detail(plain, true), none)
+    t.equal(scm_detail(plain, false), some("Tables"))
+    t.equal(scm_detail(top, false), none)
+}
+
+fn test_a_key_joins_the_root_the_area_and_the_folder(t: *testing.T) {
+    t.equal(scm_key("C:/r", none, ""), "C:/r\x01\x01")
+    t.equal(scm_key("C:/r", some(git.Area.Staged), "A/b"), "C:/r\x01staged\x01A/b")
+}
+
+fn test_changes_group_into_merge_staged_and_changes_with_their_counts(t: *testing.T) {
+    let changes = [
+        scm_renamed("Renamed/moved here.sql", "moved.sql"),
+        scm_change(git.Area.Staged, git.Status.Modified, "both.sql"),
+        scm_change(git.Area.Changes, git.Status.Modified, "both.sql"),
+        scm_change(git.Area.Changes, git.Status.Modified, "src/edited.sql"),
+        scm_change(git.Area.Changes, git.Status.Untracked, "src/deep/new.sql"),
+        scm_change(git.Area.Merge, git.Status.Conflicted, "clash.sql"),
+    ]
+    let panel = scm_with([scm_ready("C:/one", changes)])
+    t.equal_slice(scm_outline(panel), [
+        "Merge changes (1)",
+        "  clash.sql !",
+        "Staged changes (2)",
+        "  Renamed/",
+        "    moved here.sql R",
+        "  both.sql M",
+        "Changes (3)",
+        "  src/",
+        "    deep/",
+        "      new.sql U",
+        "    edited.sql M",
+        "  both.sql M",
+    ])
+}
+
+fn test_the_list_view_shows_the_changes_in_order_without_folders(t: *testing.T) {
+    let changes = [
+        scm_change(git.Area.Changes, git.Status.Modified, "src/edited.sql"),
+        scm_change(git.Area.Changes, git.Status.Untracked, "a.sql"),
+    ]
+    var panel = scm_with([scm_ready("C:/one", changes)])
+    panel.tree = false
+    t.equal_slice(scm_outline(panel), ["Changes (2)", "  edited.sql M", "  a.sql U"])
+    t.equal_slice(scm_outline(scm_flipped(panel)), ["Changes (2)", "  src/", "    edited.sql M", "  a.sql U"])
+}
+
+fn test_a_row_carries_its_depth_its_expansion_and_its_line(t: *testing.T) {
+    let changes = [scm_change(git.Area.Changes, git.Status.Modified, "src/a.sql")]
+    let rows = scm_rows(scm_with([scm_ready("C:/one", changes)]))
+    t.equal_slice(rows, [
+        ScmRow { depth: 0, expanded: true, line: ScmLine.Group(0, git.Area.Changes, 1) },
+        ScmRow { depth: 1, expanded: true, line: ScmLine.Directory(0, git.Area.Changes, "src", "src") },
+        ScmRow { depth: 2, expanded: false, line: ScmLine.Changed(0, 0) },
+    ])
+}
+
+fn test_a_repository_that_is_loading_failed_or_clean_shows_a_note(t: *testing.T) {
+    let loading = ScmTracked { repository: git.Repository { root: "C:/a" }, load: ScmLoad.Loading }
+    let failed = ScmTracked { repository: git.Repository { root: "C:/b" }, load: ScmLoad.Failed("not a repository") }
+    let clean = scm_ready("C:/c", [])
+    t.equal_slice(scm_outline(scm_with([loading])), ["note: Reading the repository's status\u2026"])
+    t.equal_slice(scm_outline(scm_with([failed])), ["failed: not a repository"])
+    t.equal_slice(scm_outline(scm_with([clean])), ["note: No changes"])
+}
+
+fn test_several_repositories_get_a_heading_each_and_indent_their_contents(t: *testing.T) {
+    let one = scm_ready("C:/work/one", [scm_change(git.Area.Changes, git.Status.Modified, "a.sql")])
+    let two = scm_ready("C:/work/two", [])
+    t.equal_slice(scm_outline(scm_with([one, two])), ["one", "  Changes (1)", "    a.sql M", "two", "  note: No changes"])
+    let key = scm_key("C:/work/one", none, "")
+    let folded = scm_toggled(scm_with([one, two]), key)
+    t.equal_slice(scm_outline(folded), ["one (collapsed)", "two", "  note: No changes"])
+}
+
+fn test_toggling_a_group_or_folder_collapses_and_expands_it(t: *testing.T) {
+    let changes = [scm_change(git.Area.Changes, git.Status.Modified, "src/a.sql"), scm_change(git.Area.Staged, git.Status.Added, "b.sql")]
+    let panel = scm_with([scm_ready("C:/one", changes)])
+    let group = scm_key("C:/one", some(git.Area.Staged), "")
+    let hidden = scm_toggled(panel, group)
+    t.equal_slice(scm_outline(hidden), ["Staged changes (1) (collapsed)", "Changes (1)", "  src/", "    a.sql M"])
+    t.equal_slice(scm_outline(scm_toggled(hidden, group)), scm_outline(panel))
+    let folder = scm_key("C:/one", some(git.Area.Changes), "src")
+    t.equal_slice(scm_outline(scm_toggled(panel, folder)), ["Staged changes (1)", "  b.sql A", "Changes (1)", "  src/ (collapsed)"])
+}
+
+fn test_collapse_all_folds_every_visible_group_and_folder_but_not_the_repositories(t: *testing.T) {
+    let changes = [scm_change(git.Area.Changes, git.Status.Modified, "src/a.sql"), scm_change(git.Area.Staged, git.Status.Added, "b.sql")]
+    let one = scm_ready("C:/work/one", changes)
+    let two = scm_ready("C:/work/two", changes)
+    let folded = scm_collapsed_all(scm_with([one, two]))
+    t.equal_slice(scm_outline(folded), ["one", "  Staged changes (1) (collapsed)", "  Changes (1) (collapsed)", "two", "  Staged changes (1) (collapsed)", "  Changes (1) (collapsed)"])
+}
+
+fn test_a_scope_collects_the_changes_of_one_file_one_folder_or_one_group(t: *testing.T) {
+    let changes = [
+        scm_change(git.Area.Changes, git.Status.Modified, "Tables/a.sql"),
+        scm_change(git.Area.Changes, git.Status.Untracked, "Tables/dbo/b.sql"),
+        scm_change(git.Area.Changes, git.Status.Modified, "Tables2/c.sql"),
+        scm_change(git.Area.Staged, git.Status.Added, "Tables/d.sql"),
+    ]
+    let panel = scm_with([scm_ready("C:/one", changes)])
+    let file_scope = ScmScope { repository: 0, area: git.Area.Changes, change: some(1) }
+    let folder_scope = ScmScope { repository: 0, area: git.Area.Changes, folder: some("Tables") }
+    let group_scope = ScmScope { repository: 0, area: git.Area.Changes }
+    let staged_scope = ScmScope { repository: 0, area: git.Area.Staged }
+    let missing_scope = ScmScope { repository: 3, area: git.Area.Changes }
+    t.equal_slice(scm_changes(panel, file_scope), [changes[1]])
+    t.equal_slice(scm_changes(panel, folder_scope), [changes[0], changes[1]])
+    t.equal(scm_changes(panel, group_scope).len, 3)
+    t.equal_slice(scm_changes(panel, staged_scope), [changes[3]])
+    t.equal(scm_changes(panel, missing_scope).len, 0)
+}
+
+fn test_each_group_offers_stage_or_unstage_and_unstaging_includes_the_rename_source(t: *testing.T) {
+    t.equal_slice(scm_acts(git.Area.Merge), [ScmAct.Stage])
+    t.equal_slice(scm_acts(git.Area.Staged), [ScmAct.Unstage])
+    t.equal_slice(scm_acts(git.Area.Changes), [ScmAct.Discard, ScmAct.Stage])
+    let moved = scm_renamed("New/a.sql", "Old/a.sql")
+    let plain = scm_change(git.Area.Staged, git.Status.Added, "b.sql")
+    t.equal_slice(scm_act_paths(ScmAct.Stage, [moved, plain]), ["New/a.sql", "b.sql"])
+    t.equal_slice(scm_act_paths(ScmAct.Unstage, [moved, plain]), ["New/a.sql", "Old/a.sql", "b.sql"])
+}
+
+fn test_the_target_is_the_chosen_repository_else_the_first_with_changes_else_the_first(t: *testing.T) {
+    let clean = scm_ready("C:/work/one", [])
+    let busy = scm_ready("C:/work/two", [scm_change(git.Area.Changes, git.Status.Modified, "a.sql")])
+    t.equal(scm_target(scm_with([])), none)
+    t.equal(scm_target(scm_with([clean])), some(0))
+    t.equal(scm_target(scm_with([clean, busy])), some(1))
+    t.equal(scm_target(scm_targeted(scm_with([clean, busy]), 0)), some(0))
+}
+
+fn test_choosing_a_change_selects_it_and_targets_its_repository(t: *testing.T) {
+    let changes = [scm_change(git.Area.Staged, git.Status.Added, "a.sql"), scm_change(git.Area.Changes, git.Status.Modified, "a.sql")]
+    let panel = scm_with([scm_ready("C:/work/one", changes), scm_ready("C:/work/two", [])])
+    let chosen = scm_chosen(panel, 0, 1)
+    t.is_true(scm_is_selected(chosen, 0, changes[1]))
+    t.is_false(scm_is_selected(chosen, 0, changes[0]))
+    t.equal(chosen.target, some("C:/work/one"))
+    let ignored = scm_chosen(panel, 0, 9)
+    t.is_none(ignored.selected)
+}
+
+fn test_a_branch_shows_only_when_exactly_one_repository_is_tracked(t: *testing.T) {
+    let snapshot = git.Snapshot { branch: git.Branch { head: some("main"), ahead: 2 } }
+    let one = ScmTracked { repository: git.Repository { root: "C:/a" }, load: ScmLoad.Ready(snapshot) }
+    let two = ScmTracked { repository: git.Repository { root: "C:/b" }, load: ScmLoad.Ready(snapshot) }
+    t.equal(scm_branch(scm_with([one])), some("main \u21912"))
+    t.is_none(scm_branch(scm_with([one, two])))
+    t.is_none(scm_branch(scm_with([])))
+}
+
+fn test_a_stale_discovery_is_ignored_and_known_state_survives_a_new_one(t: *testing.T) {
+    let kept = scm_ready("C:/work/one", [scm_change(git.Area.Changes, git.Status.Modified, "a.sql")])
+    let panel = scm_discovering(scm_with([kept]), ["C:/work"])
+    t.is_true(panel.discovering)
+    t.equal(panel.generation, 1)
+    let located = ScmFound { repositories: [git.Repository { root: "C:/work/one" }, git.Repository { root: "C:/work/two" }], problems: ["broken"] }
+    let stale = scm_found(panel, 0, located)
+    t.is_true(stale.discovering)
+    t.equal(stale.tracked.len, 1)
+    let current = scm_found(panel, 1, located)
+    t.is_false(current.discovering)
+    t.equal(current.problems.len, 1)
+    t.equal_slice(scm_outline(current), ["one", "  Changes (1)", "    a.sql M", "two", "  note: Reading the repository's status\u2026"])
+}
+
+fn test_a_settled_status_replaces_the_load_of_its_repository(t: *testing.T) {
+    let loading = ScmTracked { repository: git.Repository { root: "C:/work/one" }, load: ScmLoad.Loading }
+    let readings = [ScmReading { repository: git.Repository { root: "C:/work/one" }, load: ScmLoad.Failed("gone") }]
+    let panel = scm_refreshing(scm_with([loading]))
+    t.is_true(panel.refreshing)
+    let settled = scm_settled(panel, readings)
+    t.is_false(settled.refreshing)
+    t.equal_slice(scm_outline(settled), ["failed: gone"])
+}
+
+fn test_saving_an_open_file_or_opening_another_asks_for_a_new_look(t: *testing.T) {
+    let before = scm_opened(scm_with([]), [ScmOpenFile { path: "C:/r/a.sql", dirty: true }])
+    t.is_false(before.discovered)
+    t.equal_slice(before.dirty, ["C:/r/a.sql"])
+    t.is_true(scm_saved(before, [ScmOpenFile { path: "C:/r/a.sql", dirty: false }]))
+    t.is_false(scm_saved(before, [ScmOpenFile { path: "C:/r/a.sql", dirty: true }]))
+    t.is_false(scm_saved(before, [ScmOpenFile { path: "C:/r/b.sql", dirty: false }]))
+    var found = before
+    found.discovered = true
+    let same = scm_opened(found, [ScmOpenFile { path: "C:/r/a.sql", dirty: false }])
+    t.is_true(same.discovered)
+    t.equal(same.dirty.len, 0)
+    let other = scm_opened(found, [ScmOpenFile { path: "C:/r/b.sql", dirty: false }])
+    t.is_false(other.discovered)
+}
+
+fn scm_open_tab(r: ScmRig, path: str) {
+    var document = app.untitled_document(filepath.base(path), "").document
+    app.place_document(mut document, path)
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, tabs_added(s.tabs, document, "", none)) })
+}
+
+fn scm_set_dirty(r: ScmRig, index: i64, dirty: bool) {
+    ui.update(r.state, fn(s: Shell) -> Shell {
+        var tab = s.tabs.items[index]
+        tab.dirty = dirty
+        var items: Tab[] = []
+        for at, existing in s.tabs.items {
+            items.push(if at == index { tab } else { existing })
+        }
+        var tabs = s.tabs
+        tabs.items = items
+        with_tabs(s, tabs)
+    })
+}
+
+fn test_saving_a_dirty_open_file_refreshes_the_status_through_the_shell(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    scm_open_tab(r, git.file_path(fixture.repository, "Tables/Orders.sql"))
+    scm_set_dirty(r, 0, true)
+    scm_settle(t, r)
+    scm_write(t, fixture.repository, "Tables/Orders.sql", "select 9\n")
+    scm_shot(r)
+    scm_settle(t, r)
+    t.equal(scm_position(scm_panel_state(r), "Orders.sql M"), -1)
+    scm_set_dirty(r, 0, false)
+    scm_settle(t, r)
+    t.is_true(scm_position(scm_panel_state(r), "Orders.sql M") >= 0)
+}
+
+fn test_a_refresh_while_the_panel_is_hidden_is_picked_up_when_it_is_shown(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    let before = scm_outline(scm_panel_state(r))
+    ui.update(r.state, fn(s: Shell) -> Shell { toggled(s, Panel.SourceControl) })
+    scm_write(t, fixture.repository, "Extra.sql", "select 4\n")
+    scm_refresh(r.state)
+    scm_shot(r)
+    t.equal_slice(scm_outline(scm_panel_state(r)), before)
+    ui.update(r.state, fn(s: Shell) -> Shell { toggled(s, Panel.SourceControl) })
+    scm_settle(t, r)
+    t.is_true(scm_position(scm_panel_state(r), "Extra.sql U") >= 0)
+}
+
+fn test_discovery_needs_a_look_until_the_folders_it_saw_are_the_ones_open(t: *testing.T) {
+    t.is_true(scm_needs_discovery(ScmState {}, []))
+    let seen = scm_discovering(ScmState {}, ["C:/work"])
+    t.is_false(scm_needs_discovery(seen, ["C:/work"]))
+    t.is_true(scm_needs_discovery(seen, ["C:/other"]))
+    t.is_true(scm_needs_discovery(seen, []))
+    let one = scm_shell(["C:/work"])
+    t.equal_slice(scm_folders(one), ["C:/work"])
+    t.equal_slice(scm_folders(scm_shell(["C:/work", "C:/other"])), ["C:/work", "C:/other"])
+    t.equal(scm_folders(scm_shell([])).len, 0)
+}
+
+fn test_finding_repositories_covers_the_folder_its_nested_repositories_and_open_files(t: *testing.T) {
+    let outer = scm_temporary(t)
+    defer file.remove_all(outer) or {}
+    for name in ["one", "two", "plain"] {
+        file.mkdir_all("{outer}/{name}") catch { e => t.error("{name} was not created: {e}") }
+    }
+    scm_init(t, "{outer}/one")
+    scm_init(t, "{outer}/two")
+    let nested = scm_find([outer], [])
+    t.equal(nested.repositories.len, 2)
+    t.equal(nested.problems.len, 0)
+    var names: str[] = []
+    for repository in nested.repositories {
+        names.push(git.name(repository))
+    }
+    t.contains_item(names, "one")
+    t.contains_item(names, "two")
+    let elsewhere = scm_fixture(t)
+    defer file.remove_all(elsewhere.folder) or {}
+    scm_write(t, elsewhere.repository, "x.sql", "select 1\n")
+    let opened = git.file_path(elsewhere.repository, "x.sql")
+    let widened = scm_find([outer], [opened, git.file_path(elsewhere.repository, "y.sql")])
+    t.equal(widened.repositories.len, 3)
+    let inside = scm_find(["{outer}/one"], ["{outer}/one/a.sql"])
+    t.equal(inside.repositories.len, 1)
+    let plain = scm_find(["{outer}/plain"], [])
+    t.equal(plain.repositories.len, 0)
+    t.equal(plain.problems.len, 0)
+}
+
+fn test_a_folder_with_a_broken_git_entry_reports_the_problem_once(t: *testing.T) {
+    let folder = scm_temporary(t)
+    defer file.remove_all(folder) or {}
+    file.mkdir_all("{folder}/.git") catch { e => t.error("{folder}/.git was not created: {e}") }
+    let located = scm_find([folder, folder], [])
+    t.equal(located.repositories.len, 0)
+    t.equal(located.problems.len, 1)
+}
+
+fn test_the_panel_without_a_folder_says_so_and_lists_nothing(t: *testing.T) {
+    let r = scm_rig(none)
+    scm_settle(t, r)
+    t.equal(scm_panel_state(r).tracked.len, 0)
+    t.equal(scm_rows(scm_panel_state(r)).len, 0)
+    t.is_false(scm_panel_state(r).discovering)
+}
+
+fn test_the_panel_lists_the_repositorys_changes_with_its_branch(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    t.equal(scm_branch(scm_panel_state(r)), some("main"))
+    t.equal_slice(scm_outline(scm_panel_state(r)), [
+        "Staged changes (1)",
+        "  staged.sql A",
+        "Changes (2)",
+        "  Tables/",
+        "    New.sql U",
+        "  readme.md M",
+    ])
+}
+
+fn test_the_view_button_switches_between_the_tree_and_the_list(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    scm_press(r, "git-view")
+    scm_shot(r)
+    t.is_false(scm_panel_state(r).tree)
+    t.equal_slice(scm_outline(scm_panel_state(r)), ["Staged changes (1)", "  staged.sql A", "Changes (2)", "  readme.md M", "  New.sql U"])
+    scm_press(r, "git-view")
+    scm_shot(r)
+    t.is_true(scm_panel_state(r).tree)
+}
+
+fn test_the_collapse_button_folds_the_groups(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    scm_press(r, "git-collapse")
+    scm_shot(r)
+    t.equal_slice(scm_outline(scm_panel_state(r)), ["Staged changes (1) (collapsed)", "Changes (2) (collapsed)"])
+}
+
+fn test_clicking_a_group_row_folds_it_and_clicking_a_file_row_selects_it(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    scm_click(r, 100.0, scm_row_y(0))
+    scm_shot(r)
+    t.equal_slice(scm_outline(scm_panel_state(r)), ["Staged changes (1) (collapsed)", "Changes (2)", "  Tables/", "    New.sql U", "  readme.md M"])
+    scm_click(r, 100.0, scm_row_y(4))
+    scm_shot(r)
+    let chosen = scm_panel_state(r).selected ?? ScmSelection { root: "", area: git.Area.Changes, path: "" }
+    t.equal(chosen.path, "readme.md")
+    t.equal(chosen.area, git.Area.Changes)
+    t.equal(chosen.root, fixture.repository.root)
+}
+
+fn test_a_selected_row_is_filled_with_the_selected_colour(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    let look = islands.default_theme()
+    t.equal(scm_selected_rows(scm_shot(r), look), 0)
+    scm_click(r, 100.0, scm_row_y(1))
+    t.equal(scm_selected_rows(scm_shot(r), look), 1)
+}
+
+fn test_staging_a_group_moves_its_files_into_staged_changes(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    let group = scm_position(scm_panel_state(r), "Changes (2)")
+    scm_press(r, "git-row-{group}-stage")
+    t.is_true(scm_panel_state(r).busy)
+    scm_settle(t, r)
+    t.equal_slice(scm_outline(scm_panel_state(r)), ["Staged changes (3)", "  Tables/", "    New.sql A", "  readme.md M", "  staged.sql A"])
+    t.is_none(scm_panel_state(r).problem)
+}
+
+fn test_unstaging_a_group_returns_its_files_to_changes(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    scm_press(r, "git-row-0-unstage")
+    scm_settle(t, r)
+    t.equal_slice(scm_outline(scm_panel_state(r)), ["Changes (3)", "  Tables/", "    New.sql U", "  readme.md M", "  staged.sql U"])
+}
+
+fn test_staging_one_file_or_one_folder_touches_only_that_scope(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    let file_row = scm_position(scm_panel_state(r), "readme.md M")
+    scm_press(r, "git-row-{file_row}-stage")
+    scm_settle(t, r)
+    t.equal_slice(scm_outline(scm_panel_state(r)), ["Staged changes (2)", "  readme.md M", "  staged.sql A", "Changes (1)", "  Tables/", "    New.sql U"])
+    let folder_row = scm_position(scm_panel_state(r), "Tables/")
+    scm_press(r, "git-row-{folder_row}-stage")
+    scm_settle(t, r)
+    t.equal_slice(scm_outline(scm_panel_state(r)), ["Staged changes (3)", "  Tables/", "    New.sql A", "  readme.md M", "  staged.sql A"])
+}
+
+fn test_a_failed_stage_shows_its_message_in_the_panel_and_changes_nothing(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    let lock = "{fixture.folder}/.git/index.lock"
+    file.write_text(lock, "") catch { e => t.error("{lock} was not written: {e}") }
+    let group = scm_position(scm_panel_state(r), "Changes (2)")
+    scm_press(r, "git-row-{group}-stage")
+    scm_settle(t, r)
+    let failure = scm_panel_state(r).problem ?? ""
+    t.is_true(failure.len > 0)
+    t.is_false(scm_panel_state(r).busy)
+    t.equal_slice(scm_outline(scm_panel_state(r)), ["Staged changes (1)", "  staged.sql A", "Changes (2)", "  Tables/", "    New.sql U", "  readme.md M"])
+    file.remove(lock) catch { e => t.error("{lock} was not removed: {e}") }
+    scm_press(r, "git-row-{group}-stage")
+    scm_settle(t, r)
+    t.is_none(scm_panel_state(r).problem)
+    t.equal(scm_panel_state(r).tracked.len, 1)
+}
+
+fn test_a_repository_that_cannot_be_read_shows_its_failure_as_a_note(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    let hidden = "{fixture.folder}/.git-hidden"
+    file.rename("{fixture.folder}/.git", hidden) catch { e => t.error("the repository was not hidden: {e}") }
+    scm_refresh(r.state)
+    scm_settle(t, r)
+    file.rename(hidden, "{fixture.folder}/.git") catch { e => t.error("the repository was not restored: {e}") }
+    let lines = scm_outline(scm_panel_state(r))
+    t.equal(lines.len, 1)
+    t.is_true(text.starts_with(lines[0], "failed: "))
+    scm_refresh(r.state)
+    scm_settle(t, r)
+    t.equal(scm_outline(scm_panel_state(r)).len, 6)
+}
+
+fn test_a_long_list_scrolls_inside_the_panel(t: *testing.T) {
+    let fixture = scm_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    for i in 0..60 {
+        scm_write(t, fixture.repository, "file{i:d3}.sql", "select {i}\n")
+    }
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    t.equal(scm_rows(scm_panel_state(r)).len, 61)
+    t.equal(ui.scroll_offset(r.cx, "git-rows").y, 0.0)
+    ui.dispatch(r.cx, platform.Event.PointerMoved(100.0, 300.0))
+    ui.dispatch(r.cx, platform.Event.Scrolled(0.0, 120.0, platform.Modifiers {}))
+    scm_shot(r)
+    t.equal(ui.scroll_offset(r.cx, "git-rows").y, 120.0)
+}
+
+fn test_the_panel_keeps_its_row_and_header_sizes(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    let look = islands.default_theme()
+    let sc = scm_shot(r)
+    var lines = 0
+    for q in sc.quads {
+        if q.background.r == look.border.r && q.bounds.height == 1.0 && q.bounds.y == islands.title_height + islands.header_height && q.bounds.x < 341.0 {
+            lines += 1
+        }
+    }
+    t.equal(lines, 1)
+    t.equal(scm_row_height, 24.0)
+    t.equal(scm_indent_of(2), 36.0)
+}
+
+fn scm_hosted(r: ScmRig) {
+    ui.update(r.state, fn(s: Shell) -> Shell { with_host(s, Host { post: ui.handle(r.cx) }) })
+}
+
+fn scm_press_at(r: ScmRig, button: platform.Button, x: f32, y: f32) {
+    scm_shot(r)
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button, x, y }))
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button, x, y }))
+    scm_shot(r)
+}
+
+fn scm_right_click(r: ScmRig, position: i64) {
+    scm_press_at(r, platform.Button.Right, 100.0, scm_row_y(position))
+}
+
+fn scm_double_click(r: ScmRig, position: i64) {
+    scm_shot(r)
+    let y = scm_row_y(position)
+    scm_click(r, 100.0, y)
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Left, x: 100.0, y, clicks: 2 }))
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Left, x: 100.0, y, clicks: 2 }))
+    scm_shot(r)
+}
+
+fn scm_hover(r: ScmRig, x: f32, y: f32) -> scene.Scene {
+    scm_shot(r)
+    ui.dispatch(r.cx, platform.Event.PointerMoved(x, y))
+    scm_shot(r)
+}
+
+fn scm_menu_shown(r: ScmRig) -> bool {
+    match scm_panel_state(r).menu {
+        some(chosen) => islands.menu_is_open(chosen.menu)
+        none => false
+    }
+}
+
+fn scm_menu_items_of(r: ScmRig) -> islands.MenuItem[] {
+    scm_menu_items(r.state, scm_panel_state(r))
+}
+
+fn scm_menu_labels(r: ScmRig) -> str[] {
+    var labels: str[] = []
+    for item in scm_menu_items_of(r) {
+        labels.push(item.label)
+    }
+    labels
+}
+
+fn scm_menu_icons(r: ScmRig) -> str[] {
+    var icons: str[] = []
+    for item in scm_menu_items_of(r) {
+        icons.push(item.icon)
+    }
+    icons
+}
+
+fn scm_menu_plain(r: ScmRig) -> bool {
+    for item in scm_menu_items_of(r) {
+        if item.danger || item.separated || item.hint != none {
+            return false
+        }
+    }
+    true
+}
+
+fn scm_pick(t: *testing.T, r: ScmRig, index: i64) {
+    scm_shot(r)
+    match ui.bounds_of(r.cx, "{scm_menu_id}-{index}") {
+        some(place) => scm_click(r, place.x + place.width / 2.0, place.y + place.height / 2.0)
+        none => t.fatal("the menu has no item {index}")
+    }
+}
+
+fn scm_tab_paths(r: ScmRig) -> str[] {
+    var paths: str[] = []
+    for tab in ui.get(r.state).tabs.items {
+        paths.push(tab.document.path ?? "")
+    }
+    paths
+}
+
+fn scm_await_tab(t: *testing.T, r: ScmRig) {
+    for _ in 0..400 {
+        scm_shot(r)
+        if ui.get(r.state).tabs.items.len > 0 {
+            return
+        }
+        sleep(5)
+    }
+    t.fatal("no tab opened")
+}
+
+fn scm_stays_without_tab(r: ScmRig) -> bool {
+    for _ in 0..40 {
+        scm_shot(r)
+        sleep(5)
+    }
+    ui.get(r.state).tabs.items.len == 0
+}
+
+fn scm_inside(inner: geometry.Rect, outer: geometry.Rect) -> bool {
+    inner.x >= outer.x - 0.5 && inner.y >= outer.y - 0.5 && inner.x + inner.width <= outer.x + outer.width + 0.5 && inner.y + inner.height <= outer.y + outer.height + 0.5
+}
+
+fn scm_glyph_alpha(r: ScmRig, sc: scene.Scene, id: str) -> f32 {
+    let place = ui.bounds_of(r.cx, id) ?? return -1.0
+    var strongest: f32 = 0.0
+    for sprite in sc.sprites {
+        if scm_inside(sprite.bounds, place) && sprite.color.a > strongest {
+            strongest = sprite.color.a
+        }
+    }
+    for sprite in sc.polychrome_sprites {
+        if scm_inside(sprite.bounds, place) && sprite.opacity > strongest {
+            strongest = sprite.opacity
+        }
+    }
+    strongest
+}
+
+fn scm_deleted_fixture(t: *testing.T) -> ScmFixture {
+    let fixture = scm_fixture(t)
+    scm_write(t, fixture.repository, "readme.md", "one\n")
+    git.commit(fixture.repository, "First", true) catch { e => t.error(git.describe(e)) }
+    file.remove(git.file_path(fixture.repository, "readme.md")) catch { e => t.error("the file was not removed: {e}") }
+    fixture
+}
+
+fn scm_pairs(count: i64) -> git.Change[] {
+    var changes: git.Change[] = []
+    for i in 0..count {
+        changes.push(scm_change(git.Area.Changes, git.Status.Modified, "f{i:d2}.sql"))
+    }
+    changes
+}
+
+fn test_the_changes_group_offers_discard_before_stage_with_the_rust_icons_and_labels(t: *testing.T) {
+    t.equal_slice(scm_acts(git.Area.Changes), [ScmAct.Discard, ScmAct.Stage])
+    t.equal(scm_act_glyph(ScmAct.Discard), "undo-2")
+    t.equal(scm_act_glyph(ScmAct.Stage), "plus")
+    t.equal(scm_act_glyph(ScmAct.Unstage), "minus")
+    t.equal(scm_act_label(ScmAct.Stage, false), "Stage changes")
+    t.equal(scm_act_label(ScmAct.Stage, true), "Stage all changes")
+    t.equal(scm_act_label(ScmAct.Unstage, false), "Unstage changes")
+    t.equal(scm_act_label(ScmAct.Unstage, true), "Unstage all changes")
+    t.equal(scm_act_label(ScmAct.Discard, false), "Discard changes")
+    t.equal(scm_act_label(ScmAct.Discard, true), "Discard all changes")
+}
+
+fn test_discarding_one_tracked_file_names_it_and_warns_about_unstaged_edits(t: *testing.T) {
+    let asked = scm_discarding([scm_change(git.Area.Changes, git.Status.Modified, "Tables/a.sql")])
+    t.equal(asked.title, "Discard the changes to a.sql?")
+    t.equal(asked.detail, "Tables/a.sql\n\nUnstaged edits are lost for good.")
+    t.equal(asked.verb, "Discard")
+}
+
+fn test_discarding_one_untracked_file_asks_to_delete_it(t: *testing.T) {
+    let asked = scm_discarding([scm_change(git.Area.Changes, git.Status.Untracked, "a.sql")])
+    t.equal(asked.title, "Delete a.sql?")
+    t.equal(asked.detail, "a.sql\n\n1 untracked file is deleted for good.")
+    t.equal(asked.verb, "Delete")
+}
+
+fn test_discarding_several_files_counts_them_and_explains_both_kinds(t: *testing.T) {
+    let asked = scm_discarding([scm_change(git.Area.Changes, git.Status.Modified, "x.sql"), scm_change(git.Area.Changes, git.Status.Untracked, "y.sql")])
+    t.equal(asked.title, "Discard 2 changes?")
+    t.equal(asked.detail, "x.sql\ny.sql\n\n1 untracked file is deleted for good.\n\nUnstaged edits are lost for good.")
+    t.equal(asked.verb, "Discard")
+}
+
+fn test_discarding_only_untracked_files_says_delete_and_pluralises(t: *testing.T) {
+    let asked = scm_discarding([scm_change(git.Area.Changes, git.Status.Untracked, "x.sql"), scm_change(git.Area.Changes, git.Status.Untracked, "y.sql")])
+    t.equal(asked.title, "Discard 2 changes?")
+    t.equal(asked.detail, "x.sql\ny.sql\n\n2 untracked files are deleted for good.")
+    t.equal(asked.verb, "Delete")
+}
+
+fn test_discarding_many_files_lists_twelve_and_counts_the_rest(t: *testing.T) {
+    let asked = scm_discarding(scm_pairs(14))
+    let lines = text.split(asked.detail, '\n')
+    t.equal(asked.title, "Discard 14 changes?")
+    t.equal(lines[11], "f11.sql")
+    t.equal(lines[12], "and 2 more")
+    t.equal(lines.len, 15)
+}
+
+fn test_pressing_discard_asks_first_and_cancelling_leaves_the_files_alone(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    scm_press(r, "git-row-2-discard")
+    scm_shot(r)
+    t.is_true(ui.overlay_open(r.cx, scm_discard_dialog_id))
+    t.is_false(scm_panel_state(r).busy)
+    let cancel = ui.bounds_of(r.cx, "dialog-cancel") ?? geometry.Rect {}
+    t.is_true(cancel.width > 0.0)
+    scm_click(r, cancel.x + cancel.width / 2.0, cancel.y + cancel.height / 2.0)
+    scm_settle(t, r)
+    t.is_false(ui.overlay_open(r.cx, scm_discard_dialog_id))
+    t.equal(scm_outline(scm_panel_state(r)).len, 6)
+    t.is_true(file.exists(git.file_path(fixture.repository, "Tables/New.sql")))
+    let untouched = file.read_text(git.file_path(fixture.repository, "readme.md")) catch { e => t.unexpected(e, "") }
+    t.equal(untouched, "two\n")
+}
+
+fn test_confirming_discard_restores_tracked_files_and_deletes_untracked_ones(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    scm_press(r, "git-row-2-discard")
+    scm_press(r, "dialog-confirm")
+    scm_settle(t, r)
+    t.is_false(ui.overlay_open(r.cx, scm_discard_dialog_id))
+    t.equal_slice(scm_outline(scm_panel_state(r)), ["Staged changes (1)", "  staged.sql A"])
+    t.is_false(file.exists(git.file_path(fixture.repository, "Tables/New.sql")))
+    let restored = file.read_text(git.file_path(fixture.repository, "readme.md")) catch { e => t.unexpected(e, "") }
+    t.equal(restored, "one\n")
+    t.is_none(scm_panel_state(r).problem)
+}
+
+fn test_discarding_one_file_from_its_row_touches_only_that_file(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    let file_row = scm_position(scm_panel_state(r), "readme.md M")
+    scm_press(r, "git-row-{file_row}-discard")
+    scm_press(r, "dialog-confirm")
+    scm_settle(t, r)
+    t.equal_slice(scm_outline(scm_panel_state(r)), ["Staged changes (1)", "  staged.sql A", "Changes (1)", "  Tables/", "    New.sql U"])
+}
+
+fn test_action_buttons_show_only_while_the_pointer_is_over_the_row(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    let away = scm_hover(r, 700.0, 500.0)
+    t.equal(scm_glyph_alpha(r, away, "git-row-5-stage"), 0.0)
+    t.equal(scm_glyph_alpha(r, away, "git-row-5-discard"), 0.0)
+    t.equal(scm_glyph_alpha(r, away, "git-row-2-stage"), 0.0)
+    let over = scm_hover(r, 100.0, scm_row_y(5))
+    t.is_true(scm_glyph_alpha(r, over, "git-row-5-stage") > 0.5)
+    t.is_true(scm_glyph_alpha(r, over, "git-row-5-discard") > 0.5)
+    t.is_true(scm_glyph_alpha(r, over, "git-row-5-open") > 0.5)
+    t.equal(scm_glyph_alpha(r, over, "git-row-4-stage"), 0.0)
+    let group = scm_hover(r, 100.0, scm_row_y(2))
+    t.is_true(scm_glyph_alpha(r, group, "git-row-2-stage") > 0.5)
+    t.equal(scm_glyph_alpha(r, group, "git-row-5-stage"), 0.0)
+}
+
+fn test_the_selected_row_keeps_its_buttons_showing(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    scm_click(r, 100.0, scm_row_y(5))
+    let away = scm_hover(r, 700.0, 500.0)
+    t.is_true(scm_glyph_alpha(r, away, "git-row-5-stage") > 0.5)
+    t.equal(scm_glyph_alpha(r, away, "git-row-4-stage"), 0.0)
+}
+
+fn test_a_single_click_on_a_changed_file_selects_it_without_opening_it(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_hosted(r)
+    scm_settle(t, r)
+    scm_click(r, 100.0, scm_row_y(5))
+    scm_shot(r)
+    t.equal((scm_panel_state(r).selected ?? ScmSelection { root: "", area: git.Area.Changes, path: "" }).path, "readme.md")
+    t.is_true(scm_stays_without_tab(r))
+}
+
+fn test_a_double_click_on_a_changed_file_opens_it_in_a_tab(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_hosted(r)
+    scm_settle(t, r)
+    scm_double_click(r, 5)
+    scm_await_tab(t, r)
+    t.equal_slice(scm_tab_paths(r), [git.file_path(fixture.repository, "readme.md")])
+    t.is_none(ui.get(r.state).tabs.changes.open)
+}
+
+fn test_the_open_button_opens_the_file_and_a_deleted_file_has_none(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_hosted(r)
+    scm_settle(t, r)
+    t.is_some(ui.bounds_of(r.cx, "git-row-5-open"))
+    t.is_none(ui.bounds_of(r.cx, "git-row-2-open"))
+    scm_press(r, "git-row-5-open")
+    scm_await_tab(t, r)
+    t.equal_slice(scm_tab_paths(r), [git.file_path(fixture.repository, "readme.md")])
+    let gone = scm_deleted_fixture(t)
+    defer file.remove_all(gone.folder) or {}
+    let other = scm_rig(some(gone.folder))
+    scm_settle(t, other)
+    t.equal_slice(scm_outline(scm_panel_state(other)), ["Changes (1)", "  readme.md D"])
+    t.is_none(ui.bounds_of(other.cx, "git-row-1-open"))
+    t.is_some(ui.bounds_of(other.cx, "git-row-1-discard"))
+}
+
+fn test_a_merge_change_opens_on_one_click_unless_it_was_deleted(t: *testing.T) {
+    let fixture = scm_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    scm_write(t, fixture.repository, "merge.sql", "select 1\n")
+    let merging = git.Change { area: git.Area.Merge, status: git.Status.Conflicted, path: "merge.sql" }
+    let removed = git.Change { area: git.Area.Merge, status: git.Status.Deleted, path: "gone.sql" }
+    let r = scm_rig(none)
+    scm_hosted(r)
+    ui.update(r.state, fn(s: Shell) -> Shell {
+        var next = s
+        next.source_control.tracked = [ScmTracked { repository: fixture.repository, load: ScmLoad.Ready(git.Snapshot { changes: [removed, merging] }) }]
+        next.source_control.discovered = true
+        next
+    })
+    scm_choose_change(r.state, 0, 0, false)
+    t.is_true(scm_stays_without_tab(r))
+    scm_choose_change(r.state, 0, 1, false)
+    scm_await_tab(t, r)
+    t.equal_slice(scm_tab_paths(r), [git.file_path(fixture.repository, "merge.sql")])
+}
+
+fn test_right_clicking_a_changed_file_offers_open_the_acts_and_the_path_items(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    scm_right_click(r, 5)
+    t.is_true(scm_menu_shown(r))
+    t.equal_slice(scm_menu_labels(r), ["Open changes", "Open file", "Discard changes", "Stage changes", "Reveal in File Explorer", "Copy path", "Copy relative path"])
+    t.equal_slice(scm_menu_icons(r), ["file-diff", "external-link", "undo-2", "plus", "folder-open", "copy", "copy"])
+    t.is_true(scm_menu_plain(r))
+}
+
+fn test_right_clicking_a_staged_file_offers_unstage(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    scm_right_click(r, 1)
+    t.equal_slice(scm_menu_labels(r), ["Open changes", "Open file", "Unstage changes", "Reveal in File Explorer", "Copy path", "Copy relative path"])
+    t.equal_slice(scm_menu_icons(r), ["file-diff", "external-link", "minus", "folder-open", "copy", "copy"])
+}
+
+fn test_right_clicking_a_group_offers_only_the_acts_for_everything_in_it(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    scm_right_click(r, 2)
+    t.equal_slice(scm_menu_labels(r), ["Discard all changes", "Stage all changes"])
+    t.equal_slice(scm_menu_icons(r), ["undo-2", "plus"])
+    scm_right_click(r, 0)
+    t.equal_slice(scm_menu_labels(r), ["Unstage all changes"])
+}
+
+fn test_right_clicking_a_folder_adds_reveal_and_copy_path(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    scm_right_click(r, 3)
+    t.equal_slice(scm_menu_labels(r), ["Discard all changes", "Stage all changes", "Reveal in File Explorer", "Copy path"])
+    t.is_true(scm_menu_plain(r))
+}
+
+fn test_a_deleted_file_has_no_open_item(t: *testing.T) {
+    let fixture = scm_deleted_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    scm_right_click(r, 1)
+    t.equal_slice(scm_menu_labels(r), ["Open changes", "Discard changes", "Stage changes", "Reveal in File Explorer", "Copy path", "Copy relative path"])
+}
+
+fn test_a_note_row_has_no_menu(t: *testing.T) {
+    let fixture = scm_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    t.equal_slice(scm_outline(scm_panel_state(r)), ["note: No changes"])
+    scm_right_click(r, 0)
+    t.is_false(scm_menu_shown(r))
+}
+
+fn test_choosing_copy_relative_path_and_copy_path_fills_the_clipboard(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    scm_right_click(r, 5)
+    scm_pick(t, r, 6)
+    t.equal(ui.clipboard(r.cx) ?? "", "readme.md")
+    scm_shot(r)
+    t.is_false(scm_menu_shown(r))
+    scm_right_click(r, 5)
+    scm_pick(t, r, 5)
+    t.equal(ui.clipboard(r.cx) ?? "", git.file_path(fixture.repository, "readme.md"))
+}
+
+fn test_choosing_stage_from_the_menu_stages_the_row(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    scm_right_click(r, 5)
+    scm_pick(t, r, 3)
+    scm_settle(t, r)
+    t.equal_slice(scm_outline(scm_panel_state(r)), ["Staged changes (2)", "  readme.md M", "  staged.sql A", "Changes (1)", "  Tables/", "    New.sql U"])
+}
+
+fn test_choosing_discard_from_the_menu_asks_before_discarding(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    scm_right_click(r, 5)
+    scm_pick(t, r, 2)
+    scm_shot(r)
+    t.is_true(ui.overlay_open(r.cx, scm_discard_dialog_id))
+    t.equal(scm_outline(scm_panel_state(r)).len, 6)
+}
+
+fn test_a_long_list_renders_only_the_rows_in_view(t: *testing.T) {
+    let fixture = scm_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    for i in 0..200 {
+        scm_write(t, fixture.repository, "file{i:d3}.sql", "select {i}\n")
+    }
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    scm_shot(r)
+    t.equal(scm_rows(scm_panel_state(r)).len, 201)
+    t.is_some(ui.bounds_of(r.cx, "git-row-0"))
+    t.is_none(ui.bounds_of(r.cx, "git-row-200"))
+    var drawn = 0
+    for i in 0..201 {
+        if ui.bounds_of(r.cx, "git-row-{i}") != none {
+            drawn += 1
+        }
+    }
+    t.is_true(drawn > 10)
+    t.is_true(drawn < 60)
+    ui.dispatch(r.cx, platform.Event.PointerMoved(100.0, 300.0))
+    ui.dispatch(r.cx, platform.Event.Scrolled(0.0, 2000.0, platform.Modifiers {}))
+    scm_shot(r)
+    t.is_none(ui.bounds_of(r.cx, "git-row-1"))
+    t.is_some(ui.bounds_of(r.cx, "git-row-{i64(2000.0 / scm_row_height) + 2}"))
+}
+
+fn scm_click_on(t: *testing.T, r: ScmRig, name: str) {
+    scm_shot(r)
+    match ui.bounds_of(r.cx, name) {
+        some(place) => scm_click(r, place.x + place.width / 2.0, place.y + place.height / 2.0)
+        none => t.fatal("{name} is not drawn")
+    }
+    scm_shot(r)
+}
+
+fn test_folding_the_changes_hides_the_message_and_the_list_and_leaves_the_graph(t: *testing.T) {
+    let fixture = scm_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    scm_write(t, fixture.repository, "Orders.sql", "select 1\n")
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    scm_click_on(t, r, "git-changes-toggle")
+    t.is_none(ui.bounds_of(r.cx, "git-message"))
+    t.is_none(ui.bounds_of(r.cx, "git-row-0"))
+    t.is_some(ui.bounds_of(r.cx, "git-graph-toggle"))
+    scm_click_on(t, r, "git-changes-toggle")
+    t.is_some(ui.bounds_of(r.cx, "git-message"))
+    t.is_some(ui.bounds_of(r.cx, "git-row-0"))
+}
+
+fn test_pull_shows_why_it_cannot_run_and_push_publishes_the_branch_to_origin(t: *testing.T) {
+    let remote = scm_temporary(t)
+    defer file.remove_all(remote) or {}
+    scm_git(t, remote, ["init", "--quiet", "--bare", "--initial-branch=main"])
+    let fixture = scm_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    scm_write(t, fixture.repository, "Orders.sql", "select 1\n")
+    git.commit(fixture.repository, "First", true) catch { e => t.error(git.describe(e)) }
+    scm_git(t, fixture.folder, ["remote", "add", "origin", remote])
+    let r = scm_rig(some(fixture.folder))
+    scm_settle(t, r)
+    scm_click_on(t, r, "git-pull")
+    scm_settle(t, r)
+    t.equal(scm_panel_state(r).problem, some("main has no upstream branch to pull from"))
+    scm_click_on(t, r, "git-push")
+    scm_settle(t, r)
+    let pushed = scm_panel_state(r)
+    t.equal(pushed.problem, none)
+    let snapshot = scm_snapshot(pushed, 0) ?? return t.fatal("the repository was not read")
+    t.equal(snapshot.branch.upstream, some("origin/main"))
+}

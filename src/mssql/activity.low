@@ -1,0 +1,391 @@
+import core
+import std/slices
+import std/text
+import std/unicode
+import std/xml
+
+const idle_waits = "w.wait_type NOT LIKE N'%SLEEP%' AND w.wait_type NOT LIKE N'%IDLE%' AND w.wait_type NOT LIKE N'%QUEUE%' AND w.wait_type NOT LIKE N'XE[_]%' AND w.wait_type NOT LIKE N'BROKER[_]%' AND w.wait_type NOT LIKE N'QDS[_]%' AND w.wait_type NOT LIKE N'PREEMPTIVE[_]%' AND w.wait_type NOT LIKE N'HADR[_]%' AND w.wait_type NOT IN (N'WAITFOR', N'DIRTY_PAGE_POLL', N'REQUEST_FOR_DEADLOCK_SEARCH', N'SP_SERVER_DIAGNOSTICS_SLEEP', N'CLR_AUTO_EVENT', N'CLR_MANUAL_EVENT', N'LAZYWRITER_SLEEP', N'CHECKPOINT_QUEUE', N'KSOURCE_WAKEUP', N'SOS_WORK_DISPATCHER', N'PWAIT_EXTENSIBILITY_CLEANUP_TASK', N'XE_LIVE_TARGET_TVF')"
+
+const sample_sql = "SELECT N'wait', w.wait_type, CAST(w.wait_time_ms AS float) FROM sys.dm_os_wait_stats w WHERE w.wait_time_ms > 0 AND {{idle}} UNION ALL SELECT N'blocked', CAST(r.session_id AS nvarchar(10)), CAST(r.wait_time AS float) FROM sys.dm_exec_requests r WHERE r.blocking_session_id <> 0 UNION ALL SELECT N'running', CAST(r.session_id AS nvarchar(10)), CAST(r.total_elapsed_time / 1000 AS float) FROM sys.dm_exec_requests r JOIN sys.dm_exec_sessions s ON s.session_id = r.session_id WHERE s.is_user_process = 1 AND r.session_id <> @@SPID AND r.total_elapsed_time > 60000 AND ISNULL(r.wait_type, N'') <> N'WAITFOR' AND r.command NOT LIKE N'BACKUP%' AND r.command NOT LIKE N'RESTORE%' AND r.command NOT LIKE N'DBCC%' UNION ALL SELECT N'maintenance', r.command + ISNULL(N' of ' + DB_NAME(r.database_id), N''), CAST(r.percent_complete AS float) FROM sys.dm_exec_requests r WHERE r.command LIKE N'BACKUP%' OR r.command LIKE N'RESTORE%' OR r.command LIKE N'DBCC%' UNION ALL SELECT N'counter', RTRIM(c.counter_name), CAST(c.cntr_value AS float) FROM sys.dm_os_performance_counters c WHERE c.counter_name IN (N'Batch Requests/sec', N'SQL Compilations/sec', N'Memory Grants Pending') UNION ALL SELECT N'cpu', N'', CAST(u.used AS float) FROM (SELECT TOP (1) CONVERT(xml, b.record).value('(./Record/SchedulerMonitorEvent/SystemHealth/ProcessUtilization)[1]', 'int') AS used FROM sys.dm_os_ring_buffers b WHERE b.ring_buffer_type = N'RING_BUFFER_SCHEDULER_MONITOR' AND b.record LIKE N'%<SystemHealth>%' ORDER BY b.timestamp DESC) u"
+
+pub const deadlocks_query = "SELECT CAST(x.event_data AS nvarchar(max)) FROM sys.fn_xe_file_target_read_file(N'system_health*.xel', NULL, NULL, NULL) x WHERE x.object_name = N'xml_deadlock_report'"
+
+const shown_deadlocks = 50
+
+pub struct Named {
+    pub name: str
+    pub value: f64
+}
+
+pub struct Sample {
+    pub waits: Named[]
+    pub blocked: Named[]
+    pub running: Named[]
+    pub maintenance: Named[]
+    pub counters: Named[]
+    pub cpu: f64?
+}
+
+pub fn sample_query() -> str {
+    text.replace(sample_sql, "{{idle}}", idle_waits)
+}
+
+pub fn deadlock_columns() -> str[] {
+    ["time_utc", "session", "victim", "login", "database", "holds", "waits_for", "statement", "report"]
+}
+
+fn upsert(mut entries: Named[], name: str, value: f64) {
+    for position in 0..entries.len {
+        if entries[position].name == name {
+            entries[position] = Named { name, value }
+            return
+        }
+    }
+    entries.push(Named { name, value })
+}
+
+fn by_name(left: Named, named: Named) -> bool {
+    left.name < named.name
+}
+
+pub fn sample_from_rows(rows: core.Cell[][]) -> Sample {
+    var waits: Named[] = []
+    var blocked: Named[] = []
+    var running: Named[] = []
+    var maintenance: Named[] = []
+    var counters: Named[] = []
+    var cpu: f64? = none
+    for row in rows {
+        let name = cell(row, 1)
+        let value = text.parse_float(cell(row, 2)) catch {
+            _ => 0.0
+        }
+        match cell(row, 0) {
+            "wait" => waits.upsert(name, value)
+            "blocked" => blocked.push(Named { name, value })
+            "running" => running.push(Named { name, value })
+            "maintenance" => maintenance.push(Named { name, value })
+            "counter" => counters.upsert(name, value)
+            "cpu" => {
+                cpu = value
+            }
+            _ => {}
+        }
+    }
+    slices.sort_stable_by(mut waits, by_name)
+    slices.sort_stable_by(mut counters, by_name)
+    Sample { waits, blocked, running, maintenance, counters, cpu }
+}
+
+fn counter(sample: Sample, name: str) -> f64 {
+    for entry in sample.counters {
+        if entry.name == name {
+            return entry.value
+        }
+    }
+    0.0
+}
+
+fn now_finding(priority: u8, finding: str, object: str, detail: str) -> Finding {
+    Finding { priority, area: "Now", finding, object, detail, fix: none }
+}
+
+fn whole(value: f64) -> str {
+    text.fixed(value, 0)
+}
+
+fn blocking_finding(sample: Sample) -> Finding? {
+    if sample.blocked.len == 0 {
+        return none
+    }
+    var longest = sample.blocked[0].value
+    for entry in sample.blocked {
+        if entry.value > longest {
+            longest = entry.value
+        }
+    }
+    var blocked = "{sample.blocked.len} requests are blocked, the longest"
+    if sample.blocked.len == 1 {
+        blocked = "1 request is blocked"
+    }
+    now_finding(1, "Blocking", "", "{blocked} for {whole(longest / 1000.0)} s; Blocking shows the chain.")
+}
+
+fn waiting_rates(sample: Sample, earlier: Sample, seconds: f64) -> Named[] {
+    var rates: Named[] = []
+    for entry in sample.waits {
+        for before in earlier.waits {
+            if before.name != entry.name {
+                continue
+            }
+            let rate = (entry.value - before.value) / seconds
+            if rate >= 100.0 {
+                rates.push(Named { name: entry.name, value: rate })
+            }
+        }
+    }
+    slices.sort_stable_by(mut rates, fn(left: Named, right: Named) -> bool { left.value > right.value })
+    rates
+}
+
+fn waiting_finding(entry: Named) -> Finding {
+    let meaning = wait_meaning(entry.name)
+    var priority: u8 = 3
+    if entry.value >= 1000.0 {
+        priority = 2
+    }
+    let detail = "{whole(entry.value)} ms of waiting each second. {meaning}"
+    now_finding(priority, "Waiting", entry.name, trim_end_white_space(detail))
+}
+
+pub fn sample_findings(sample: Sample, earlier: Sample, seconds: f64) -> Finding[] {
+    var findings: Finding[] = []
+    match blocking_finding(sample) {
+        some(blocking) => findings.push(blocking)
+        none => {}
+    }
+    let pending = counter(sample, "Memory Grants Pending")
+    if pending > 0.0 {
+        findings.push(now_finding(1, "Queries waiting for memory", "", "{whole(pending)} queries are queued for a memory grant before they can start."))
+    }
+    match sample.cpu {
+        some(cpu) => {
+            if cpu >= 80.0 {
+                findings.push(now_finding(2, "High CPU", "", "SQL Server is using {whole(cpu)}% of the CPU."))
+            }
+        }
+        none => {}
+    }
+    if seconds > 0.0 {
+        let rates = waiting_rates(sample, earlier, seconds)
+        for position in 0..rates.len {
+            if position < 3 {
+                findings.push(waiting_finding(rates[position]))
+            }
+        }
+        let batches = counter(sample, "Batch Requests/sec") - counter(earlier, "Batch Requests/sec")
+        let compilations = counter(sample, "SQL Compilations/sec") - counter(earlier, "SQL Compilations/sec")
+        if batches / seconds >= 10.0 && compilations > batches / 10.0 {
+            findings.push(now_finding(3, "Many compilations", "", "{whole(100.0 * compilations / batches)}% of batches compile a plan, from ad hoc SQL that is not parameterized or from recompiles."))
+        }
+    }
+    for entry in sample.running {
+        findings.push(now_finding(3, "Long-running query", "session {entry.name}", "Running for {whole(entry.value)} s."))
+    }
+    for entry in sample.maintenance {
+        findings.push(now_finding(4, "Maintenance running", text.lower(entry.name), "{whole(entry.value)}% done."))
+    }
+    findings
+}
+
+fn attribute(element: *xml.Element, name: str) -> str {
+    xml.attribute(element, name) ?? ""
+}
+
+fn collect(element: *xml.Element, name: str, mut found: *xml.Element[]) {
+    if element.name.local == name {
+        found.push(element)
+    }
+    for node in element.children {
+        match node {
+            Element(child) => collect(child, name, mut found)
+            _ => {}
+        }
+    }
+}
+
+fn descendants(element: *xml.Element, name: str) -> *xml.Element[] {
+    var found: *xml.Element[] = []
+    collect(element, name, mut found)
+    found
+}
+
+fn own_text(element: *xml.Element) -> str {
+    var out = ""
+    for node in element.children {
+        match node {
+            Text(value) => {
+                out = "{out}{value}"
+            }
+            CData(value) => {
+                out = "{out}{value}"
+            }
+            _ => return out
+        }
+    }
+    out
+}
+
+fn locks(deadlock: *xml.Element, process: str, side: str) -> str {
+    let lists = descendants(deadlock, "resource-list")
+    if lists.len == 0 {
+        return ""
+    }
+    var entries: str[] = []
+    for resource in xml.children(lists[0], "*") {
+        var object = attribute(resource, "objectname")
+        if object == "" {
+            object = resource.name.local
+        }
+        for entry in descendants(resource, side) {
+            if xml.attribute(entry, "id") == process {
+                entries.push("{attribute(entry, "mode")} on {object}")
+            }
+        }
+    }
+    text.join(entries, "; ")
+}
+
+fn offset_of(event: str, line: i64, column: i64) -> i64 {
+    var at = 0
+    var current = 1
+    for current < line && at < event.len {
+        let byte = event[at]
+        at += 1
+        if byte == '\r' {
+            if at < event.len && event[at] == '\n' {
+                at += 1
+            }
+            current += 1
+        } else if byte == '\n' {
+            current += 1
+        }
+    }
+    var remaining = column - 1
+    for remaining > 0 && at < event.len {
+        at += unicode.decode_rune(event, at).size
+        remaining -= 1
+    }
+    at
+}
+
+fn close_of(event: str, from: i64) -> i64 {
+    for at in from..event.len {
+        if event[at] == '>' {
+            return at + 1
+        }
+    }
+    event.len
+}
+
+fn deadlock_report(event: str) -> str {
+    let reader = xml.reader(bytes(event))
+    var start = -1
+    var depth = 0
+    for {
+        let token = xml.next(reader) catch {
+            _ => return ""
+        }
+        match token {
+            StartElement(name, _, empty) => {
+                if start < 0 && name.local == "deadlock" {
+                    let position = xml.position(reader)
+                    start = offset_of(event, position.line, position.column)
+                    if empty {
+                        return event[start..close_of(event, start)]
+                    }
+                    depth = 1
+                } else if start >= 0 && !empty {
+                    depth += 1
+                }
+            }
+            EndElement(_) => {
+                if start >= 0 {
+                    depth -= 1
+                    if depth == 0 {
+                        let position = xml.position(reader)
+                        let closing = offset_of(event, position.line, position.column)
+                        return event[start..close_of(event, closing)]
+                    }
+                }
+            }
+            End => return ""
+            _ => {}
+        }
+    }
+    ""
+}
+
+fn optional(value: str) -> core.Cell {
+    if value == "" {
+        return core.Cell { value: none }
+    }
+    core.Cell { value }
+}
+
+fn statement_of(process: *xml.Element) -> str {
+    for frame in descendants(process, "frame") {
+        let statement = trim_white_space(own_text(frame))
+        if statement != "" && statement != "unknown" {
+            return statement
+        }
+    }
+    let buffers = descendants(process, "inputbuf")
+    if buffers.len > 0 {
+        return trim_white_space(own_text(buffers[0]))
+    }
+    ""
+}
+
+fn database_of(process: *xml.Element) -> str {
+    let named = attribute(process, "currentdbname")
+    if named != "" {
+        return named
+    }
+    attribute(process, "currentdb")
+}
+
+fn process_row(deadlock: *xml.Element, process: *xml.Element, time: str, victims: str[], report: str) -> core.Cell[] {
+    let id = attribute(process, "id")
+    var victim = "no"
+    if slices.contains(victims, id) {
+        victim = "yes"
+    }
+    let values = [time, attribute(process, "spid"), victim, attribute(process, "loginname"), database_of(process), locks(deadlock, id, "owner"), locks(deadlock, id, "waiter"), statement_of(process), report]
+    var cells: core.Cell[] = []
+    for value in values {
+        cells.push(optional(value))
+    }
+    cells
+}
+
+fn event_rows(event: str) -> core.Cell[][] {
+    let root = xml.parse(bytes(event)) catch {
+        _ => return []
+    }
+    let stamp = text.replace(attribute(root, "timestamp"), "T", " ")
+    let time = first_chars(stamp, 19)
+    let deadlocks = descendants(root, "deadlock")
+    if deadlocks.len == 0 {
+        return []
+    }
+    let deadlock = deadlocks[0]
+    let report = deadlock_report(event)
+    var victims: str[] = []
+    for victim in descendants(deadlock, "victimProcess") {
+        victims.push(attribute(victim, "id"))
+    }
+    var rows: core.Cell[][] = []
+    for process in descendants(deadlock, "process") {
+        rows.push(process_row(deadlock, process, time, victims, report))
+    }
+    rows
+}
+
+pub fn deadlock_rows(events: str[]) -> core.Cell[][] {
+    var rows: core.Cell[][] = []
+    var taken = 0
+    var position = events.len - 1
+    for position >= 0 && taken < shown_deadlocks {
+        for row in event_rows(events[position]) {
+            rows.push(row)
+        }
+        taken += 1
+        position -= 1
+    }
+    rows
+}
+
+pub fn deadlock_table(events: str[]) -> core.Table {
+    core.Table { columns: deadlock_columns(), rows: deadlock_rows(events), truncated: false }
+}

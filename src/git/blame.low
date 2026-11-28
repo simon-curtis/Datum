@@ -1,0 +1,128 @@
+import std/text
+import std/unicode
+
+/// A commit that lines of a blamed file come from.
+pub struct BlameCommit {
+    pub id: str
+    pub author: str = ""
+    pub email: str = ""
+    pub time: i64 = 0
+    pub subject: str = ""
+}
+
+/// Who wrote each line of one revision of a file: `lines` holds, for each line counted from zero, the index in `commits` of the commit it comes from.
+pub struct Blame {
+    pub commits: BlameCommit[] = []
+    pub lines: i64[] = []
+}
+
+struct BlameGroup {
+    id: str
+    first: i64
+    count: i64
+}
+
+fn hexadecimal(word: str) -> bool {
+    for digit in word {
+        if !((digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f')) {
+            return false
+        }
+    }
+    word.len >= 40
+}
+
+fn blame_group(line: str) -> BlameGroup? {
+    let fields = text.split(line, ' ')
+    if fields.len != 4 || !hexadecimal(fields[0]) {
+        return none
+    }
+    let final = text.parse_int(fields[2]) or return none
+    let count = text.parse_int(fields[3]) or return none
+    BlameGroup { id: fields[0], first: final - 1, count }
+}
+
+fn blame_described(commit: BlameCommit, line: str) -> BlameCommit {
+    var next = commit
+    match text.strip_prefix(line, "author ") {
+        some(name) => {
+            next.author = name
+        }
+        none => {}
+    }
+    match text.strip_prefix(line, "author-mail ") {
+        some(address) => {
+            let opened = text.strip_prefix(address, "<") ?? address
+            next.email = text.strip_suffix(opened, ">") ?? opened
+        }
+        none => {}
+    }
+    match text.strip_prefix(line, "author-time ") {
+        some(seconds) => {
+            next.time = text.parse_int(seconds) or 0
+        }
+        none => {}
+    }
+    match text.strip_prefix(line, "summary ") {
+        some(subject) => {
+            next.subject = subject
+        }
+        none => {}
+    }
+    next
+}
+
+fn blame_spread(mut lines: i64[], group: BlameGroup, commit: i64) {
+    for lines.len < group.first + group.count {
+        lines.push(-1)
+    }
+    for offset in 0..group.count {
+        lines[group.first + offset] = commit
+    }
+}
+
+/// Reads the output of `git blame --incremental`: each group of lines names its commit, and a commit's author, time and subject follow the first group that names it.
+pub fn parse_blame(output: u8[]) -> Blame {
+    var found = Blame {}
+    let known: [str: i64] = [:]
+    var current = -1
+    for line in text.split(unicode.utf8_to_valid(str(output)), '\n') {
+        match blame_group(line) {
+            some(group) => {
+                current = known[group.id] ?? found.commits.len
+                if current == found.commits.len {
+                    known[group.id] = current
+                    found.commits.push(BlameCommit { id: group.id })
+                }
+                blame_spread(mut found.lines, group, current)
+            }
+            none => {
+                if current >= 0 {
+                    found.commits[current] = blame_described(found.commits[current], line)
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Who wrote each line of `relative` as `revision` holds it. A line is credited to the commit that wrote its words, through later changes to its white space and moves within the file.
+pub fn blame(repository: Repository, revision: str, relative: str) -> Blame ! GitError {
+    parse_blame(run(repository, ["blame", "--incremental", "-w", "-M", revision, "--", relative], [])?)
+}
+
+/// The ID of the commit `HEAD` names.
+pub fn head(repository: Repository) -> str ! GitError {
+    text.trim(unicode.utf8_to_valid(str(run(repository, ["rev-parse", "--verify", "HEAD"], [])?)))
+}
+
+/// The path of the file at `location` from the root of the repository, with `/` between its folders, or `none` for a file outside it.
+pub fn relative_path(repository: Repository, location: str) -> str? {
+    if !encloses(repository, location) {
+        return none
+    }
+    let below = segments(location)[segments(repository.root).len..]
+    if below.len == 0 {
+        return none
+    }
+    text.join(below, "/")
+}

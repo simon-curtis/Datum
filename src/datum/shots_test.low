@@ -1,0 +1,198 @@
+import app
+import core
+import islands = std/ui/islands
+import profiles
+import sql
+import std/file
+import std/filepath
+import std/image
+import std/os
+import std/testing
+import std/ui
+import std/ui/geometry
+import std/ui/gpu
+
+const shot_width: i64 = 1346
+const shot_height: i64 = 853
+
+struct Shot {
+    name: str
+    cx: ui.Context
+    paint: fn() -> ui.Element
+    width: i64 = shot_width
+    height: i64 = shot_height
+}
+
+fn sample_face() -> app.Identity {
+    app.Identity { device_id: "0123456789abcdef0123456789abcdef", name: "Sam", colour: "#46a758", picture: [] }
+}
+
+fn still(name: str, state: Shell) -> Shot {
+    let cx = ui.headless(islands.default_theme().canvas)
+    let held = ui.signal(cx, art_prepared(cx, with_face(state, some(sample_face()))))
+    Shot { name, cx, paint: render(cx, held) }
+}
+
+fn settings_still(name: str, state: Shell) -> Shot {
+    let cx = ui.headless(islands.default_theme().canvas)
+    let held = ui.signal(cx, art_prepared(cx, with_face(state, some(sample_face()))))
+    render(cx, held)
+    settings_window_opened(held)
+    let w = tool_shown(ui.get(held), settings_window_key) ?? panic("Settings is not open")
+    let size = settings_opening()
+    Shot { name, cx: ui.window_context(w), paint: settings_painter(held), width: size.width, height: size.height }
+}
+
+const sample_script: str = "-- Orders per customer\r\nSELECT c.Name, COUNT(*) AS Orders\r\nFROM dbo.Customers AS c\r\nJOIN dbo.Orders AS o ON o.CustomerId = c.Id\r\nWHERE o.Placed >= '2024-01-01'\r\nGROUP BY c.Name\r\nORDER BY Orders DESC;\r\nGO\r\nSELECT TOP 5 * FROM sys.objects;\r\n"
+
+fn sample_target() -> Target {
+    target_of(profiles.Profile { id: "1", name: "Postgres", kind: profiles.Kind.Postgres, server: "localhost", port: none, database: "postgres", user: "postgres" })
+}
+
+fn tabbed_state(first: str, target: Target?) -> Shell {
+    var s = shell_with(sample_list())
+    let opened = app.untitled_document(first, sample_script)
+    s.tabs = tabs_added(Tabs {}, opened.document, sample_script, target)
+    s.tabs = tabs_new_query(s.tabs)
+    s.tabs = tabs_selected(s.tabs, 0)
+    s
+}
+
+fn sample_rows(count: i64) -> core.Cell[][] {
+    let names = ["Northwind Traders", "Contoso Ltd", "Fabrikam Inc", "Adventure Works", "Litware", "Tailspin Toys"]
+    var rows: core.Cell[][] = []
+    for n in 0..count {
+        var cells: core.Cell[] = [core.Cell { value: names[n % names.len] }, core.Cell { value: "{1000 - n * 37}" }]
+        if n % 5 == 4 {
+            cells = [core.Cell { value: "Wide World Importers" }, core.Cell { value: none }]
+        }
+        rows.push(cells)
+    }
+    rows
+}
+
+fn ran_state(t: *testing.T, view: OutputView) -> Shell {
+    var s = tabbed_state("Orders.sql", some(sample_target()))
+    s.tabs = tabs_ran(s.tabs, 0, 2)
+    let output = s.tabs.items[0].output
+    say(t, output, core.Entry.Batch(1, 2))
+    let results = core.begin(output, ["name", "orders"])
+    var rows = sample_rows(24)
+    core.store_rows(output, results, mut rows) catch { e => t.fatal(core.describe_output_error(e)) }
+    core.finish(results)
+    say(t, output, core.Entry.Rows(24))
+    say(t, output, core.Entry.Batch(2, 9))
+    say(t, output, core.Entry.Message(some(9), none, "50000", 16, "Invalid object name 'sys.objectz'."))
+    say(t, output, core.Entry.Finished(core.Outcome.Completed))
+    s.tabs = tabs_observed(s.tabs, s.tabs.items[0].id, output, 1480000000)
+    var tab = s.tabs.items[0]
+    var run = tab.run ?? Run { started: 0 }
+    run.view = view
+    run.elapsed = some(96000000)
+    tab.run = run
+    s.tabs = tabs_replaced(s.tabs, 0, tab)
+    s
+}
+
+const broken_script: str = "SELECT (1\r\nGO\r\nSELECT 'abc\r\nGO\r\nSELECT 1;\r\n"
+
+fn problems_shot() -> Shot {
+    let source = sql.source_of(broken_script)
+    let found = sql.problems(source, sql.Dialect.TSql)
+    let r = ed_rig(problems_set_on(editing(broken_script), found))
+    ui.update(r.state, fn(s: Shell) -> Shell { art_prepared(r.cx, with_face(s, some(sample_face()))) })
+    shot(r)
+    ui.set_focus(r.cx, editor_key(1))
+    shot(r)
+    Shot { name: "problems", cx: r.cx, paint: r.paint }
+}
+
+fn settings_state() -> Shell {
+    var s = tabbed_state("Orders.sql", some(sample_target()))
+    s.scheme = "teal"
+    s
+}
+
+fn files_shot(t: *testing.T, top: str) -> Shot {
+    let r = files_rig(initial(), ["datum", top])
+    files_settle(t, r)
+    ui.update(r.state, fn(s: Shell) -> Shell { art_prepared(r.cx, with_face(s, some(sample_face()))) })
+    Shot { name: "files", cx: r.cx, paint: r.paint }
+}
+
+fn changes_shot(t: *testing.T, folder: str) -> Shot {
+    let r = scm_rig(folder)
+    scm_settle(t, r)
+    ui.update(r.state, fn(s: Shell) -> Shell { art_prepared(r.cx, with_face(s, some(sample_face()))) })
+    Shot { name: "source-control", cx: r.cx, paint: r.paint }
+}
+
+fn graph_shot(t: *testing.T, fixture: ScmFixture) -> Shot {
+    scm_git(t, fixture.repository.root, ["merge", "--quiet", "--no-edit", "dev"])
+    scm_git(t, fixture.repository.root, ["tag", "v1.0"])
+    let r = commits_rig(t, fixture)
+    commits_scope_chosen(r.state, fn(h: CommitsState) -> CommitsState { commits_scoped(h, CommitsScope.All) })
+    commits_awaited(t, r, fn(h: CommitsState) -> bool { h.commits.len == 4 })
+    commits_commit_toggled(r.state, 0)
+    commits_awaited(t, r, fn(h: CommitsState) -> bool { commits_file_at(h, 0, 0) != none })
+    ui.update(r.state, fn(s: Shell) -> Shell { art_prepared(r.cx, with_face(s, some(sample_face()))) })
+    Shot { name: "source-control-graph", cx: r.cx, paint: r.paint }
+}
+
+fn capture(g: gpu.Gpu, shot: Shot, folder: str) ! gpu.Error {
+    let extent = geometry.size(f32(shot.width), f32(shot.height))
+    let drawn = ui.frame(shot.cx, shot.paint, extent, 1.0)
+    using target = gpu.target(g, shot.width, shot.height)?
+    ui.draw(shot.cx, g, target, drawn)?
+    let pixels = gpu.read(g, target)?
+    let picture = image.Image { width: shot.width, height: shot.height, format: image.Format.Rgba8, stride: shot.width * 4, pixels }
+    let location = filepath.join([folder, "{shot.name}.png"])
+    file.write_file(location, image.encode_png(picture)) or {}
+}
+
+fn test_screens_render_to_png_files(t: *testing.T) {
+    let folder = os.env("DATUM_SHOTS") ?? ""
+    if folder.len == 0 {
+        t.skip("needs DATUM_SHOTS, the folder the screenshots are written to")
+        return
+    }
+    file.mkdir_all(folder) or {}
+    using g = gpu.open() catch {
+        e => {
+            t.fatal("no GPU: {e}")
+            return
+        }
+    }
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let branched = commits_fixture(t)
+    defer file.remove_all(branched.folder) or {}
+    let start = shell_with(sample_list())
+    var search = start
+    search.panel = Panel.Search
+    var closed = start
+    closed.panel_open = false
+    var details = start
+    details.details_open = true
+    let shots = [
+        still("servers", start),
+        files_shot(t, top),
+        still("search", search),
+        changes_shot(t, fixture.folder),
+        graph_shot(t, branched),
+        still("panel-closed", closed),
+        still("details", details),
+        still("query-tabs", tabbed_state("Orders.sql", none)),
+        problems_shot(),
+        still("results", ran_state(t, OutputView.Results)),
+        still("messages", ran_state(t, OutputView.Messages)),
+        settings_still("settings", settings_state()),
+    ]
+    for shot in shots {
+        capture(g, shot, folder) catch {
+            e => t.error("{shot.name}: {e}")
+        }
+    }
+}

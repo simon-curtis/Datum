@@ -1,0 +1,134 @@
+import core
+import islands = std/ui/islands
+import profiles
+import std/testing
+import std/ui
+import std/ui/platform
+
+fn text_menu_right_click(r: Rig) {
+    let place = ui.bounds_of(r.cx, editor_key(1)) ?? return
+    let x = place.x + place.width / 2.0
+    let y = place.y + place.height / 2.0
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Right, x, y }))
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Right, x, y }))
+    shot(r)
+}
+
+fn text_menu_shown(r: Rig) -> bool {
+    match ui.get(r.state).text_menu {
+        some(chosen) => islands.menu_is_open(chosen.menu)
+        none => false
+    }
+}
+
+fn text_menu_items_of(r: Rig) -> islands.MenuItem[] {
+    let s = ui.get(r.state)
+    editor_menu_items(r.state, s, ed_tab(r))
+}
+
+fn text_menu_labels(r: Rig) -> str[] {
+    var labels: str[] = []
+    for item in text_menu_items_of(r) {
+        labels.push(item.label)
+    }
+    labels
+}
+
+fn text_menu_hints(r: Rig) -> str[] {
+    var hints: str[] = []
+    for item in text_menu_items_of(r) {
+        hints.push(item.hint ?? "")
+    }
+    hints
+}
+
+fn text_menu_separated(r: Rig) -> str[] {
+    var labels: str[] = []
+    for item in text_menu_items_of(r) {
+        if item.separated {
+            labels.push(item.label)
+        }
+    }
+    labels
+}
+
+fn text_menu_pick(t: *testing.T, r: Rig, label: str) {
+    for index, item in text_menu_items_of(r) {
+        if item.label == label {
+            let place = ui.bounds_of(r.cx, "{text_menu_id}-{index}") ?? panic("the menu shows no {label}")
+            let x = place.x + place.width / 2.0
+            let y = place.y + place.height / 2.0
+            ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Left, x, y }))
+            ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Left, x, y }))
+            shot(r)
+            return
+        }
+    }
+    t.fatal("the menu lists no {label}")
+}
+
+fn test_right_clicking_the_text_opens_the_menu(t: *testing.T) {
+    let r = ed_open("select 1")
+    t.is_false(text_menu_shown(r))
+    text_menu_right_click(r)
+    t.is_true(text_menu_shown(r))
+}
+
+fn test_the_menu_without_a_selection_offers_run_explain_paste_and_the_transforms(t: *testing.T) {
+    let r = ed_open("select 1")
+    t.equal_slice(text_menu_labels(r), ["Run", "Run statement", "Explain", "Explain analyze", "Paste", "Select all", "Toggle comment", "Format SQL", "Upper case", "Lower case"])
+    t.equal_slice(text_menu_hints(r), ["F5", "Ctrl+Enter", "F7", "Shift+F7", "Ctrl+V", "Ctrl+A", "Ctrl+/", "Shift+Alt+F", "Ctrl+Shift+U", "Ctrl+Shift+L"])
+    t.equal_slice(text_menu_separated(r), ["Explain", "Paste", "Toggle comment"])
+}
+
+fn test_the_menu_with_a_selection_runs_the_selection_and_offers_cut_and_copy(t: *testing.T) {
+    let r = ed_open("select 1")
+    commands_select(r, transform_at(0, 0), transform_at(0, 6))
+    t.equal_slice(text_menu_labels(r), ["Run selection", "Explain", "Explain analyze", "Cut", "Copy", "Paste", "Select all", "Toggle comment", "Format SQL", "Upper case", "Lower case"])
+    t.equal_slice(text_menu_hints(r), ["F5", "F7", "Shift+F7", "Ctrl+X", "Ctrl+C", "Ctrl+V", "Ctrl+A", "Ctrl+/", "Shift+Alt+F", "Ctrl+Shift+U", "Ctrl+Shift+L"])
+    t.equal_slice(text_menu_separated(r), ["Explain", "Cut", "Toggle comment"])
+}
+
+fn test_the_menu_of_a_running_tab_offers_cancel_first(t: *testing.T) {
+    let proceed = chan[bool](1)
+    let profile = engine_profile_of("1", profiles.Kind.Postgres)
+    let r = engine_rig(engine_running_shell("select pg_sleep(60)", profile), engine_cancellable_serve(proceed))
+    shot(r)
+    ui.set_focus(r.cx, editor_key(1))
+    run_active(r.state)
+    t.is_true(engine_eventually(r, fn() -> bool { tab_running(ed_tab(r)) }))
+    let items = text_menu_items_of(r)
+    t.equal(items[0].label, "Cancel")
+    t.is_true(items[0].danger)
+    t.equal(items[0].hint ?? "", "Ctrl+Break")
+    t.equal(items[1].label, "Paste")
+    ui.dispatch_action(r.cx, cancel_run_action)
+    proceed <- true
+    t.is_true(engine_eventually(r, fn() -> bool { engine_finished(r) }))
+    core.release_output(ed_tab(r).output)
+}
+
+fn test_choosing_upper_case_from_the_menu_changes_the_word_in_one_undoable_step(t: *testing.T) {
+    let r = ed_open("select 1")
+    ed_put(r, 0, 3)
+    text_menu_right_click(r)
+    text_menu_pick(t, r, "Upper case")
+    t.equal(ed_body(r), "SELECT 1")
+    t.equal(transform_steps(r), 1)
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "select 1")
+}
+
+fn test_choosing_toggle_comment_from_the_menu_comments_the_line(t: *testing.T) {
+    let r = ed_open("select 1")
+    text_menu_right_click(r)
+    text_menu_pick(t, r, "Toggle comment")
+    t.equal(ed_body(r), "-- select 1")
+}
+
+fn test_choosing_select_all_from_the_menu_selects_the_body(t: *testing.T) {
+    let r = ed_open("select 1\r\nfrom t")
+    text_menu_right_click(r)
+    text_menu_pick(t, r, "Select all")
+    transform_same(t, transform_selection(r), transform_at(0, 0), transform_at(1, 6))
+}

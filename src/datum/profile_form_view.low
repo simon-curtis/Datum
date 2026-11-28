@@ -1,0 +1,360 @@
+import app
+import islands = std/ui/islands
+import profiles
+import std/text
+import std/ui
+
+pub const profile_form_dialog_id: str = "profile-form-dialog"
+pub const profile_form_add_label: str = "Add server"
+pub const profile_form_edit_label: str = "Edit"
+pub const profile_form_add_title: str = "Add a connection"
+pub const profile_form_edit_title: str = "Edit connection"
+const profile_form_width: f32 = 480.0
+const profile_form_browse_label: str = "Choose"
+const profile_form_browse_tip: str = "Choose a file"
+const profile_form_port_width: f32 = 110.0
+const profile_form_timeout_width: f32 = 130.0
+const profile_form_credentials_note: str = "Passwords are kept in Windows Credential Manager, not in Datum's files. A Postgres connection without one uses pgpass.conf."
+const profile_form_sql_server_tls_note: str = "SQL Server connections ask for encryption off and follow the server when it forces encryption."
+const profile_form_files_note: str = "Files are PEM. Without a client certificate, Datum uses postgresql.crt and postgresql.key from %APPDATA%\\postgresql when they exist."
+const profile_form_direct_note: str = "Datum connects to the server directly."
+const profile_form_reach_note: str = "The server is reached from the SSH server, so give its name or address as the SSH server sees it. New host keys are added to known_hosts; a changed key is refused."
+const profile_form_writes_note: str = "Scripts can change data and objects."
+const profile_form_sql_server_read_only_note: str = "Signs in with ApplicationIntent=ReadOnly, and Datum refuses any batch that writes outside temporary tables and table variables."
+const profile_form_postgres_read_only_note: str = "Every session starts with default_transaction_read_only on, so the server refuses writes, and Datum refuses SQL that turns it off."
+
+fn profile_form_apply(form: ui.Signal[ProfileForm], change: fn(ProfileForm) -> ProfileForm) -> fn() {
+    fn() { ui.update(form, change) }
+}
+
+fn profile_form_typed(form: ui.Signal[ProfileForm], id: str) -> fn(str) {
+    fn(entered: str) { ui.update(form, fn(profile_form: ProfileForm) -> ProfileForm { profile_form_with_text(profile_form, id, entered) }) }
+}
+
+fn profile_form_current(form: ui.Signal[ProfileForm], id: str) -> fn() -> str {
+    fn() -> str { profile_form_raw(ui.get(form), id) }
+}
+
+fn profile_form_text(look: islands.Theme, form: ui.Signal[ProfileForm], id: str, label: str, hint: str) -> ui.Element {
+    let shown = profile_form_raw(ui.get(form), id)
+    islands.form_field(look, id, label, shown, hint, profile_form_typed(form, id))
+}
+
+fn profile_form_browsed(state: ui.Signal[Shell], form: ui.Signal[ProfileForm], id: str) -> fn() {
+    fn() {
+        let request = PathsRequest { label: profile_form_browse_label, folders: false, multiple: false }
+        let chosen = fn(paths: str[]) {
+            ui.update(form, fn(profile_form: ProfileForm) -> ProfileForm { profile_form_with_text(profile_form, id, paths[0]) })
+        }
+        let failed = fn(message: str) {
+            ui.update(form, fn(profile_form: ProfileForm) -> ProfileForm { profile_form_with_error(profile_form, message) })
+        }
+        prompts_ask_paths(state, request, chosen, failed)
+    }
+}
+
+fn profile_form_file(look: islands.Theme, state: ui.Signal[Shell], form: ui.Signal[ProfileForm], button: str, id: str, label: str, hint: str) -> ui.Element {
+    let browse = islands.icon_button(look, button, "folder-open", profile_form_browsed(state, form, id))
+    ui.row(ui.div()).items_end().gap(islands.step(1.0)).child(profile_form_stretched(profile_form_text(look, form, id, label, hint))).child(islands.tooltip(look, browse, profile_form_browse_tip))
+}
+
+fn profile_form_secret_text(look: islands.Theme, chrome: RowChrome, form: ui.Signal[ProfileForm], id: str, label: str, hint: str) -> ui.Element {
+    islands.form_secret(look, chrome.cx, id, label, hint, profile_form_current(form, id), profile_form_typed(form, id))
+}
+
+fn profile_form_stretched(content: ui.Element) -> ui.Element {
+    ui.column(ui.div()).flex_1().min_width(0.0).child(content)
+}
+
+fn profile_form_fixed(width: f32, content: ui.Element) -> ui.Element {
+    ui.column(ui.div()).width(width).shrink(0.0).child(content)
+}
+
+fn profile_form_pair(left: ui.Element, right: ui.Element) -> ui.Element {
+    ui.row(ui.div()).gap(islands.step(2.0)).child(profile_form_stretched(left)).child(profile_form_stretched(right))
+}
+
+fn profile_form_sized_pair(left: ui.Element, width: f32, right: ui.Element) -> ui.Element {
+    ui.row(ui.div()).gap(islands.step(2.0)).child(profile_form_stretched(left)).child(profile_form_fixed(width, right))
+}
+
+fn profile_form_captioned(look: islands.Theme, caption: str, parts: ui.Element[]) -> ui.Element {
+    ui.column(ui.div()).gap(islands.step(1.0)).child(islands.form_caption(look, caption)).children(parts)
+}
+
+fn profile_form_choice(look: islands.Theme, form: ui.Signal[ProfileForm], name: str, label: str, selected: bool, change: fn(ProfileForm) -> ProfileForm) -> ui.Element {
+    islands.segment(look, name, label, selected, profile_form_apply(form, change))
+}
+
+fn profile_form_page_change(page: ProfileFormPage) -> fn(ProfileForm) -> ProfileForm {
+    fn(form: ProfileForm) -> ProfileForm { profile_form_with_page(form, page) }
+}
+
+fn profile_form_kind_change(kind: profiles.Kind) -> fn(ProfileForm) -> ProfileForm {
+    fn(form: ProfileForm) -> ProfileForm { profile_form_with_kind(form, kind) }
+}
+
+fn profile_form_tls_change(tls: profiles.Tls) -> fn(ProfileForm) -> ProfileForm {
+    fn(form: ProfileForm) -> ProfileForm { profile_form_with_tls(form, tls) }
+}
+
+fn profile_form_tunnel_change(tunnel: bool) -> fn(ProfileForm) -> ProfileForm {
+    fn(form: ProfileForm) -> ProfileForm { profile_form_with_tunnel(form, tunnel) }
+}
+
+fn profile_form_method_change(method: profiles.SshMethod) -> fn(ProfileForm) -> ProfileForm {
+    fn(form: ProfileForm) -> ProfileForm { profile_form_with_method(form, method) }
+}
+
+fn profile_form_access_change(read_only: bool) -> fn(ProfileForm) -> ProfileForm {
+    fn(form: ProfileForm) -> ProfileForm { profile_form_with_read_only(form, read_only) }
+}
+
+fn profile_form_colour_change(colour: str) -> fn(ProfileForm) -> ProfileForm {
+    fn(form: ProfileForm) -> ProfileForm { profile_form_with_colour(form, colour) }
+}
+
+pub fn profile_form_colour_id(hex: str) -> str {
+    if hex.len == 0 {
+        return "connection-colour-"
+    }
+    "connection-colour-{hex[1..]}"
+}
+
+fn profile_form_swatches(look: islands.Theme, form: ui.Signal[ProfileForm], chosen: str) -> ui.Element {
+    var dots: ui.Element[] = []
+    var choices: str[] = [""]
+    for hex in app.palette() {
+        choices.push(hex)
+    }
+    for hex in choices {
+        let selected = text.equal_fold(chosen, hex)
+        dots.push(islands.form_dot(look, profile_form_colour_id(hex), hex, selected, profile_form_apply(form, profile_form_colour_change(hex))))
+    }
+    ui.row(ui.div()).gap(islands.step(2.0)).children(dots)
+}
+
+fn profile_form_access_note(form: ProfileForm) -> str {
+    if !form.read_only {
+        return profile_form_writes_note
+    }
+    match form.kind {
+        SqlServer => profile_form_sql_server_read_only_note
+        Postgres => profile_form_postgres_read_only_note
+    }
+}
+
+fn profile_form_general_page(look: islands.Theme, chrome: RowChrome, form: ui.Signal[ProfileForm]) -> ui.Element {
+    let current = ui.get(form)
+    let engines = islands.segmented(look, [
+        profile_form_choice(look, form, "engine-sql-server", "SQL Server", current.kind == profiles.Kind.SqlServer, profile_form_kind_change(profiles.Kind.SqlServer))
+        profile_form_choice(look, form, "engine-postgres", "Postgres", current.kind == profiles.Kind.Postgres, profile_form_kind_change(profiles.Kind.Postgres))
+    ])
+    let access = islands.segmented(look, [
+        profile_form_choice(look, form, "access-read-write", "Read and write", !current.read_only, profile_form_access_change(false))
+        profile_form_choice(look, form, "access-read-only", "Read only", current.read_only, profile_form_access_change(true))
+    ])
+    let password_hint = if current.editing.len > 0 { "Leave blank to keep it" } else { "Password" }
+    let names = profile_form_pair(profile_form_text(look, form, profile_form_name_id, "Name", "Name (optional)"), profile_form_text(look, form, profile_form_group_id, "Group", "Group (optional)"))
+    let places = profile_form_sized_pair(profile_form_text(look, form, profile_form_server_id, "Server", "Server, such as sql01.example.com"), profile_form_port_width, profile_form_text(look, form, profile_form_port_id, "Port", "Port (optional)"))
+    let signin = profile_form_pair(profile_form_text(look, form, profile_form_user_id, "User", "User"), profile_form_secret_text(look, chrome, form, profile_form_password_id, "Password", password_hint))
+    let parts: ui.Element[] = [
+        engines
+        names
+        places
+        profile_form_text(look, form, profile_form_database_id, "Database", "Database (optional)")
+        signin
+        islands.form_note(look, profile_form_credentials_note)
+        profile_form_captioned(look, "Colour", [profile_form_swatches(look, form, current.colour)])
+        profile_form_captioned(look, "Access", [access, islands.form_note(look, profile_form_access_note(current))])
+    ]
+    ui.column(ui.div()).gap(islands.step(3.0)).children(parts)
+}
+
+fn profile_form_tls_explanation(tls: profiles.Tls) -> str {
+    match tls {
+        Disable => "Never encrypts."
+        Prefer => "Encrypts when the server offers TLS, without checking its certificate."
+        Require => "Always encrypts; checks the certificate only when a root certificate file is given."
+        VerifyFull => "Always encrypts, and checks the certificate and host name against the root certificate file, or Windows' trusted roots without one."
+    }
+}
+
+fn profile_form_tls_page(look: islands.Theme, state: ui.Signal[Shell], form: ui.Signal[ProfileForm]) -> ui.Element {
+    let current = ui.get(form)
+    if current.kind != profiles.Kind.Postgres {
+        return islands.form_note(look, profile_form_sql_server_tls_note)
+    }
+    let modes = islands.segmented(look, [
+        profile_form_choice(look, form, "tls-disable", "Disable", current.tls == profiles.Tls.Disable, profile_form_tls_change(profiles.Tls.Disable))
+        profile_form_choice(look, form, "tls-prefer", "Prefer", current.tls == profiles.Tls.Prefer, profile_form_tls_change(profiles.Tls.Prefer))
+        profile_form_choice(look, form, "tls-require", "Require", current.tls == profiles.Tls.Require, profile_form_tls_change(profiles.Tls.Require))
+        profile_form_choice(look, form, "tls-verify", "Verify", current.tls == profiles.Tls.VerifyFull, profile_form_tls_change(profiles.Tls.VerifyFull))
+    ])
+    let parts: ui.Element[] = [
+        profile_form_captioned(look, "TLS", [modes, islands.form_note(look, profile_form_tls_explanation(current.tls))])
+        profile_form_file(look, state, form, "browse-root", profile_form_root_id, "Root certificate", "Root certificate file (optional)")
+        profile_form_file(look, state, form, "browse-revocation", profile_form_revocation_id, "Revocation list", "Revocation list file (optional)")
+        profile_form_file(look, state, form, "browse-certificate", profile_form_certificate_id, "Client certificate", "Client certificate file (optional)")
+        profile_form_file(look, state, form, "browse-key", profile_form_key_id, "Client key", "Client key file (optional)")
+        islands.form_note(look, profile_form_files_note)
+    ]
+    ui.column(ui.div()).gap(islands.step(3.0)).children(parts)
+}
+
+fn profile_form_method_note(method: profiles.SshMethod) -> str {
+    match method {
+        Agent => "Uses the keys held by the Windows OpenSSH agent, or Pageant."
+        Key => "The passphrase is kept in Windows Credential Manager; leave it blank for a key without one."
+        Password => "The password is kept in Windows Credential Manager."
+    }
+}
+
+fn profile_form_ssh_page(look: islands.Theme, state: ui.Signal[Shell], chrome: RowChrome, form: ui.Signal[ProfileForm]) -> ui.Element {
+    let current = ui.get(form)
+    let route = islands.segmented(look, [
+        profile_form_choice(look, form, "ssh-off", "Direct", !current.tunnel, profile_form_tunnel_change(false))
+        profile_form_choice(look, form, "ssh-on", "Through an SSH tunnel", current.tunnel, profile_form_tunnel_change(true))
+    ])
+    if !current.tunnel {
+        return ui.column(ui.div()).gap(islands.step(3.0)).child(route).child(islands.form_note(look, profile_form_direct_note))
+    }
+    let methods = islands.segmented(look, [
+        profile_form_choice(look, form, "ssh-agent", "SSH agent", current.method == profiles.SshMethod.Agent, profile_form_method_change(profiles.SshMethod.Agent))
+        profile_form_choice(look, form, "ssh-key", "Key file", current.method == profiles.SshMethod.Key, profile_form_method_change(profiles.SshMethod.Key))
+        profile_form_choice(look, form, "ssh-password", "Password", current.method == profiles.SshMethod.Password, profile_form_method_change(profiles.SshMethod.Password))
+    ])
+    let secret_label = if current.method == profiles.SshMethod.Key { "Passphrase" } else { "SSH password" }
+    let secret_hint = if current.had_tunnel { "Leave blank to keep it" } else { "Password or passphrase" }
+    var parts: ui.Element[] = [
+        route
+        profile_form_sized_pair(profile_form_text(look, form, profile_form_ssh_host_id, "SSH server", "SSH server"), profile_form_port_width, profile_form_text(look, form, profile_form_ssh_port_id, "SSH port", "22"))
+        profile_form_text(look, form, profile_form_ssh_user_id, "SSH user", "SSH user")
+        profile_form_captioned(look, "Sign in with", [methods])
+    ]
+    if current.method == profiles.SshMethod.Key {
+        parts.push(profile_form_file(look, state, form, "browse-ssh-key", profile_form_ssh_key_id, "Private key", "Private key file, such as id_ed25519"))
+    }
+    if current.method != profiles.SshMethod.Agent {
+        parts.push(profile_form_secret_text(look, chrome, form, profile_form_ssh_secret_id, secret_label, secret_hint))
+    }
+    parts.push(islands.form_note(look, profile_form_method_note(current.method)))
+    parts.push(islands.form_note(look, profile_form_reach_note))
+    ui.column(ui.div()).gap(islands.step(3.0)).children(parts)
+}
+
+fn profile_form_advanced_page(look: islands.Theme, state: ui.Signal[Shell], form: ui.Signal[ProfileForm]) -> ui.Element {
+    let current = ui.get(form)
+    let databases = profile_form_text(look, form, profile_form_databases_id, "Databases", "Only these databases, comma separated (optional)")
+    if current.kind != profiles.Kind.Postgres {
+        return ui.column(ui.div()).gap(islands.step(3.0)).child(databases)
+    }
+    let service = profile_form_sized_pair(profile_form_text(look, form, profile_form_service_id, "Service", "Service in pg_service.conf (optional)"), profile_form_timeout_width, profile_form_text(look, form, profile_form_timeout_id, "Connect timeout", "Seconds (optional)"))
+    let setup = islands.form_area(look, profile_form_setup_id, "After connecting", "SQL to run on every new connection (optional)", profile_form_current(form, profile_form_setup_id), profile_form_typed(form, profile_form_setup_id))
+    let parts: ui.Element[] = [
+        databases
+        service
+        profile_form_text(look, form, profile_form_role_id, "Role", "Role to switch to (optional)")
+        profile_form_file(look, state, form, "browse-passfile", profile_form_passfile_id, "pgpass file", "pgpass file (optional)")
+        setup
+    ]
+    ui.column(ui.div()).gap(islands.step(3.0)).children(parts)
+}
+
+fn profile_form_body(look: islands.Theme, state: ui.Signal[Shell], chrome: RowChrome, form: ui.Signal[ProfileForm]) -> ui.Element {
+    match ui.get(form).page {
+        General => profile_form_general_page(look, chrome, form)
+        Tls => profile_form_tls_page(look, state, form)
+        Ssh => profile_form_ssh_page(look, state, chrome, form)
+        Advanced => profile_form_advanced_page(look, state, form)
+    }
+}
+
+fn profile_form_pages(look: islands.Theme, form: ui.Signal[ProfileForm]) -> ui.Element {
+    let page = ui.get(form).page
+    islands.segmented(look, [
+        profile_form_choice(look, form, "page-general", "General", page == ProfileFormPage.General, profile_form_page_change(ProfileFormPage.General))
+        profile_form_choice(look, form, "page-tls", "TLS", page == ProfileFormPage.Tls, profile_form_page_change(ProfileFormPage.Tls))
+        profile_form_choice(look, form, "page-ssh", "SSH", page == ProfileFormPage.Ssh, profile_form_page_change(ProfileFormPage.Ssh))
+        profile_form_choice(look, form, "page-advanced", "Advanced", page == ProfileFormPage.Advanced, profile_form_page_change(ProfileFormPage.Advanced))
+    ])
+}
+
+fn profile_form_card(look: islands.Theme, state: ui.Signal[Shell], chrome: RowChrome, form: ui.Signal[ProfileForm], save: fn()) -> ui.Element {
+    let current = ui.get(form)
+    let title = if current.editing.len > 0 { profile_form_edit_title } else { profile_form_add_title }
+    let cancel = fn() { ui.close_overlay(chrome.cx, profile_form_dialog_id) }
+    let heading = ui.text(title).text_size(islands.heading_size).font_weight(islands.semibold)
+    let top = ui.row(ui.div()).items_center().justify_between().child(heading).child(profile_form_pages(look, form))
+    let actions = ui.row(ui.div()).justify_end().gap(islands.step(2.0)).child(islands.button(look, "dialog-cancel", "Cancel", islands.ButtonKind.Secondary, cancel)).child(islands.button(look, "dialog-save", "Save", islands.ButtonKind.Primary, save))
+    var parts: ui.Element[] = [top, profile_form_body(look, state, chrome, form)]
+    if current.error.len > 0 {
+        parts.push(islands.form_failure(look, current.error))
+    }
+    parts.push(actions)
+    ui.column(islands.popover(look)).id("{profile_form_dialog_id}-card").width(profile_form_width).padding(islands.step(5.0)).gap(islands.step(3.0)).text_color(look.text).text_size(islands.body_size).font_family(islands.ui_font).on_key(islands.enter_key(save)).children(parts)
+}
+
+fn profile_form_saved(state: ui.Signal[Shell], chrome: RowChrome, form: ui.Signal[ProfileForm]) {
+    let built = profile_form_built(ui.get(form)) catch {
+        Reason(reason) => {
+            ui.update(form, fn(profile_form: ProfileForm) -> ProfileForm { profile_form_with_error(profile_form, reason) })
+            return
+        }
+    }
+    ui.update(state, fn(shell: Shell) -> Shell { with_servers(shell, profile_form_list_saved(shell.servers, built)) })
+    if ui.get(form).editing.len > 0 && ui.get(state).servers.failure == none {
+        engine_disconnect(state, built.profile.id)
+    }
+    ui.close_overlay(chrome.cx, profile_form_dialog_id)
+}
+
+fn profile_form_starting(shell: Shell, editing: str) -> ProfileForm? {
+    if editing.len == 0 {
+        return ProfileForm {}
+    }
+    let profile = profile_keyed(shell.servers, connection_key(editing)) ?? return none
+    profile_form_from(profile)
+}
+
+fn profile_form_focus_server(chrome: RowChrome, drawn: ui.Signal[i64]) {
+    let frames = ui.get(drawn)
+    if frames > 1 {
+        return
+    }
+    ui.set(drawn, frames + 1)
+    if frames == 1 {
+        ui.set_focus(chrome.cx, "{profile_form_server_id}-entry")
+    }
+}
+
+pub fn profile_form_opened(state: ui.Signal[Shell], chrome: RowChrome, editing: str) -> fn() {
+    fn() {
+        let shell = ui.get(state)
+        let start = profile_form_starting(shell, editing) ?? return
+        let look = islands.theme(shell.scheme)
+        let form = ui.signal(chrome.cx, start)
+        let save = fn() { profile_form_saved(state, chrome, form) }
+        let drawn = ui.signal(chrome.cx, 0)
+        ui.open_dialog(chrome.cx, profile_form_dialog_id, fn() -> ui.Element {
+            profile_form_focus_server(chrome, drawn)
+            profile_form_card(look, state, chrome, form, save)
+        })
+    }
+}
+
+pub fn profile_form_add_item(state: ui.Signal[Shell], chrome: RowChrome) -> islands.MenuItem {
+    islands.plain(profile_form_add_label, "server", profile_form_opened(state, chrome, ""))
+}
+
+pub fn profile_form_edit_item(state: ui.Signal[Shell], chrome: RowChrome, id: str) -> islands.MenuItem {
+    islands.plain(profile_form_edit_label, "pencil", profile_form_opened(state, chrome, id))
+}
+
+pub fn profile_form_title_action(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let tip = "Add a connection"
+    match shell.chrome {
+        some(chrome) => islands.tooltip(look, islands.icon_button(look, "add-connection", "plus", profile_form_opened(state, chrome, "")), tip)
+        none => slot_tipped(look, "add-connection", "plus", tip)
+    }
+}

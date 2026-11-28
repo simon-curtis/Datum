@@ -1,0 +1,592 @@
+import app
+import editor
+import islands = std/ui/islands
+import sql
+import std/testing
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+import std/ui/scene
+
+const editor_top: f32 = 78.0 + islands.header_height
+
+fn editing(body: str) -> Shell {
+    var s = initial()
+    s.panel_open = false
+    let opened = app.untitled_document("q.sql", body)
+    s.tabs = tabs_added(Tabs {}, opened.document, body, none)
+    s
+}
+
+fn numbered_body(count: i64) -> str {
+    var lines: str[] = []
+    for n in 0..count {
+        lines.push("select {n}")
+    }
+    var body = ""
+    for line in lines {
+        body = "{body}{line}\r\n"
+    }
+    body
+}
+
+fn glyphs_in(sc: scene.Scene, colour: geometry.Color) -> scene.Sprite[] {
+    var found: scene.Sprite[] = []
+    for sprite in sc.sprites {
+        if sprite.bounds.y > editor_top && is_colour(sprite.color, colour) {
+            found.push(sprite)
+        }
+    }
+    found
+}
+
+fn gutter_edge(lines: i64) -> f32 {
+    islands.rail_width + 1.0 + islands.gutter_width(islands.ruler(), lines, 13.0)
+}
+
+fn numbers_in(sc: scene.Scene, lines: i64) -> scene.Sprite[] {
+    var found: scene.Sprite[] = []
+    for sprite in sc.sprites {
+        let look = islands.default_theme()
+        let numbered = is_colour(sprite.color, look.faint) || is_colour(sprite.color, look.text)
+        if sprite.bounds.y > editor_top && sprite.bounds.x < gutter_edge(lines) && numbered {
+            found.push(sprite)
+        }
+    }
+    found
+}
+
+fn wheel_over(r: Rig, x: f32, y: f32, dx: f32, dy: f32) {
+    ui.dispatch(r.cx, platform.Event.PointerMoved(x, y))
+    ui.dispatch(r.cx, platform.Event.Scrolled(dx, dy, platform.Modifiers {}))
+}
+
+fn linked(cx: ui.Context, s: Shell) -> Shell {
+    with_host(s, Host { post: some(ui.handle(cx)), context: some(cx) })
+}
+
+fn ed_rig(s: Shell) -> Rig {
+    let cx = ui.headless(islands.default_theme().canvas)
+    keys_install(cx)
+    let state = ui.signal(cx, linked(cx, s))
+    Rig { cx, state, paint: render(cx, state) }
+}
+
+fn ed_open(body: str) -> Rig {
+    let r = ed_rig(editing(body))
+    shot(r)
+    ui.set_focus(r.cx, editor_key(1))
+    shot(r)
+    r
+}
+
+fn ed_within(got: f32, want: f32) -> bool {
+    got > want - 1.0 && got < want + 1.0
+}
+
+fn ed_tab(r: Rig) -> Tab {
+    ui.get(r.state).tabs.items[0]
+}
+
+fn ed_body(r: Rig) -> str {
+    tab_body(ed_tab(r))
+}
+
+fn ed_caret(r: Rig) -> ui.TextPosition {
+    ui.text_area_selection(r.cx, editor_key(1)).caret
+}
+
+fn ed_press(r: Rig, key: platform.NamedKey) {
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(key) }))
+    shot(r)
+}
+
+fn ed_modified(r: Rig, key: platform.NamedKey, shift: bool, control: bool) {
+    let modifiers = platform.Modifiers { shift: shift, control: control }
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(key), modifiers: modifiers }))
+    shot(r)
+}
+
+fn ed_type(r: Rig, s: str) {
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Character(s), text: s }))
+    shot(r)
+}
+
+fn ed_ctrl(r: Rig, letter: str) {
+    let modifiers = platform.Modifiers { control: true }
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Character(letter), modifiers: modifiers }))
+    shot(r)
+}
+
+fn ed_put(r: Rig, line: i64, column: i64) {
+    let place = ui.TextPosition { line, column }
+    ui.set_text_area_selection(r.cx, editor_key(1), place, place)
+    shot(r)
+}
+
+fn ed_same_index(t: *testing.T, tab: Tab) {
+    let whole = tab_indexed(tab.text, tab_dialect(tab))
+    t.equal(tab.lines.len, whole.len)
+    for i, info in whole {
+        t.equal(tab.lines[i].separator, info.separator)
+        t.is_true(tab.lines[i].start == info.start)
+    }
+}
+
+fn texts_of(runs: ui.TextRun[]) -> i64[] {
+    var found: i64[] = []
+    for run in runs {
+        found.push(run.start)
+        found.push(run.end)
+    }
+    found
+}
+
+fn test_a_line_is_cut_into_runs_at_its_tokens_in_bytes_of_the_line(t: *testing.T) {
+    let look = islands.default_theme()
+    let runs = line_runs(look, "select 1 -- hi", sql.State.Code, sql.Dialect.TSql)
+    t.equal_slice(texts_of(runs), [0, 6, 7, 8, 9, 14])
+    t.is_true(is_colour(runs[0].color ?? look.text, look.syntax_keyword))
+    t.is_true(is_colour(runs[1].color ?? look.text, look.syntax_number))
+    t.is_true(is_colour(runs[2].color ?? look.text, look.syntax_comment))
+}
+
+fn test_run_offsets_count_the_bytes_of_non_ascii_text(t: *testing.T) {
+    let look = islands.default_theme()
+    let runs = line_runs(look, "'é😀' select", sql.State.Code, sql.Dialect.TSql)
+    t.equal_slice(texts_of(runs), [0, 8, 9, 15])
+    t.is_true(is_colour(runs[0].color ?? look.text, look.syntax_string))
+    t.is_true(is_colour(runs[1].color ?? look.text, look.syntax_keyword))
+}
+
+fn test_a_blank_line_has_no_runs(t: *testing.T) {
+    let look = islands.default_theme()
+    t.equal(line_runs(look, "", sql.State.Code, sql.Dialect.TSql).len, 0)
+    t.equal(line_runs(look, "    ", sql.State.Code, sql.Dialect.TSql).len, 0)
+}
+
+fn test_a_line_inside_a_block_comment_is_all_comment(t: *testing.T) {
+    let look = islands.default_theme()
+    let opened = sql.spans("/* one", sql.State.Code, sql.Dialect.TSql)
+    let runs = line_runs(look, "select 1", opened.end, sql.Dialect.TSql)
+    t.equal(runs.len, 1)
+    t.is_true(is_colour(runs[0].color ?? look.text, look.syntax_comment))
+}
+
+fn test_every_token_has_its_scheme_colour(t: *testing.T) {
+    let look = islands.default_theme()
+    t.is_true(is_colour(token_colour(look, sql.Token.Keyword), look.syntax_keyword))
+    t.is_true(is_colour(token_colour(look, sql.Token.String), look.syntax_string))
+    t.is_true(is_colour(token_colour(look, sql.Token.Number), look.syntax_number))
+    t.is_true(is_colour(token_colour(look, sql.Token.Comment), look.syntax_comment))
+    t.is_true(is_colour(token_colour(look, sql.Token.Variable), look.syntax_variable))
+    t.is_true(is_colour(token_colour(look, sql.Token.Identifier), look.syntax_plain))
+    t.is_true(is_colour(token_colour(look, sql.Token.Punctuation), look.syntax_plain))
+    t.is_true(is_colour(token_colour(look, none), look.syntax_plain))
+}
+
+fn test_the_line_height_follows_the_text_size_as_the_rust_editor_does(t: *testing.T) {
+    same_number(t, row_height(13.0), 20.0)
+    same_number(t, row_height(16.0), 25.0)
+    same_number(t, row_height(12.0), 18.0)
+}
+
+fn test_the_editor_paints_each_token_in_its_colour(t: *testing.T) {
+    let look = islands.default_theme()
+    let r = rig(editing("select 1 -- note"))
+    let sc = shot(r)
+    t.equal(glyphs_in(sc, look.syntax_keyword).len, 6)
+    t.equal(glyphs_in(sc, look.syntax_number).len, 1)
+    t.equal(glyphs_in(sc, look.syntax_comment).len, 6)
+    t.equal(numbers_in(sc, 1).len, 1)
+}
+
+fn test_tokens_sit_side_by_side_where_one_run_of_text_would_put_them(t: *testing.T) {
+    let look = islands.default_theme()
+    let r = rig(editing("select  1"))
+    let sc = shot(r)
+    let keyword = glyphs_in(sc, look.syntax_keyword)
+    let number = glyphs_in(sc, look.syntax_number)
+    let ruler = islands.ruler()
+    let expected = islands.ruler_width(ruler, "select  ", f32(ui.get(r.state).code_size))
+    let from_start = number[0].bounds.x - keyword[0].bounds.x
+    t.is_true(from_start > expected - 3.0)
+    t.is_true(from_start < expected + 3.0)
+}
+
+fn test_the_gutter_numbers_the_lines_and_widens_with_the_count(t: *testing.T) {
+    let ruler = islands.ruler()
+    let narrow = islands.gutter_width(ruler, 9, 13.0)
+    let wide = islands.gutter_width(ruler, 1000, 13.0)
+    t.is_true(wide > narrow)
+    same_number(t, narrow, islands.ruler_width(ruler, "9", 13.0) + 28.0)
+}
+
+fn test_an_empty_document_shows_one_numbered_blank_line(t: *testing.T) {
+    let look = islands.default_theme()
+    let r = rig(editing(""))
+    let sc = shot(r)
+    t.equal(numbers_in(sc, 1).len, 1)
+    t.equal(glyphs_in(sc, look.syntax_keyword).len, 0)
+}
+
+fn test_only_a_screenful_of_a_long_document_is_drawn(t: *testing.T) {
+    let look = islands.default_theme()
+    let r = ed_rig(editing(numbered_body(5000)))
+    shot(r)
+    let glyphs = glyphs_in(shot(r), look.syntax_keyword)
+    t.is_true(glyphs.len > 0)
+    var lines = 0
+    for g in glyphs {
+        if g.bounds.x == glyphs[0].bounds.x {
+            lines += 1
+        }
+    }
+    t.is_true(lines > 0)
+    t.is_true(lines <= 50)
+}
+
+fn test_the_area_fills_the_pane_beside_the_gutter(t: *testing.T) {
+    let r = ed_rig(editing("select 1"))
+    shot(r)
+    shot(r)
+    let pane = ui.bounds_of(r.cx, "editor") ?? geometry.rect(0.0, 0.0, 0.0, 0.0)
+    let area = ui.bounds_of(r.cx, editor_key(1)) ?? geometry.rect(0.0, 0.0, 0.0, 0.0)
+    t.is_true(pane.width > 100.0)
+    let gutter = islands.gutter_width(islands.ruler(), 1, 13.0)
+    t.is_true(ed_within(area.height, pane.height))
+    t.is_true(ed_within(area.width, pane.width - gutter))
+    t.is_true(ed_within(area.x, pane.x + gutter))
+}
+
+fn test_the_wheel_scrolls_the_text_and_the_gutter_follows_the_top_line(t: *testing.T) {
+    let look = islands.default_theme()
+    let r = ed_rig(editing(numbered_body(100)))
+    shot(r)
+    shot(r)
+    t.equal(ui.text_area_top_line(r.cx, editor_key(1)), 0)
+    wheel_over(r, 600.0, 300.0, 0.0, 200.0)
+    let sc = shot(r)
+    t.equal(ui.text_area_top_line(r.cx, editor_key(1)), 10)
+    t.equal(top_line(ui.get(r.state), ed_tab(r)), 10)
+    let first_number = numbers_in(sc, 101)[0]
+    let first_text = glyphs_in(sc, look.syntax_keyword)[0]
+    t.is_true(first_number.bounds.y > first_text.bounds.y - 6.0)
+    t.is_true(first_number.bounds.y < first_text.bounds.y + 6.0)
+    wheel_over(r, 600.0, 300.0, 0.0, -9000.0)
+    shot(r)
+    t.equal(ui.text_area_top_line(r.cx, editor_key(1)), 0)
+}
+
+fn test_the_last_line_of_a_long_document_can_be_reached(t: *testing.T) {
+    let r = ed_rig(editing(numbered_body(5000)))
+    shot(r)
+    shot(r)
+    wheel_over(r, 600.0, 300.0, 0.0, 99999999.0)
+    shot(r)
+    t.is_true(ui.text_area_top_line(r.cx, editor_key(1)) > 4900)
+}
+
+fn test_the_wheel_over_the_editor_scrolls_only_the_active_tab(t: *testing.T) {
+    var s = editing(numbered_body(100))
+    s.tabs = tabs_new_query(s.tabs)
+    s.tabs = tabs_selected(s.tabs, 0)
+    let r = ed_rig(s)
+    shot(r)
+    shot(r)
+    wheel_over(r, 600.0, 300.0, 0.0, 100.0)
+    shot(r)
+    t.is_true(ui.text_area_top_line(r.cx, editor_key(1)) > 0)
+    t.equal(ui.text_area_top_line(r.cx, editor_key(2)), 0)
+}
+
+fn test_a_line_wider_than_the_editor_scrolls_sideways(t: *testing.T) {
+    let look = islands.default_theme()
+    let wide = text_of_width(400)
+    let r = ed_rig(editing("select '{wide}'"))
+    shot(r)
+    let before = glyphs_in(shot(r), look.syntax_keyword)[0].bounds.x
+    wheel_over(r, 600.0, 300.0, 150.0, 0.0)
+    let after = glyphs_in(shot(r), look.syntax_keyword)
+    t.equal(after.len, 0)
+    t.is_true(before > 0.0)
+    t.equal(ui.text_area_top_line(r.cx, editor_key(1)), 0)
+}
+
+fn text_of_width(words: i64) -> str {
+    var out = ""
+    for _ in 0..words {
+        out = "{out}word "
+    }
+    out
+}
+
+fn test_the_text_size_setting_resizes_the_lines(t: *testing.T) {
+    let look = islands.default_theme()
+    var s = editing("select 1")
+    let small = shot(rig(s))
+    s.code_size = 18
+    let large = shot(rig(s))
+    let small_key = glyphs_in(small, look.syntax_keyword)
+    let large_key = glyphs_in(large, look.syntax_keyword)
+    t.is_true(large_key[5].bounds.x + large_key[5].bounds.width - large_key[0].bounds.x > small_key[5].bounds.x + small_key[5].bounds.width - small_key[0].bounds.x)
+}
+
+fn test_a_fresh_tab_is_clean_and_typing_marks_it_dirty(t: *testing.T) {
+    let r = ed_open("select 1")
+    t.is_false(ed_tab(r).dirty)
+    ed_press(r, platform.NamedKey.End)
+    ed_type(r, " x")
+    t.equal(ed_body(r), "select 1 x")
+    t.is_true(ed_tab(r).dirty)
+    t.equal(ed_caret(r).column, 10)
+}
+
+fn test_backspace_removes_the_character_before_the_caret(t: *testing.T) {
+    let r = ed_open("select 1")
+    ed_press(r, platform.NamedKey.End)
+    ed_press(r, platform.NamedKey.Backspace)
+    t.equal(ed_body(r), "select ")
+    t.is_true(ed_tab(r).dirty)
+}
+
+fn test_enter_splits_the_line_with_the_documents_line_ending(t: *testing.T) {
+    let r = ed_open("ab")
+    ed_press(r, platform.NamedKey.End)
+    ed_press(r, platform.NamedKey.Enter)
+    ed_type(r, "c")
+    t.equal(ed_body(r), "ab\r\nc")
+    t.equal(tab_line_count(ed_tab(r)), 2)
+    t.equal(ed_caret(r).line, 1)
+    t.equal(ed_caret(r).column, 1)
+}
+
+fn test_enter_keeps_a_line_feed_document_on_line_feeds(t: *testing.T) {
+    var s = editing("ab")
+    var document = s.tabs.items[0].document
+    document.line_ending = "\n"
+    s.tabs = tabs_added(Tabs {}, document, "ab", none)
+    let r = ed_rig(s)
+    shot(r)
+    ui.set_focus(r.cx, editor_key(1))
+    shot(r)
+    ed_press(r, platform.NamedKey.End)
+    ed_press(r, platform.NamedKey.Enter)
+    t.equal(ed_body(r), "ab\n")
+}
+
+fn test_backspace_at_a_line_start_joins_the_lines_without_a_stray_return(t: *testing.T) {
+    let r = ed_open("ab\r\ncd")
+    ed_put(r, 1, 0)
+    ed_press(r, platform.NamedKey.Backspace)
+    t.equal(ed_body(r), "abcd")
+    t.equal(tab_line_count(ed_tab(r)), 1)
+    t.equal(ed_caret(r).line, 0)
+    t.equal(ed_caret(r).column, 2)
+}
+
+fn test_delete_at_a_line_end_joins_the_next_line(t: *testing.T) {
+    let r = ed_open("ab\r\ncd")
+    ed_put(r, 0, 2)
+    ed_press(r, platform.NamedKey.Delete)
+    t.equal(ed_body(r), "abcd")
+}
+
+fn test_undo_and_redo_restore_the_exact_bytes(t: *testing.T) {
+    let r = ed_open("ab")
+    ed_press(r, platform.NamedKey.End)
+    ed_press(r, platform.NamedKey.Enter)
+    ed_type(r, "cd")
+    t.equal(ed_body(r), "ab\r\ncd")
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "ab\r\n")
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "ab")
+    t.equal(tab_line_count(ed_tab(r)), 1)
+    ed_ctrl(r, "y")
+    t.equal(ed_body(r), "ab\r\n")
+    ed_ctrl(r, "y")
+    t.equal(ed_body(r), "ab\r\ncd")
+    t.is_true(ed_tab(r).dirty)
+}
+
+fn test_undo_of_a_joined_pair_of_lines_brings_back_the_break(t: *testing.T) {
+    let r = ed_open("ab\r\ncd")
+    ed_put(r, 1, 0)
+    ed_press(r, platform.NamedKey.Backspace)
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "ab\r\ncd")
+    t.equal(ed_caret(r).line, 1)
+    t.equal(ed_caret(r).column, 0)
+}
+
+fn test_typing_replaces_the_selection(t: *testing.T) {
+    let r = ed_open("select 1\r\nselect 2")
+    ed_ctrl(r, "a")
+    ed_type(r, "x")
+    t.equal(ed_body(r), "x")
+    t.equal(tab_line_count(ed_tab(r)), 1)
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "select 1\r\nselect 2")
+}
+
+fn test_non_ascii_text_is_edited_by_grapheme_and_stored_as_utf8(t: *testing.T) {
+    let r = ed_open("é😀")
+    ed_press(r, platform.NamedKey.End)
+    t.equal(ed_caret(r).column, 6)
+    ed_type(r, "x")
+    t.equal(ed_body(r), "é😀x")
+    ed_press(r, platform.NamedKey.Left)
+    t.equal(ed_caret(r).column, 6)
+    ed_press(r, platform.NamedKey.Left)
+    t.equal(ed_caret(r).column, 2)
+    ed_type(r, "y")
+    t.equal(ed_body(r), "éy😀x")
+    ed_press(r, platform.NamedKey.End)
+    ed_press(r, platform.NamedKey.Backspace)
+    ed_press(r, platform.NamedKey.Backspace)
+    t.equal(ed_body(r), "éy")
+    ed_press(r, platform.NamedKey.Backspace)
+    t.equal(ed_body(r), "é")
+    ed_press(r, platform.NamedKey.Backspace)
+    t.equal(ed_body(r), "")
+}
+
+fn test_an_edit_after_multi_byte_lines_lands_where_the_caret_is(t: *testing.T) {
+    let r = ed_open("é😀\r\n😀é")
+    ed_put(r, 1, 4)
+    ed_type(r, "|")
+    t.equal(ed_body(r), "é😀\r\n😀|é")
+    ed_put(r, 0, 2)
+    ed_press(r, platform.NamedKey.Enter)
+    t.equal(ed_body(r), "é\r\n😀\r\n😀|é")
+    t.equal(tab_line_count(ed_tab(r)), 3)
+    ed_ctrl(r, "z")
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "é😀\r\n😀é")
+}
+
+fn test_the_status_bar_caret_counts_characters_and_lines_from_one(t: *testing.T) {
+    let r = ed_open("é😀x\r\nabc")
+    t.equal(editor_caret_text(ui.get(r.state), ed_tab(r)), "Ln 1, Col 1")
+    ed_press(r, platform.NamedKey.End)
+    t.equal(editor_caret_text(ui.get(r.state), ed_tab(r)), "Ln 1, Col 4")
+    ed_press(r, platform.NamedKey.Down)
+    ed_press(r, platform.NamedKey.End)
+    t.equal(editor_caret_text(ui.get(r.state), ed_tab(r)), "Ln 2, Col 4")
+}
+
+fn test_the_status_bar_caret_falls_back_without_a_context(t: *testing.T) {
+    let s = editing("abc")
+    t.equal(editor_caret_text(s, s.tabs.items[0]), caret_text)
+}
+
+fn test_the_line_index_follows_edits_that_open_and_close_a_comment(t: *testing.T) {
+    let r = ed_open("select 1\r\nselect 2\r\nselect 3")
+    ed_type(r, "/*")
+    t.is_true(ed_tab(r).lines[1].start == sql.State.Comment(1))
+    ed_same_index(t, ed_tab(r))
+    ed_put(r, 1, 0)
+    ed_type(r, "*/")
+    ed_same_index(t, ed_tab(r))
+    ed_ctrl(r, "a")
+    ed_type(r, "go\r")
+    ed_same_index(t, ed_tab(r))
+}
+
+fn test_the_batch_count_follows_edits(t: *testing.T) {
+    let r = ed_open("select 1\r\ngo\r\nselect 2")
+    t.equal(ed_tab(r).batches, 2)
+    ed_put(r, 1, 2)
+    ed_press(r, platform.NamedKey.Backspace)
+    ed_press(r, platform.NamedKey.Backspace)
+    t.equal(ed_tab(r).batches, 1)
+    ed_same_index(t, ed_tab(r))
+}
+
+fn test_every_tab_keeps_its_own_undo_history(t: *testing.T) {
+    var s = editing("one")
+    s.tabs = tabs_untitled(s.tabs, "two", none)
+    s.tabs = tabs_selected(s.tabs, 0)
+    let r = ed_rig(s)
+    shot(r)
+    ui.set_focus(r.cx, editor_key(1))
+    shot(r)
+    ed_press(r, platform.NamedKey.End)
+    ed_type(r, "!")
+    t.equal(tab_body(ui.get(r.state).tabs.items[0]), "one!")
+    ui.update(r.state, fn(c: Shell) -> Shell { with_tabs(c, tabs_selected(c.tabs, 1)) })
+    shot(r)
+    ui.set_focus(r.cx, editor_key(2))
+    shot(r)
+    ed_ctrl(r, "z")
+    t.equal(tab_body(ui.get(r.state).tabs.items[0]), "one!")
+    t.equal(tab_body(ui.get(r.state).tabs.items[1]), "two")
+    t.is_false(ui.get(r.state).tabs.items[1].dirty)
+}
+
+fn test_an_edit_for_a_tab_that_is_gone_changes_nothing(t: *testing.T) {
+    let s = editing("one")
+    let edit = ui.TextEdit { start: ui.TextPosition { line: 0, column: 0 }, end: ui.TextPosition { line: 0, column: 0 }, text: "x" }
+    let after = tabs_text_edited(s.tabs, 99, edit, editor.Selection { anchor: 0, head: 0 })
+    t.equal(tab_body(after.items[0]), "one")
+    t.is_false(after.items[0].dirty)
+}
+
+fn test_tab_inserts_five_spaces_at_the_start_of_a_line(t: *testing.T) {
+    let r = ed_open("ab")
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(ed_body(r), "     ab")
+}
+
+fn test_cut_and_paste_go_through_the_clipboard(t: *testing.T) {
+    let r = ed_open("hello")
+    ed_ctrl(r, "a")
+    ed_ctrl(r, "x")
+    t.equal(ed_body(r), "")
+    t.equal(ui.clipboard(r.cx) ?? "", "hello")
+    ed_ctrl(r, "v")
+    ed_ctrl(r, "v")
+    t.equal(ed_body(r), "hellohello")
+}
+
+fn test_shift_delete_cuts_the_selection(t: *testing.T) {
+    let r = ed_open("hello")
+    ed_ctrl(r, "a")
+    ed_modified(r, platform.NamedKey.Delete, true, false)
+    t.equal(ed_body(r), "")
+    t.equal(ui.clipboard(r.cx) ?? "", "hello")
+}
+
+fn test_word_moves_and_word_deletes_follow_the_bindings(t: *testing.T) {
+    let r = ed_open("select  from")
+    ed_modified(r, platform.NamedKey.Right, false, true)
+    t.is_true(ed_caret(r).column > 0)
+    ed_modified(r, platform.NamedKey.End, false, true)
+    t.equal(ed_caret(r).column, 12)
+    ed_modified(r, platform.NamedKey.Backspace, false, true)
+    t.equal(ed_body(r), "select  ")
+    ed_modified(r, platform.NamedKey.Home, false, true)
+    t.equal(ed_caret(r).column, 0)
+}
+
+fn test_the_editor_has_undo_bindings_and_not_the_commit_key(t: *testing.T) {
+    let r = ed_open("a")
+    t.is_true(ui.bindings_for_action(r.cx, "text_area.undo").len >= 1)
+    t.is_true(ui.bindings_for_action(r.cx, "text_area.cut").len >= 2)
+    t.equal(ui.bindings_for_action(r.cx, commit_action).len, 0)
+}
+
+fn test_a_new_query_can_be_typed_into_straight_away(t: *testing.T) {
+    var s = initial()
+    s.panel_open = false
+    s.tabs = tabs_new_query(s.tabs)
+    let r = ed_rig(s)
+    shot(r)
+    ui.set_focus(r.cx, editor_key(1))
+    shot(r)
+    ed_type(r, "select 1")
+    t.equal(ed_body(r), "select 1")
+    t.is_true(ed_tab(r).dirty)
+    t.equal(ed_tab(r).lines.len, 1)
+}

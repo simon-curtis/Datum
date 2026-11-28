@@ -1,0 +1,112 @@
+import std/io
+import std/sync
+
+pub enum OutputError {
+    LogWrite(cause: io.Error)
+    RowsWrite(cause: io.Error)
+}
+
+pub struct Results {
+    pub lock: sync.Mutex
+    pub set: *ResultSet
+}
+
+pub struct Output {
+    log_lock: sync.Mutex
+    log: *Log
+    results_lock: sync.Mutex
+    results: *Results[]
+    wake: chan[bool]
+}
+
+pub fn describe_output_error(error: OutputError) -> str {
+    match error {
+        LogWrite(cause) => "the output could not be written: {cause}"
+        RowsWrite(cause) => "the rows could not be written: {cause}"
+    }
+}
+
+pub fn new_output() -> *Output {
+    new(Output { log_lock: sync.mutex(), log: new_log(), results_lock: sync.mutex(), results: [], wake: chan[bool](1) })
+}
+
+pub fn with_log[T](output: *Output, read: fn(*Log) -> T) -> T {
+    sync.lock(output.log_lock)
+    defer sync.unlock(output.log_lock)
+    read(output.log)
+}
+
+pub fn woken(output: *Output) -> chan[bool] {
+    output.wake
+}
+
+fn wake(output: *Output) {
+    select {
+        output.wake <- true => {}
+        else => {}
+    }
+}
+
+fn write_entry(output: *Output, entry: Entry) ! io.Error {
+    sync.lock(output.log_lock)
+    defer sync.unlock(output.log_lock)
+    output.log.log_push(entry)?
+}
+
+pub fn record(output: *Output, entry: Entry) ! OutputError {
+    output.write_entry(entry) catch LogWrite
+    wake(output)
+}
+
+/// Notes that the run has moved to database `name`, which the summary reports.
+pub fn record_database(output: *Output, name: str) {
+    output.with_log(fn(log: *Log) { log.log_database(name) })
+    wake(output)
+}
+
+pub fn begin(output: *Output, columns: str[]) -> *Results {
+    let results = new(Results { lock: sync.mutex(), set: new_result_set(columns) })
+    sync.lock(output.results_lock)
+    output.results.push(results)
+    sync.unlock(output.results_lock)
+    wake(output)
+    results
+}
+
+pub fn results_of(output: *Output) -> *Results[] {
+    sync.lock(output.results_lock)
+    defer sync.unlock(output.results_lock)
+    var copy: *Results[] = []
+    for results in output.results {
+        copy.push(results)
+    }
+    copy
+}
+
+fn write_rows(results: *Results, rows: Cell[][]) ! io.Error {
+    sync.lock(results.lock)
+    defer sync.unlock(results.lock)
+    for row in rows {
+        results.set.result_push(row)?
+    }
+}
+
+pub fn store_rows(output: *Output, results: *Results, mut rows: Cell[][]) ! OutputError {
+    let pending = rows
+    rows.truncate(0)
+    results.write_rows(pending) catch RowsWrite
+    wake(output)
+}
+
+pub fn finish(results: *Results) {
+    sync.lock(results.lock)
+    results.set.finish_result()
+    sync.unlock(results.lock)
+}
+
+pub fn release_output(output: *Output) {
+    output.log.release_log()
+    for results in results_of(output) {
+        results.set.release_result()
+    }
+}

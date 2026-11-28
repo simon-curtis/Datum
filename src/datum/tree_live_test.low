@@ -1,0 +1,111 @@
+import core
+import profiles
+import sql
+import std/testing
+
+const tree_live_server: str = "live"
+
+fn tree_live_link(t: *testing.T) -> *EngineLink {
+    let connection = engine_live_value(t, engine_live_mssql, "a connection string such as Server=host\\instance or Server=host;User=name;Password=secret")
+    let engine = engine_live_engine(profiles.Endpoint.SqlServer(engine_live_mssql_target(connection)))
+    engine_live_link(engine)
+}
+
+fn tree_live_read(link: *EngineLink, tree: ServerTree, path: core.Path) -> ServerTree {
+    let load = tree_load_from(engine_lookup(link, EngineLookup.Children(path)))
+    tree_test_filled(tree, tree_live_server, path, load)
+}
+
+fn tree_live_open(tree: ServerTree, key: str) -> ServerTree {
+    tree_opened(tree, key, TreeOpen { server: tree_live_server })
+}
+
+fn tree_live_names(tree: ServerTree) -> str[] {
+    let source = TreeSource { kind: profiles.Kind.SqlServer, databases: [], colour: "" }
+    var names: str[] = []
+    for row in tree_rows_under(tree, tree_live_server, source, 1) {
+        names.push(row.label)
+    }
+    names
+}
+
+fn tree_live_first_object(link: *EngineLink, folder: core.Path) -> core.Path? {
+    let nodes = engine_lookup(link, EngineLookup.Children(folder)).value ?? []
+    for node in nodes {
+        match node.path {
+            Object(_, _, _, _) => return some(node.path)
+            _ => {}
+        }
+    }
+    none
+}
+
+fn test_live_sql_server_rows_walk_from_the_database_list_to_the_parts_of_a_table(t: *testing.T) {
+    let link = tree_live_link(t)
+    t.is_true(engine_live_ready(link))
+    engine_show_system(link, true)
+    let master = core.Path.Database("master")
+    let tables = core.Path.Folder("master", core.Folder.Tables)
+    let table = tree_live_first_object(link, tables) ?? {
+        t.error("master lists no table with system objects shown")
+        return
+    }
+    let schema = core.path_schema(table) ?? ""
+    let name = core.path_name(table)
+    var tree = tree_live_read(link, ServerTree {}, core.Path.Server)
+    tree = tree_live_open(tree, tree_key_databases(tree_live_server))
+    tree = tree_live_open(tree, tree_key_system(tree_live_server))
+    tree = tree_live_read(link, tree, master)
+    tree = tree_live_open(tree, tree_key_path(tree_live_server, master))
+    tree = tree_live_read(link, tree, tables)
+    tree = tree_live_open(tree, tree_key_path(tree_live_server, tables))
+    tree = tree_live_open(tree, tree_key_schema(tree_live_server, tables, schema))
+    tree = tree_live_read(link, tree, table)
+    tree = tree_live_open(tree, tree_key_path(tree_live_server, table))
+    let names = tree_live_names(tree)
+    t.contains_item(names, "Databases")
+    t.contains_item(names, "System Databases")
+    t.contains_item(names, "master")
+    t.contains_item(names, "Tables")
+    t.contains_item(names, schema)
+    t.contains_item(names, name)
+    t.contains_item(names, "Columns")
+    t.contains_item(names, "Security")
+    t.contains_item(names, "SQL Server Agent")
+    engine_link_release(link.owner, "server:live")
+}
+
+fn test_live_sql_server_database_list_hides_the_system_databases_from_the_user_folder(t: *testing.T) {
+    let link = tree_live_link(t)
+    t.is_true(engine_live_ready(link))
+    var tree = tree_live_read(link, ServerTree {}, core.Path.Server)
+    tree = tree_live_open(tree, tree_key_databases(tree_live_server))
+    let names = tree_live_names(tree)
+    t.contains_item(names, "System Databases")
+    t.is_false(tree_live_has(names, "master"))
+    engine_link_release(link.owner, "server:live")
+}
+
+fn tree_live_has(names: str[], wanted: str) -> bool {
+    for name in names {
+        if name == wanted {
+            return true
+        }
+    }
+    false
+}
+
+fn test_live_use_moves_the_session_and_keeps_its_temporary_tables_and_a_missing_database_is_refused(t: *testing.T) {
+    let link = tree_live_link(t)
+    t.is_true(engine_live_ready(link))
+    let made = engine_live_run(link, engine_work(sql.Dialect.TSql, "CREATE TABLE #datum_enter (a int)", 1))
+    t.equal(made.errors, 0)
+    t.is_none(engine_entered(link, "tempdb"))
+    let kept = engine_live_run(link, engine_work(sql.Dialect.TSql, "SELECT a FROM #datum_enter", 1))
+    t.equal(kept.errors, 0)
+    let refused = engine_entered(link, "datum_missing_database")
+    t.is_true(refused != none)
+    let still = engine_live_run(link, engine_work(sql.Dialect.TSql, "SELECT a FROM #datum_enter", 1))
+    t.equal(still.errors, 0)
+    engine_link_release(link.owner, "server:live")
+}

@@ -1,0 +1,134 @@
+import app
+import ignore
+import std/file
+import std/filepath
+import std/slices
+import std/text
+import std/ui
+
+struct PaletteWalk {
+    set: ignore.Globals
+}
+
+fn palette_hidden(name: str) -> bool {
+    text.starts_with(name, ".")
+}
+
+fn palette_child_folder(folder: str, name: str) -> str {
+    if folder == "" {
+        return name
+    }
+    "{folder}\\{name}"
+}
+
+fn palette_entry_skipped(walk: PaletteWalk, layers: ignore.Layer[], below_root: str[], entry: file.Entry) -> bool {
+    let verdict = ignore.entry_verdict(walk.set, layers, below_root, entry.dir)
+    if verdict == ignore.Verdict.Undecided {
+        return palette_hidden(entry.name)
+    }
+    verdict == ignore.Verdict.Ignored
+}
+
+fn palette_walk_dir(walk: PaletteWalk, dir: str, folder: str, above_repo: bool, mut below_root: str[], mut layers: ignore.Layer[], mut found: PaletteCandidate[]) {
+    let entries = file.read_dir_info(dir) catch { error => return }
+    let no_lead: str[] = []
+    let layer = ignore.layer_of(dir, below_root.len, no_lead, above_repo, ignore.present_in(entries))
+    let consulted = !ignore.layer_silent(layer)
+    if consulted {
+        layers.push(layer)
+    }
+    for entry in entries {
+        if entry.link {
+            continue
+        }
+        below_root.push(entry.name)
+        if !palette_entry_skipped(walk, layers, below_root, entry) {
+            let path = file.child_path(dir, entry.name)
+            if entry.dir {
+                palette_walk_dir(walk, path, palette_child_folder(folder, entry.name), layer.in_repo, mut below_root, mut layers, mut found)
+            } else if entry.regular {
+                found.push(palette_candidate(path, entry.name, folder))
+            }
+        }
+        below_root.pop()
+    }
+    if consulted {
+        layers.pop()
+    }
+}
+
+fn palette_walk_root(root: app.Root, several: bool, host: ignore.Host) -> PaletteCandidate[] {
+    var found: PaletteCandidate[] = []
+    var layers = ignore.ancestor_layers(root.path)
+    var below_root: str[] = []
+    var folder = ""
+    if several {
+        folder = root.name
+    }
+    let walk = PaletteWalk { set: ignore.globals_for(root.path, host) }
+    palette_walk_dir(walk, root.path, folder, ignore.layers_in_repo(layers), mut below_root, mut layers, mut found)
+    found
+}
+
+pub fn palette_walk(roots: app.Root[]) -> PaletteCandidate[] {
+    palette_walk_with(roots, ignore.host_now())
+}
+
+pub fn palette_walk_with(roots: app.Root[], host: ignore.Host) -> PaletteCandidate[] {
+    var found: PaletteCandidate[] = []
+    let several = roots.len > 1
+    for root in roots {
+        for candidate in palette_walk_root(root, several, host) {
+            found.push(candidate)
+        }
+    }
+    slices.sort_by(mut found, fn(palette_candidate: PaletteCandidate, candidate: PaletteCandidate) -> bool { palette_candidate.path < candidate.path })
+    found
+}
+
+pub fn palette_root_paths(roots: app.Root[]) -> str[] {
+    var paths: str[] = []
+    for root in roots {
+        paths.push(root.path)
+    }
+    paths
+}
+
+/// Adds the recent files the walk did not find and that are still on disk, in the folder that holds each.
+pub fn palette_with_recent(found: PaletteCandidate[], recent_files: str[]) -> PaletteCandidate[] {
+    let seen: [str: bool] = [:]
+    for candidate in found {
+        seen[candidate.key] = true
+    }
+    var joined = found
+    for path in recent_files {
+        let candidate = palette_candidate(path, filepath.base(path), filepath.dir(path))
+        if seen[candidate.key] ?? false || !file.is_file(path) {
+            continue
+        }
+        seen[candidate.key] = true
+        joined.push(candidate)
+    }
+    joined
+}
+
+fn palette_walk_job(post: ui.Handle, state: ui.Signal[Shell], roots: app.Root[], recent_files: str[], generation: i64) {
+    let paths = palette_root_paths(roots)
+    let found = palette_with_recent(palette_walk(roots), recent_files)
+    ui.post(post, fn() {
+        ui.update(state, fn(shell: Shell) -> Shell { palette_with(shell, palette_walked(shell.palette, paths, generation, found)) })
+    })
+}
+
+pub fn palette_index_started(state: ui.Signal[Shell]) {
+    let current = ui.get(state)
+    let roots = current.files.tree.workspace.roots
+    let post = current.host.post ?? return
+    let paths = palette_root_paths(roots)
+    if palette_walk_running(current.palette, paths) {
+        return
+    }
+    ui.update(state, fn(shell: Shell) -> Shell { palette_with(shell, palette_walk_begun(shell.palette, paths)) })
+    let begun = ui.get(state)
+    spawn palette_walk_job(post, state, roots, current.tabs.recent_files, begun.palette.index.generation)
+}

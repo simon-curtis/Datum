@@ -1,0 +1,224 @@
+import islands = std/ui/islands
+import std/time
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+pub const nav_context: str = "NavTree"
+pub const nav_up_action: str = "nav_tree.up"
+pub const nav_down_action: str = "nav_tree.down"
+pub const nav_left_action: str = "nav_tree.left"
+pub const nav_right_action: str = "nav_tree.right"
+pub const nav_home_action: str = "nav_tree.home"
+pub const nav_end_action: str = "nav_tree.end"
+pub const nav_page_up_action: str = "nav_tree.page_up"
+pub const nav_page_down_action: str = "nav_tree.page_down"
+pub const nav_activate_action: str = "nav_tree.activate"
+pub const nav_toggle_action: str = "nav_tree.toggle"
+pub const nav_rename_action: str = "nav_tree.rename"
+pub const nav_remove_action: str = "nav_tree.remove"
+pub const nav_menu_action: str = "nav_tree.menu"
+const nav_page_fallback: i64 = 10
+const nav_menu_inset: f32 = 24.0
+
+/// One keyboard-navigable tree of the side panel: how to list its rows and what each key does to the row it is on. Every key works on the row named by its key, so a refresh that reorders the rows cannot send a key to another row.
+pub struct NavPanel {
+    pub id: str
+    pub row_prefix: str
+    pub rows: fn(Shell) -> NavRow[]
+    pub selected: fn(Shell) -> str
+    pub pick: fn(ui.Signal[Shell], str)
+    pub activate: fn(ui.Signal[Shell], str)
+    pub toggle: fn(ui.Signal[Shell], str)
+    pub rename: fn(ui.Signal[Shell], str)
+    pub remove: fn(ui.Signal[Shell], str)
+    pub menu: fn(ui.Signal[Shell], str, geometry.Point)
+    pub scroll: ui.UniformListScrollHandle?
+}
+
+fn nav_row_of(panel: NavPanel, shell: Shell, key: str) -> NavRow? {
+    let rows = panel.rows
+    let listed = rows(shell)
+    let at = nav_position(listed, key)
+    if at < 0 {
+        return none
+    }
+    listed[at]
+}
+
+fn nav_current(panel: NavPanel, shell: Shell) -> str {
+    let selected = panel.selected
+    selected(shell)
+}
+
+fn nav_landed(state: ui.Signal[Shell], panel: NavPanel, listed: NavRow[], at: i64) {
+    if at < 0 || at >= listed.len {
+        return
+    }
+    let key = listed[at].key
+    let shell = ui.get(state)
+    if key != nav_current(panel, shell) {
+        let pick = panel.pick
+        pick(state, key)
+    }
+    match panel.scroll {
+        some(handle) => ui.scroll_to_item(handle, at, ui.ScrollStrategy.Center)
+        none => {}
+    }
+}
+
+fn nav_stepped(state: ui.Signal[Shell], panel: NavPanel, count: i64) -> fn() {
+    fn() {
+        let shell = ui.get(state)
+        let rows = panel.rows
+        let listed = rows(shell)
+        nav_landed(state, panel, listed, nav_step(listed, nav_current(panel, shell), count))
+    }
+}
+
+fn nav_paged(state: ui.Signal[Shell], panel: NavPanel, direction: i64) -> fn() {
+    fn() {
+        let shell = ui.get(state)
+        let rows = panel.rows
+        let listed = rows(shell)
+        var page = nav_page_fallback
+        match panel.scroll {
+            some(handle) => {
+                let seen = ui.visible_range(handle)
+                if seen.end - seen.start > 2 {
+                    page = seen.end - seen.start - 1
+                }
+            }
+            none => {}
+        }
+        nav_landed(state, panel, listed, nav_step(listed, nav_current(panel, shell), direction * page))
+    }
+}
+
+fn nav_edged(state: ui.Signal[Shell], panel: NavPanel, end: bool) -> fn() {
+    fn() {
+        let rows = panel.rows
+        let listed = rows(ui.get(state))
+        nav_landed(state, panel, listed, nav_edge(listed, end))
+    }
+}
+
+fn nav_collapsed_or_up(state: ui.Signal[Shell], panel: NavPanel) -> fn() {
+    fn() {
+        let shell = ui.get(state)
+        let rows = panel.rows
+        let listed = rows(shell)
+        let key = nav_current(panel, shell)
+        let row = nav_row_of(panel, shell, key) ?? return
+        if row.expandable && row.expanded {
+            let flip = panel.toggle
+            flip(state, key)
+            return
+        }
+        nav_landed(state, panel, listed, nav_parent(listed, key))
+    }
+}
+
+fn nav_expanded_or_down(state: ui.Signal[Shell], panel: NavPanel) -> fn() {
+    fn() {
+        let shell = ui.get(state)
+        let rows = panel.rows
+        let listed = rows(shell)
+        let key = nav_current(panel, shell)
+        let row = nav_row_of(panel, shell, key) ?? return
+        if row.expandable && !row.expanded {
+            let flip = panel.toggle
+            flip(state, key)
+            return
+        }
+        nav_landed(state, panel, listed, nav_child(listed, key))
+    }
+}
+
+fn nav_toggled(state: ui.Signal[Shell], panel: NavPanel) -> fn() {
+    fn() {
+        let shell = ui.get(state)
+        let key = nav_current(panel, shell)
+        let row = nav_row_of(panel, shell, key) ?? return
+        if !row.expandable {
+            return
+        }
+        let flip = panel.toggle
+        flip(state, key)
+    }
+}
+
+fn nav_acted(state: ui.Signal[Shell], panel: NavPanel, act: fn(ui.Signal[Shell], str)) -> fn() {
+    fn() {
+        let shell = ui.get(state)
+        let key = nav_current(panel, shell)
+        let row = nav_row_of(panel, shell, key) ?? return
+        act(state, row.key)
+    }
+}
+
+fn nav_point_of(shell: Shell, panel: NavPanel, listed: NavRow[], key: str) -> geometry.Point {
+    let cx = shell.host.context ?? return geometry.point(0.0, 0.0)
+    let at = nav_position(listed, key)
+    match ui.bounds_of(cx, "{panel.row_prefix}{at}") {
+        some(bounds) => return geometry.point(bounds.x + nav_menu_inset, bounds.y + bounds.height)
+        none => {}
+    }
+    match ui.bounds_of(cx, panel.id) {
+        some(bounds) => geometry.point(bounds.x + nav_menu_inset, bounds.y + nav_menu_inset)
+        none => geometry.point(0.0, 0.0)
+    }
+}
+
+fn nav_menu_shown(state: ui.Signal[Shell], panel: NavPanel) -> fn() {
+    fn() {
+        let shell = ui.get(state)
+        let rows = panel.rows
+        let listed = rows(shell)
+        let key = nav_current(panel, shell)
+        let row = nav_row_of(panel, shell, key) ?? return
+        let menu = panel.menu
+        menu(state, row.key, nav_point_of(shell, panel, listed, row.key))
+    }
+}
+
+fn nav_typed_into(state: ui.Signal[Shell], panel: NavPanel, typed: str) {
+    let now = time.now_millis()
+    ui.update(state, fn(shell: Shell) -> Shell { with_nav(shell, nav_typing_after(shell.nav, typed, now)) })
+    let shell = ui.get(state)
+    let rows = panel.rows
+    let listed = rows(shell)
+    nav_landed(state, panel, listed, nav_match(listed, nav_current(panel, shell), shell.nav.typed))
+}
+
+fn nav_key(state: ui.Signal[Shell], panel: NavPanel) -> fn(platform.KeyEvent) -> bool {
+    fn(event: platform.KeyEvent) -> bool {
+        if !event.pressed {
+            return false
+        }
+        match event.key {
+            Named(named) => {
+                if named != platform.NamedKey.Escape || ui.get(state).nav.typed.len == 0 {
+                    return false
+                }
+                ui.update(state, fn(shell: Shell) -> Shell { with_nav(shell, NavTyping {}) })
+            }
+            Character(_) => {
+                if event.text.len == 0 || event.modifiers.control || event.modifiers.alt || event.modifiers.super {
+                    return false
+                }
+                nav_typed_into(state, panel, event.text)
+            }
+        }
+        true
+    }
+}
+
+/// The tree list with the navigation keys attached. The key context sits on the list itself, so the keys reach the rows and not a filter field or a menu beside it.
+pub fn nav_view(state: ui.Signal[Shell], look: islands.Theme, panel: NavPanel, content: ui.Element) -> ui.Element {
+    let base = ui.column(ui.div()).id(panel.id).grow(1.0).min_height(0.0).key_context(nav_context).focusable().on_key(nav_key(state, panel)).child(content)
+    let moves = base.on_action(nav_up_action, nav_stepped(state, panel, -1)).on_action(nav_down_action, nav_stepped(state, panel, 1)).on_action(nav_page_up_action, nav_paged(state, panel, -1)).on_action(nav_page_down_action, nav_paged(state, panel, 1)).on_action(nav_home_action, nav_edged(state, panel, false)).on_action(nav_end_action, nav_edged(state, panel, true))
+    let opens = moves.on_action(nav_left_action, nav_collapsed_or_up(state, panel)).on_action(nav_right_action, nav_expanded_or_down(state, panel)).on_action(nav_toggle_action, nav_toggled(state, panel)).on_action(nav_activate_action, nav_acted(state, panel, panel.activate))
+    let acts = opens.on_action(nav_rename_action, nav_acted(state, panel, panel.rename)).on_action(nav_remove_action, nav_acted(state, panel, panel.remove)).on_action(nav_menu_action, nav_menu_shown(state, panel))
+    islands.focus_ring(look, acts)
+}

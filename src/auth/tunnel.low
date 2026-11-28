@@ -1,0 +1,248 @@
+import std/io
+import std/net
+import std/ssh
+import std/sync
+
+const loopback = "127.0.0.1"
+const relay_buffer = 32768
+
+struct Backend {
+    handle: *ssh.ConnectionHandle
+    port: i64
+}
+
+enum Opening {
+    Ready(backend: Backend)
+    Failed(cause: TunnelError)
+}
+
+struct Target {
+    jump: Jump
+    host: str
+    port: i64
+}
+
+struct Shared {
+    opening: sync.Mutex
+    state: sync.Mutex
+    backend: Backend?
+    active: i64
+    closing: bool
+}
+
+pub struct Tunnel {
+    local_port: i64
+    listener: net.ListenerHandle
+    shared: *Shared
+    drop {
+        net.close_listener_on(listener)
+        shared.shut_down()
+    }
+}
+
+pub fn port(tunnel: Tunnel) -> i64 {
+    tunnel.local_port
+}
+
+fn stop_backend(backend: Backend?) {
+    match backend {
+        some(found) => ssh.disconnect_on(found.handle)
+        none => {}
+    }
+}
+
+fn retire(shared: *Shared, handle: *ssh.ConnectionHandle) {
+    sync.lock(shared.state)
+    match shared.backend {
+        some(installed) => {
+            if installed.handle == handle {
+                shared.backend = none
+            }
+        }
+        none => {}
+    }
+    sync.unlock(shared.state)
+}
+
+fn install_backend(shared: *Shared, backend: Backend) {
+    sync.lock(shared.state)
+    shared.backend = some(backend)
+    let abandoned = shared.closing && shared.active == 0
+    sync.unlock(shared.state)
+    if abandoned {
+        ssh.disconnect_on(backend.handle)
+    }
+}
+
+fn announce_end(handle: *ssh.ConnectionHandle, ended: chan[bool]) {
+    let _ = ssh.wait_on(handle)
+    ended <- true
+}
+
+fn keep_alive(conn: ssh.Connection, ended: chan[bool]) {
+    for {
+        let finished = select {
+            <-ended => true
+            after(keepalive_seconds * 1000) => false
+        }
+        if finished {
+            return
+        }
+        ssh.keepalive(conn) catch {
+            error => {
+                ssh.disconnect_on(conn.handle)
+                return
+            }
+        }
+    }
+}
+
+fn serve_backend(target: Target, shared: *Shared, reply: chan[Opening]) {
+    let probe = new_probe()
+    using conn = connect(target.jump, probe) catch {
+        error => {
+            reply <- Opening.Failed(error)
+            return
+        }
+    }
+    using carrier = ssh.listen_local(conn, loopback, 0, target.host, target.port) catch {
+        error => {
+            reply <- Opening.Failed(TunnelError.ListenFailed(ssh_reason(error)))
+            return
+        }
+    }
+    let backend = Backend { handle: conn.handle, port: carrier.port }
+    shared.install_backend(backend)
+    reply <- Opening.Ready(backend)
+    let ended = chan[bool](1)
+    spawn announce_end(conn.handle, ended)
+    conn.keep_alive(ended)
+    shared.retire(conn.handle)
+}
+
+fn current_backend(shared: *Shared) -> Backend? {
+    sync.lock(shared.state)
+    defer sync.unlock(shared.state)
+    shared.backend
+}
+
+fn session(target: Target, shared: *Shared) -> Backend ! TunnelError {
+    sync.lock(shared.opening)
+    defer sync.unlock(shared.opening)
+    match current_backend(shared) {
+        some(existing) => return existing
+        none => {}
+    }
+    let reply = chan[Opening](1)
+    spawn serve_backend(target, shared, reply)
+    let opening = (<-reply) ?? Opening.Failed(TunnelError.ListenFailed("the SSH session ended before it opened"))
+    match opening {
+        Ready(backend) => backend
+        Failed(cause) => fail cause
+    }
+}
+
+fn begin_forward(shared: *Shared) -> bool {
+    sync.lock(shared.state)
+    defer sync.unlock(shared.state)
+    if shared.closing {
+        return false
+    }
+    shared.active += 1
+    true
+}
+
+fn finish_forward(shared: *Shared) {
+    sync.lock(shared.state)
+    shared.active -= 1
+    let last = shared.closing && shared.active == 0
+    let backend = shared.backend
+    sync.unlock(shared.state)
+    if last {
+        stop_backend(backend)
+    }
+}
+
+fn shut_down(shared: *Shared) {
+    sync.lock(shared.state)
+    shared.closing = true
+    let idle = shared.active == 0
+    let backend = shared.backend
+    sync.unlock(shared.state)
+    if idle {
+        stop_backend(backend)
+    }
+}
+
+fn copy_until_end(source: net.ConnHandle, sink: net.ConnHandle) -> bool {
+    let buffer = io.buffer(relay_buffer)
+    for {
+        let count = net.read_on(source, buffer) catch {
+            error => return false
+        }
+        if count == 0 {
+            return true
+        }
+        net.write_all_on(sink, buffer[..count]) catch {
+            error => return false
+        }
+    }
+    true
+}
+
+fn pump(source: net.ConnHandle, sink: net.ConnHandle, done: chan[bool]) {
+    if copy_until_end(source, sink) {
+        net.shutdown_write_on(sink) or {}
+    } else {
+        net.close_on(source)
+        net.close_on(sink)
+    }
+    done <- true
+}
+
+fn relay(client: net.ConnHandle, carried: net.ConnHandle) {
+    let done = chan[bool](2)
+    spawn pump(carried, client, done)
+    pump(client, carried, done)
+    let _ = <-done
+    let _ = <-done
+}
+
+fn relay_client(client: net.ConnHandle, target: Target, shared: *Shared) {
+    using socket = net.adopt(client)
+    if !shared.begin_forward() {
+        return
+    }
+    defer shared.finish_forward()
+    let backend = session(target, shared) catch {
+        error => return
+    }
+    using carried = net.dial(loopback, backend.port) catch {
+        error => return
+    }
+    relay(socket.handle, carried.handle)
+}
+
+fn accept_clients(listener: net.ListenerHandle, target: Target, shared: *Shared) {
+    for {
+        let client = net.accept_handle(listener) catch {
+            error => return
+        }
+        spawn relay_client(client, target, shared)
+    }
+}
+
+pub fn open(jump: Jump, host: str, target_port: i64) -> Tunnel ! TunnelError {
+    let shared = new(Shared { opening: sync.mutex(), state: sync.mutex(), backend: none, active: 0, closing: false })
+    let target = Target { jump, host, port: target_port }
+    let _ = session(target, shared)?
+    using var socket = net.listen(loopback, 0) catch {
+        error => {
+            shared.shut_down()
+            fail TunnelError.ListenFailed(io_reason(error))
+        }
+    }
+    let listener = net.detach_listener(mut socket)
+    spawn accept_clients(listener, target, shared)
+    Tunnel { local_port: listener.addr.port, listener, shared }
+}

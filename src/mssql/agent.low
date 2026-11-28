@@ -1,0 +1,404 @@
+import core
+import std/text
+
+/// The statement that names the state of the SQL Server Agent service.
+pub const agent_service_sql: str = "SELECT status_desc FROM sys.dm_server_services WHERE servicename LIKE N'SQL Server Agent%'"
+/// The statement that lists the job categories, the operators and the current login, each row tagged with what it is.
+pub const agent_lookups_sql: str = "SELECT x.kind, x.name FROM (SELECT 1 AS rank, N'category' AS kind, c.name AS name FROM msdb.dbo.syscategories c WHERE c.category_class = 1 UNION ALL SELECT 2, N'operator', o.name FROM msdb.dbo.sysoperators o UNION ALL SELECT 3, N'login', SUSER_SNAME()) x ORDER BY x.rank, x.name"
+/// The statement that lists every job with its category and owner, whether the latest Agent session is running it and the last step it finished, how its last run ended and when, and when it runs next.
+pub const agent_jobs_sql: str = "SELECT CONVERT(nvarchar(36), j.job_id), j.name, j.enabled, ISNULL(c.name, N''), ISNULL(SUSER_SNAME(j.owner_sid), N''), ISNULL(j.description, N''), CASE WHEN a.start_execution_date IS NOT NULL AND a.stop_execution_date IS NULL THEN 1 ELSE 0 END, ISNULL(rs.step_name, N''), ISNULL(CONVERT(nvarchar(10), h.run_status), N''), CASE WHEN h.run_date IS NULL OR h.run_date = 0 THEN N'' ELSE CONVERT(nvarchar(16), msdb.dbo.agent_datetime(h.run_date, h.run_time), 120) END, ISNULL(CONVERT(nvarchar(16), COALESCE(a.next_scheduled_run_date, n.next_run), 120), N''), CASE WHEN a.start_execution_date IS NOT NULL AND a.stop_execution_date IS NULL THEN ISNULL(a.last_executed_step_id, 0) ELSE 0 END FROM msdb.dbo.sysjobs j LEFT JOIN msdb.dbo.syscategories c ON c.category_id = j.category_id OUTER APPLY (SELECT TOP (1) x.start_execution_date, x.stop_execution_date, x.last_executed_step_id, x.next_scheduled_run_date FROM msdb.dbo.sysjobactivity x WHERE x.job_id = j.job_id AND x.session_id = (SELECT MAX(s.session_id) FROM msdb.dbo.syssessions s)) a OUTER APPLY (SELECT TOP (1) y.run_status, y.run_date, y.run_time FROM msdb.dbo.sysjobhistory y WHERE y.job_id = j.job_id AND y.step_id = 0 ORDER BY y.instance_id DESC) h OUTER APPLY (SELECT MIN(msdb.dbo.agent_datetime(z.next_run_date, z.next_run_time)) AS next_run FROM msdb.dbo.sysjobschedules z WHERE z.job_id = j.job_id AND z.next_run_date > 0) n LEFT JOIN msdb.dbo.sysjobsteps rs ON rs.job_id = j.job_id AND rs.step_id = CASE WHEN a.start_execution_date IS NOT NULL AND a.stop_execution_date IS NULL THEN a.last_executed_step_id END ORDER BY j.name"
+
+pub const agent_tsql: str = "TSQL"
+pub const agent_cmdexec: str = "CmdExec"
+pub const agent_powershell: str = "PowerShell"
+pub const agent_quit_success: i64 = 1
+pub const agent_quit_failure: i64 = 2
+pub const agent_next_step: i64 = 3
+pub const agent_goto_step: i64 = 4
+pub const agent_notify_never: i64 = 0
+pub const agent_notify_success: i64 = 1
+pub const agent_notify_failure: i64 = 2
+pub const agent_notify_completion: i64 = 3
+pub const agent_name_limit: i64 = 128
+pub const agent_uncategorized: str = "[Uncategorized (Local)]"
+pub const agent_stopped_text: str = "SQL Server Agent is not running, so jobs do not start"
+pub const agent_rights_text: str = "This login cannot read SQL Server Agent's job tables in msdb"
+
+/// Why a job, schedule or operator could not be turned into statements.
+pub enum AgentError {
+    Invalid(reason: str)
+}
+
+/// The state of the SQL Server Agent service, when the server tells it.
+pub enum AgentService {
+    Running
+    Stopped(state: str)
+    Unknown
+}
+
+/// How the latest run of a job ended.
+pub enum AgentOutcome {
+    Failed
+    Succeeded
+    Retry
+    Cancelled
+    InProgress
+    NotRun
+}
+
+/// A row of the job list. A running job carries the last step it finished, 0 when it has not finished one.
+pub struct AgentJob {
+    pub id: str
+    pub name: str
+    pub enabled: bool
+    pub category: str
+    pub owner: str
+    pub description: str
+    pub running: bool
+    pub last_step: i64
+    pub last_step_name: str
+    pub outcome: str
+    pub last_run: str
+    pub next_run: str
+}
+
+/// The job categories, the operators and the current login of a server.
+pub struct AgentLookups {
+    pub categories: str[]
+    pub operators: str[]
+    pub login: str
+}
+
+/// One row of a job's history: either the outcome of a whole run, which has step 0, or one step of a run.
+pub struct AgentHistoryRow {
+    pub id: i64
+    pub step: i64
+    pub step_name: str
+    pub status: str
+    pub when: str
+    pub duration: str
+    pub message: str
+    pub retries: i64
+}
+
+/// An operator as the Operators folder edits it.
+pub struct AgentOperator {
+    pub name: str
+    pub enabled: bool
+    pub address: str
+}
+
+pub fn agent_cell(row: core.Cell[], at: i64) -> str {
+    if at >= row.len {
+        return ""
+    }
+    row[at].value ?? ""
+}
+
+pub fn agent_number(value: str) -> i64 {
+    text.parse_int(text.trim(value)) or 0
+}
+
+pub fn agent_whole(value: str) -> i64? {
+    let trimmed = text.trim(value)
+    if !text.is_digits(trimmed) {
+        return none
+    }
+    let parsed = text.parse_uint(trimmed, 10) or return none
+    some(parsed)
+}
+
+pub fn agent_truth(value: str) -> bool {
+    value == "1" || value == "true" || value == "True"
+}
+
+/// The state the service statement answered: running, stopped for the stated reason, or unknown when it answered nothing.
+pub fn agent_service_of(table: core.Table) -> AgentService {
+    var state = ""
+    for row in table.rows {
+        let held = agent_cell(row, 0)
+        if text.equal_fold(held, "Running") {
+            return AgentService.Running
+        }
+        state = held
+    }
+    if state == "" {
+        return AgentService.Unknown
+    }
+    AgentService.Stopped(state)
+}
+
+/// What to say about a failed Agent read: a plain line when the login lacks rights in msdb, the server's words otherwise.
+pub fn agent_failure(reason: str) -> str {
+    let lowered = text.lower(reason)
+    if text.contains(lowered, "permission was denied") || text.contains(lowered, "not able to access the database 'msdb'") || text.contains(lowered, "cannot open database \"msdb\"") {
+        return "{agent_rights_text}: {reason}"
+    }
+    reason
+}
+
+fn agent_job_of(row: core.Cell[]) -> AgentJob {
+    AgentJob {
+        id: agent_cell(row, 0),
+        name: agent_cell(row, 1),
+        enabled: agent_truth(agent_cell(row, 2)),
+        category: agent_cell(row, 3),
+        owner: agent_cell(row, 4),
+        description: agent_cell(row, 5),
+        running: agent_truth(agent_cell(row, 6)),
+        last_step: agent_number(agent_cell(row, 11)),
+        last_step_name: agent_cell(row, 7),
+        outcome: agent_cell(row, 8),
+        last_run: agent_cell(row, 9),
+        next_run: agent_cell(row, 10),
+    }
+}
+
+/// The jobs a job list statement returned, in its order.
+pub fn agent_jobs_of(table: core.Table) -> AgentJob[] {
+    var jobs: AgentJob[] = []
+    for row in table.rows {
+        jobs.push(agent_job_of(row))
+    }
+    jobs
+}
+
+/// The job of `jobs` with the id, or none when a refresh dropped it.
+pub fn agent_job_with(jobs: AgentJob[], id: str) -> AgentJob? {
+    for job in jobs {
+        if job.id == id {
+            return some(job)
+        }
+    }
+    none
+}
+
+/// The job of `jobs` with the name, or none.
+pub fn agent_job_named(jobs: AgentJob[], name: str) -> AgentJob? {
+    for job in jobs {
+        if job.name == name {
+            return some(job)
+        }
+    }
+    none
+}
+
+/// The categories, operators and login a lookup statement returned.
+pub fn agent_lookups_of(table: core.Table) -> AgentLookups {
+    var categories: str[] = []
+    var operators: str[] = []
+    var login = ""
+    for row in table.rows {
+        let name = agent_cell(row, 1)
+        match agent_cell(row, 0) {
+            "category" => categories.push(name)
+            "operator" => operators.push(name)
+            _ => {
+                login = name
+            }
+        }
+    }
+    AgentLookups { categories, operators, login }
+}
+
+pub fn agent_outcome_of(code: str) -> AgentOutcome {
+    match code {
+        "0" => AgentOutcome.Failed
+        "1" => AgentOutcome.Succeeded
+        "2" => AgentOutcome.Retry
+        "3" => AgentOutcome.Cancelled
+        "4" => AgentOutcome.InProgress
+        _ => AgentOutcome.NotRun
+    }
+}
+
+pub fn agent_outcome_label(outcome: AgentOutcome) -> str {
+    match outcome {
+        Failed => "Failed"
+        Succeeded => "Succeeded"
+        Retry => "Retrying"
+        Cancelled => "Cancelled"
+        InProgress => "In progress"
+        NotRun => "Never run"
+    }
+}
+
+/// What the Status column shows for a job: Idle, or Running with the last step it finished, which is all Agent records of where a run is.
+pub fn agent_status_label(job: AgentJob) -> str {
+    if !job.running {
+        return "Idle"
+    }
+    if job.last_step == 0 {
+        return "Running, starting"
+    }
+    if job.last_step_name == "" {
+        return "Running, after step {job.last_step}"
+    }
+    "Running, after step {job.last_step}: {job.last_step_name}"
+}
+
+fn agent_guid_ok(id: str) -> bool {
+    let parts = text.split(id, '-')
+    if parts.len != 5 {
+        return false
+    }
+    let widths = [8, 4, 4, 4, 12]
+    for at, part in parts {
+        if part.len != widths[at] {
+            return false
+        }
+        let value = text.parse_uint(part, 16) or -1
+        if value < 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// The id of a job as a statement may name it, or why the id cannot be used.
+pub fn agent_job_ref(id: str) -> str ! AgentError {
+    let trimmed = text.trim(id)
+    if !agent_guid_ok(trimmed) {
+        fail AgentError.Invalid("The job has no usable id")
+    }
+    literal(trimmed)
+}
+
+/// The statement that starts a job, at the step named `step` when it is given.
+pub fn agent_start_sql(id: str, step: str?) -> str ! AgentError {
+    let job = agent_job_ref(id)?
+    match step {
+        some(name) => "EXEC msdb.dbo.sp_start_job @job_id = {job}, @step_name = {literal(name)}"
+        none => "EXEC msdb.dbo.sp_start_job @job_id = {job}"
+    }
+}
+
+/// The statement that stops a running job.
+pub fn agent_stop_sql(id: str) -> str ! AgentError {
+    let job = agent_job_ref(id)?
+    "EXEC msdb.dbo.sp_stop_job @job_id = {job}"
+}
+
+/// The statement that enables or disables a job.
+pub fn agent_enabled_sql(id: str, enabled: bool) -> str ! AgentError {
+    let job = agent_job_ref(id)?
+    let flag = if enabled { 1 } else { 0 }
+    "EXEC msdb.dbo.sp_update_job @job_id = {job}, @enabled = {flag}"
+}
+
+/// The statement that deletes a job with its history and the schedules no other job uses.
+pub fn agent_delete_sql(id: str) -> str ! AgentError {
+    let job = agent_job_ref(id)?
+    "EXEC msdb.dbo.sp_delete_job @job_id = {job}, @delete_history = 1, @delete_unused_schedule = 1"
+}
+
+/// The statement that lists a job's steps by name, for the choice of where to start.
+pub fn agent_step_names_sql(id: str) -> str ! AgentError {
+    let job = agent_job_ref(id)?
+    "SELECT s.step_id, s.step_name FROM msdb.dbo.sysjobsteps s WHERE s.job_id = {job} ORDER BY s.step_id"
+}
+
+/// The steps a step-name statement returned, as names in step order.
+pub fn agent_step_names_of(table: core.Table) -> str[] {
+    var names: str[] = []
+    for row in table.rows {
+        names.push(agent_cell(row, 1))
+    }
+    names
+}
+
+/// The statement that lists the newest runs of a job, each with the step rows that belong to it.
+pub fn agent_history_sql(id: str) -> str ! AgentError {
+    let job = agent_job_ref(id)?
+    "SELECT TOP (300) h.instance_id, h.step_id, ISNULL(h.step_name, N''), h.run_status, CASE WHEN h.run_date > 0 THEN CONVERT(nvarchar(19), msdb.dbo.agent_datetime(h.run_date, h.run_time), 120) ELSE N'' END, h.run_duration, ISNULL(LEFT(h.message, 1000), N''), h.retries_attempted FROM msdb.dbo.sysjobhistory h WHERE h.job_id = {job} ORDER BY h.instance_id DESC"
+}
+
+/// A duration Agent stores as the number hhmmss, written as hours, minutes and seconds.
+pub fn agent_duration_text(value: i64) -> str {
+    let seconds = value % 100
+    let minutes = (value / 100) % 100
+    let hours = value / 10000
+    let two = fn(part: i64) -> str { text.pad_left("{part}", 2, 48) }
+    "{two(hours)}:{two(minutes)}:{two(seconds)}"
+}
+
+/// How a history row's status code reads.
+pub fn agent_status_text(code: str) -> str {
+    agent_outcome_label(agent_outcome_of(code))
+}
+
+/// The history rows a history statement returned, newest first.
+pub fn agent_history_of(table: core.Table) -> AgentHistoryRow[] {
+    var rows: AgentHistoryRow[] = []
+    for row in table.rows {
+        rows.push(AgentHistoryRow {
+            id: agent_number(agent_cell(row, 0)),
+            step: agent_number(agent_cell(row, 1)),
+            step_name: agent_cell(row, 2),
+            status: agent_cell(row, 3),
+            when: agent_cell(row, 4),
+            duration: agent_duration_text(agent_number(agent_cell(row, 5))),
+            message: agent_cell(row, 6),
+            retries: agent_number(agent_cell(row, 7)),
+        })
+    }
+    rows
+}
+
+fn agent_operator_name(name: str) -> str ! AgentError {
+    let trimmed = text.trim(name)
+    if trimmed == "" {
+        fail AgentError.Invalid("The operator needs a name")
+    }
+    if text.char_count(trimmed) > agent_name_limit {
+        fail AgentError.Invalid("An operator's name is at most {agent_name_limit} characters")
+    }
+    trimmed
+}
+
+fn agent_operator_address(address: str) -> str ! AgentError {
+    let trimmed = text.trim(address)
+    if trimmed != "" && !text.contains(trimmed, "@") {
+        fail AgentError.Invalid("The address needs an @")
+    }
+    trimmed
+}
+
+/// The statement that lists the operators with the same columns the operator form reads.
+pub const agent_operators_sql: str = "SELECT o.name, o.enabled, ISNULL(o.email_address, N'') FROM msdb.dbo.sysoperators o ORDER BY o.name"
+
+/// The statement that reads one operator.
+pub fn agent_operator_sql(name: str) -> str {
+    "SELECT o.name, o.enabled, ISNULL(o.email_address, N'') FROM msdb.dbo.sysoperators o WHERE o.name = {literal(name)}"
+}
+
+/// The operator a read statement returned, or none when it is gone.
+pub fn agent_operator_of(table: core.Table) -> AgentOperator? {
+    if table.rows.len == 0 {
+        return none
+    }
+    let row = table.rows[0]
+    some(AgentOperator { name: agent_cell(row, 0), enabled: agent_truth(agent_cell(row, 1)), address: agent_cell(row, 2) })
+}
+
+/// The statement that adds an operator.
+pub fn agent_operator_add_sql(operator: AgentOperator) -> str ! AgentError {
+    let name = agent_operator_name(operator.name)?
+    let address = agent_operator_address(operator.address)?
+    let flag = if operator.enabled { 1 } else { 0 }
+    "EXEC msdb.dbo.sp_add_operator @name = {literal(name)}, @enabled = {flag}, @email_address = {literal(address)}"
+}
+
+/// The statement that changes the operator called `held` to `operator`.
+pub fn agent_operator_update_sql(held: str, operator: AgentOperator) -> str ! AgentError {
+    let name = agent_operator_name(operator.name)?
+    let address = agent_operator_address(operator.address)?
+    let flag = if operator.enabled { 1 } else { 0 }
+    let rename = if name == held { "" } else { ", @new_name = {literal(name)}" }
+    "EXEC msdb.dbo.sp_update_operator @name = {literal(held)}{rename}, @enabled = {flag}, @email_address = {literal(address)}"
+}
+
+/// The statement that deletes an operator.
+pub fn agent_operator_delete_sql(name: str) -> str {
+    "EXEC msdb.dbo.sp_delete_operator @name = {literal(name)}"
+}

@@ -1,0 +1,298 @@
+import core
+import islands = std/ui/islands
+import std/text
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+const tab_kind: str = "tab"
+const insertion_width: f32 = 2.0
+pub const changes_chip_id: str = "tab-changes"
+
+fn tab_selected(state: ui.Signal[Shell], index: i64) -> fn() {
+    fn() { ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, tabs_selected(shell.tabs, index)) }) }
+}
+
+fn tab_closed(state: ui.Signal[Shell], shell: Shell, tab: Tab, index: i64) -> fn() {
+    match shell.chrome {
+        some(chrome) => tab_close_asked(state, chrome, tab.id)
+        none => fn() { close_tab(state, index) }
+    }
+}
+
+pub fn tab_opened_blank(state: ui.Signal[Shell]) -> fn() {
+    fn() { ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, tabs_new_query(shell.tabs)) }) }
+}
+
+fn tab_dragged_id(value: str) -> i64 {
+    text.parse_int(value) catch {
+        error => -1
+    }
+}
+
+fn tab_insertion_is(current: TabInsertion?, id: i64) -> bool {
+    match current {
+        some(at) => at.id == id
+        none => false
+    }
+}
+
+fn tab_insertion_same(tab_insertion: TabInsertion?, insertion: TabInsertion?) -> bool {
+    match tab_insertion {
+        some(left) => {
+            match insertion {
+                some(right) => left.id == right.id && left.after == right.after
+                none => false
+            }
+        }
+        none => insertion == none
+    }
+}
+
+fn tab_menu_opened(state: ui.Signal[Shell], chrome: RowChrome, id: i64) -> fn(ui.MouseDownEvent) {
+    fn(event: ui.MouseDownEvent) {
+        ui.stop_propagation(chrome.cx)
+        ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, tabs_menu_for(shell.tabs, id)) })
+        islands.show_menu(chrome.tab_menu, event.position)
+    }
+}
+
+fn tab_middle_closed(state: ui.Signal[Shell], chrome: RowChrome, id: i64) -> fn(ui.MouseDownEvent) {
+    let close = tab_close_asked(state, chrome, id)
+    fn(event: ui.MouseDownEvent) {
+        ui.stop_propagation(chrome.cx)
+        close()
+    }
+}
+
+fn tab_ghost(look: islands.Theme, title: str) -> fn(str) -> ui.Element {
+    fn(value: str) -> ui.Element {
+        ui.row(islands.popover(look)).items_center().height(islands.control_height).padding_xy(islands.step(2.5), 0.0).text_size(islands.small_size).text_color(look.text).font_family(islands.ui_font).child(ui.text(title).nowrap())
+    }
+}
+
+fn tab_dragged_over(state: ui.Signal[Shell], id: i64) -> fn(ui.DragMoveEvent) {
+    fn(event: ui.DragMoveEvent) {
+        let inside = geometry.contains(event.bounds, event.position) && tab_dragged_id(event.drag.value) != id
+        let after = event.position.x > event.bounds.x + event.bounds.width / 2.0
+        let target: TabInsertion? = if inside { TabInsertion { id, after } } else { none }
+        let current = ui.get(state).tabs.insertion
+        if (inside || tab_insertion_is(current, id)) && !tab_insertion_same(current, target) {
+            ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, tabs_insertion_at(shell.tabs, target)) })
+        }
+    }
+}
+
+fn tab_dropped_on(state: ui.Signal[Shell], id: i64) -> fn(ui.DropEvent) {
+    fn(event: ui.DropEvent) {
+        ui.update(state, fn(shell: Shell) -> Shell {
+            let beside = if tab_insertion_is(shell.tabs.insertion, id) { shell.tabs.insertion } else { TabInsertion { id, after: false } }
+            with_tabs(shell, tabs_dropped(shell.tabs, tab_dragged_id(event.drag.value), beside))
+        })
+    }
+}
+
+fn tab_dropped_on_strip(state: ui.Signal[Shell]) -> fn(ui.DropEvent) {
+    fn(event: ui.DropEvent) {
+        ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, tabs_dropped(shell.tabs, tab_dragged_id(event.drag.value), none)) })
+    }
+}
+
+fn tab_insertion_line(look: islands.Theme, after: bool) -> ui.Element {
+    let line = ui.div().absolute().top(0.0).bottom(0.0).width(insertion_width).rounded(insertion_width / 2.0).background(look.accent)
+    if after {
+        return line.right(0.0)
+    }
+    line.left(0.0)
+}
+
+fn tab_wired(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, chrome: RowChrome, tab: Tab, chip: ui.Element) -> ui.Element {
+    let wired = chip.relative().on_mouse_down(platform.Button.Middle, tab_middle_closed(state, chrome, tab.id)).on_mouse_down(platform.Button.Right, tab_menu_opened(state, chrome, tab.id)).on_drag(tab_kind, "{tab.id}", tab_ghost(look, tab.document.title)).on_drag_move(tab_kind, tab_dragged_over(state, tab.id)).on_drop(tab_kind, tab_dropped_on(state, tab.id))
+    match shell.tabs.insertion {
+        some(at) => {
+            if at.id == tab.id && ui.dragging(chrome.cx) {
+                return wired.child(tab_insertion_line(look, at.after))
+            }
+            wired
+        }
+        none => wired
+    }
+}
+
+pub fn tab_chips(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element[] {
+    var chips: ui.Element[] = []
+    let places = tabs_places(shell.tabs)
+    for index, tab in shell.tabs.items {
+        let chip = islands.tab_chip(look, "tab-{index}", tab.document.title, places[index], tab.target != none, tab.dirty, index == shell.tabs.active && !shell.tabs.changes.shown, tab_selected(state, index), tab_closed(state, shell, tab, index))
+        match shell.chrome {
+            some(chrome) => chips.push(tab_wired(state, shell, look, chrome, tab, chip))
+            none => chips.push(chip)
+        }
+    }
+    match shell.tabs.changes.open {
+        some(held) => chips.push(changes_chip(state, shell, look, held))
+        none => {}
+    }
+    chips
+}
+
+fn changes_middle_closed(state: ui.Signal[Shell], chrome: RowChrome) -> fn(ui.MouseDownEvent) {
+    fn(event: ui.MouseDownEvent) {
+        ui.stop_propagation(chrome.cx)
+        changes_closed_in(state)
+    }
+}
+
+fn changes_chip(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, held: ChangesState) -> ui.Element {
+    let chip = islands.compare_chip(look, changes_chip_id, held.title, shell.tabs.changes.shown, fn() { changes_selected_in(state) }, fn() { changes_closed_in(state) })
+    match shell.chrome {
+        some(chrome) => chip.on_mouse_down(platform.Button.Middle, changes_middle_closed(state, chrome))
+        none => chip
+    }
+}
+
+fn tab_strip_clicked(state: ui.Signal[Shell]) -> fn(ui.ClickEvent) {
+    let blank = tab_opened_blank(state)
+    fn(event: ui.ClickEvent) {
+        if event.click_count >= 2 {
+            blank()
+        }
+    }
+}
+
+const tab_strip_id: str = "tabs"
+
+fn tab_strip_wheeled(state: ui.Signal[Shell]) -> fn(ui.ScrollEvent) {
+    fn(event: ui.ScrollEvent) {
+        if event.dx != 0.0 || event.modifiers.shift {
+            return
+        }
+        let cx = ui.get(state).host.context ?? return
+        let at = ui.scroll_offset(cx, tab_strip_id)
+        ui.scroll_to(cx, tab_strip_id, geometry.point(at.x + event.dy, 0.0))
+    }
+}
+
+pub fn tab_band(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let strip = ui.row(ui.div()).id(tab_strip_id).height(islands.header_height - 1.0).grow(1.0).min_width(0.0).items_center().gap(islands.tab_chip_spacing).padding_left(islands.tab_chip_spacing).overflow_x_scroll().scrollbar(islands.hover_scrollbars(look)).on_scroll_wheel(tab_strip_wheeled(state)).on_click(tab_strip_clicked(state)).on_drop(tab_kind, tab_dropped_on_strip(state)).children(tab_chips(state, shell, look))
+    let link = islands.icon_slot(look, "link").id("join-share")
+    let join = islands.tooltip(look, link, "Join a shared script")
+    let file = islands.icon_button(look, "new-query", "file-plus", tab_opened_blank(state))
+    let blank = islands.tooltip(look, file, "New query on the last connection used")
+    let content = ui.row(ui.div()).grow(1.0).min_width(0.0).items_center().child(strip).child(join).child(blank).child(spacer(islands.step(1.0)))
+    islands.band(look, content)
+}
+
+pub fn close_tab(state: ui.Signal[Shell], index: i64) {
+    let shell = ui.get(state)
+    if index >= 0 && index < shell.tabs.items.len {
+        let tab = shell.tabs.items[index]
+        core.release_output(tab.output)
+        engine_tab_released(shell, tab.id)
+    }
+    ui.update(state, fn(current: Shell) -> Shell {
+        let remaining = tabs_closed(current.tabs, index)
+        let closed = with_tabs(current, remaining)
+        completion_tabs_pruned_in(closed)
+    })
+}
+
+pub fn tab_closed_by_id(state: ui.Signal[Shell], id: i64) {
+    let index = tabs_index_of(ui.get(state).tabs, id) ?? return
+    close_tab(state, index)
+}
+
+fn dialog_kept() {}
+
+fn tab_close_unguarded(tab: Tab) -> bool {
+    !tab.dirty && !tab.tab_running() && !transactions_open(tab)
+}
+
+fn tab_close_title(tab: Tab) -> str {
+    let title = tab.document.title
+    if tab.dirty {
+        return "Close {title} without saving?"
+    }
+    if tab.tab_running() {
+        return "Close {title} while its query runs?"
+    }
+    "Close {title} with a transaction open?"
+}
+
+fn tab_close_detail(tab: Tab) -> str {
+    let title = tab.document.title
+    var parts: str[] = []
+    if tab.dirty {
+        parts.push("Unsaved changes in {title} will be lost.")
+    }
+    if tab.tab_running() {
+        parts.push("The query running in {title} is cancelled.")
+    }
+    if transactions_open(tab) {
+        parts.push("The transaction still open in {title} is rolled back.")
+    }
+    text.join(parts, " ")
+}
+
+pub fn tab_close_asked(state: ui.Signal[Shell], chrome: RowChrome, id: i64) -> fn() {
+    fn() {
+        let shell = ui.get(state)
+        let index = tabs_index_of(shell.tabs, id) ?? return
+        let tab = shell.tabs.items[index]
+        if tab_close_unguarded(tab) {
+            close_tab(state, index)
+            return
+        }
+        let closing = fn() { tab_closed_by_id(state, id) }
+        islands.open_confirm_dialog(chrome.cx, islands.theme(shell.scheme), tab_close_dialog_id, tab_close_title(tab), tab_close_detail(tab), "Close", closing, dialog_kept)
+    }
+}
+
+fn tab_all_closing(state: ui.Signal[Shell]) -> fn() {
+    fn() {
+        for tab in ui.get(state).tabs.items {
+            tab_closed_by_id(state, tab.id)
+        }
+    }
+}
+
+fn tab_all_detail(tabs: Tab[]) -> str {
+    var dirty = false
+    var running = false
+    var held = false
+    for tab in tabs {
+        dirty = dirty || tab.dirty
+        running = running || tab.tab_running()
+        held = held || transactions_open(tab)
+    }
+    var parts: str[] = []
+    if dirty {
+        parts.push("Unsaved changes are lost.")
+    }
+    if running {
+        parts.push("Running queries are cancelled.")
+    }
+    if held {
+        parts.push("Open transactions are rolled back.")
+    }
+    text.join(parts, " ")
+}
+
+/// Closes every tab, after one question when some hold unsaved changes, a running query or an open transaction.
+pub fn tab_all_closed(state: ui.Signal[Shell]) {
+    let shell = ui.get(state)
+    var guarded = 0
+    for tab in shell.tabs.items {
+        if !tab_close_unguarded(tab) {
+            guarded += 1
+        }
+    }
+    let closing = tab_all_closing(state)
+    if guarded == 0 {
+        closing()
+        return
+    }
+    let chrome = shell.chrome ?? return
+    let title = if guarded == 1 { "Close every tab, one of which is still in use?" } else { "Close every tab, {guarded} of which are still in use?" }
+    islands.open_confirm_dialog(chrome.cx, islands.theme(shell.scheme), tab_close_dialog_id, title, tab_all_detail(shell.tabs.items), "Close all", closing, dialog_kept)
+}

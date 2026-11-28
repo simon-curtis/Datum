@@ -1,0 +1,237 @@
+import std/builder
+import std/rand
+import std/testing
+
+const exhaustive_limit = 160
+const sampled_positions = 120
+
+fn probes(mut rng: rand.Rng, limit: i64) -> i64[] {
+    var out: i64[] = []
+    if limit <= exhaustive_limit {
+        for i in 0..limit + 1 {
+            out.push(i)
+        }
+        return out
+    }
+    out.push(0)
+    out.push(limit)
+    for _ in 0..sampled_positions {
+        out.push(rand.below(mut rng, limit + 1))
+    }
+    out
+}
+
+fn verify_node(t: *testing.T, step: i64, node: Node, shape: Shape) -> i64 {
+    if is_leaf(node) {
+        let fresh = leaf(node.text)
+        check(t, step, "leaf bytes", node.bytes, fresh.bytes)
+        check(t, step, "leaf chars", node.chars, fresh.chars)
+        check(t, step, "leaf wide", node.wide, fresh.wide)
+        check(t, step, "leaf breaks", node.breaks, fresh.breaks)
+        return 0
+    }
+    t.fatal_if(node.kids.len == 0, "edit {step}: inner node without kids")
+    t.fatal_if(node.kids.len > shape.kids_max, "edit {step}: inner node with {node.kids.len} kids")
+    let fresh = parent(node.kids)
+    check(t, step, "node bytes", node.bytes, fresh.bytes)
+    check(t, step, "node chars", node.chars, fresh.chars)
+    check(t, step, "node wide", node.wide, fresh.wide)
+    check(t, step, "node breaks", node.breaks, fresh.breaks)
+    t.fatal_if(node.starts_lf != fresh.starts_lf || node.ends_cr != fresh.ends_cr, "edit {step}: node edge flags")
+    var height = -1
+    for kid in node.kids {
+        t.fatal_if(kid.chars == 0, "edit {step}: empty child")
+        let below = verify_node(t, step, kid, shape)
+        if height < 0 {
+            height = below
+        }
+        check(t, step, "child height", below, height)
+    }
+    height + 1
+}
+
+fn collect(start: Chars) -> u32[] {
+    var it = start
+    var out: u32[] = []
+    for {
+        match next(mut it) {
+            some(c) => out.push(c)
+            none => break
+        }
+    }
+    out
+}
+
+fn same_chars(t: *testing.T, step: i64, what: str, got: u32[], want: u32[]) {
+    check(t, step, "{what} length", got.len, want.len)
+    for i in 0..got.len {
+        check(t, step, "{what} char {i}", i64(got[i]), i64(want[i]))
+    }
+}
+
+fn reversed_range(chars: u32[], from: i64, to: i64) -> u32[] {
+    var out: u32[] = []
+    var i = to - 1
+    for i >= from {
+        out.push(chars[i])
+        i -= 1
+    }
+    out
+}
+
+fn range_of(chars: u32[], from: i64, to: i64) -> u32[] {
+    var out: u32[] = []
+    for i in from..to {
+        out.push(chars[i])
+    }
+    out
+}
+
+fn compare_positions(t: *testing.T, step: i64, r: Rope, m: Model, mut rng: rand.Rng) {
+    let n = m.chars.len
+    for c in probes(mut rng, n) {
+        check(t, step, "char_to_byte({c})", char_to_byte(r, c), m.byte_at[c])
+        check(t, step, "char_to_line({c})", char_to_line(r, c), m.line_of[c])
+        check(t, step, "char_to_utf16_cu({c})", char_to_utf16_cu(r, c), m.unit_at[c])
+        if c < n {
+            check(t, step, "char({c})", i64(char(r, c)), i64(m.chars[c]))
+        }
+    }
+    for b in probes(mut rng, m.byte_at[n]) {
+        let c = model_byte_char(m, b)
+        check(t, step, "byte_to_char({b})", byte_to_char(r, b), c)
+        check(t, step, "byte_to_line({b})", byte_to_line(r, b), m.line_of[c])
+    }
+    for l in probes(mut rng, m.starts.len) {
+        let c = if l < m.starts.len { m.starts[l] } else { n }
+        check(t, step, "line_to_char({l})", line_to_char(r, l), c)
+        check(t, step, "line_to_byte({l})", line_to_byte(r, l), m.byte_at[c])
+    }
+    for u in probes(mut rng, m.unit_at[n]) {
+        check(t, step, "utf16_cu_to_char({u})", utf16_cu_to_char(r, u), model_unit_char(m, u))
+    }
+}
+
+fn compare_lines(t: *testing.T, step: i64, r: Rope, m: Model, mut rng: rand.Rng) {
+    let n = m.chars.len
+    for l in probes(mut rng, m.starts.len - 1) {
+        let end = if l + 1 < m.starts.len { m.starts[l + 1] } else { n }
+        let row = line(r, l)
+        check_text(t, step, "line({l})", slice_to_string(row), model_slice(m, m.starts[l], end))
+        check(t, step, "line({l}) chars", slice_len_chars(row), end - m.starts[l])
+        check(t, step, "line({l}) bytes", slice_len_bytes(row), m.byte_at[end] - m.byte_at[m.starts[l]])
+    }
+}
+
+fn compare_slices(t: *testing.T, step: i64, r: Rope, m: Model, mut rng: rand.Rng) {
+    let n = m.chars.len
+    for _ in 0..6 {
+        let a = rand.below(mut rng, n + 1)
+        let b = a + rand.below(mut rng, n - a + 1)
+        let part = slice(r, a, b)
+        check_text(t, step, "slice({a}, {b})", slice_to_string(part), model_slice(m, a, b))
+        check(t, step, "slice len_chars", slice_len_chars(part), b - a)
+        check(t, step, "slice len_bytes", slice_len_bytes(part), m.byte_at[b] - m.byte_at[a])
+        match slice_as_str(part) {
+            some(whole) => check_text(t, step, "slice as_str", whole, model_slice(m, a, b))
+            none => {}
+        }
+        check_text(t, step, "from_slice", to_string(from_slice(part)), model_slice(m, a, b))
+        if b > a {
+            let at = rand.below(mut rng, b - a)
+            check(t, step, "slice_char({at})", i64(slice_char(part, at)), i64(m.chars[a + at]))
+        }
+        same_chars(t, step, "slice chars", collect(slice_chars(part)), range_of(m.chars, a, b))
+        let mid = rand.below(mut rng, b - a + 1)
+        same_chars(t, step, "slice chars_at", collect(slice_chars_at(part, mid)), range_of(m.chars, a + mid, b))
+        same_chars(t, step, "slice chars_at reversed", collect(reversed(slice_chars_at(part, mid))), reversed_range(m.chars, a, a + mid))
+    }
+    let from = rand.below(mut rng, n + 1)
+    same_chars(t, step, "chars_at", collect(chars_at(r, from)), range_of(m.chars, from, n))
+    same_chars(t, step, "chars_at reversed", collect(reversed(chars_at(r, from))), reversed_range(m.chars, 0, from))
+    var joined = builder.builder()
+    var walker = chunks(r)
+    for {
+        match next_chunk(mut walker) {
+            some(chunk) => builder.write(mut joined, chunk)
+            none => break
+        }
+    }
+    check_text(t, step, "chunks", builder.to_str(joined), m.text)
+}
+
+fn compare_all(t: *testing.T, step: i64, r: Rope, m: Model, mut rng: rand.Rng) {
+    let n = m.chars.len
+    check(t, step, "len_chars", len_chars(r), n)
+    check(t, step, "len_bytes", len_bytes(r), m.byte_at[n])
+    check(t, step, "len_lines", len_lines(r), m.starts.len)
+    check(t, step, "len_utf16_cu", len_utf16_cu(r), m.unit_at[n])
+    check_text(t, step, "to_string", to_string(r), m.text)
+    compare_positions(t, step, r, m, mut rng)
+    compare_lines(t, step, r, m, mut rng)
+    compare_slices(t, step, r, m, mut rng)
+}
+
+fn random_text(mut rng: rand.Rng) -> str {
+    var out = builder.builder()
+    for _ in 0..1 + rand.below(mut rng, 4) {
+        let letters = alphabet()
+        let piece = letters[rand.below(mut rng, letters.len)]
+        for _ in 0..1 + rand.below(mut rng, 3) {
+            builder.write(mut out, piece)
+        }
+    }
+    builder.to_str(out)
+}
+
+fn run_model(t: *testing.T, shape: Shape, seed: u64, edits: i64, cap: i64) {
+    var rng = rand.seeded(seed)
+    var r = with_shape("", shape)
+    var chars: u32[] = []
+    var model = model_of(chars)
+    var snapshot = r
+    var snapshot_text = ""
+    var inserts = 0
+    var removes = 0
+    for step in 0..edits {
+        let n = chars.len
+        let wants_insert = n == 0 || (n < cap && rand.below(mut rng, 100) < 55)
+        if wants_insert {
+            let at = rand.below(mut rng, n + 1)
+            let text = random_text(mut rng)
+            r.insert(at, text)
+            chars = model_insert(chars, at, text)
+            inserts += 1
+        } else {
+            let start = rand.below(mut rng, n)
+            let reach = if rand.below(mut rng, 10) == 0 { 40 } else { 4 }
+            let end = start + 1 + rand.below(mut rng, if n - start < reach { n - start } else { reach })
+            r.remove(start, end)
+            chars = model_remove(chars, start, end)
+            removes += 1
+        }
+        model = model_of(chars)
+        t.fatal_if(r.shape != shape, "edit {step}: shape changed")
+        verify_node(t, step, r.root, shape)
+        compare_all(t, step, r, model, mut rng)
+        check_text(t, step, "snapshot", to_string(snapshot), snapshot_text)
+        if step % 25 == 0 {
+            snapshot = r
+            snapshot_text = model.text
+        }
+    }
+    t.is_true(inserts > edits / 4)
+    t.is_true(removes > edits / 4)
+}
+
+fn test_random_edits_match_a_plain_string_model_on_tiny_chunks(t: *testing.T) {
+    run_model(t, Shape { leaf_max: 12, kids_max: 4 }, 1, 6000, 140)
+}
+
+fn test_random_edits_match_a_plain_string_model_on_tinier_chunks(t: *testing.T) {
+    run_model(t, Shape { leaf_max: 8, kids_max: 3 }, 2, 3000, 90)
+}
+
+fn test_random_edits_match_a_plain_string_model_on_standard_chunks(t: *testing.T) {
+    run_model(t, standard_shape(), 3, 3000, 3500)
+}

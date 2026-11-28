@@ -1,0 +1,199 @@
+import core
+import mssql
+import std/testing
+import std/ui
+
+fn sec_perm_at(kind: mssql.SecurableKind, permission: str) -> i64 {
+    let offered = mssql.security_permissions_of(kind)
+    for position, name in offered {
+        if name == permission {
+            return position
+        }
+    }
+    -1
+}
+
+fn sec_perm_table() -> core.Table {
+    sec_rows([["CONNECT", "G", ""], ["SELECT", "W", ""], ["SELECT", "D", "Total"], ["BOGUS", "G", ""]])
+}
+
+fn sec_perm_model() -> SecurityPermissionModel {
+    SecurityPermissionModel { grantee: "app", scoped: true, database: "Harbour" }
+}
+
+fn sec_perm_table_state() -> SecurityPermissionState {
+    var state = security_permission_empty(mssql.SecurableKind.Table)
+    state.names = [SecurityName { schema: "dbo", name: "Orders" }]
+    state.chosen = 0
+    state.columns = ["Id", "Total"]
+    state.column_states = [0, 0, 0, 0, 0, 0]
+    state
+}
+
+fn test_security_permission_the_held_permissions_become_a_state_for_each_permission_the_kind_offers_and_the_rest_are_ignored(t: *testing.T) {
+    let entries = security_permission_entries(sec_perm_table())
+    t.equal(entries.len, 4)
+    t.equal(entries[1].column, "")
+    t.equal(entries[2].column, "Total")
+    let states = security_permission_states_of(mssql.SecurableKind.Database, entries)
+    t.equal(states.len, mssql.security_permissions_of(mssql.SecurableKind.Database).len)
+    t.equal(states[sec_perm_at(mssql.SecurableKind.Database, "CONNECT")], 1)
+    t.equal(states[sec_perm_at(mssql.SecurableKind.Database, "SELECT")], 2)
+    t.equal(states[sec_perm_at(mssql.SecurableKind.Database, "DELETE")], 0)
+}
+
+fn test_security_permission_column_states_follow_the_column_permissions_one_run_of_columns_after_another(t: *testing.T) {
+    let entries = security_permission_entries(sec_perm_table())
+    let states = security_permission_column_states_of(["Id", "Total"], entries)
+    t.equal_slice(states, [0, 0, 0, 3, 0, 0])
+}
+
+fn test_security_permission_the_states_set_are_the_permissions_to_hold_and_a_view_alone_keeps_column_states(t: *testing.T) {
+    var state = sec_perm_table_state()
+    state = security_permission_set(state, sec_perm_at(mssql.SecurableKind.Table, "DELETE"), 1)
+    state = security_permission_set(state, sec_perm_at(mssql.SecurableKind.Table, "ALTER"), 3)
+    state.column_permission = 1
+    state = security_permission_column_set(state, 1, 2)
+    let after = security_permission_after(state)
+    t.equal(after.len, 3)
+    t.equal(after[0].permission, "ALTER")
+    t.is_true(after[0].state == mssql.PermissionState.Deny)
+    t.equal(after[1].permission, "DELETE")
+    t.is_true(after[1].state == mssql.PermissionState.Grant)
+    t.equal(after[2].permission, "SELECT")
+    t.equal(after[2].column, "Total")
+    t.is_true(after[2].state == mssql.PermissionState.WithGrant)
+    var schema = security_permission_empty(mssql.SecurableKind.Schema)
+    schema.columns = ["Id"]
+    schema.column_states = [2, 2, 2]
+    t.equal(security_permission_after(schema).len, 0)
+}
+
+fn test_security_permission_setting_a_state_leaves_the_state_it_came_from_as_it_was(t: *testing.T) {
+    let state = sec_perm_table_state()
+    let set = security_permission_set(state, 0, 3)
+    t.equal(set.states[0], 3)
+    t.equal(state.states[0], 0)
+    let columned = security_permission_column_set(state, 1, 2)
+    t.equal(columned.column_states[1], 2)
+    t.equal(state.column_states[1], 0)
+}
+
+fn test_security_permission_switching_the_securable_discards_what_was_chosen_and_read(t: *testing.T) {
+    var state = sec_perm_table_state()
+    state.before = security_permission_entries(sec_perm_table())
+    state.filter = "ord"
+    state.failure = "old"
+    let next = security_permission_switched(state, mssql.SecurableKind.Procedure)
+    t.is_true(next.kind == mssql.SecurableKind.Procedure)
+    t.equal(next.names.len, 0)
+    t.equal(next.chosen, -1)
+    t.equal(next.filter, "")
+    t.equal(next.failure, "")
+    t.is_true(next.loading)
+    t.equal(next.ticket, state.ticket + 1)
+    t.equal(next.before.len, 0)
+    t.equal(next.states.len, mssql.security_permissions_of(mssql.SecurableKind.Procedure).len)
+    t.equal(next.columns.len, 0)
+}
+
+fn test_security_permission_a_plan_waits_for_a_securable_and_its_read_and_reports_a_failed_read(t: *testing.T) {
+    let model = sec_perm_model()
+    var state = security_permission_empty(mssql.SecurableKind.Table)
+    t.equal(security_permission_plan(model, state).problem ?? "", "Choose what to set permissions on")
+    state.names = [SecurityName { schema: "dbo", name: "Orders" }]
+    state.chosen = 0
+    state.loading = true
+    t.equal(security_permission_plan(model, state).problem ?? "", "Reading the permissions held")
+    state.loading = false
+    state.failure = "denied"
+    t.equal(security_permission_plan(model, state).problem ?? "", "denied")
+    state.failure = ""
+    t.is_true(security_permission_plan(model, state).problem == none)
+    t.equal(security_permission_plan(model, state).steps.len, 0)
+}
+
+fn test_security_permission_saving_states_the_differences_only_and_never_revokes_what_the_form_cannot_show(t: *testing.T) {
+    let model = sec_perm_model()
+    var state = security_permission_empty(mssql.SecurableKind.Database)
+    state.before = security_permission_entries(sec_perm_table())
+    state.states = security_permission_states_of(mssql.SecurableKind.Database, state.before)
+    t.equal(security_permission_plan(model, state).steps.len, 0)
+    state = security_permission_set(state, sec_perm_at(mssql.SecurableKind.Database, "SELECT"), 1)
+    state = security_permission_set(state, sec_perm_at(mssql.SecurableKind.Database, "CONNECT"), 0)
+    t.equal_slice(sec_step_runs(security_permission_plan(model, state).steps), [
+        "EXEC [Harbour].sys.sp_executesql N'REVOKE GRANT OPTION FOR SELECT FROM [app] CASCADE'",
+        "EXEC [Harbour].sys.sp_executesql N'REVOKE CONNECT FROM [app]'"
+    ])
+}
+
+fn test_security_permission_a_table_plan_holds_its_column_permissions_with_the_ones_read_for_it(t: *testing.T) {
+    let model = sec_perm_model()
+    var state = sec_perm_table_state()
+    state.before = security_permission_entries(sec_perm_table())
+    state.states = security_permission_states_of(mssql.SecurableKind.Table, state.before)
+    state.column_states = security_permission_column_states_of(state.columns, state.before)
+    t.equal(security_permission_plan(model, state).steps.len, 0)
+    state.column_permission = 1
+    state = security_permission_column_set(state, 0, 1)
+    state = security_permission_column_set(state, 1, 0)
+    t.equal_slice(sec_step_runs(security_permission_plan(model, state).steps), [
+        "EXEC [Harbour].sys.sp_executesql N'GRANT SELECT ([Id]) ON OBJECT::[dbo].[Orders] TO [app]'",
+        "EXEC [Harbour].sys.sp_executesql N'REVOKE SELECT ([Total]) ON OBJECT::[dbo].[Orders] FROM [app]'"
+    ])
+}
+
+fn test_security_permission_the_securables_found_are_filtered_by_part_of_a_name_in_any_case_and_capped(t: *testing.T) {
+    var names: SecurityName[] = []
+    for position in 0..12 {
+        names.push(SecurityName { schema: "dbo", name: "Order{position}" })
+    }
+    names.push(SecurityName { schema: "Sales", name: "Customers" })
+    t.equal(security_permission_matches(names, "").len, security_permission_rows)
+    t.equal_slice(security_permission_matches(names, " CUSTOM"), [12])
+    t.equal_slice(security_permission_matches(names, "sales.cust"), [12])
+    t.equal(security_permission_matches(names, "nothing").len, 0)
+}
+
+fn test_security_permission_the_principal_section_comes_from_the_node_the_form_was_opened_on(t: *testing.T) {
+    t.is_true(security_principal_section(sec_item(none, core.Section.Logins, "app")) == some(core.Section.Logins))
+    t.is_true(security_principal_section(sec_item(some("Harbour"), core.Section.Roles, "clerks")) == some(core.Section.Roles))
+    t.is_none(security_principal_section(core.Path.Section(none, core.Section.Logins)))
+}
+
+fn test_security_permission_a_fixed_role_is_refused_by_what_the_catalog_says_and_nothing_else_is(t: *testing.T) {
+    let sysadmin = "sysadmin is a fixed role and its permissions cannot be changed"
+    t.equal(security_permission_refusal(core.Section.ServerRoles, "sysadmin", sec_rows([["sysadmin", "", "1"]])) ?? "", sysadmin)
+    let reader = "##MS_ServerStateReader## is a fixed role and its permissions cannot be changed"
+    t.equal(security_permission_refusal(core.Section.ServerRoles, "##MS_ServerStateReader##", sec_rows([["##MS_ServerStateReader##", "", "1"]])) ?? "", reader)
+    t.equal(security_permission_refusal(core.Section.Roles, "db_owner", sec_rows([["db_owner", "", "1"]])) ?? "", "db_owner is a fixed role and its permissions cannot be changed")
+    t.is_none(security_permission_refusal(core.Section.ServerRoles, "public", sec_rows([["public", "", "0"]])))
+    t.is_none(security_permission_refusal(core.Section.Roles, "clerks", sec_rows([["clerks", "dbo", "0"]])))
+    t.is_none(security_permission_refusal(core.Section.Users, "app", sec_rows([["app", "S", "1", "dbo", "app", "0"]])))
+    t.equal(security_permission_refusal(core.Section.Logins, "ghost", sec_rows([])) ?? "", "ghost no longer exists")
+}
+
+fn test_security_permission_the_server_form_saves_a_permission_chosen_and_hands_the_runner_one_scripted_change(t: *testing.T) {
+    let id = "sp1"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    let r = tr.r
+    let seen = sec_recorder(r)
+    let login = sec_item(none, core.Section.Logins, "app")
+    let model = SecurityPermissionModel { grantee: "app", scoped: false, database: "" }
+    security_permission_shown(r.state, sec_runner(seen), "s1", login, model, mssql.SecurableKind.Server, sec_rows([["CONNECT SQL", "G", ""]]))
+    shot(r)
+    t.is_true(sec_open(r, security_permission_dialog_id))
+    click_centre(r, "dialog-save")
+    t.is_true(sec_open(r, security_permission_dialog_id))
+    t.equal(ui.get(seen).len, 0)
+    click_centre(r, "security-permission-0-2")
+    click_centre(r, "dialog-save")
+    t.is_false(sec_open(r, security_permission_dialog_id))
+    let statements = ui.get(seen)
+    t.equal(statements.len, 1)
+    t.equal(statements[0].sql, "EXEC [master].sys.sp_executesql N'GRANT ADMINISTER BULK OPERATIONS TO [app] WITH GRANT OPTION';")
+    t.equal(statements[0].shown ?? "", "Saved permissions of [app]")
+    t.is_true(statements[0].after == TreeAfter.Changed)
+    t.is_true(core.paths_equal(statements[0].path, login))
+}

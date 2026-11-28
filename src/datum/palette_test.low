@@ -1,0 +1,263 @@
+import std/testing
+import std/ui
+
+fn palette_sample_titles() -> str[] {
+    ["Query: Cancel", "File: Compare with saved", "Edit: Format SQL", "Query: Run", "Query: Run statement", "View: Servers", "File: Compare with file…"]
+}
+
+fn palette_candidates_of(entries: str[][]) -> PaletteCandidate[] {
+    var found: PaletteCandidate[] = []
+    for entry in entries {
+        found.push(palette_candidate("{entry[0]}\\{entry[1]}", entry[1], entry[0]))
+    }
+    found
+}
+
+fn palette_no_recent() -> str[] {
+    []
+}
+
+fn palette_order_is(t: *testing.T, got: i64[], want: i64[]) {
+    t.equal(got.len, want.len)
+    for index, expected in want {
+        if index < got.len {
+            t.equal(got[index], expected)
+        }
+    }
+}
+
+fn palette_titles_of(commands: PaletteCommand[]) -> str[] {
+    var titles: str[] = []
+    for command in commands {
+        titles.push(command.title)
+    }
+    titles
+}
+
+fn palette_has_title(commands: PaletteCommand[], title: str) -> bool {
+    for command in commands {
+        if command.title == title {
+            return true
+        }
+    }
+    false
+}
+
+fn palette_chord_for(commands: PaletteCommand[], title: str) -> str {
+    for command in commands {
+        if command.title == title {
+            return command.chord
+        }
+    }
+    "none"
+}
+
+fn test_chords_read_as_the_shortcuts_page_writes_them(t: *testing.T) {
+    t.equal(palette_chord_text("ctrl-shift-p"), "Ctrl+Shift+P")
+    t.equal(palette_chord_text("shift-alt-f"), "Shift+Alt+F")
+    t.equal(palette_chord_text("ctrl-k ctrl-o"), "Ctrl+K Ctrl+O")
+    t.equal(palette_chord_text("shift-f7"), "Shift+F7")
+    t.equal(palette_chord_text("ctrl-enter"), "Ctrl+Enter")
+    t.equal(palette_chord_text("ctrl-/"), "Ctrl+/")
+    t.equal(palette_chord_text("ctrl-,"), "Ctrl+,")
+    t.equal(palette_chord_text("ctrl-shift-pageup"), "Ctrl+Shift+PgUp")
+    t.equal(palette_chord_text("alt-1"), "Alt+1")
+    t.equal(palette_chord_text("f1"), "F1")
+}
+
+fn test_commands_whose_words_start_with_the_query_rank_first(t: *testing.T) {
+    let titles = palette_sample_titles()
+    palette_order_is(t, palette_rank_titles(titles, "compare with file"), [6, 1])
+    palette_order_is(t, palette_rank_titles(titles, "query run"), [3, 4])
+    palette_order_is(t, palette_rank_titles(titles, "run"), [3, 4])
+    palette_order_is(t, palette_rank_titles(titles, "com"), [1, 6])
+    palette_order_is(t, palette_rank_titles(titles, "at"), [2, 4])
+    palette_order_is(t, palette_rank_titles(titles, "query statement"), [4])
+    t.equal(palette_rank_titles(titles, "").len, titles.len)
+    palette_order_is(t, palette_rank_titles(["Edit: Upper case", "Edit: Uppercase", "Edit: Case"], "case"), [0, 2, 1])
+}
+
+fn test_a_line_and_an_optional_column_are_read(t: *testing.T) {
+    let plain = palette_line_target("12") ?? PaletteLine { line: 0, column: 0 }
+    t.equal(plain.line, 12)
+    t.equal(plain.column, 1)
+    let spaced = palette_line_target(" 12:7 ") ?? PaletteLine { line: 0, column: 0 }
+    t.equal(spaced.line, 12)
+    t.equal(spaced.column, 7)
+    let comma = palette_line_target("12,7") ?? PaletteLine { line: 0, column: 0 }
+    t.equal(comma.column, 7)
+    let bare = palette_line_target("12:") ?? PaletteLine { line: 0, column: 0 }
+    t.equal(bare.line, 12)
+    t.equal(bare.column, 1)
+    t.is_none(palette_line_target("0"))
+    t.is_none(palette_line_target("12:x"))
+    t.is_none(palette_line_target("12:0"))
+    t.is_none(palette_line_target(""))
+}
+
+fn test_every_word_must_appear_in_a_file_path_and_names_that_match_rank_first(t: *testing.T) {
+    let candidates = palette_candidates_of([["Warehouse\\Stored Procedures", "usp_GetOrders.sql"], ["Orders\\Tables", "Customer.sql"], ["Warehouse\\Tables", "Orders.sql"], ["Identity", "Readme.md"]])
+    palette_order_is(t, palette_rank_files(candidates, "orders", palette_no_recent()), [2, 0, 1])
+    palette_order_is(t, palette_rank_files(candidates, "ware orders", palette_no_recent()), [2, 0])
+    palette_order_is(t, palette_rank_files(candidates, "nothing", palette_no_recent()), [])
+}
+
+fn test_recent_files_that_match_rank_first_in_the_order_they_were_opened(t: *testing.T) {
+    let candidates = palette_candidates_of([["src", "alpha.sql"], ["src", "beta.sql"], ["docs", "orders.md"], ["src", "orders.sql"]])
+    let recent = palette_recent_keys(["SRC\\Beta.sql", "src/orders.sql"], none)
+    palette_order_is(t, palette_rank_files(candidates, "", recent), [1, 3, 0, 2])
+    palette_order_is(t, palette_rank_files(candidates, "orders", palette_no_recent()), [2, 3])
+    palette_order_is(t, palette_rank_files(candidates, "orders", recent), [3, 2])
+    palette_order_is(t, palette_rank_files(candidates, "sql", recent), [1, 3, 0])
+    let started = palette_listing_started(PaletteState {}, ["r"])
+    let opened = palette_opened_with(started, "", "", recent)
+    t.equal(palette_chosen_name(palette_indexed(opened, ["r"], candidates)), "beta.sql")
+}
+
+fn test_the_file_the_active_tab_shows_is_not_among_the_recent_files(t: *testing.T) {
+    t.equal_slice(palette_recent_keys(["C:\\a.sql", "C:\\b.sql"], "c:/A.sql"), ["c:\\b.sql"])
+}
+
+fn test_at_most_one_hundred_files_are_listed(t: *testing.T) {
+    var entries: str[][] = []
+    for index in 0..150 {
+        entries.push(["folder", "file{index}.sql"])
+    }
+    let candidates = palette_candidates_of(entries)
+    t.equal(palette_rank_files(candidates, "", palette_no_recent()).len, 100)
+}
+
+fn test_a_leading_greater_than_or_colon_picks_the_mode(t: *testing.T) {
+    t.is_true(palette_split("orders").mode == PaletteMode.Files)
+    t.equal(palette_split("orders").rest, "orders")
+    t.is_true(palette_split(">run").mode == PaletteMode.Commands)
+    t.equal(palette_split(">run").rest, "run")
+    t.is_true(palette_split(":12").mode == PaletteMode.Line)
+    t.equal(palette_split(":12").rest, "12")
+}
+
+fn test_the_commands_follow_what_the_shell_can_do_now(t: *testing.T) {
+    let bare = rig(initial())
+    let idle = palette_commands(bare.state, ui.get(bare.state))
+    t.is_true(palette_has_title(idle, "File: New query"))
+    t.is_true(palette_has_title(idle, "View: Servers"))
+    t.is_true(palette_has_title(idle, "View: Used by"))
+    t.is_false(palette_has_title(idle, "Query: Run"))
+    t.is_false(palette_has_title(idle, "View: Move the tab left"))
+    let single = rig(editing("select 1"))
+    let one = palette_commands(single.state, ui.get(single.state))
+    t.is_true(palette_has_title(one, "Query: Run"))
+    t.is_false(palette_has_title(one, "View: Move the tab right"))
+    var two = editing("select 1")
+    two.tabs = tabs_new_query(two.tabs)
+    let pair = rig(two)
+    let both = palette_commands(pair.state, ui.get(pair.state))
+    t.is_true(palette_has_title(both, "View: Move the tab left"))
+    t.is_true(palette_has_title(both, "View: Move the tab right"))
+}
+
+fn test_a_command_shows_the_last_chord_bound_to_its_action(t: *testing.T) {
+    let r = rig(editing("select 1"))
+    let commands = palette_commands(r.state, ui.get(r.state))
+    t.equal(palette_chord_for(commands, "File: New query"), "Ctrl+N")
+    t.equal(palette_chord_for(commands, "File: Go to file…"), "Ctrl+P")
+    t.equal(palette_chord_for(commands, "File: Settings"), "Ctrl+,")
+    t.equal(palette_chord_for(commands, "View: Command palette…"), "F1")
+    t.equal(palette_chord_for(commands, "View: Servers"), "Alt+1")
+    t.equal(palette_chord_for(commands, "View: Files"), "Ctrl+Shift+E")
+    t.equal(palette_chord_for(commands, "View: Search"), "Ctrl+Shift+F")
+    t.equal(palette_chord_for(commands, "View: Source control"), "Ctrl+Shift+G")
+    t.equal(palette_chord_for(commands, "Query: Run"), "F5")
+    t.equal(palette_chord_for(commands, "View: SQL"), "")
+}
+
+fn test_every_command_title_is_an_area_a_colon_and_a_name(t: *testing.T) {
+    var two = editing("select 1")
+    two.tabs = tabs_new_query(two.tabs)
+    let r = rig(two)
+    for title in palette_titles_of(palette_commands(r.state, ui.get(r.state))) {
+        t.is_true(palette_title_area(title) != "")
+        t.is_true(palette_title_name(title) != "")
+    }
+}
+
+fn test_the_line_hint_says_what_enter_will_do(t: *testing.T) {
+    t.equal(palette_line_hint(initial(), "12"), "Open a query to go to one of its lines")
+    let s = editing("select 1")
+    t.equal(palette_line_hint(s, "12"), "Press Enter to go to line 12")
+    t.equal(palette_line_hint(s, "12:7"), "Press Enter to go to line 12, column 7")
+    t.equal(palette_line_hint(s, "x"), "Type a line number, and a column after a colon if wanted")
+    t.equal(palette_line_hint(s, ""), "Type a line number, and a column after a colon if wanted")
+}
+
+fn palette_ready_with(entries: str[][], typed: str) -> PaletteState {
+    let started = palette_listing_started(PaletteState {}, ["r"])
+    let opened = palette_opened_with(started, typed, "", palette_no_recent())
+    palette_indexed(opened, ["r"], palette_candidates_of(entries))
+}
+
+fn palette_chosen_name(p: PaletteState) -> str {
+    p.index.candidates[p.ranked[palette_selected_at(p)]].name
+}
+
+fn test_a_reindex_keeps_the_chosen_file_selected_where_it_now_ranks(t: *testing.T) {
+    let first = palette_ready_with([["src", "alpha.sql"], ["src", "beta.sql"], ["src", "gamma.sql"]], "sql")
+    let moved = palette_moved(first, 2)
+    t.equal(palette_chosen_name(moved), "gamma.sql")
+    let again = palette_indexed(moved, ["r"], palette_candidates_of([["a", "zeta.sql"], ["src", "gamma.sql"], ["src", "alpha.sql"]]))
+    t.equal(palette_chosen_name(again), "gamma.sql")
+}
+
+fn test_the_first_listing_selects_the_first_file_whatever_was_selected_before(t: *testing.T) {
+    let started = palette_listing_started(PaletteState {}, ["r"])
+    let moved = palette_moved(palette_opened_with(started, "sql", "", palette_no_recent()), 3)
+    let arrived = palette_indexed(moved, ["r"], palette_candidates_of([["src", "alpha.sql"], ["src", "beta.sql"]]))
+    t.equal(arrived.selected, -1)
+    t.equal(palette_chosen_name(arrived), "beta.sql")
+}
+
+fn test_an_entered_key_waits_for_the_index_and_typing_or_closing_drops_it(t: *testing.T) {
+    let started = palette_listing_started(PaletteState {}, ["r"])
+    let pressed = palette_entered(palette_opened_with(started, "sql", "", palette_no_recent()))
+    t.is_true(pressed.entered)
+    let arrived = palette_indexed(pressed, ["r"], palette_candidates_of([["src", "alpha.sql"]]))
+    t.is_true(arrived.entered)
+    t.is_false(palette_typed(pressed, "sq").entered)
+    t.is_false(palette_closed(pressed).entered)
+    t.is_false(palette_entry_taken(arrived).entered)
+}
+
+fn test_a_walk_begun_for_roots_that_are_walking_is_not_needed_and_other_roots_are(t: *testing.T) {
+    let begun = palette_walk_begun(PaletteState {}, ["r"])
+    t.is_true(palette_walk_running(begun, ["r"]))
+    t.is_false(palette_walk_running(begun, ["other"]))
+    t.is_false(palette_walk_running(PaletteState {}, ["r"]))
+    t.equal(begun.index.generation, 1)
+    t.equal(begun.index.listing, PaletteListing.Listing)
+}
+
+fn test_the_result_of_the_current_walk_is_taken_and_ends_the_walk(t: *testing.T) {
+    let begun = palette_walk_begun(PaletteState {}, ["r"])
+    let arrived = palette_walked(begun, ["r"], 1, palette_candidates_of([["src", "alpha.sql"]]))
+    t.equal(arrived.index.listing, PaletteListing.Ready)
+    t.equal(arrived.index.candidates.len, 1)
+    t.is_false(palette_walk_running(arrived, ["r"]))
+    t.equal(arrived.index.generation, 1)
+}
+
+fn test_the_result_of_an_overtaken_walk_is_dropped(t: *testing.T) {
+    let first = palette_walk_begun(PaletteState {}, ["a"])
+    let second = palette_walk_begun(first, ["b"])
+    t.equal(second.index.generation, 2)
+    let stale = palette_walked(second, ["a"], 1, palette_candidates_of([["src", "alpha.sql"]]))
+    t.equal(stale.index.listing, PaletteListing.Listing)
+    t.equal(stale.index.candidates.len, 0)
+    t.is_true(palette_walk_running(stale, ["b"]))
+    let again = palette_walk_begun(palette_walked(second, ["b"], 2, palette_candidates_of([["src", "beta.sql"]])), ["b"])
+    t.equal(again.index.generation, 3)
+    t.equal(again.index.listing, PaletteListing.Ready)
+    t.equal(again.index.candidates.len, 1)
+    let late = palette_walked(again, ["b"], 2, palette_candidates_of([]))
+    t.equal(late.index.candidates.len, 1)
+    t.is_true(palette_walk_running(late, ["b"]))
+}

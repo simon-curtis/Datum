@@ -1,0 +1,76 @@
+import app
+import std/ui
+
+const recents_count: i64 = 4
+
+pub struct Found {
+    pub workspace: app.Workspace = app.Workspace {}
+    pub workspace_failure: str? = none
+    pub session: app.Loaded = app.Loaded {}
+    pub session_failure: str? = none
+    pub recents: app.HistoryRecord[] = []
+    pub recents_failure: str? = none
+}
+
+pub fn startup_found(directory: str, keeper: *Keeper) -> Found {
+    var workspace_failure: str? = none
+    let workspace = app.last_workspace(directory) catch {
+        error => {
+            workspace_failure = failure_message(error)
+            app.Workspace {}
+        }
+    }
+    var session_failure: str? = none
+    let session = app.load_session(app.session_store(keeper.session)) catch {
+        error => {
+            session_failure = failure_message(error)
+            app.Loaded {}
+        }
+    }
+    var recents_failure: str? = none
+    let recents = app.latest_history(directory, recents_count) catch {
+        error => {
+            recents_failure = failure_message(error)
+            []
+        }
+    }
+    Found { workspace, workspace_failure, session, session_failure, recents, recents_failure }
+}
+
+/// Picks the problem to show when several are waiting: the connection string, then the saved servers, the appearance and the last workspace.
+pub fn startup_notice(shell: Shell, found: Found) -> str? {
+    shell.notice ?? shell.servers.failure ?? shell.settings_failure ?? found.workspace_failure
+}
+
+fn startup_shown(shell: Shell, found: Found) -> Shell {
+    var next = with_recents(with_notice(shell, startup_notice(shell, found)), found.recents)
+    if found.recents_failure != none {
+        next.status = found.recents_failure
+    }
+    next
+}
+
+pub fn startup_finished(state: ui.Signal[Shell], keeper: *Keeper, found: Found, launched: str?) {
+    if found.workspace_failure == none && (found.workspace.roots.len > 0 || found.workspace.file != none) {
+        files_install(state, found.workspace)
+    }
+    ui.update(state, fn(shell: Shell) -> Shell { startup_shown(shell, found) })
+    match found.session_failure {
+        some(message) => keeper_unreadable(state, message)
+        none => keeper_resumed(state, keeper, found.session)
+    }
+    keeper_settled(state, keeper, launched)
+}
+
+/// Points the File Explorer entries at the starting colour scheme off the window thread, and shows a notice when that fails.
+pub fn explorer_started(post: ui.Handle, state: ui.Signal[Shell], place: app.ExplorerPlace, scheme: str) {
+    let failure = explorer_icons_followed(place, scheme) ?? return
+    ui.post(post, fn() { ui.update(state, fn(shell: Shell) -> Shell { with_notice(shell, some(failure)) }) })
+}
+
+/// Loads the servers, the last workspace, the session and the recent connections off the window thread, then restores them and opens the launch path in one step on it.
+pub fn startup_run(post: ui.Handle, state: ui.Signal[Shell], keeper: *Keeper, directory: str, launched: str?) {
+    load_servers_from(post, state, directory)
+    let found = startup_found(directory, keeper)
+    ui.post(post, fn() { startup_finished(state, keeper, found, launched) })
+}

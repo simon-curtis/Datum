@@ -1,0 +1,594 @@
+import app
+import diff
+import git
+import rope
+import sql
+import std/file
+import std/filepath
+import std/text
+import std/ui
+
+const changes_title_place: i64 = 32
+const changes_loading_summary: str = "Comparing…"
+const changes_identical_summary: str = "The files are identical"
+const changes_staged_note: str = "Index"
+const changes_head_note: str = "HEAD"
+const changes_working_note: str = "Working tree"
+const changes_new_note: str = "New"
+const changes_deleted_note: str = "Deleted"
+const changes_context: i64 = 3
+const changes_fold_least: i64 = 3
+
+/// Where one side of a comparison reads its text from.
+pub enum ChangeSource {
+    Text(body: str)
+    Revision(repository: git.Repository, spec: str)
+    Disk(path: str)
+}
+
+/// One side of a comparison: the name it is shown under, the note that tells it apart, the file it stands for and where its text comes from.
+pub struct ChangeSide {
+    pub title: str
+    pub note: str? = none
+    pub path: str? = none
+    pub source: ChangeSource
+}
+
+pub struct ChangePair {
+    pub left: ChangeSide
+    pub right: ChangeSide
+}
+
+pub enum ChangeKind {
+    Same
+    Removed
+    Added
+    Changed
+}
+
+/// A line of the left side paired with a line of the right side, either of which is absent where the other side has no counterpart.
+pub struct ChangeRow {
+    pub left: i64? = none
+    pub right: i64? = none
+    pub kind: ChangeKind
+}
+
+/// The rows from `start` up to but not including `stop`.
+pub struct ChangesSpan {
+    pub start: i64 = 0
+    pub stop: i64 = 0
+}
+
+/// The runs of unchanged rows folded away: each span shows its first row as a separator and hides the rest, and `hidden` counts the rows hidden by the spans before each.
+pub struct ChangesFolds {
+    pub spans: ChangesSpan[] = []
+    pub hidden: i64[] = []
+}
+
+pub struct ChangesDiff {
+    pub left: str[]
+    pub right: str[]
+    pub left_starts: sql.State[]
+    pub right_starts: sql.State[]
+    pub rows: ChangeRow[]
+    pub hunks: i64[]
+    pub folds: ChangesSpan[] = []
+}
+
+pub enum ChangesLoad {
+    Loading
+    Ready(found: ChangesDiff)
+    Failed(problem: str)
+}
+
+/// The first line both sides of a comparison showed when they last matched, and the pixels of it scrolled out above their tops, so the side the user scrolls since leads the other.
+pub struct ChangesScroll {
+    pub line: i64 = 0
+    pub shift: f32 = 0.0
+}
+
+pub struct ChangesState {
+    pub left: ChangeSide
+    pub right: ChangeSide
+    pub title: str
+    pub dialect: sql.Dialect = sql.Dialect.TSql
+    pub load: ChangesLoad = ChangesLoad.Loading
+    pub serial: i64 = 0
+    pub scroll: *ChangesScroll = new(ChangesScroll {})
+    pub current: i64? = none
+    pub collapsed: bool = true
+    pub opened: i64[] = []
+    pub folds: ChangesFolds = ChangesFolds {}
+}
+
+/// The Changes tab: what it compares, whether it is the tab on show, and the count that tells a late answer from the current one.
+pub struct ChangesTab {
+    pub open: ChangesState? = none
+    pub shown: bool = false
+    pub serial: i64 = 0
+}
+
+fn changes_absent(path: str, note: str) -> ChangeSide {
+    ChangeSide { title: filepath.base(path), note: some(note), path: some(path), source: ChangeSource.Text("") }
+}
+
+fn changes_revision(repository: git.Repository, spec: str, path: str, note: str) -> ChangeSide {
+    ChangeSide { title: filepath.base(path), note: some(note), path: some(path), source: ChangeSource.Revision(repository, spec) }
+}
+
+fn changes_working(path: str, buffer: str?) -> ChangeSide {
+    let source = match buffer {
+        some(body) => ChangeSource.Text(body)
+        none => ChangeSource.Disk(path)
+    }
+    ChangeSide { title: filepath.base(path), note: some(changes_working_note), path: some(path), source }
+}
+
+fn changes_staged_pair(repository: git.Repository, change: git.Change) -> ChangePair {
+    let path = git.file_path(repository, change.path)
+    let base = change.original ?? change.path
+    let left = match change.status {
+        Added => changes_absent(path, changes_new_note)
+        _ => changes_revision(repository, "HEAD:{base}", git.file_path(repository, base), changes_head_note)
+    }
+    let right = match change.status {
+        Deleted => changes_absent(path, changes_deleted_note)
+        _ => changes_revision(repository, ":{change.path}", path, changes_staged_note)
+    }
+    ChangePair { left, right }
+}
+
+fn changes_unstaged_pair(repository: git.Repository, change: git.Change, buffer: str?) -> ChangePair {
+    let path = git.file_path(repository, change.path)
+    let left = match change.status {
+        Untracked => changes_absent(path, changes_new_note)
+        Added => changes_absent(path, changes_new_note)
+        _ => changes_revision(repository, ":{change.path}", path, changes_staged_note)
+    }
+    let right = match change.status {
+        Deleted => changes_absent(path, changes_deleted_note)
+        _ => changes_working(path, buffer)
+    }
+    ChangePair { left, right }
+}
+
+/// The two versions a change is shown between: HEAD and the index for a staged change, the index and the working tree for an unstaged one, with `New` and `Deleted` standing in for a side that has no file. `buffer` is the text of the working file when it is open in a tab.
+pub fn changes_pair(repository: git.Repository, change: git.Change, buffer: str?) -> ChangePair {
+    match change.area {
+        Staged => changes_staged_pair(repository, change)
+        _ => changes_unstaged_pair(repository, change, buffer)
+    }
+}
+
+fn changes_tag(side: ChangeSide, place: str?) -> str? {
+    match place {
+        some(shown) => some(app.label_tail(shown, changes_title_place))
+        none => side.note
+    }
+}
+
+/// Names the comparison after the file once, adding only what tells the sides apart.
+pub fn changes_title(left: ChangeSide, right: ChangeSide) -> str {
+    if left.title != right.title {
+        return "{left.title} ↔ {right.title}"
+    }
+    let places = app.distinguish([left.path, right.path])
+    let left_tag = changes_tag(left, places[0]) ?? return left.title
+    let right_tag = changes_tag(right, places[1]) ?? return left.title
+    "{left.title} · {left_tag} ↔ {right_tag}"
+}
+
+fn changes_same_run(count: i64, left: i64, right: i64) -> ChangeRow[] {
+    var rows: ChangeRow[] = []
+    for offset in 0..count {
+        rows.push(ChangeRow { left: some(left + offset), right: some(right + offset), kind: ChangeKind.Same })
+    }
+    rows
+}
+
+fn changes_hunk_rows(hunk: diff.Hunk) -> ChangeRow[] {
+    var rows: ChangeRow[] = []
+    let removed = hunk.before.end - hunk.before.start
+    let added = hunk.after.end - hunk.after.start
+    let paired = if removed < added { removed } else { added }
+    for offset in 0..paired {
+        rows.push(ChangeRow { left: some(hunk.before.start + offset), right: some(hunk.after.start + offset), kind: ChangeKind.Changed })
+    }
+    for offset in paired..removed {
+        rows.push(ChangeRow { left: some(hunk.before.start + offset), kind: ChangeKind.Removed })
+    }
+    for offset in paired..added {
+        rows.push(ChangeRow { right: some(hunk.after.start + offset), kind: ChangeKind.Added })
+    }
+    rows
+}
+
+/// Lines the two sides up into rows: lines both sides share, lines changed in place, and lines only one side has.
+pub fn changes_align(left: str[], right: str[]) -> ChangeRow[] {
+    let tokens = diff.input(left, right)
+    let found = diff.compute(diff.Algorithm.Histogram, tokens, some(diff.Text { before: left, after: right }))
+    var rows: ChangeRow[] = []
+    var before = 0
+    var after = 0
+    for hunk in diff.hunks(found) {
+        for row in changes_same_run(hunk.before.start - before, before, after) {
+            rows.push(row)
+        }
+        for row in changes_hunk_rows(hunk) {
+            rows.push(row)
+        }
+        before = hunk.before.end
+        after = hunk.after.end
+    }
+    for row in changes_same_run(left.len - before, before, after) {
+        rows.push(row)
+    }
+    rows
+}
+
+/// The row each run of changed rows starts at.
+pub fn changes_hunks(rows: ChangeRow[]) -> i64[] {
+    var starts: i64[] = []
+    for index, row in rows {
+        if row.kind == ChangeKind.Same {
+            continue
+        }
+        if index == 0 || rows[index - 1].kind == ChangeKind.Same {
+            starts.push(index)
+        }
+    }
+    starts
+}
+
+pub fn changes_count(rows: ChangeRow[], kind: ChangeKind) -> i64 {
+    var count = 0
+    for row in rows {
+        if row.kind == kind {
+            count += 1
+        }
+    }
+    count
+}
+
+fn changes_states(lines: str[], dialect: sql.Dialect) -> sql.State[] {
+    var starts: sql.State[] = []
+    var state = sql.State.Code
+    for line in lines {
+        starts.push(state)
+        state = sql.end_state(line, state, dialect)
+    }
+    starts
+}
+
+/// Aligns two texts line by line and lexes each line for its colours.
+pub fn changes_diffed(left: str, right: str, dialect: sql.Dialect) -> ChangesDiff {
+    let left_lines = text.lines(left)
+    let right_lines = text.lines(right)
+    let rows = changes_align(left_lines, right_lines)
+    ChangesDiff { left: left_lines, right: right_lines, left_starts: changes_states(left_lines, dialect), right_starts: changes_states(right_lines, dialect), rows, hunks: changes_hunks(rows), folds: changes_folds(rows) }
+}
+
+fn changes_run_fold(start: i64, stop: i64, total: i64) -> ChangesSpan? {
+    let first = if start == 0 { 0 } else { start + changes_context }
+    let last = if stop == total { total } else { stop - changes_context }
+    if last - first < changes_fold_least {
+        return none
+    }
+    some(ChangesSpan { start: first, stop: last })
+}
+
+/// The unchanged runs that fold, less the three rows next to each change; none when nothing changed.
+pub fn changes_folds(rows: ChangeRow[]) -> ChangesSpan[] {
+    var spans: ChangesSpan[] = []
+    if changes_hunks(rows).len == 0 {
+        return spans
+    }
+    var at = 0
+    for at < rows.len {
+        if rows[at].kind != ChangeKind.Same {
+            at += 1
+            continue
+        }
+        let start = at
+        for at < rows.len && rows[at].kind == ChangeKind.Same {
+            at += 1
+        }
+        match changes_run_fold(start, at, rows.len) {
+            some(span) => spans.push(span)
+            none => {}
+        }
+    }
+    spans
+}
+
+fn changes_has(rows: i64[], row: i64) -> bool {
+    for at in rows {
+        if at == row {
+            return true
+        }
+    }
+    false
+}
+
+fn changes_refolded(held: ChangesState) -> ChangesState {
+    var next = held
+    next.folds = ChangesFolds {}
+    if !held.collapsed {
+        return next
+    }
+    let found = match held.load {
+        Ready(found) => found
+        _ => return next
+    }
+    var total = 0
+    for span in found.folds {
+        if changes_has(held.opened, span.start) {
+            continue
+        }
+        next.folds.spans.push(span)
+        next.folds.hidden.push(total)
+        total += span.stop - span.start - 1
+    }
+    next
+}
+
+fn changes_fold_before(folds: ChangesFolds, row: i64) -> i64 {
+    var low = 0
+    var high = folds.spans.len
+    for low < high {
+        let middle = (low + high) / 2
+        if folds.spans[middle].start < row {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low - 1
+}
+
+/// Returns `true` when row `row` is folded away behind a separator.
+pub fn changes_row_hidden(folds: ChangesFolds, row: i64) -> bool {
+    let at = changes_fold_before(folds, row)
+    at >= 0 && row < folds.spans[at].stop
+}
+
+/// Returns how many rows before row `row` are folded away.
+pub fn changes_hidden_before(folds: ChangesFolds, row: i64) -> i64 {
+    let at = changes_fold_before(folds, row)
+    if at < 0 {
+        return 0
+    }
+    let span = folds.spans[at]
+    let reach = if row < span.stop { row } else { span.stop }
+    let inside = reach - span.start - 1
+    folds.hidden[at] + if inside > 0 { inside } else { 0 }
+}
+
+/// The fold whose separator is row `row`.
+pub fn changes_fold_at(folds: ChangesFolds, row: i64) -> ChangesSpan? {
+    let at = changes_fold_before(folds, row + 1)
+    if at < 0 || folds.spans[at].start != row {
+        return none
+    }
+    some(folds.spans[at])
+}
+
+fn changes_held_changed(tabs: Tabs, change: fn(ChangesState) -> ChangesState) -> Tabs {
+    let held = tabs.changes.open ?? return tabs
+    var next = tabs
+    next.changes.open = some(changes_refolded(change(held)))
+    next
+}
+
+/// Folds every unchanged run away, or shows them all.
+pub fn changes_collapse_toggled(tabs: Tabs) -> Tabs {
+    changes_held_changed(tabs, fn(held: ChangesState) -> ChangesState {
+        var next = held
+        next.collapsed = !held.collapsed
+        next.opened = []
+        next
+    })
+}
+
+/// Shows the unchanged run whose separator is row `row`.
+pub fn changes_unfolded(tabs: Tabs, row: i64) -> Tabs {
+    changes_held_changed(tabs, fn(held: ChangesState) -> ChangesState {
+        var next = held
+        next.opened = held.opened[0..]
+        next.opened.push(row)
+        next
+    })
+}
+
+struct ChangesRead {
+    body: str = ""
+    problem: str? = none
+}
+
+fn changes_disk(path: str) -> ChangesRead {
+    let opened = app.open_document(path) catch {
+        error => return ChangesRead { problem: some(failure_message(error)) }
+    }
+    ChangesRead { body: rope.to_string(opened.text) }
+}
+
+fn changes_revision_text(repository: git.Repository, spec: str) -> ChangesRead {
+    let body = git.show(repository, spec) catch {
+        error => return ChangesRead { problem: some(git.describe(error)) }
+    }
+    ChangesRead { body }
+}
+
+fn changes_read(source: ChangeSource) -> ChangesRead {
+    match source {
+        Text(body) => ChangesRead { body }
+        Revision(repository, spec) => changes_revision_text(repository, spec)
+        Disk(path) => changes_disk(path)
+    }
+}
+
+/// Reads both sides and lines them up, or names the side that could not be read.
+pub fn changes_loaded(left: ChangeSource, right: ChangeSource, dialect: sql.Dialect) -> ChangesLoad {
+    let before = changes_read(left)
+    match before.problem {
+        some(reason) => return ChangesLoad.Failed(reason)
+        none => {}
+    }
+    let after = changes_read(right)
+    match after.problem {
+        some(reason) => ChangesLoad.Failed(reason)
+        none => ChangesLoad.Ready(changes_diffed(before.body, after.body, dialect))
+    }
+}
+
+fn changes_lines_text(count: i64) -> str {
+    if count == 1 { "1 line" } else { "{count} lines" }
+}
+
+/// The toolbar's one-line account of a comparison.
+pub fn changes_summary(load: ChangesLoad) -> str {
+    match load {
+        Loading => changes_loading_summary
+        Failed(problem) => problem
+        Ready(found) => {
+            if found.hunks.len == 0 {
+                return changes_identical_summary
+            }
+            let noun = if found.hunks.len == 1 { "change" } else { "changes" }
+            let changed = changes_lines_text(changes_count(found.rows, ChangeKind.Changed))
+            let removed = changes_count(found.rows, ChangeKind.Removed)
+            let added = changes_count(found.rows, ChangeKind.Added)
+            "{found.hunks.len} {noun} · {changed} changed, {removed} removed, {added} added"
+        }
+    }
+}
+
+/// The tab showing `left` against `right`, bumping the count so an answer to an earlier comparison is ignored.
+pub fn changes_shown(tabs: Tabs, left: ChangeSide, right: ChangeSide, dialect: sql.Dialect) -> Tabs {
+    var next = tabs
+    next.changes.serial += 1
+    next.changes.shown = true
+    next.changes.open = some(ChangesState { left, right, title: changes_title(left, right), dialect, serial: next.changes.serial })
+    next
+}
+
+/// The comparison the Changes tab shows, when that tab is the one on show.
+pub fn changes_on_show(tabs: Tabs) -> ChangesState? {
+    if !tabs.changes.shown {
+        return none
+    }
+    tabs.changes.open
+}
+
+pub fn changes_selected(tabs: Tabs) -> Tabs {
+    var next = tabs
+    next.changes.shown = tabs.changes.open != none
+    next
+}
+
+pub fn changes_closed(tabs: Tabs) -> Tabs {
+    var next = tabs
+    next.changes = ChangesTab { serial: tabs.changes.serial }
+    next
+}
+
+/// Applies the answer to the comparison numbered `serial` unless a later one has replaced it.
+pub fn changes_settled(tabs: Tabs, serial: i64, load: ChangesLoad) -> Tabs {
+    var held = tabs.changes.open ?? return tabs
+    if held.serial != serial {
+        return tabs
+    }
+    held.load = load
+    var next = tabs
+    next.changes.open = some(changes_refolded(held))
+    next
+}
+
+/// Makes the change after the current one current when `forward`, else the one before, wrapping at either end; with none current yet, the first or the last.
+pub fn changes_stepped(tabs: Tabs, forward: bool) -> Tabs {
+    var held = tabs.changes.open ?? return tabs
+    let count = match held.load {
+        Ready(found) => found.hunks.len
+        _ => 0
+    }
+    if count == 0 {
+        return tabs
+    }
+    held.current = some(match held.current {
+        some(at) => if forward { (at + 1) % count } else { (at + count - 1) % count }
+        none => if forward { 0 } else { count - 1 }
+    })
+    var next = tabs
+    next.changes.open = some(held)
+    next
+}
+
+/// The dialect the tab on show lexes under; T-SQL when no tab is open.
+pub fn changes_dialect(tabs: Tabs) -> sql.Dialect {
+    if tabs.active < 0 || tabs.active >= tabs.items.len {
+        return sql.Dialect.TSql
+    }
+    tab_dialect(tabs.items[tabs.active])
+}
+
+fn changes_job(post: ui.Handle, state: ui.Signal[Shell], held: ChangesState) {
+    let load = changes_loaded(held.left.source, held.right.source, held.dialect)
+    ui.post(post, fn() {
+        ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, changes_settled(shell.tabs, held.serial, load)) })
+    })
+}
+
+/// Shows `left` against `right` in the Changes tab and reads both sides off the interface thread.
+pub fn changes_show(state: ui.Signal[Shell], left: ChangeSide, right: ChangeSide) {
+    ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, changes_shown(shell.tabs, left, right, changes_dialect(shell.tabs))) })
+    let held = ui.get(state).tabs.changes.open ?? return
+    let post = ui.get(state).host.post ?? return
+    spawn changes_job(post, state, held)
+}
+
+/// Opens the Changes tab on the versions of `change` that its area compares.
+pub fn changes_open(state: ui.Signal[Shell], repository: git.Repository, change: git.Change) {
+    let place = git.file_path(repository, change.path)
+    let pair = changes_pair(repository, change, changes_buffer(ui.get(state).tabs, place))
+    changes_show(state, pair.left, pair.right)
+}
+
+/// The text of the tab open on `place`, unsaved edits and all, when one is.
+pub fn changes_buffer(tabs: Tabs, place: str) -> str? {
+    let index = tabs_position_of(tabs, place) ?? return none
+    rope.to_string(tabs.items[index].text)
+}
+
+/// `place` as the working tree holds it, read from its open tab when it has one.
+pub fn changes_working_side(tabs: Tabs, place: str) -> ChangeSide {
+    if !file.exists(place) && tabs_position_of(tabs, place) == none {
+        return changes_absent(place, changes_deleted_note)
+    }
+    changes_working(place, changes_buffer(tabs, place))
+}
+
+/// `relative` as it stands at `revision`, the short id its note.
+pub fn changes_at(repository: git.Repository, revision: str, relative: str) -> ChangeSide {
+    changes_revision(repository, "{revision}:{relative}", git.file_path(repository, relative), git.short_id(revision))
+}
+
+pub fn changes_closed_in(state: ui.Signal[Shell]) {
+    ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, changes_closed(shell.tabs)) })
+}
+
+/// Opens `place` in a tab in place of the Changes tab when that tab compares it, so a double click on a change leaves one tab.
+pub fn changes_opened_instead(state: ui.Signal[Shell], place: str) {
+    match ui.get(state).tabs.changes.open {
+        some(held) => {
+            if held.left.path == some(place) || held.right.path == some(place) {
+                changes_closed_in(state)
+            }
+        }
+        none => {}
+    }
+    open_in_tab(state, place)
+}
+
+pub fn changes_selected_in(state: ui.Signal[Shell]) {
+    ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, changes_selected(shell.tabs)) })
+}

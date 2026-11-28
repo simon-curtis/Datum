@@ -1,0 +1,155 @@
+import std/crypto
+import std/crypto/x509
+import std/file
+import std/filepath
+import std/io
+import std/net
+import std/ssh
+import std/ssh/key
+import std/testing
+
+const test_user = "alice"
+const test_password = "correct horse"
+const retry_attempts = 50
+
+struct Credentials {
+    key_path: str
+    private: x509.PrivateKey
+    authorized: key.PublicKey
+}
+
+struct Sessions {
+    started: i64
+}
+
+struct Harness {
+    target: net.Listener
+    server: net.Listener
+    host_key: key.PublicKey
+    kill: chan[bool]
+    sessions: *Sessions
+}
+
+fn ssl_request() -> u8[] {
+    [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]
+}
+
+fn answer_ssl_request(h: net.ConnHandle) {
+    using socket = net.adopt(h)
+    let reader = io.reader(net.stream(socket))
+    io.read_exact(reader, ssl_request().len) or return
+    net.write_all(socket, [u8('N')]) or return
+    let buffer = io.buffer(1024)
+    for {
+        let count = io.read_some(reader, buffer) or return
+        if count == 0 {
+            return
+        }
+        net.write_all(socket, buffer[..count]) or return
+    }
+}
+
+fn answer_ssl_requests(listener: net.ListenerHandle) {
+    for {
+        let accepted = net.accept_handle(listener) catch {
+            e => return
+        }
+        spawn answer_ssl_request(accepted)
+    }
+}
+
+fn forwarding_only(inc: ssh.Incoming) {
+    if inc.kind == "direct-tcpip" {
+        ssh.serve_direct_tcpip(inc)
+        return
+    }
+    ssh.reject(inc, ssh.open_administratively_prohibited, "forwarding only")
+}
+
+fn signal_end(h: *ssh.ConnectionHandle, ended: chan[bool]) {
+    ssh.wait_on(h)
+    ended <- true
+}
+
+fn serve_killable(h: net.ConnHandle, config: ssh.ServerConfig, kill: chan[bool], sessions: *Sessions) {
+    using tcp = net.adopt(h)
+    using conn = ssh.serve_stream(net.stream_on(h), config) or return
+    sessions.started += 1
+    let ended = chan[bool](1)
+    spawn signal_end(conn.handle, ended)
+    select {
+        <-ended => {}
+        <-kill => {}
+    }
+}
+
+fn serve_connections(listener: net.ListenerHandle, config: ssh.ServerConfig, kill: chan[bool], sessions: *Sessions) {
+    for {
+        let accepted = net.accept_handle(listener) catch {
+            e => return
+        }
+        spawn serve_killable(accepted, config, kill, sessions)
+    }
+}
+
+fn server_auth(authorized: key.PublicKey) -> ssh.ServerAuth {
+    ssh.ServerAuth {
+        methods: ["password", "publickey"]
+        password: fn(user, password) { user == test_user && password == test_password }
+        public_key: fn(user, offered) { user == test_user && key.equal(offered, authorized) }
+    }
+}
+
+fn host_signer() -> key.Signer {
+    key.signer(x509.PrivateKey.Ed25519(crypto.random(32))) or panic("host key")
+}
+
+fn harness(authorized: key.PublicKey) -> Harness {
+    using target = net.listen("127.0.0.1", 0) or panic("target listener")
+    spawn answer_ssl_requests(target.handle)
+    let signer = host_signer()
+    let config = ssh.ServerConfig { host_keys: [signer], auth: server_auth(authorized), channels: forwarding_only }
+    let kill = chan[bool](1)
+    let sessions = new(Sessions { started: 0 })
+    using server = net.listen("127.0.0.1", 0) or panic("server listener")
+    spawn serve_connections(server.handle, config, kill, sessions)
+    Harness { target, server, host_key: signer.public, kill, sessions }
+}
+
+fn ssh_port(h: Harness) -> i64 {
+    h.server.handle.addr.port
+}
+
+fn target_port(h: Harness) -> i64 {
+    h.target.handle.addr.port
+}
+
+fn workspace(t: *testing.T) -> str {
+    file.temp_dir("auth") catch { e => t.unexpected(e, "") }
+}
+
+fn make_credentials(t: *testing.T, folder: str) -> Credentials {
+    let private = x509.PrivateKey.Ed25519(crypto.random(32))
+    let pem = x509.private_key_pem(private) catch { e => t.unexpected(e, "") }
+    let key_path = filepath.join([folder, "id_ed25519"])
+    file.write_text(key_path, pem) catch { e => t.fatal("{key_path} was not written: {e}") }
+    let authorized = key.public_of(private) or panic("public key")
+    Credentials { key_path, private, authorized }
+}
+
+fn jump_to(h: Harness, folder: str, sign: Sign) -> Jump {
+    Jump { host: "127.0.0.1", port: ssh_port(h), user: test_user, sign, known_hosts: filepath.join([folder, "known_hosts"]) }
+}
+
+fn answers_postgres(port: i64) -> u8 {
+    using socket = net.dial("127.0.0.1", port) or return 0
+    net.write_all(socket, ssl_request()) or return 0
+    let reader = io.reader(net.stream(socket))
+    let answer = io.read_exact(reader, 1) or return 0
+    answer[0]
+}
+
+fn failure_text(jump: Jump, host: str, port: i64) -> str {
+    using tunnel = open(jump, host, port) catch { e => return describe(e) }
+    ""
+}

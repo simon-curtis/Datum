@@ -1,0 +1,477 @@
+import std/filepath
+import std/slices
+import std/text
+import std/unicode
+
+pub const palette_commands_prefix: str = ">"
+pub const palette_line_prefix: str = ":"
+const palette_files_shown: i64 = 100
+
+pub enum PaletteMode {
+    Files
+    Commands
+    Line
+}
+
+pub enum PaletteListing {
+    Idle
+    Listing
+    Ready
+}
+
+pub struct PaletteSplit {
+    pub mode: PaletteMode
+    pub rest: str
+}
+
+pub struct PaletteLine {
+    pub line: i64
+    pub column: i64
+}
+
+pub struct PaletteCandidate {
+    pub path: str
+    pub name: str
+    pub folder: str
+    pub haystack: str
+    pub lower_name: str
+    pub key: str
+}
+
+pub struct PaletteIndex {
+    pub roots: str[] = []
+    pub listing: PaletteListing = PaletteListing.Idle
+    pub candidates: PaletteCandidate[] = []
+    pub generation: i64 = 0
+    pub walking: bool = false
+}
+
+pub struct PaletteState {
+    pub open: bool = false
+    pub query: str = ""
+    pub selected: i64 = -1
+    pub restore: str = ""
+    pub settling: bool = false
+    pub entered: bool = false
+    pub index: PaletteIndex = PaletteIndex {}
+    pub recent: str[] = []
+    pub ranked: i64[] = []
+}
+
+pub fn palette_with(shell: Shell, palette: PaletteState) -> Shell {
+    var next = shell
+    next.palette = palette
+    next
+}
+
+pub fn palette_split(typed: str) -> PaletteSplit {
+    if text.starts_with(typed, palette_commands_prefix) {
+        return PaletteSplit { mode: PaletteMode.Commands, rest: typed[palette_commands_prefix.len..] }
+    }
+    if text.starts_with(typed, palette_line_prefix) {
+        return PaletteSplit { mode: PaletteMode.Line, rest: typed[palette_line_prefix.len..] }
+    }
+    PaletteSplit { mode: PaletteMode.Files, rest: typed }
+}
+
+fn palette_words(query: str) -> str[] {
+    text.fields(unicode.lower(query))
+}
+
+fn palette_has_all(haystack: str, words: str[]) -> bool {
+    for word in words {
+        if !text.contains(haystack, word) {
+            return false
+        }
+    }
+    true
+}
+
+fn palette_part_starts(name: str, word: str) -> bool {
+    var start = 0
+    var at = 0
+    for code in name {
+        if !unicode.is_alphanumeric(code) {
+            if text.starts_with(name[start..at], word) {
+                return true
+            }
+            start = at + text.char_len(code)
+        }
+        at += text.char_len(code)
+    }
+    text.starts_with(name[start..], word)
+}
+
+struct PaletteTitleRank {
+    outside: i64
+    late: i64
+    index: i64
+}
+
+fn palette_title_name(title: str) -> str {
+    let at = text.index(title, ": ")
+    if at < 0 {
+        return title
+    }
+    title[at + 2..]
+}
+
+fn palette_rank_before(palette_title_rank: PaletteTitleRank, rank: PaletteTitleRank) -> bool {
+    if palette_title_rank.outside != rank.outside {
+        return palette_title_rank.outside < rank.outside
+    }
+    if palette_title_rank.late != rank.late {
+        return palette_title_rank.late < rank.late
+    }
+    palette_title_rank.index < rank.index
+}
+
+pub fn palette_rank_titles(titles: str[], query: str) -> i64[] {
+    let words = palette_words(query)
+    var matched: PaletteTitleRank[] = []
+    for index, title in titles {
+        let lowered = unicode.lower(title)
+        if !palette_has_all(lowered, words) {
+            continue
+        }
+        let name = palette_title_name(lowered)
+        let outside = if palette_has_all(name, words) { 0 } else { 1 }
+        let late = if words.len == 0 || palette_part_starts(name, words[0]) { 0 } else { 1 }
+        matched.push(PaletteTitleRank { outside, late, index })
+    }
+    slices.sort_by(mut matched, palette_rank_before)
+    var order: i64[] = []
+    for entry in matched {
+        order.push(entry.index)
+    }
+    order
+}
+
+fn palette_positive(part: str) -> i64? {
+    let trimmed = text.trim(part)
+    if trimmed.len == 0 || !text.is_digits(trimmed) {
+        return none
+    }
+    let value = text.parse_int(trimmed) catch {
+        error => return none
+    }
+    if value <= 0 {
+        return none
+    }
+    some(value)
+}
+
+fn palette_line_split(typed: str) -> str[] {
+    for at in 0..typed.len {
+        if typed[at] == ':' || typed[at] == ',' {
+            return [typed[..at], typed[at + 1..]]
+        }
+    }
+    [typed]
+}
+
+pub fn palette_line_target(typed: str) -> PaletteLine? {
+    let parts = palette_line_split(text.trim(typed))
+    let line = palette_positive(parts[0]) ?? return none
+    if parts.len == 1 || text.trim(parts[1]).len == 0 {
+        return some(PaletteLine { line, column: 1 })
+    }
+    let column = palette_positive(parts[1]) ?? return none
+    some(PaletteLine { line, column })
+}
+
+fn palette_key_label(key: str) -> str {
+    match key {
+        "pageup" => return "PgUp"
+        "pagedown" => return "PgDn"
+        "escape" => return "Esc"
+        _ => {}
+    }
+    let first = text.chars(key)
+    if first.len == 1 {
+        return unicode.upper(key)
+    }
+    if text.starts_with(key, "f") && text.is_digits(key[1..]) && key.len > 1 {
+        return unicode.upper(key)
+    }
+    "{unicode.upper(first[0])}{key[first[0].len..]}"
+}
+
+pub struct ChordStep {
+    pub control: bool
+    pub shift: bool
+    pub alt: bool
+    pub win: bool
+    pub key: str
+}
+
+/// Splits one keystroke of a chord, such as `ctrl-shift-p`, into the modifiers held and the key.
+pub fn chord_step_of(step: str) -> ChordStep {
+    var held = ChordStep { control: false, shift: false, alt: false, win: false, key: step }
+    for {
+        if text.starts_with(held.key, "ctrl-") {
+            held.control = true
+            held.key = held.key[5..]
+        } else if text.starts_with(held.key, "shift-") {
+            held.shift = true
+            held.key = held.key[6..]
+        } else if text.starts_with(held.key, "alt-") {
+            held.alt = true
+            held.key = held.key[4..]
+        } else if text.starts_with(held.key, "cmd-") {
+            held.win = true
+            held.key = held.key[4..]
+        } else if text.starts_with(held.key, "win-") {
+            held.win = true
+            held.key = held.key[4..]
+        } else {
+            break
+        }
+    }
+    held
+}
+
+fn palette_step_text(step: str) -> str {
+    let held = chord_step_of(step)
+    var parts: str[] = []
+    if held.control {
+        parts.push("Ctrl")
+    }
+    if held.shift {
+        parts.push("Shift")
+    }
+    if held.alt {
+        parts.push("Alt")
+    }
+    if held.win {
+        parts.push("Win")
+    }
+    parts.push(palette_key_label(held.key))
+    text.join(parts, "+")
+}
+
+pub fn palette_chord_text(keys: str) -> str {
+    var steps: str[] = []
+    for step in text.split_str(keys, " ") {
+        steps.push(palette_step_text(step))
+    }
+    text.join(steps, " ")
+}
+
+fn palette_path_key(path: str) -> str {
+    unicode.lower(filepath.clean(path))
+}
+
+pub fn palette_candidate(path: str, name: str, folder: str) -> PaletteCandidate {
+    let lower_name = unicode.lower(name)
+    let haystack = "{unicode.lower(folder)}\\{lower_name}"
+    PaletteCandidate { path, name, folder, haystack, lower_name, key: palette_path_key(path) }
+}
+
+/// The files opened most recently first, as candidates' keys, leaving out the one the active tab shows.
+pub fn palette_recent_keys(recent_files: str[], showing: str?) -> str[] {
+    let skipped = match showing {
+        some(path) => palette_path_key(path)
+        none => ""
+    }
+    var keys: str[] = []
+    for path in recent_files {
+        let key = palette_path_key(path)
+        if key != skipped {
+            keys.push(key)
+        }
+    }
+    keys
+}
+
+struct PaletteFileRank {
+    recency: i64
+    outside: i64
+    length: i64
+    index: i64
+}
+
+fn palette_file_before(palette_file_rank: PaletteFileRank, rank: PaletteFileRank) -> bool {
+    if palette_file_rank.recency != rank.recency {
+        return palette_file_rank.recency < rank.recency
+    }
+    if palette_file_rank.outside != rank.outside {
+        return palette_file_rank.outside < rank.outside
+    }
+    if palette_file_rank.length != rank.length {
+        return palette_file_rank.length < rank.length
+    }
+    palette_file_rank.index < rank.index
+}
+
+pub fn palette_rank_files(candidates: PaletteCandidate[], query: str, recent: str[]) -> i64[] {
+    let words = palette_words(query)
+    let recency_of: [str: i64] = [:]
+    for position, key in recent {
+        recency_of[key] = position
+    }
+    var matched: PaletteFileRank[] = []
+    for index, candidate in candidates {
+        if !palette_has_all(candidate.haystack, words) {
+            continue
+        }
+        let named = words.len > 0 && text.contains(candidate.lower_name, words[words.len - 1])
+        let outside = if named { 0 } else { 1 }
+        let recency = recency_of[candidate.key] ?? recent.len
+        matched.push(PaletteFileRank { recency, outside, length: candidate.haystack.len, index })
+    }
+    slices.sort_by(mut matched, palette_file_before)
+    var order: i64[] = []
+    for entry in matched {
+        if order.len < palette_files_shown {
+            order.push(entry.index)
+        }
+    }
+    order
+}
+
+pub fn palette_reranked(palette: PaletteState) -> PaletteState {
+    var next = palette
+    let split = palette_split(palette.query)
+    match split.mode {
+        Files => {
+            next.ranked = palette_rank_files(palette.index.candidates, split.rest, palette.recent)
+        }
+        _ => {
+            next.ranked = []
+        }
+    }
+    next
+}
+
+pub fn palette_opened_with(palette: PaletteState, typed: str, restore: str, recent: str[]) -> PaletteState {
+    var next = palette
+    next.open = true
+    next.recent = recent
+    next.query = typed
+    next.selected = -1
+    next.entered = false
+    next.settling = typed.len > 0
+    if !palette.open {
+        next.restore = restore
+    }
+    palette_reranked(next)
+}
+
+pub fn palette_typed(palette: PaletteState, typed: str) -> PaletteState {
+    var next = palette
+    next.query = typed
+    next.selected = -1
+    next.entered = false
+    palette_reranked(next)
+}
+
+pub fn palette_moved(palette: PaletteState, index: i64) -> PaletteState {
+    var next = palette
+    next.selected = index
+    next
+}
+
+pub fn palette_settled(palette: PaletteState) -> PaletteState {
+    var next = palette
+    next.settling = false
+    next
+}
+
+pub fn palette_closed(palette: PaletteState) -> PaletteState {
+    var next = palette
+    next.open = false
+    next.query = ""
+    next.selected = -1
+    next.settling = false
+    next.entered = false
+    next.ranked = []
+    next
+}
+
+pub fn palette_same_roots(left: str[], right: str[]) -> bool {
+    if left.len != right.len {
+        return false
+    }
+    for index, path in left {
+        if path != right[index] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn palette_listing_started(palette: PaletteState, roots: str[]) -> PaletteState {
+    var next = palette
+    next.index = PaletteIndex { roots, listing: PaletteListing.Listing, generation: palette.index.generation, walking: palette.index.walking }
+    palette_reranked(next)
+}
+
+pub fn palette_walk_running(palette: PaletteState, roots: str[]) -> bool {
+    palette.index.walking && palette_same_roots(palette.index.roots, roots)
+}
+
+/// Starts a new generation of the file walk. A walk still running for other roots, or an earlier one, is left to finish and its result dropped.
+pub fn palette_walk_begun(palette: PaletteState, roots: str[]) -> PaletteState {
+    var next = palette
+    if !palette_same_roots(palette.index.roots, roots) || palette.index.listing == PaletteListing.Idle {
+        next = palette_listing_started(palette, roots)
+    }
+    next.index.generation = palette.index.generation + 1
+    next.index.walking = true
+    next
+}
+
+/// Takes the result of the walk of the given generation, and drops one that a later walk has overtaken.
+pub fn palette_walked(palette: PaletteState, roots: str[], generation: i64, candidates: PaletteCandidate[]) -> PaletteState {
+    if generation != palette.index.generation {
+        return palette
+    }
+    palette_indexed(palette, roots, candidates)
+}
+
+/// Returns the position of the row a file list has selected, the first when none was chosen.
+pub fn palette_selected_at(palette: PaletteState) -> i64 {
+    if palette.selected >= 0 && palette.selected < palette.ranked.len {
+        return palette.selected
+    }
+    0
+}
+
+/// Notes that Enter was pressed while the files were still being listed, so the first row is chosen when they arrive.
+pub fn palette_entered(palette: PaletteState) -> PaletteState {
+    var next = palette
+    next.entered = true
+    next
+}
+
+/// Returns the state once the entered key has been taken up.
+pub fn palette_entry_taken(palette: PaletteState) -> PaletteState {
+    var next = palette
+    next.entered = false
+    next
+}
+
+pub fn palette_indexed(palette: PaletteState, roots: str[], candidates: PaletteCandidate[]) -> PaletteState {
+    if !palette_same_roots(palette.index.roots, roots) {
+        return palette
+    }
+    var kept = ""
+    if palette.index.listing == PaletteListing.Ready && palette.ranked.len > 0 {
+        let chosen = palette.ranked[palette_selected_at(palette)]
+        kept = palette.index.candidates[chosen].path
+    }
+    var arrived = palette
+    arrived.index = PaletteIndex { roots, listing: PaletteListing.Ready, candidates, generation: palette.index.generation, walking: false }
+    arrived.selected = -1
+    var next = palette_reranked(arrived)
+    if kept != "" {
+        for position, index in next.ranked {
+            if next.index.candidates[index].path == kept {
+                next.selected = position
+                break
+            }
+        }
+    }
+    next
+}

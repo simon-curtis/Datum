@@ -1,0 +1,222 @@
+import core
+import std/sql
+import std/testing
+
+fn attached(output: *core.Output) -> *State {
+    let state = new_state(false)
+    state.output = output
+    state.batch = Batch { text: "", line: 100, repeat: 1 }
+    state
+}
+
+fn diagnostic_of(level: sql.Level, code: str, message: str, class: i64, line: i64) -> sql.Diagnostic {
+    sql.Diagnostic { level, code, message, class, line }
+}
+
+fn address_or_fail(t: *testing.T, server: str) -> Address {
+    address_of(server) catch {
+        e => t.must(e, Address { host: "", port: -1 })
+    }
+}
+
+fn address_failure(server: str) -> str {
+    var reason = ""
+    address_of(server) catch {
+        e => {
+            reason = describe_session_error(e)
+            return reason
+        }
+    }
+    reason
+}
+
+fn test_server_names_split_into_host_and_port(t: *testing.T) {
+    let plain = address_or_fail(t, "db.internal")
+    t.equal(plain.host, "db.internal")
+    t.equal(plain.port, 0)
+    let ported = address_or_fail(t, "db.internal,1434")
+    t.equal(ported.host, "db.internal")
+    t.equal(ported.port, 1434)
+    let named = address_or_fail(t, "localhost\\SQL2022")
+    t.equal(named.host, "localhost\\SQL2022")
+    t.equal(named.port, 0)
+    let prefixed = address_or_fail(t, "tcp:db , 1500")
+    t.equal(prefixed.host, "db")
+    t.equal(prefixed.port, 1500)
+    t.contains(address_failure("db,many"), "not a number")
+    t.contains(address_failure("db,70000"), "outside 1 to 65535")
+}
+
+fn test_messages_take_file_lines_unless_a_procedure_raised_them(t: *testing.T) {
+    let output = core.new_output()
+    defer core.release_output(output)
+    let state = attached(output)
+    session_notice(state, sql.Notice.Message(diagnostic_of(sql.Level.Info, "0", "hello", 0, 2)))
+    var raised = diagnostic_of(sql.Level.Failure, "50000", "in procedure", 16, 3)
+    raised.procedure = "dbo.Load"
+    session_notice(state, sql.Notice.Message(raised))
+    session_notice(state, sql.Notice.Message(diagnostic_of(sql.Level.Failure, "8134", "divide", 16, 0)))
+    let expected = [
+        core.Entry.Message(101, none, "0", 0, "hello")
+        core.Entry.Message(none, "dbo.Load", "50000", 16, "in procedure")
+        core.Entry.Message(none, none, "8134", 16, "divide")
+    ]
+    t.equal_slice(entries_of(output), expected)
+}
+
+fn test_a_database_change_sets_the_run_database_and_leaves_the_message_alone_in_the_log(t: *testing.T) {
+    let output = core.new_output()
+    defer core.release_output(output)
+    let state = attached(output)
+    state.database = "master"
+    session_notice(state, sql.Notice.Setting("database", "tempdb"))
+    session_notice(state, sql.Notice.Setting("language", "us_english"))
+    t.equal(state.database, "tempdb")
+    t.equal(core.with_log(output, core.log_summary).database, "tempdb")
+    session_notice(state, sql.Notice.Message(diagnostic_of(sql.Level.Info, "5701", "Changed database context to 'tempdb'.", 0, 1)))
+    t.equal_slice(entries_of(output), [core.Entry.Message(100, none, "5701", 0, "Changed database context to 'tempdb'.")])
+}
+
+fn test_settings_outside_a_run_only_update_the_session(t: *testing.T) {
+    let state = new_state(false)
+    session_notice(state, sql.Notice.Setting("database", "tempdb"))
+    t.equal(state.database, "tempdb")
+}
+
+fn test_a_fatal_message_marks_the_connection_lost(t: *testing.T) {
+    let output = core.new_output()
+    defer core.release_output(output)
+    let state = attached(output)
+    t.is_false(state.fatal)
+    session_notice(state, sql.Notice.Message(diagnostic_of(sql.Level.Failure, "8134", "divide", 16, 1)))
+    t.is_false(state.fatal)
+    session_notice(state, sql.Notice.Message(diagnostic_of(sql.Level.Fatal, "596", "gone", 21, 1)))
+    t.is_true(state.fatal)
+    t.equal(core.describe_sql_error(sql.Error.Closed), "the connection is closed")
+    match stopped(state, sql.Error.Server([])) {
+        some(outcome) => t.equal(outcome, core.Outcome.Lost("the server closed the connection"))
+        none => t.fatal("a fatal error ends the run")
+    }
+}
+
+fn test_errors_end_a_run_only_when_the_connection_or_the_call_is_gone(t: *testing.T) {
+    let state = new_state(false)
+    state.batch = Batch { text: "", line: 7, repeat: 1 }
+    t.is_none(stopped(state, sql.Error.Server([])))
+    match stopped(state, sql.Error.Cancelled) {
+        some(outcome) => t.equal(outcome, core.Outcome.Cancelled(7))
+        none => t.fatal("a cancel ends the run")
+    }
+    match stopped(state, sql.Error.Closed) {
+        some(outcome) => t.equal(outcome, core.Outcome.Lost("the connection is closed"))
+        none => t.fatal("a closed connection ends the run")
+    }
+}
+
+fn test_performed_statements_note_messages_and_count_errors(t: *testing.T) {
+    var notes: str[] = []
+    let state = new_state(false)
+    state.noting = true
+    state.note = fn(line: str) { notes.push(line) }
+    var failure = diagnostic_of(sql.Level.Failure, "8134", "Divide by zero error encountered.", 16, 1)
+    failure.state = 1
+    session_notice(state, sql.Notice.Message(diagnostic_of(sql.Level.Info, "0", "a", 0, 1)))
+    session_notice(state, sql.Notice.Message(failure))
+    t.equal(state.errors, u32(1))
+    t.equal_slice(notes, ["a", "Msg 8134, Level 16, State 1: Divide by zero error encountered."])
+}
+
+fn columns_of(names: str[]) -> sql.Column[] {
+    var columns: sql.Column[] = []
+    for name in names {
+        columns.push(sql.Column { name, kind: "int" })
+    }
+    columns
+}
+
+fn test_events_become_result_sets_rows_and_affected_counts(t: *testing.T) {
+    let output = core.new_output()
+    defer core.release_output(output)
+    let state = attached(output)
+    let writer = core.new_writer(output)
+    t.is_true(stream_event(state, writer, sql.Event.Columns(columns_of(["a"]))))
+    t.is_true(stream_event(state, writer, sql.Event.Row([sql.Value.Int(1)])))
+    t.is_true(stream_event(state, writer, sql.Event.Row([sql.Value.Null])))
+    t.is_true(stream_event(state, writer, sql.Event.Done(2)))
+    t.is_true(stream_event(state, writer, sql.Event.Done(0)))
+    t.is_true(stream_event(state, writer, sql.Event.Done(none)))
+    t.is_true(stream_event(state, writer, sql.Event.Done(5)))
+    let expected = [core.Entry.Rows(2), core.Entry.Affected(0), core.Entry.Affected(5)]
+    t.equal_slice(entries_of(output), expected)
+    let results = core.results_of(output)
+    t.equal(results.len, 1)
+    t.equal(core.result_len(results[0].set), 2)
+    t.is_true(core.result_is_complete(results[0].set))
+}
+
+fn test_a_run_stops_streaming_once_the_output_fails(t: *testing.T) {
+    let output = core.new_output()
+    defer core.release_output(output)
+    let state = attached(output)
+    let writer = core.new_writer(output)
+    t.is_true(stream_event(state, writer, sql.Event.Columns(columns_of(["a"]))))
+    state.lost = "the output is gone"
+    t.is_false(stream_event(state, writer, sql.Event.Row([sql.Value.Int(1)])))
+    core.writer_close(writer) or 0
+}
+
+fn test_read_only_sessions_refuse_the_first_unsafe_batch_at_its_line(t: *testing.T) {
+    let batches = [batch_of("SELECT 1", 1), batch_of("SELECT 1\nCREATE TABLE tempdb.dbo.t (a int)", 3)]
+    match refused(batches) {
+        some(entry) => match entry {
+            Message(line, procedure, code, class, reason) => {
+                t.equal(line, 4)
+                t.is_none(procedure)
+                t.equal(code, "50000")
+                t.equal(class, u8(16))
+                t.contains(reason, "read only")
+            }
+            _ => t.fatal("a refusal is a message")
+        }
+        none => t.fatal("the second batch writes")
+    }
+    t.is_none(refused([batch_of("SELECT 1", 1)]))
+}
+
+fn test_a_result_set_a_failing_statement_began_still_records_its_rows(t: *testing.T) {
+    let output = core.new_output()
+    defer core.release_output(output)
+    let state = attached(output)
+    let writer = core.new_writer(output)
+    t.is_true(stream_event(state, writer, sql.Event.Columns(columns_of(["x"]))))
+    session_notice(state, sql.Notice.Message(diagnostic_of(sql.Level.Failure, "8134", "divide", 16, 1)))
+    t.is_true(stream_event(state, writer, sql.Event.Done(none)))
+    t.is_true(stream_event(state, writer, sql.Event.Columns(columns_of(["y"]))))
+    t.is_true(stream_event(state, writer, sql.Event.Row([sql.Value.Int(2)])))
+    t.is_true(stream_event(state, writer, sql.Event.Done(1)))
+    t.equal(core.results_of(output).len, 2)
+    t.equal(rows_entries(output), 2)
+}
+
+fn test_a_result_set_still_open_when_the_batch_fails_records_its_rows(t: *testing.T) {
+    let output = core.new_output()
+    defer core.release_output(output)
+    let state = attached(output)
+    let writer = core.new_writer(output)
+    t.is_true(stream_event(state, writer, sql.Event.Columns(columns_of(["x"]))))
+    t.is_true(stream_event(state, writer, sql.Event.Row([sql.Value.Int(1)])))
+    close_open_rows(state, writer)
+    t.equal(core.results_of(output).len, 1)
+    t.equal_slice(entries_of(output), [core.Entry.Rows(1)])
+}
+
+fn rows_entries(output: *core.Output) -> i64 {
+    var count = 0
+    for entry in entries_of(output) {
+        match entry {
+            Rows(_) => { count += 1 }
+            _ => {}
+        }
+    }
+    count
+}

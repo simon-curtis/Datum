@@ -1,0 +1,166 @@
+import editor
+import profiles
+import std/testing
+import std/ui
+import std/ui/platform
+
+const format_unformatted: str = "select a,b from t where a=1\r\n"
+const format_formatted: str = "SELECT\r\n    a,\r\n    b\r\nFROM\r\n    t\r\nWHERE\r\n    a = 1\r\n"
+
+fn format_settled(r: Rig, want: str) -> bool {
+    engine_eventually(r, fn() -> bool { ed_body(r) == want })
+}
+
+fn format_selected_text(r: Rig) -> str {
+    let tab = ed_tab(r)
+    let chosen = tab_offsets_of(tab, ui.text_area_selection(r.cx, editor_key(1)))
+    tab_slice(tab, selection_start(chosen), selection_end(chosen))
+}
+
+fn test_the_palette_lists_format_and_the_selection_commands_with_their_chords(t: *testing.T) {
+    let r = commands_open("select 1")
+    let commands = palette_commands(r.state, ui.get(r.state))
+    t.equal(palette_chord_for(commands, "Edit: Format SQL"), "Shift+Alt+F")
+    t.equal(palette_chord_for(commands, "Edit: Expand selection"), "Shift+Alt+Right")
+    t.equal(palette_chord_for(commands, "Edit: Shrink selection"), "Shift+Alt+Left")
+}
+
+fn test_format_breaks_the_script_into_clauses_and_keeps_the_line_ending(t: *testing.T) {
+    let r = commands_open(format_unformatted)
+    commands_invoked(r, "Edit: Format SQL")
+    t.is_true(format_settled(r, format_formatted))
+    t.is_true(ed_tab(r).dirty)
+}
+
+fn test_format_is_one_undo_step_that_redoes(t: *testing.T) {
+    let r = commands_open(format_unformatted)
+    commands_invoked(r, "Edit: Format SQL")
+    t.is_true(format_settled(r, format_formatted))
+    ui.set_focus(r.cx, editor_key(1))
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), format_unformatted)
+    ed_ctrl(r, "y")
+    t.equal(ed_body(r), format_formatted)
+}
+
+fn test_format_leaves_the_caret_after_the_formatted_text(t: *testing.T) {
+    let r = commands_open("select 1")
+    commands_invoked(r, "Edit: Format SQL")
+    t.is_true(format_settled(r, "SELECT\r\n    1"))
+    t.equal(ed_caret(r).line, 1)
+    t.equal(ed_caret(r).column, 5)
+}
+
+fn test_format_with_a_selection_formats_only_the_selection(t: *testing.T) {
+    let r = commands_open("select 1\r\nselect   a,b from t\r\nselect 3")
+    commands_select(r, ui.TextPosition { line: 1, column: 0 }, ui.TextPosition { line: 1, column: 19 })
+    commands_invoked(r, "Edit: Format SQL")
+    t.is_true(format_settled(r, "select 1\r\nSELECT\r\n    a,\r\n    b\r\nFROM\r\n    t\r\nselect 3"))
+}
+
+fn test_format_of_a_formatted_script_changes_nothing(t: *testing.T) {
+    let r = commands_open(format_formatted)
+    commands_invoked(r, "Edit: Format SQL")
+    t.is_true(engine_eventually(r, fn() -> bool { true }))
+    t.equal(ed_body(r), format_formatted)
+    t.is_false(ed_tab(r).dirty)
+}
+
+fn test_format_keeps_the_go_lines_of_a_sql_server_script(t: *testing.T) {
+    let r = commands_open("select 1\r\ngo\r\nselect   2\r\n")
+    commands_invoked(r, "Edit: Format SQL")
+    t.is_true(format_settled(r, "SELECT\r\n    1\r\ngo\r\nSELECT\r\n    2\r\n"))
+}
+
+fn test_format_follows_the_dialect_of_the_tab_and_keeps_dollar_bodies(t: *testing.T) {
+    let seen = chan[EngineWork](1)
+    let r = commands_rig("select a,b from t;\ndo $$ begin  perform 1; end $$;", profiles.Kind.Postgres, seen)
+    commands_invoked(r, "Edit: Format SQL")
+    t.is_true(format_settled(r, "SELECT\r\n    a,\r\n    b\r\nFROM\r\n    t;\r\n\r\nDO $$ begin  perform 1; end $$;"))
+}
+
+fn test_a_script_edited_while_it_is_formatted_is_left_as_it_is(t: *testing.T) {
+    let r = commands_open("select 1")
+    let tab = ed_tab(r)
+    format_planned(r.state, tab.id, tab.revision + 1, 1, [], tab, 0)
+    t.equal(commands_notice(r), format_changed_notice)
+    t.equal(ed_body(r), "select 1")
+}
+
+const expand_script: str = "select * from core.Orders o where 1 = 1"
+
+fn expand_opened() -> Rig {
+    let r = commands_open(expand_script)
+    commands_select(r, ui.TextPosition { line: 0, column: 19 }, ui.TextPosition { line: 0, column: 19 })
+    r
+}
+
+fn expand_reached(r: Rig, want: str) -> bool {
+    commands_invoked(r, "Edit: Expand selection")
+    engine_eventually(r, fn() -> bool { format_selected_text(r) == want })
+}
+
+fn test_expand_widens_a_caret_through_its_name_its_reference_and_its_statement(t: *testing.T) {
+    let r = expand_opened()
+    t.is_true(expand_reached(r, "Orders"))
+    t.is_true(expand_reached(r, "core.Orders"))
+    t.is_true(expand_reached(r, "core.Orders o"))
+    t.is_true(expand_reached(r, expand_script))
+}
+
+fn test_shrink_walks_back_down_the_widenings_to_the_caret(t: *testing.T) {
+    let r = expand_opened()
+    t.is_true(expand_reached(r, "Orders"))
+    t.is_true(expand_reached(r, "core.Orders"))
+    t.is_true(expand_reached(r, "core.Orders o"))
+    commands_invoked(r, "Edit: Shrink selection")
+    t.equal(format_selected_text(r), "core.Orders")
+    commands_invoked(r, "Edit: Shrink selection")
+    t.equal(format_selected_text(r), "Orders")
+    commands_invoked(r, "Edit: Shrink selection")
+    t.equal(format_selected_text(r), "")
+    t.equal(ed_caret(r).column, 19)
+    commands_invoked(r, "Edit: Shrink selection")
+    t.equal(ed_caret(r).column, 19)
+}
+
+fn test_shrink_after_the_selection_moved_does_nothing(t: *testing.T) {
+    let r = expand_opened()
+    t.is_true(expand_reached(r, "Orders"))
+    t.is_true(expand_reached(r, "core.Orders"))
+    commands_select(r, ui.TextPosition { line: 0, column: 0 }, ui.TextPosition { line: 0, column: 6 })
+    commands_invoked(r, "Edit: Shrink selection")
+    t.equal(format_selected_text(r), "select")
+}
+
+fn test_a_widening_that_arrives_after_the_text_or_selection_changed_is_dropped(t: *testing.T) {
+    let r = expand_opened()
+    let tab = ed_tab(r)
+    let caret = editor.Selection { anchor: 19, head: 19 }
+    let name = editor.Selection { anchor: 19, head: 25 }
+    expansion_arrived(r.state, tab.id, tab.revision + 1, caret, name)
+    shot(r)
+    t.equal(format_selected_text(r), "")
+    expansion_arrived(r.state, tab.id, tab.revision, editor.Selection { anchor: 0, head: 0 }, name)
+    shot(r)
+    t.equal(format_selected_text(r), "")
+    expansion_arrived(r.state, tab.id, tab.revision, caret, name)
+    shot(r)
+    t.equal(format_selected_text(r), "Orders")
+}
+
+fn test_expand_counts_characters_when_the_text_has_wide_letters(t: *testing.T) {
+    let r = commands_open("select 'é' as x, ñandú.día from t")
+    commands_select(r, ui.TextPosition { line: 0, column: 21 }, ui.TextPosition { line: 0, column: 21 })
+    t.is_true(expand_reached(r, "ñandú"))
+    t.is_true(expand_reached(r, "ñandú.día"))
+}
+
+fn test_the_expand_chord_widens_the_selection(t: *testing.T) {
+    let r = expand_opened()
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(platform.NamedKey.Right), modifiers: platform.Modifiers { alt: true, shift: true } }))
+    t.is_true(engine_eventually(r, fn() -> bool { format_selected_text(r) == "Orders" }))
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(platform.NamedKey.Left), modifiers: platform.Modifiers { alt: true, shift: true } }))
+    shot(r)
+    t.equal(format_selected_text(r), "")
+}

@@ -1,0 +1,229 @@
+import std/json
+
+const max_port = 65535
+
+pub enum DocumentError {
+    Invalid(reason: str)
+}
+
+fn invalid(reason: str) -> DocumentError {
+    DocumentError.Invalid(reason)
+}
+
+fn optional_number(number: i64?) -> json.Value {
+    match number {
+        some(value) => json.Value.Int(value)
+        none => json.Value.Null
+    }
+}
+
+fn text_array(items: str[]) -> json.Value {
+    var values: json.Value[] = []
+    for item in items {
+        values.push(json.text_value(item))
+    }
+    json.Value.Array(values)
+}
+
+fn ssh_value(ssh: Ssh?) -> json.Value {
+    let found = ssh ?? return json.Value.Null
+    json.object_value([
+        json.member("host", json.text_value(found.host))
+        json.member("port", optional_number(found.port))
+        json.member("user", json.text_value(found.user))
+        json.text_member("method", ssh_method_name(found.method))
+        json.member("key", json.text_value(found.key))
+    ])
+}
+
+fn options_value(options: Options) -> json.Value {
+    json.object_value([
+        json.member("ssh", ssh_value(options.ssh))
+        json.text_member("service", options.service)
+        json.text_member("role", options.role)
+        json.text_member("root_certificate", options.root_certificate)
+        json.text_member("revocation_list", options.revocation_list)
+        json.text_member("client_certificate", options.client_certificate)
+        json.text_member("client_key", options.client_key)
+        json.text_member("passfile", options.passfile)
+        json.member("timeout", optional_number(options.timeout))
+        json.text_member("setup", options.setup)
+        json.member("databases", text_array(options.databases))
+        json.text_member("colour", options.colour)
+        json.bool_member("read_only", options.read_only)
+    ])
+}
+
+fn profile_value(profile: Profile) -> json.Value {
+    json.object_value([
+        json.text_member("id", profile.id)
+        json.text_member("name", profile.name)
+        json.text_member("kind", kind_name(profile.kind))
+        json.text_member("server", profile.server)
+        json.member("port", optional_number(profile.port))
+        json.text_member("database", profile.database)
+        json.text_member("user", profile.user)
+        json.text_member("tls", tls_mode(profile.tls))
+        json.text_member("group", profile.group)
+        json.member("options", options_value(profile.options))
+    ])
+}
+
+pub fn profiles_text(items: Profile[]) -> str {
+    var values: json.Value[] = []
+    for profile in items {
+        values.push(profile_value(profile))
+    }
+    json.stringify(json.Value.Array(values), 2)
+}
+
+pub fn groups_text(groups: str[]) -> str {
+    json.stringify(text_array(groups), 2)
+}
+
+fn required(object: json.Value, name: str) -> json.Value ! DocumentError {
+    json.get(object, name) ?? fail invalid("missing field `{name}`")
+}
+
+fn text_value_of(value: json.Value, name: str) -> str ! DocumentError {
+    match value {
+        Str(text) => text
+        _ => fail invalid("invalid type for `{name}`, expected a string")
+    }
+}
+
+fn required_text(object: json.Value, name: str) -> str ! DocumentError {
+    text_value_of(required(object, name)?, name)?
+}
+
+fn text_or(object: json.Value, name: str, fallback: str) -> str ! DocumentError {
+    let value = json.get(object, name) ?? return fallback
+    text_value_of(value, name)?
+}
+
+fn number_value_of(value: json.Value, name: str) -> i64? ! DocumentError {
+    match value {
+        Null => none
+        Int(number) => {
+            if number < 0 || number > max_port {
+                fail invalid("invalid value for `{name}`, expected an integer from 0 to {max_port}")
+            }
+            number
+        }
+        _ => fail invalid("invalid type for `{name}`, expected an integer or null")
+    }
+}
+
+fn number_field(object: json.Value, name: str) -> i64? ! DocumentError {
+    number_value_of(json.get(object, name) ?? json.Value.Null, name)?
+}
+
+fn flag_or(object: json.Value, name: str, fallback: bool) -> bool ! DocumentError {
+    let value = json.get(object, name) ?? return fallback
+    match value {
+        Bool(flag) => flag
+        _ => fail invalid("invalid type for `{name}`, expected a boolean")
+    }
+}
+
+fn texts_of(value: json.Value, name: str) -> str[] ! DocumentError {
+    match value {
+        Array(items) => {
+            var found: str[] = []
+            for item in items {
+                found.push(text_value_of(item, name)?)
+            }
+            found
+        }
+        _ => fail invalid("invalid type for `{name}`, expected a list of strings")
+    }
+}
+
+fn texts_or_none(object: json.Value, name: str) -> str[] ! DocumentError {
+    let value = json.get(object, name) ?? return []
+    texts_of(value, name)?
+}
+
+fn object_of(value: json.Value, name: str) -> json.Value ! DocumentError {
+    match value {
+        Object(_) => value
+        _ => fail invalid("invalid type for `{name}`, expected an object")
+    }
+}
+
+fn ssh_of(value: json.Value) -> Ssh? ! DocumentError {
+    match value {
+        Null => none
+        _ => {
+            let object = object_of(value, "ssh")?
+            let method_name = text_or(object, "method", "agent")?
+            let method = ssh_method_named(method_name) ?? fail invalid("unknown variant `{method_name}`, expected one of `agent`, `password`, `key`")
+            Ssh {
+                host: text_or(object, "host", "")?
+                port: number_field(object, "port")?
+                user: text_or(object, "user", "")?
+                method: method
+                key: text_or(object, "key", "")?
+            }
+        }
+    }
+}
+
+fn options_of(object: json.Value) -> Options ! DocumentError {
+    Options {
+        ssh: ssh_of(json.get(object, "ssh") ?? json.Value.Null)?
+        service: text_or(object, "service", "")?
+        role: text_or(object, "role", "")?
+        root_certificate: text_or(object, "root_certificate", "")?
+        revocation_list: text_or(object, "revocation_list", "")?
+        client_certificate: text_or(object, "client_certificate", "")?
+        client_key: text_or(object, "client_key", "")?
+        passfile: text_or(object, "passfile", "")?
+        timeout: number_field(object, "timeout")?
+        setup: text_or(object, "setup", "")?
+        databases: texts_or_none(object, "databases")?
+        colour: text_or(object, "colour", "")?
+        read_only: flag_or(object, "read_only", false)?
+    }
+}
+
+fn profile_of(object: json.Value) -> Profile ! DocumentError {
+    let kind_text = required_text(object, "kind")?
+    let kind = kind_named(kind_text) ?? fail invalid("unknown variant `{kind_text}`, expected `sql-server` or `postgres`")
+    let tls_text = text_or(object, "tls", "prefer")?
+    let tls = tls_named(tls_text) ?? fail invalid("unknown variant `{tls_text}`, expected one of `disable`, `prefer`, `require`, `verify-full`")
+    let options = match json.get(object, "options") {
+        some(value) => options_of(object_of(value, "options")?)?
+        none => Options {}
+    }
+    Profile {
+        id: required_text(object, "id")?
+        name: required_text(object, "name")?
+        kind: kind
+        server: required_text(object, "server")?
+        port: number_field(object, "port")?
+        database: required_text(object, "database")?
+        user: required_text(object, "user")?
+        tls: tls
+        group: text_or(object, "group", "")?
+        options: options
+    }
+}
+
+pub fn profiles_of(document: json.Value) -> Profile[] ! DocumentError {
+    match document {
+        Array(entries) => {
+            var found: Profile[] = []
+            for entry in entries {
+                let profile = object_of(entry, "connection")?
+                found.push(profile_of(profile)?)
+            }
+            found
+        }
+        _ => fail invalid("invalid type, expected a sequence")
+    }
+}
+
+pub fn groups_of(document: json.Value) -> str[] ! DocumentError {
+    texts_of(document, "group")?
+}

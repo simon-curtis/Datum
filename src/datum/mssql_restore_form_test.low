@@ -1,0 +1,438 @@
+import mssql
+import std/big
+import std/testing
+import std/text
+
+fn mrf_set(kind: mssql.SetKind, position: u32, first: i64, last: i64, checkpoint: i64, base: i64, finish: str) -> mssql.BackupSet {
+    mssql.BackupSet {
+        name: ""
+        description: ""
+        kind
+        position
+        database: "Harbour"
+        server: "SQL01"
+        user: "shop"
+        size: 0
+        first_lsn: big.from_i64(first)
+        last_lsn: big.from_i64(last)
+        checkpoint_lsn: big.from_i64(checkpoint)
+        database_backup_lsn: big.from_i64(base)
+        start: finish
+        finish
+        expires: ""
+        copy_only: false
+        snapshot: false
+        recovery_model: "FULL"
+        media: [mssql.Medium.Disk("D:\\b\\{position}.bak")]
+        unusable: none
+    }
+}
+
+fn mrf_history() -> mssql.BackupSet[] {
+    [
+        mrf_set(mssql.SetKind.Database, 1, 100, 120, 110, 0, "2026-11-01 00:00:00.000")
+        mrf_set(mssql.SetKind.Log, 2, 90, 130, 110, 110, "2026-11-01 01:00:00.000")
+        mrf_set(mssql.SetKind.Differential, 3, 125, 140, 135, 110, "2026-11-01 01:30:00.000")
+        mrf_set(mssql.SetKind.Log, 4, 130, 150, 135, 110, "2026-11-01 02:00:00.000")
+        mrf_set(mssql.SetKind.Log, 5, 150, 170, 135, 110, "2026-11-01 03:00:00.000")
+    ]
+}
+
+fn mrf_file_history() -> mssql.BackupSet[] {
+    [
+        mrf_set(mssql.SetKind.Database, 1, 100, 120, 110, 0, "2026-11-01 00:00:00.000")
+        mrf_set(mssql.SetKind.File, 2, 100, 125, 110, 110, "2026-11-01 00:30:00.000")
+        mrf_set(mssql.SetKind.Log, 3, 120, 150, 135, 110, "2026-11-01 02:00:00.000")
+        mrf_set(mssql.SetKind.Log, 4, 150, 170, 135, 110, "2026-11-01 03:00:00.000")
+    ]
+}
+
+fn mrf_draft(mode: MssqlRestoreMode) -> MssqlRestoreDraft {
+    var draft = mssql_restore_draft(mode, some("Harbour"), "2026-11-10 14:30:00", "2026_11_10_14_30_00")
+    draft.server = mssql.BackupServer { data_path: "D:\\data", log_path: "D:\\log", backup_path: "D:\\backups", major: 16, compressed: false, name: "SQL1" }
+    draft
+}
+
+fn mrf_planned(mode: MssqlRestoreMode) -> MssqlRestoreDraft {
+    mssql_restore_planned(mssql_restore_with_sets(mrf_draft(mode), mrf_history()))
+}
+
+fn mrf_files_planned() -> MssqlRestoreDraft {
+    mssql_restore_planned(mssql_restore_with_sets(mrf_draft(MssqlRestoreMode.Files), mrf_file_history()))
+}
+
+fn mrf_problem(draft: MssqlRestoreDraft) -> str {
+    mssql_restore_built(draft).problem ?? ""
+}
+
+fn mrf_statements(draft: MssqlRestoreDraft) -> str[] {
+    let restore = mssql_restore_built(draft).restore ?? panic("the draft built no restore: {mrf_problem(draft)}")
+    mssql.restore_statements(restore)
+}
+
+fn mrf_label(media_set: str, families: u32, sequence: u32) -> mssql.MediaLabel {
+    mssql.MediaLabel { media_set, families, sequence }
+}
+
+fn mrf_shown(media: mssql.Medium[]) -> str[] {
+    var shown: str[] = []
+    for medium in media {
+        shown.push(mssql.medium_shown(medium))
+    }
+    shown
+}
+
+fn test_mssql_restore_form_a_moment_must_be_written_in_full_and_exist(t: *testing.T) {
+    t.is_true(mssql_restore_valid_time("2026-11-10 14:30:00"))
+    t.is_true(mssql_restore_valid_time("2028-02-29 23:59:59"))
+    t.is_false(mssql_restore_valid_time("2027-02-29 00:00:00"))
+    t.is_false(mssql_restore_valid_time("2026-13-01 00:00:00"))
+    t.is_false(mssql_restore_valid_time("2026-04-31 00:00:00"))
+    t.is_false(mssql_restore_valid_time("2026-11-10 24:00:00"))
+    t.is_false(mssql_restore_valid_time("2026-11-10 14:60:00"))
+    t.is_false(mssql_restore_valid_time("2026-11-10T14:30:00"))
+    t.is_false(mssql_restore_valid_time("2026-11-10 14:30"))
+    t.is_false(mssql_restore_valid_time("2026-1a-10 14:30:00"))
+}
+
+fn test_mssql_restore_form_media_are_grouped_by_media_set_in_sequence_and_a_short_stripe_is_named(t: *testing.T) {
+    let grouped = mssql_restore_grouped([
+        MssqlRestoreLabelled { medium: mssql.Medium.Disk("B2.bak"), label: mrf_label("B", 2, 2) }
+        MssqlRestoreLabelled { medium: mssql.Medium.Disk("A.bak"), label: mrf_label("A", 1, 1) }
+        MssqlRestoreLabelled { medium: mssql.Medium.Disk("B1.bak"), label: mrf_label("B", 2, 1) }
+        MssqlRestoreLabelled { medium: mssql.Medium.Disk("C1.bak"), label: mrf_label("C", 3, 1) }
+    ])
+    t.equal(grouped.groups.len, 2)
+    t.equal_slice(mrf_shown(grouped.groups[0]), ["A.bak"])
+    t.equal_slice(mrf_shown(grouped.groups[1]), ["B1.bak", "B2.bak"])
+    t.equal(grouped.problem, some("C1.bak belong to a media set striped across 3 files; add the rest to restore from it"))
+}
+
+fn test_mssql_restore_form_the_latest_plan_picks_the_full_the_differential_and_the_logs_after_it(t: *testing.T) {
+    let draft = mrf_planned(MssqlRestoreMode.Database)
+    t.equal_slice(draft.chosen, [true, false, true, true, true])
+    t.is_none(draft.plan_problem)
+}
+
+fn test_mssql_restore_form_a_point_in_time_that_the_logs_do_not_reach_leaves_nothing_chosen_and_says_why(t: *testing.T) {
+    var draft = mssql_restore_with_sets(mrf_draft(MssqlRestoreMode.Database), mrf_history())
+    draft.stop = MssqlRestoreStop.Time
+    draft.stop_time = "2026-11-02 00:00:00"
+    let planned = mssql_restore_planned(draft)
+    t.equal_slice(planned.chosen, [false, false, false, false, false])
+    t.equal(planned.plan_problem, some("The log backups reach only to 2026-11-01 03:00:00.000, so that point cannot be restored"))
+    t.equal(mrf_problem(planned), "The log backups reach only to 2026-11-01 03:00:00.000, so that point cannot be restored")
+}
+
+fn test_mssql_restore_form_a_stop_that_cannot_be_read_is_the_plan_problem(t: *testing.T) {
+    var draft = mssql_restore_with_sets(mrf_draft(MssqlRestoreMode.Database), mrf_history())
+    draft.stop = MssqlRestoreStop.Time
+    draft.stop_time = "yesterday"
+    t.equal(mssql_restore_planned(draft).plan_problem, some("Give the point in time as 2026-11-10 14:30:00"))
+    draft.stop = MssqlRestoreStop.Mark
+    t.equal(mssql_restore_planned(draft).plan_problem, some("Choose the marked transaction to stop at"))
+    draft.marks = [mssql_restore_mark_of("m1", "first", "2026-11-01 01:00:00.000", "125")]
+    draft.mark = 0
+    t.is_none(mssql_restore_planned(draft).plan_problem)
+}
+
+fn test_mssql_restore_form_a_log_restore_needs_the_database_to_be_waiting_for_one(t: *testing.T) {
+    let draft = mrf_planned(MssqlRestoreMode.Log)
+    t.equal(draft.plan_problem, some("Harbour is not waiting for a log restore"))
+    var waiting = mssql_restore_with_sets(mrf_draft(MssqlRestoreMode.Log), mrf_history())
+    waiting.redo = some(big.from_i64(140))
+    t.equal_slice(mssql_restore_planned(waiting).chosen, [false, false, false, true, true])
+}
+
+fn test_mssql_restore_form_a_files_restore_takes_the_newest_file_capable_set_and_the_logs_after_it(t: *testing.T) {
+    let draft = mrf_files_planned()
+    t.equal_slice(draft.chosen, [false, true, true, true])
+}
+
+fn test_mssql_restore_form_each_problem_is_named_in_the_order_the_form_checks_them(t: *testing.T) {
+    var draft = mrf_planned(MssqlRestoreMode.Database)
+    draft.target = "  "
+    t.equal(mrf_problem(draft), "Name the database to restore into")
+
+    var empty = mrf_draft(MssqlRestoreMode.Database)
+    t.equal(mrf_problem(empty), "Choose the backup sets to restore")
+    empty.plan_problem = some("no full backup")
+    t.equal(mrf_problem(empty), "no full backup")
+
+    var unusable = mrf_planned(MssqlRestoreMode.Database)
+    var sets = unusable.sets
+    var bad = sets[0]
+    bad.name = "nightly"
+    bad.unusable = some("it is a snapshot")
+    sets[0] = bad
+    unusable.sets = sets
+    t.equal(mrf_problem(unusable), "nightly cannot be restored: it is a snapshot")
+
+    let files = mrf_files_planned()
+    t.equal(mrf_problem(files), "Choose the files or filegroups to restore")
+
+    var moves = mrf_planned(MssqlRestoreMode.Database)
+    moves.moves = [MssqlRestoreMove { logical: "Harbour_data", kind: mssql.FileKind.Data, original: "C:\\x.mdf", to: "  " }]
+    t.equal(mrf_problem(moves), "Give Harbour_data a file to restore into")
+
+    var standby = mrf_planned(MssqlRestoreMode.Database)
+    standby.recovery = MssqlRestoreRecovery.Standby
+    t.equal(mrf_problem(standby), "Name the standby file")
+
+    var tail = mrf_planned(MssqlRestoreMode.Database)
+    tail.tail = true
+    tail.tail_file = ""
+    t.equal(mrf_problem(tail), "Name the file for the tail-log backup")
+}
+
+fn test_mssql_restore_form_the_statements_quote_the_target_the_files_and_the_media(t: *testing.T) {
+    var draft = mrf_planned(MssqlRestoreMode.Database)
+    draft.target = "Sa]les 'x'.v2"
+    draft.moves = [
+        MssqlRestoreMove { logical: "Sales's data", kind: mssql.FileKind.Data, original: "C:\\x.mdf", to: "D:\\it's\\a.b.mdf" }
+        MssqlRestoreMove { logical: "log]1", kind: mssql.FileKind.Log, original: "C:\\x.ldf", to: "D:\\l.ldf" }
+    ]
+    draft.replace = true
+    let statements = mrf_statements(draft)
+    t.equal(statements.len, 4)
+    t.is_true(text.starts_with(statements[0], "RESTORE DATABASE [Sa]]les 'x'.v2] FROM DISK = N'D:\\b\\1.bak' WITH FILE = 1, MOVE N'Sales''s data' TO N'D:\\it''s\\a.b.mdf', MOVE N'log]1' TO N'D:\\l.ldf', REPLACE, NORECOVERY, STATS = 10"))
+    t.is_true(text.starts_with(statements[1], "RESTORE DATABASE [Sa]]les 'x'.v2] FROM DISK = N'D:\\b\\3.bak' WITH FILE = 3, NORECOVERY"))
+    t.is_true(text.starts_with(statements[3], "RESTORE LOG [Sa]]les 'x'.v2] FROM DISK = N'D:\\b\\5.bak' WITH FILE = 5, RECOVERY"))
+}
+
+fn test_mssql_restore_form_the_options_reach_the_last_statement_and_the_tail_and_connection_guards_wrap_the_run(t: *testing.T) {
+    var draft = mrf_planned(MssqlRestoreMode.Database)
+    draft.recovery = MssqlRestoreRecovery.Standby
+    draft.standby = "D:\\undo's.bak"
+    draft.keep_cdc = true
+    draft.restricted = true
+    draft.checksum = true
+    draft.close_connections = true
+    draft.tail = true
+    draft.tail_file = "D:\\tail.trn"
+    let statements = mrf_statements(draft)
+    t.equal(statements.len, 6)
+    t.is_true(text.starts_with(statements[0], "IF DATABASEPROPERTYEX(N'Harbour', 'Status') = N'ONLINE' ALTER DATABASE [Harbour] SET SINGLE_USER WITH ROLLBACK IMMEDIATE"))
+    t.is_true(text.starts_with(statements[1], "BACKUP LOG [Harbour] TO DISK = N'D:\\tail.trn' WITH NOFORMAT, NOINIT, NAME = N'Harbour_LogBackup_2026_11_10_14_30_00', NOSKIP, NORECOVERY"))
+    t.is_true(text.contains(statements[5], "FILE = 5, CHECKSUM, KEEP_CDC, RESTRICTED_USER, STANDBY = N'D:\\undo''s.bak', STATS = 10"))
+    t.is_false(text.contains(statements[2], "STANDBY"))
+    draft.recovery = MssqlRestoreRecovery.Recover
+    let recovered = mrf_statements(draft)
+    t.equal(recovered.len, 7)
+    t.is_true(text.starts_with(recovered[6], "IF DATABASEPROPERTYEX(N'Harbour', 'Status') = N'ONLINE' ALTER DATABASE [Harbour] SET MULTI_USER"))
+}
+
+fn test_mssql_restore_form_a_url_set_carries_the_credential_and_a_disk_set_does_not(t: *testing.T) {
+    var draft = mrf_planned(MssqlRestoreMode.Database)
+    draft.credential = some("cred's")
+    t.is_false(text.contains(mrf_statements(draft)[0], "CREDENTIAL"))
+    var sets = draft.sets
+    var remote = sets[0]
+    remote.media = [mssql.Medium.Url("https://h/c/f.bak")]
+    sets[0] = remote
+    draft.sets = sets
+    t.is_true(text.contains(mrf_statements(draft)[0], "CREDENTIAL = N'cred''s'"))
+}
+
+fn test_mssql_restore_form_verify_checks_each_chosen_set_that_can_be_restored(t: *testing.T) {
+    var draft = mrf_planned(MssqlRestoreMode.Database)
+    draft.checksum = true
+    let statements = mssql_restore_verifications(draft)
+    t.equal(statements.len, 4)
+    t.equal(statements[0], "RESTORE VERIFYONLY FROM DISK = N'D:\\b\\1.bak' WITH FILE = 1, CHECKSUM")
+    var sets = draft.sets
+    var bad = sets[2]
+    bad.unusable = some("snapshot")
+    sets[2] = bad
+    draft.sets = sets
+    t.equal(mssql_restore_verifications(draft).len, 3)
+    t.equal(mssql_restore_verifications(mrf_draft(MssqlRestoreMode.Database)).len, 0)
+}
+
+fn test_mssql_restore_form_placing_files_follows_the_chosen_set_the_target_and_the_folders(t: *testing.T) {
+    var draft = mrf_planned(MssqlRestoreMode.Database)
+    draft.target = "Quay"
+    draft.data_folder = "E:\\data"
+    draft.log_folder = "E:\\log"
+    draft = mssql_restore_with_files(draft, [
+        mssql.DataFile { logical: "Harbour", physical: "C:\\old\\Harbour.mdf", kind: mssql.FileKind.Data, filegroup: "PRIMARY", size: 0 }
+        mssql.DataFile { logical: "Harbour_log", physical: "C:\\old\\Harbour_log.ldf", kind: mssql.FileKind.Log, filegroup: "", size: 0 }
+    ])
+    t.equal(draft.moves.len, 2)
+    t.equal(draft.moves[0].original, "C:\\old\\Harbour.mdf")
+    t.equal(draft.moves[0].to, "E:\\data\\Quay.mdf")
+    t.equal(draft.moves[1].to, "E:\\log\\Quay_log.ldf")
+    draft.relocate = false
+    t.equal(mssql_restore_placed(draft).moves[0].to, "C:\\old\\Quay.mdf")
+    t.equal(mssql_restore_without_files(draft).moves.len, 0)
+    let edited = mssql_restore_move_set(draft, 1, "F:\\mine.ldf")
+    t.equal(edited.moves[1].to, "F:\\mine.ldf")
+    t.equal(edited.moves[0].to, draft.moves[0].to)
+    t.equal(mssql_restore_move_set(draft, 9, "x").moves.len, 2)
+}
+
+fn test_mssql_restore_form_the_first_set_that_is_not_a_log_names_the_files_to_read(t: *testing.T) {
+    let draft = mrf_planned(MssqlRestoreMode.Database)
+    t.equal((mssql_restore_files_source(draft) ?? panic("no set")).position, 1)
+    var logs_only = mssql_restore_with_sets(mrf_draft(MssqlRestoreMode.Log), [mrf_set(mssql.SetKind.Log, 9, 1, 2, 1, 1, "2026-11-01 00:00:00.000")])
+    logs_only.chosen = [true]
+    t.is_none(mssql_restore_files_source(logs_only))
+}
+
+fn test_mssql_restore_form_the_target_decides_the_tail_file_and_whether_a_tail_is_offered(t: *testing.T) {
+    var draft = mrf_draft(MssqlRestoreMode.Database)
+    draft.databases = [MssqlRestoreDatabase { name: "Harbour", state: "ONLINE" }]
+    let changed = mssql_restore_target_changed(draft, "Harbour", "2026_01_02_03_04_05")
+    t.equal(changed.tail_file, "D:\\backups\\Harbour_LogBackup_2026_01_02_03_04_05.bak")
+    t.equal(changed.tail_stamp, "2026_01_02_03_04_05")
+    let online = mssql.BackupDatabase { name: "Harbour", recovery_model: "FULL", state: "ONLINE", access: "MULTI_USER", last_full: "", last_file: "", last_log_file: "" }
+    t.is_true(mssql_restore_with_facts(changed, some(online)).tail)
+    var simple = online
+    simple.recovery_model = "SIMPLE"
+    t.is_false(mssql_restore_with_facts(changed, some(simple)).tail)
+    var offline = online
+    offline.state = "RESTORING"
+    t.is_false(mssql_restore_with_facts(changed, some(offline)).tail)
+    t.is_false(mssql_restore_with_facts(mssql_restore_target_changed(draft, "Harbour", "s"), none).tail)
+    let retargeted = mssql_restore_target_changed(mssql_restore_with_facts(changed, some(online)), "Harbour", "s")
+    t.is_false(retargeted.tail)
+    t.is_none(retargeted.facts)
+    let fresh = mssql_restore_target_changed(mssql_restore_with_facts(changed, some(online)), "Brand new", "s")
+    t.is_false(fresh.tail)
+    t.equal(mssql_restore_facts_line(fresh), "A new database")
+    t.equal(mssql_restore_facts_line(mssql_restore_with_facts(changed, some(online))), "Exists: online, full recovery")
+    t.equal(mssql_restore_facts_line(mssql_restore_target_changed(draft, " ", "s")), "")
+}
+
+fn test_mssql_restore_form_choosing_a_source_moves_the_target_only_while_it_follows_the_source(t: *testing.T) {
+    var draft = mrf_draft(MssqlRestoreMode.Database)
+    t.equal(mssql_restore_source_chosen(draft, "Quay").target, "Quay")
+    draft.target = "Copy of Harbour"
+    t.equal(mssql_restore_source_chosen(draft, "Quay").target, "Copy of Harbour")
+    t.equal(mssql_restore_source_chosen(draft, "Quay").source, some("Quay"))
+    draft.target = ""
+    t.equal(mssql_restore_source_chosen(draft, "Quay").target, "Quay")
+    var log = mrf_draft(MssqlRestoreMode.Log)
+    log.target = ""
+    t.equal(mssql_restore_source_chosen(log, "Quay").target, "")
+}
+
+fn test_mssql_restore_form_media_are_added_by_place_without_repeats_and_removed_by_position(t: *testing.T) {
+    var draft = mrf_draft(MssqlRestoreMode.Database)
+    draft.medium = " D:\\a.bak "
+    draft = mssql_restore_medium_added(draft)
+    draft.medium = "D:\\a.bak"
+    draft = mssql_restore_medium_added(draft)
+    draft.place = MssqlBackupPlace.Url
+    draft.medium = "https://h/c/a.bak"
+    draft = mssql_restore_medium_added(draft)
+    draft.place = MssqlBackupPlace.Device
+    draft.medium = "Tape ]1"
+    draft = mssql_restore_medium_added(draft)
+    t.equal_slice(mrf_shown(draft.media), ["D:\\a.bak", "https://h/c/a.bak", "Tape ]1"])
+    t.equal(draft.medium, "")
+    let removed = mssql_restore_medium_removed(draft, 1)
+    t.equal_slice(mrf_shown(removed.media), ["D:\\a.bak", "Tape ]1"])
+    t.equal(mssql_restore_medium_removed(draft, -1).media.len, 3)
+}
+
+fn test_mssql_restore_form_ticking_a_set_or_a_part_flips_only_that_one(t: *testing.T) {
+    var draft = mrf_files_planned()
+    draft = mssql_restore_set_flipped(draft, 0)
+    t.equal_slice(draft.chosen, [true, true, true, true])
+    draft = mssql_restore_set_flipped(draft, 3)
+    t.equal_slice(draft.chosen, [true, true, true, false])
+    t.equal_slice(mssql_restore_set_flipped(draft, 7).chosen, draft.chosen)
+    draft.parts = [MssqlRestorePart { piece: mssql.Piece.File("a"), chosen: false }, MssqlRestorePart { piece: mssql.Piece.Filegroup("PRI]MARY"), chosen: false }]
+    draft = mssql_restore_part_flipped(draft, 1)
+    t.is_true(draft.parts[1].chosen)
+    t.is_false(draft.parts[0].chosen)
+    draft.target = "Harbour"
+    t.is_true(text.starts_with(mrf_statements(draft)[0], "RESTORE DATABASE [Harbour] FILEGROUP = N'PRI]MARY' FROM "))
+}
+
+fn test_mssql_restore_form_marks_name_the_transaction_and_survive_a_bad_sequence_number(t: *testing.T) {
+    let mark = mssql_restore_mark_of("m1", "", "2026-11-01 01:00:00.000", "not a number")
+    t.equal(mark.name, "m1")
+    t.is_true(big.is_zero(mark.lsn))
+    t.equal(mssql_restore_mark_of("m1", "before the load", "t", " 42 ").name, "m1 before the load")
+}
+
+fn test_mssql_restore_form_the_job_title_names_the_mode_and_a_size_reads_in_megabytes(t: *testing.T) {
+    t.equal(mssql_restore_title(MssqlRestoreMode.Database, "Harbour"), "Restore of Harbour")
+    t.equal(mssql_restore_title(MssqlRestoreMode.Files, "Harbour"), "Restore of files in Harbour")
+    t.equal(mssql_restore_title(MssqlRestoreMode.Log, "Harbour"), "Log restore of Harbour")
+    t.equal(mssql_restore_megabytes(1572864), "1.5 MB")
+    t.equal(mssql_restore_megabytes(0), "0.0 MB")
+}
+
+fn test_mssql_restore_form_the_server_moves_an_untouched_tail_file_and_leaves_a_typed_one(t: *testing.T) {
+    var draft = mssql_restore_draft(MssqlRestoreMode.Database, some("Harbour"), "now", "stamp")
+    let server = mssql.BackupServer { data_path: "", log_path: "", backup_path: "E:\\bak", major: 16, compressed: false, name: "SQL1" }
+    let first = mssql_restore_with_server(draft, server)
+    t.equal(first.tail_file, "E:\\bak\\Harbour_LogBackup_stamp.bak")
+    t.equal(first.server.backup_path, "E:\\bak")
+    var typed = first
+    typed.tail_file = "F:\\mine.trn"
+    var other = server
+    other.backup_path = "G:\\other"
+    t.equal(mssql_restore_with_server(typed, other).tail_file, "F:\\mine.trn")
+    t.equal(mssql_restore_with_server(first, other).tail_file, "G:\\other\\Harbour_LogBackup_stamp.bak")
+}
+
+fn test_mssql_restore_form_the_server_fills_the_data_and_log_folders_and_the_files_move_into_them(t: *testing.T) {
+    var draft = mssql_restore_draft(MssqlRestoreMode.Database, some("Harbour"), "now", "stamp")
+    draft.files = [
+        mssql.DataFile { logical: "Harbour", physical: "C:\\old\\Harbour.mdf", kind: mssql.FileKind.Data, filegroup: "PRIMARY", size: 0 }
+        mssql.DataFile { logical: "Harbour_log", physical: "C:\\old\\Harbour_log.ldf", kind: mssql.FileKind.Log, filegroup: "", size: 0 }
+    ]
+    let server = mssql.BackupServer { data_path: "E:\\data", log_path: "F:\\log", backup_path: "G:\\bak", major: 16, compressed: false, name: "SQL1" }
+    let known = mssql_restore_with_server(draft, server)
+    t.equal(known.data_folder, "E:\\data")
+    t.equal(known.log_folder, "F:\\log")
+    t.equal(known.moves[0].to, "E:\\data\\Harbour.mdf")
+    t.equal(known.moves[1].to, "F:\\log\\Harbour_log.ldf")
+}
+
+fn test_mssql_restore_form_a_database_restore_keeps_the_unticked_sets_when_the_existing_files_arrive(t: *testing.T) {
+    var draft = mssql_restore_with_history(mrf_draft(MssqlRestoreMode.Database), mrf_history())
+    draft = mssql_restore_set_flipped(draft, 4)
+    t.equal_slice(draft.chosen, [true, false, true, true, false])
+    let arrived = mssql_restore_with_existing(draft, [], some(big.from_i64(140)))
+    t.equal_slice(arrived.chosen, [true, false, true, true, false])
+}
+
+fn test_mssql_restore_form_history_marks_and_existing_files_each_replan_the_chosen_sets(t: *testing.T) {
+    let loaded = mssql_restore_with_history(mrf_draft(MssqlRestoreMode.Database), mrf_history())
+    t.equal_slice(loaded.chosen, [true, false, true, true, true])
+    t.is_false(loaded.reading)
+    var reading = mrf_draft(MssqlRestoreMode.Database)
+    reading.reading = true
+    t.is_false(mssql_restore_with_history(reading, []).reading)
+
+    var marked = loaded
+    marked.stop = MssqlRestoreStop.Mark
+    marked.mark = 0
+    let reset = mssql_restore_with_marks(marked, [mssql_restore_mark_of("m1", "", "t", "125")])
+    t.equal(reset.mark, -1)
+    t.equal(reset.plan_problem, some("Choose the marked transaction to stop at"))
+
+    let log = mssql_restore_with_history(mrf_draft(MssqlRestoreMode.Log), mrf_history())
+    t.equal(log.plan_problem, some("Harbour is not waiting for a log restore"))
+    let waiting = mssql_restore_with_existing(log, [], some(big.from_i64(140)))
+    t.equal_slice(waiting.chosen, [false, false, false, true, true])
+    t.is_none(waiting.plan_problem)
+}
+
+fn test_mssql_restore_form_the_files_key_changes_with_the_first_set_that_names_files(t: *testing.T) {
+    let draft = mrf_planned(MssqlRestoreMode.Database)
+    t.equal(mssql_restore_files_key(draft), "Harbour:1:D:\\b\\1.bak")
+    var moved = draft
+    var sets = moved.sets
+    var set = sets[0]
+    set.media = [mssql.Medium.Disk("E:\\x.bak"), mssql.Medium.Url("https://h/c/f.bak")]
+    sets[0] = set
+    moved.sets = sets
+    t.equal(mssql_restore_files_key(moved), "Harbour:1:E:\\x.bak|https://h/c/f.bak")
+    t.equal(mssql_restore_files_key(mrf_draft(MssqlRestoreMode.Database)), "")
+}

@@ -1,0 +1,216 @@
+import std/io
+import std/text
+
+const row_chunk = 64
+const sample_rows = 200
+const widest_column = 60
+const narrowest_column = 4
+const null_width = 4
+
+pub struct Cell {
+    pub value: str?
+}
+
+pub const unlimited_rows: i64 = 9223372036854775807
+
+pub struct Table {
+    pub columns: str[]
+    pub rows: Cell[][]
+    pub truncated: bool
+}
+
+/// A column of a table that only one session can see: its name and its type with nullability, as the engine writes them.
+pub struct TemporaryColumn {
+    pub name: str
+    pub kind: str
+}
+
+enum ColumnType {
+    Unseen
+    Number
+    Text
+}
+
+pub struct ResultSet {
+    columns: str[]
+    widths: i64[]
+    numeric: ColumnType[]
+    rows: *Chunks[Cell[]]
+    complete: bool
+}
+
+pub fn capped_table(columns: str[], rows: Cell[][], limit: i64) -> Table {
+    let truncated = rows.len > limit
+    let kept = if truncated { rows[..limit] } else { rows }
+    Table { columns, rows: kept, truncated }
+}
+
+fn encode_row(row: Cell[], encoder: *Encoder) {
+    encoder.encode_number(u64(row.len))
+    for cell in row {
+        encoder.encode_optional_text(cell.value)
+    }
+}
+
+fn decode_row(decoder: *Decoder) -> Cell[] ! io.Error {
+    let count = decoder.decode_count()?
+    var row: Cell[] = []
+    for _ in 0..count {
+        row.push(Cell { value: decoder.decode_optional_text()? })
+    }
+    row
+}
+
+fn row_codec() -> Codec[Cell[]] {
+    Codec[Cell[]] { encode: encode_row, decode: decode_row }
+}
+
+fn clamp_width(width: i64) -> i64 {
+    match width {
+        < narrowest_column => narrowest_column
+        > widest_column => widest_column
+        _ => width
+    }
+}
+
+fn is_decimal_digit(byte: u8) -> bool {
+    byte >= '0' && byte <= '9'
+}
+
+fn digits_from(value: str, from: i64) -> i64 {
+    var at = from
+    for at < value.len && is_decimal_digit(value[at]) {
+        at += 1
+    }
+    at
+}
+
+fn is_special_number(value: str) -> bool {
+    let lowered = text.lower(value)
+    lowered == "inf" || lowered == "infinity" || lowered == "nan"
+}
+
+fn is_float_literal(value: str) -> bool {
+    var at = 0
+    if at < value.len && (value[at] == '+' || value[at] == '-') {
+        at += 1
+    }
+    if is_special_number(value[at..]) {
+        return true
+    }
+    let integer_end = digits_from(value, at)
+    var digits = integer_end - at
+    at = integer_end
+    if at < value.len && value[at] == '.' {
+        let fraction_end = digits_from(value, at + 1)
+        digits += fraction_end - at - 1
+        at = fraction_end
+    }
+    if digits == 0 {
+        return false
+    }
+    if at < value.len && (value[at] == 'e' || value[at] == 'E') {
+        at += 1
+        if at < value.len && (value[at] == '+' || value[at] == '-') {
+            at += 1
+        }
+        let exponent_end = digits_from(value, at)
+        if exponent_end == at {
+            return false
+        }
+        at = exponent_end
+    }
+    at == value.len
+}
+
+fn cell_is_number(cell: str) -> bool {
+    is_float_literal(trim_white_space(cell))
+}
+
+pub fn new_result_set(columns: str[]) -> *ResultSet {
+    var widths: i64[] = []
+    var numeric: ColumnType[] = []
+    for column in columns {
+        widths.push(clamp_width(text.char_count(column)))
+        numeric.push(ColumnType.Unseen)
+    }
+    new(ResultSet { columns, widths, numeric, rows: new_chunks(row_chunk, row_codec()), complete: false })
+}
+
+pub fn result_columns(set: *ResultSet) -> str[] {
+    set.columns
+}
+
+pub fn result_widths(set: *ResultSet) -> i64[] {
+    set.widths
+}
+
+pub fn result_is_numeric(set: *ResultSet, column: i64) -> bool {
+    if column < 0 || column >= set.numeric.len {
+        return false
+    }
+    set.numeric[column] == ColumnType.Number
+}
+
+pub fn result_len(set: *ResultSet) -> i64 {
+    chunks_len(set.rows)
+}
+
+pub fn result_is_empty(set: *ResultSet) -> bool {
+    result_len(set) == 0
+}
+
+pub fn result_is_complete(set: *ResultSet) -> bool {
+    set.complete
+}
+
+pub fn finish_result(set: *ResultSet) {
+    chunks_settled(set.rows)
+    set.complete = true
+}
+
+fn measure_row(set: *ResultSet, row: Cell[]) {
+    for column in 0..row.len {
+        if column < set.widths.len {
+            let length = match row[column].value {
+                some(cell) => text.char_count(cell)
+                none => null_width
+            }
+            let capped = if length < widest_column { length } else { widest_column }
+            if capped > set.widths[column] {
+                set.widths[column] = capped
+            }
+        }
+        if column < set.numeric.len {
+            set.note_numeric(column, row[column])
+        }
+    }
+}
+
+fn note_numeric(set: *ResultSet, column: i64, cell: Cell) {
+    match cell.value {
+        some(value) => {
+            if set.numeric[column] != ColumnType.Text && cell_is_number(value) {
+                set.numeric[column] = ColumnType.Number
+            } else {
+                set.numeric[column] = ColumnType.Text
+            }
+        }
+        none => {}
+    }
+}
+
+pub fn result_push(set: *ResultSet, row: Cell[]) ! io.Error {
+    if result_len(set) < sample_rows {
+        set.measure_row(row)
+    }
+    set.rows.chunks_push(row)?
+}
+
+pub fn result_read(set: *ResultSet, start: i64, end: i64) -> Cell[][] ! io.Error {
+    set.rows.chunks_read(start, end)?
+}
+
+pub fn release_result(set: *ResultSet) {
+    set.rows.release_chunks()
+}

@@ -1,0 +1,407 @@
+import core
+import mssql
+import profiles
+import std/text
+import std/ui
+
+pub const tree_system_shown_note: str = "Showing system objects"
+pub const tree_system_hidden_note: str = "Hiding system objects"
+
+fn tree_with(shell: Shell, tree: ServerTree) -> Shell {
+    var list = shell.servers
+    list.tree = tree
+    with_servers(shell, list)
+}
+
+pub fn tree_source(list: ServerList, id: str) -> TreeSource? {
+    if id == environment_id {
+        let environment = list.environment ?? return none
+        return some(TreeSource { kind: profiles.connection_kind(environment.connection), databases: [], colour: environment.connection.colour })
+    }
+    let profile = profile_keyed(list, connection_key(id)) ?? return none
+    some(TreeSource { kind: profile.kind, databases: profile.options.databases, colour: profile.options.colour })
+}
+
+fn tree_target(shell: Shell, id: str) -> Target? {
+    if id == environment_id {
+        return environment_target(shell)
+    }
+    let profile = profile_keyed(shell.servers, connection_key(id)) ?? return none
+    some(target_of(profile))
+}
+
+fn tree_link(shell: Shell, id: str) -> *EngineLink? {
+    let engine = shell.host.engine ?? return none
+    engine_link_find(engine, engine_server_key(id))
+}
+
+fn tree_server_ids(list: ServerList) -> str[] {
+    var ids: str[] = []
+    match list.environment {
+        some(_) => ids.push(environment_id)
+        none => {}
+    }
+    for profile in list.items {
+        ids.push(profile.id)
+    }
+    ids
+}
+
+fn tree_load_from(answer: core.Answer[core.Node[]]) -> TreeLoad {
+    match answer.failure {
+        some(reason) => TreeLoad.Failed(reason)
+        none => TreeLoad.Loaded(answer.value ?? [])
+    }
+}
+
+fn tree_read(state: ui.Signal[Shell], post: ui.Handle, request: TreeRequest) {
+    let answer = engine_lookup(request.link, EngineLookup.Children(request.path))
+    let load = tree_load_from(answer)
+    ui.post(post, fn() {
+        ui.update(state, fn(shell: Shell) -> Shell { tree_answered_in(shell, request, load) })
+        tree_connect_checked(state, request, load)
+        tree_reveal_checked(state)
+    })
+}
+
+fn tree_connect_checked(state: ui.Signal[Shell], request: TreeRequest, load: TreeLoad) {
+    if !request.connects {
+        return
+    }
+    match load {
+        Failed(reason) => {
+            let shell = ui.get(state)
+            let current = tree_link(shell, request.server) ?? return
+            if current == request.link && tree_failed(shell.servers.tree, request.server) {
+                request.link.engine_link_broken(reason)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn tree_answered_in(shell: Shell, request: TreeRequest, load: TreeLoad) -> Shell {
+    var tree = tree_settled(shell.servers.tree, request, load) ?? return shell
+    if request.connects {
+        match load {
+            Loaded(_) => {
+                tree = tree_opened(tree, tree_key_databases(request.server), TreeOpen { server: request.server })
+            }
+            _ => {}
+        }
+    }
+    tree_with(shell, tree)
+}
+
+fn tree_pump(state: ui.Signal[Shell]) {
+    let shell = ui.get(state)
+    let requests = shell.servers.tree.queued
+    if requests.len == 0 {
+        return
+    }
+    let post = shell.host.post ?? return
+    ui.update(state, fn(current: Shell) -> Shell { tree_with(current, tree_drained(current.servers.tree)) })
+    for request in requests {
+        spawn tree_read(state, post, request)
+    }
+}
+
+fn tree_updated(state: ui.Signal[Shell], change: fn(Shell) -> ServerTree) {
+    ui.update(state, fn(shell: Shell) -> Shell { tree_with(shell, change(shell)) })
+    tree_pump(state)
+}
+
+fn tree_connected_status(shell: Shell, id: str) -> EngineStatus? {
+    let link = tree_link(shell, id) ?? return none
+    some(engine_link_status(link))
+}
+
+fn tree_reconciled(shell: Shell) -> ServerTree {
+    var tree = shell.servers.tree
+    for id in tree_server_ids(shell.servers) {
+        let link = tree_link(shell, id)
+        match link {
+            some(held) => {
+                let status = engine_link_status(held)
+                if status.phase == EnginePhase.Open && tree_is_open(tree, tree_key_server(id)) && tree_load_of(tree, id, core.Path.Server) == none {
+                    tree = tree_requested(tree, id, core.Path.Server, link, true)
+                }
+            }
+            none => {
+                if tree_held(tree, id) {
+                    tree = tree_forgotten(tree, id)
+                }
+            }
+        }
+    }
+    tree
+}
+
+/// Brings the tree in line with the connections the engine holds: what hangs under a connection that is gone is forgotten, and an open connection's database list is read.
+pub fn tree_synced(state: ui.Signal[Shell]) {
+    tree_updated(state, tree_reconciled)
+}
+
+/// Opens the connection's row and drops what an earlier session of it read, ahead of connecting.
+pub fn tree_connecting(state: ui.Signal[Shell], id: str) {
+    ui.update(state, fn(shell: Shell) -> Shell {
+        let cleared = tree_cleared(shell.servers.tree, id)
+        tree_with(shell, tree_opened(cleared, tree_key_server(id), TreeOpen { server: id }))
+    })
+}
+
+/// Carries the tree's system-object setting to a link as it is made.
+pub fn tree_link_made(state: ui.Signal[Shell], link: *EngineLink) {
+    engine_show_system(link, ui.get(state).servers.tree.system)
+}
+
+fn tree_connect(state: ui.Signal[Shell], id: str) {
+    if id == environment_id {
+        engine_connect_environment(state)
+        return
+    }
+    let profile = profile_keyed(ui.get(state).servers, connection_key(id)) ?? return
+    engine_connect(state, profile)
+}
+
+fn tree_server_toggled(state: ui.Signal[Shell], id: str) {
+    let current = ui.get(state)
+    let key = tree_key_server(id)
+    if tree_is_open(current.servers.tree, key) {
+        ui.update(state, fn(shell: Shell) -> Shell { tree_with(shell, tree_closed(shell.servers.tree, key)) })
+        return
+    }
+    let status = tree_connected_status(current, id)
+    let waiting = match status {
+        some(found) => found.phase != EnginePhase.Failed
+        none => false
+    }
+    if waiting {
+        ui.update(state, fn(shell: Shell) -> Shell { tree_with(shell, tree_opened(shell.servers.tree, key, TreeOpen { server: id })) })
+        tree_synced(state)
+        return
+    }
+    tree_connect(state, id)
+}
+
+fn tree_node_toggle(shell: Shell, entry: ServerRow) -> ServerTree {
+    let tree = shell.servers.tree
+    if tree_is_open(tree, entry.key) {
+        return tree_closed(tree, entry.key)
+    }
+    let link = tree_link(shell, entry.id)
+    var next = tree
+    match entry.kind {
+        Folder => {
+            next = tree_ensured(tree, entry.id, core.Path.Server, link)
+        }
+        Node => {
+            let path = entry.path ?? return tree
+            if core.path_is_leaf(path) {
+                return tree
+            }
+            next = tree_ensured(tree, entry.id, path, link)
+        }
+        _ => {}
+    }
+    let path: core.Path? = match entry.kind {
+        Node => entry.path
+        _ => none
+    }
+    tree_opened(next, entry.key, TreeOpen { server: entry.id, path })
+}
+
+/// Opens or closes a row of the tree, reading what it holds the first time it opens. A connection that is not open is connected.
+pub fn tree_toggled(state: ui.Signal[Shell], entry: ServerRow) {
+    if entry.kind == RowKind.Connection {
+        tree_server_toggled(state, entry.id)
+        return
+    }
+    tree_updated(state, fn(shell: Shell) -> ServerTree { tree_node_toggle(shell, entry) })
+}
+
+pub fn tree_toggled_by(state: ui.Signal[Shell], entry: ServerRow) -> fn() {
+    fn() { tree_toggled(state, entry) }
+}
+
+pub fn row_is_tree(entry: ServerRow) -> bool {
+    match entry.kind {
+        Folder => true
+        Schema => true
+        Node => true
+        More => true
+        _ => false
+    }
+}
+
+fn tree_subject_of(entry: ServerRow) -> TreeSubject {
+    var refresh: core.Path? = none
+    match entry.kind {
+        Connection => {
+            refresh = core.Path.Server
+        }
+        Folder => {
+            refresh = core.Path.Server
+        }
+        Schema => {
+            refresh = entry.path
+        }
+        Node => {
+            let path = entry.path ?? return TreeSubject { key: entry.key, server: entry.id, kind: entry.kind }
+            if !core.path_is_leaf(path) {
+                refresh = some(path)
+            }
+        }
+        _ => {}
+    }
+    TreeSubject { key: entry.key, server: entry.id, kind: entry.kind, path: entry.path, refresh }
+}
+
+/// Makes a connection row the subject of Refresh, and a group row or any other row that holds no tree the subject of nothing.
+pub fn tree_row_picked(shell: Shell, entry: ServerRow) -> Shell {
+    let subject: TreeSubject? = if entry.kind == RowKind.Connection { some(tree_subject_of(entry)) } else { none }
+    var list = shell.servers
+    list.tree = tree_with_selected(list.tree, subject)
+    with_servers(shell, list)
+}
+
+struct TreeSelection {
+    link: *EngineLink
+    path: core.Path
+    target: Target
+}
+
+fn tree_selection_of(shell: Shell, entry: ServerRow) -> TreeSelection? {
+    if entry.kind != RowKind.Node {
+        return none
+    }
+    let path = entry.path ?? return none
+    let source = tree_source(shell.servers, entry.id) ?? return none
+    if !tree_inspectable(source.kind, path) {
+        return none
+    }
+    let link = tree_link(shell, entry.id) ?? return none
+    let target = tree_target(shell, entry.id) ?? return none
+    some(TreeSelection { link, path, target })
+}
+
+/// Selects a row of the tree and shows what it is in the details pane when it is a database or an object.
+pub fn tree_selected(state: ui.Signal[Shell], entry: ServerRow) {
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var list = shell.servers
+        list.selected = entry.key
+        list.tree = tree_with_selected(list.tree, some(tree_subject_of(entry)))
+        with_servers(shell, list)
+    })
+    match tree_selection_of(ui.get(state), entry) {
+        some(chosen) => details_show(state, chosen.link, chosen.path, some(chosen.target))
+        none => details_clear(state)
+    }
+}
+
+fn tree_quoted(part: str) -> str {
+    let doubled = text.replace(part, "\"", "\"\"")
+    "\"{doubled}\""
+}
+
+/// The query that reads the first rows of a table or view, written for the engine that holds it.
+pub fn tree_select_top(kind: profiles.Kind, schema: str, name: str) -> str {
+    match kind {
+        SqlServer => "SELECT TOP (1000) *\r\nFROM {mssql.identifier(schema)}.{mssql.identifier(name)}\r\nORDER BY 1 DESC;\r\n"
+        Postgres => "SELECT *\r\nFROM {tree_quoted(schema)}.{tree_quoted(name)}\r\nORDER BY 1 DESC\r\nLIMIT 1000;\r\n"
+    }
+}
+
+struct TreeOpening {
+    database: str
+    body: str
+}
+
+fn tree_opening_of(kind: profiles.Kind, path: core.Path) -> TreeOpening? {
+    match path {
+        Database(name) => some(TreeOpening { database: name, body: "" })
+        Object(database, folder, schema, name) => {
+            if folder == core.Folder.Tables || folder == core.Folder.Views {
+                return some(TreeOpening { database, body: tree_select_top(kind, schema, name) })
+            }
+            none
+        }
+        Entry(_, entry, _, name, _) => {
+            if !core.kind_holds_rows(entry) {
+                return none
+            }
+            let database = core.path_database(path) ?? return none
+            let schema = core.path_schema(path) ?? return none
+            some(TreeOpening { database, body: tree_select_top(kind, schema, name) })
+        }
+        _ => none
+    }
+}
+
+fn tree_query_opened(state: ui.Signal[Shell], id: str, opening: TreeOpening) {
+    tree_query_opened_with(state, id, some(opening.database), opening.body, false)
+}
+
+/// What double-clicking a row does: a database or a table or view opens a query on its connection, and any other row opens or closes.
+pub fn tree_activated(state: ui.Signal[Shell], entry: ServerRow) {
+    if entry.kind != RowKind.Node {
+        tree_toggled(state, entry)
+        return
+    }
+    let shell = ui.get(state)
+    let path = entry.path ?? return
+    let source = tree_source(shell.servers, entry.id) ?? return
+    let opening = tree_opening_of(source.kind, path)
+    match opening {
+        some(chosen) => {
+            let status = tree_connected_status(shell, entry.id) ?? return
+            if status.phase == EnginePhase.Open {
+                tree_query_opened(state, entry.id, chosen)
+            }
+        }
+        none => tree_toggled(state, entry)
+    }
+}
+
+fn tree_refresh_in(shell: Shell) -> ServerTree {
+    let tree = shell.servers.tree
+    let subject = tree.selected ?? return tree
+    let target = subject.refresh ?? return tree
+    tree_reloaded(tree, subject.server, target, tree_link(shell, subject.server))
+}
+
+/// Reloads the selected row's children, and the details of its subject.
+pub fn tree_refreshed(state: ui.Signal[Shell]) {
+    details_refresh(state)
+    tree_updated(state, tree_refresh_in)
+}
+
+fn tree_system_in(shell: Shell) -> ServerTree {
+    var tree = shell.servers.tree
+    for id in tree_server_ids(shell.servers) {
+        let link = tree_link(shell, id) ?? continue
+        if engine_link_status(link).phase != EnginePhase.Open {
+            continue
+        }
+        engine_show_system(link, tree.system)
+        tree = tree_reloaded(tree, id, core.Path.Server, some(link))
+    }
+    let note = if tree.system { tree_system_shown_note } else { tree_system_hidden_note }
+    tree_reported(tree, note, false)
+}
+
+/// Flips whether the server's own objects are listed, and lists every open connection again.
+pub fn tree_system_toggled(state: ui.Signal[Shell]) {
+    ui.update(state, fn(shell: Shell) -> Shell { tree_with(shell, tree_system_flipped(shell.servers.tree)) })
+    tree_updated(state, tree_system_in)
+}
+
+pub fn tree_status_dismissed(state: ui.Signal[Shell]) {
+    ui.update(state, fn(shell: Shell) -> Shell { tree_with(shell, tree_dismissed(shell.servers.tree)) })
+}
+
+/// Records that a row's menu is about to open, and selects the row.
+pub fn tree_row_menu_prepared(state: ui.Signal[Shell], entry: ServerRow) {
+    tree_selected(state, entry)
+    ui.update(state, fn(shell: Shell) -> Shell { tree_with(shell, tree_with_menu(shell.servers.tree, some(tree_subject_of(entry)))) })
+}

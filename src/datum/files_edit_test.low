@@ -1,0 +1,527 @@
+import app
+import islands = std/ui/islands
+import std/file
+import std/maps
+import std/slices
+import std/testing
+import std/text
+import std/time
+import std/time/duration
+import std/ui
+import std/ui/platform
+
+fn files_edit_recycler() -> Recycler {
+    Recycler {
+        recycle: fn(path: str) -> str? {
+            file.remove_all(path) catch {
+                e => return "{path} was not deleted: {app.describe_io(e)}"
+            }
+            none
+        },
+    }
+}
+
+fn files_edit_refusing_recycler() -> Recycler {
+    Recycler { recycle: fn(path: str) -> str? { "{path} is in use." } }
+}
+
+fn files_edit_hosted(r: FilesRig, recycler: Recycler?) {
+    ui.update(r.state, fn(s: Shell) -> Shell { with_host(s, Host { post: some(ui.handle(r.cx)), recycler }) })
+}
+
+fn files_edit_rig(arguments: str[]) -> FilesRig {
+    let r = files_rig(initial(), arguments)
+    files_edit_hosted(r, some(files_edit_recycler()))
+    r
+}
+
+fn files_edit_entry() -> str {
+    islands.name_dialog_entry(files_name_dialog_id)
+}
+
+fn files_edit_name_open(r: FilesRig) -> bool {
+    ui.overlay_open(r.cx, files_name_dialog_id)
+}
+
+fn files_edit_delete_open(r: FilesRig) -> bool {
+    ui.overlay_open(r.cx, files_delete_dialog_id)
+}
+
+fn files_edit_choose(t: *testing.T, r: FilesRig, row: i64, index: i64) {
+    files_right_click(r, 150.0, files_row_y(row))
+    files_pick(t, r, index)
+    files_frame(r)
+}
+
+fn files_edit_choose_in_body(t: *testing.T, r: FilesRig, index: i64) {
+    files_right_click(r, 150.0, 600.0)
+    files_pick(t, r, index)
+    files_frame(r)
+}
+
+fn files_edit_press(t: *testing.T, r: FilesRig, id: str) {
+    files_frame(r)
+    match ui.bounds_of(r.cx, id) {
+        some(place) => files_click(r, place.x + place.width / 2.0, place.y + place.height / 2.0)
+        none => t.fatal("{id} is not drawn")
+    }
+    files_frame(r)
+}
+
+fn files_edit_select_all(r: FilesRig) {
+    ui.set_focus(r.cx, files_edit_entry())
+    let chord = platform.KeyEvent { key: platform.Key.Character("a"), text: "a", modifiers: platform.Modifiers { control: true } }
+    ui.dispatch(r.cx, platform.Event.Key(chord))
+    files_frame(r)
+}
+
+fn files_edit_type(r: FilesRig, entered: str) {
+    files_edit_select_all(r)
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Character(entered), text: entered }))
+    files_frame(r)
+}
+
+fn files_edit_clear(r: FilesRig) {
+    files_edit_select_all(r)
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(platform.NamedKey.Backspace) }))
+    files_frame(r)
+}
+
+fn files_edit_refusal_drawn(r: FilesRig) -> bool {
+    let danger = islands.default_theme().danger
+    for sprite in files_frame(r).sprites {
+        if near(sprite.color.r, danger.r) && near(sprite.color.g, danger.g) && near(sprite.color.b, danger.b) {
+            return true
+        }
+    }
+    false
+}
+
+fn files_edit_await(t: *testing.T, r: FilesRig, reached: fn(Shell) -> bool) {
+    for _ in 0..400 {
+        files_frame(r)
+        if reached(ui.get(r.state)) {
+            return
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    t.fatal("the panel did not reach the expected state")
+}
+
+fn files_edit_await_rows(t: *testing.T, r: FilesRig, expected: str[]) {
+    let wanted = text.join(expected, "|")
+    files_edit_await(t, r, fn(s: Shell) -> bool { text.join(files_texts(s.files.tree), "|") == wanted })
+}
+
+fn files_edit_selected(r: FilesRig) -> str {
+    ui.get(r.state).files.tree.selected ?? ""
+}
+
+fn files_edit_status(r: FilesRig) -> str {
+    ui.get(r.state).files.tree.status ?? ""
+}
+
+fn files_edit_content(t: *testing.T, path: str) -> str {
+    file.read_text(path) catch { e => t.unexpected(e, "") }
+}
+
+fn files_edit_names(t: *testing.T, path: str) -> str[] {
+    let none_listed: str[] = []
+    file.list(path) catch { e => t.unexpected(e, none_listed) }
+}
+
+fn files_edit_count(t: *testing.T, path: str) -> i64 {
+    let names = files_edit_names(t, path)
+    names.len
+}
+
+fn test_new_folder_on_a_folder_row_creates_it_opens_the_folder_and_selects_the_new_row(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    files_edit_choose(t, r, 1, 1)
+    t.is_true(files_edit_name_open(r))
+    t.equal(ui.focused(r.cx), files_edit_entry())
+    files_edit_type(r, "fresh")
+    files_edit_press(t, r, "dialog-confirm")
+    t.is_false(files_edit_name_open(r))
+    files_settle(t, r)
+    let made = files_at(files_at(top, "zeta"), "fresh")
+    t.is_true(file.is_dir(made))
+    t.equal_slice(files_texts_of(r)[0..6], ["0 Apple/", "0 zeta/*", "1 deep/", "1 fresh/", "1 inner.sql", "0 Alpha.SQL"])
+    t.equal(files_edit_selected(r), made)
+}
+
+fn test_new_file_creates_it_empty_and_opens_it_in_a_tab(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    files_edit_choose(t, r, 0, 0)
+    t.is_true(files_edit_name_open(r))
+    files_edit_type(r, "made.sql")
+    files_edit_press(t, r, "dialog-confirm")
+    t.is_false(files_edit_name_open(r))
+    files_await_tabs(t, r, 1)
+    files_settle(t, r)
+    let made = files_at(files_at(top, "Apple"), "made.sql")
+    t.equal(files_edit_content(t, made).len, 0)
+    t.equal_slice(files_tab_paths(r), [made])
+    t.equal_slice(files_texts_of(r)[0..3], ["0 Apple/*", "1 made.sql", "0 zeta/"])
+    t.equal(files_edit_selected(r), made)
+}
+
+fn test_the_dialog_for_a_new_file_enters_on_the_keyboard(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    files_edit_choose(t, r, 0, 0)
+    files_edit_type(r, "typed.sql")
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(platform.NamedKey.Enter) }))
+    files_frame(r)
+    t.is_false(files_edit_name_open(r))
+    files_await_tabs(t, r, 1)
+    t.is_true(file.is_file(files_at(files_at(top, "Apple"), "typed.sql")))
+}
+
+fn test_the_body_menu_of_a_single_folder_offers_new_items_first_and_separates_open_folder(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    files_right_click(r, 150.0, 600.0)
+    t.equal_slice(files_menu_labels(r)[0..3], ["New file…", "New folder…", "Open folder…"])
+    t.equal_slice(files_menu_icons(r)[0..3], ["file-plus", "folder-plus", "folder-open"])
+    t.equal_slice(files_menu_separated(r), ["Open folder…"])
+}
+
+fn test_the_body_menu_creates_a_folder_in_the_single_root(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    files_edit_choose_in_body(t, r, 1)
+    files_edit_type(r, "topfolder")
+    files_edit_press(t, r, "dialog-confirm")
+    files_settle(t, r)
+    t.is_true(file.is_dir(files_at(top, "topfolder")))
+    t.equal_slice(files_texts_of(r)[0..4], ["0 Apple/", "0 topfolder/", "0 zeta/", "0 Alpha.SQL"])
+}
+
+fn test_the_body_menu_refuses_a_new_file_named_after_an_existing_one_and_writes_nothing(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    let before = files_edit_count(t, top)
+    files_edit_choose_in_body(t, r, 0)
+    t.is_false(files_edit_refusal_drawn(r))
+    files_edit_type(r, "readme.md")
+    files_edit_press(t, r, "dialog-confirm")
+    t.is_true(files_edit_name_open(r))
+    t.is_true(files_edit_refusal_drawn(r))
+    t.equal(files_edit_content(t, files_at(top, "readme.md")), "-- readme.md")
+    t.equal(files_edit_count(t, top), before)
+    files_edit_type(r, "readme2.md")
+    t.is_true(files_edit_name_open(r))
+    t.is_false(files_edit_refusal_drawn(r))
+}
+
+fn test_the_body_menu_of_a_workspace_with_two_roots_has_no_new_items(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    let location = files_workspace_pair(t, top)
+    let r = files_edit_rig(["datum", location])
+    files_settle(t, r)
+    files_right_click(r, 150.0, 600.0)
+    t.equal_slice(files_menu_labels(r), ["Open folder…", "Open workspace…", "Add folder to workspace…", "Save workspace as…", "Close workspace"])
+    t.equal(files_menu_separated(r).len, 0)
+}
+
+fn test_new_file_on_a_root_row_creates_it_in_that_root_and_opens_it(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    let location = files_workspace_pair(t, top)
+    let r = files_edit_rig(["datum", location])
+    files_settle(t, r)
+    let ods = ui.get(r.state).files.tree.workspace.roots[0].path
+    files_edit_choose(t, r, 0, 0)
+    files_edit_type(r, "n.sql")
+    files_edit_press(t, r, "dialog-confirm")
+    files_await_tabs(t, r, 1)
+    files_settle(t, r)
+    t.equal_slice(files_tab_paths(r), [files_at(ods, "n.sql")])
+    t.equal_slice(files_texts_of(r), ["0 root Orders*", "1 a.sql", "1 n.sql", "0 root Security*", "1 note Empty"])
+}
+
+fn test_new_folder_on_an_empty_root_row_lists_it_under_the_root(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    let location = files_workspace_pair(t, top)
+    let r = files_edit_rig(["datum", location])
+    files_settle(t, r)
+    files_edit_choose(t, r, 2, 1)
+    files_edit_type(r, "sub")
+    files_edit_press(t, r, "dialog-confirm")
+    files_settle(t, r)
+    t.is_true(file.is_dir(files_at(files_at(top, "Staff"), "sub")))
+    t.equal_slice(files_texts_of(r), ["0 root Orders*", "1 a.sql", "0 root Security*", "1 sub/"])
+}
+
+fn test_duplicate_copies_a_folder_and_its_contents_beside_it_under_the_typed_name(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    files_edit_choose(t, r, 1, 5)
+    t.is_true(files_edit_name_open(r))
+    files_edit_type(r, "zeta backup")
+    files_edit_press(t, r, "dialog-confirm")
+    t.is_false(files_edit_name_open(r))
+    let copy = files_at(top, "zeta backup")
+    files_edit_await(t, r, fn(s: Shell) -> bool { (s.files.tree.selected ?? "") == copy && !files_reading(s.files.tree) })
+    t.equal(files_edit_content(t, files_at(copy, "inner.sql")), "select 1")
+    t.is_true(file.is_dir(files_at(copy, "deep")))
+    t.is_true(file.is_file(files_at(files_at(top, "zeta"), "inner.sql")))
+    t.equal_slice(files_texts_of(r)[0..4], ["0 Apple/", "0 zeta/", "0 zeta backup/", "0 Alpha.SQL"])
+}
+
+fn test_duplicate_offers_the_name_with_copy_before_the_extension(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    files_edit_choose(t, r, 2, 3)
+    t.is_true(files_edit_name_open(r))
+    files_edit_press(t, r, "dialog-confirm")
+    let copy = files_at(top, "Alpha copy.SQL")
+    files_edit_await(t, r, fn(s: Shell) -> bool { (s.files.tree.selected ?? "") == copy && !files_reading(s.files.tree) })
+    t.equal(files_edit_content(t, copy), "-- Alpha.SQL")
+    t.equal_slice(files_texts_of(r)[2..4], ["0 Alpha copy.SQL", "0 Alpha.SQL"])
+}
+
+fn test_duplicate_refuses_a_name_that_exists_and_copies_nothing(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    files_folder(t, files_at(top, "zeta copy"))
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    let before = files_edit_count(t, top)
+    files_edit_choose(t, r, 1, 5)
+    files_edit_press(t, r, "dialog-confirm")
+    t.is_true(files_edit_name_open(r))
+    t.is_true(files_edit_refusal_drawn(r))
+    t.equal(files_edit_count(t, top), before)
+    t.equal(files_edit_count(t, files_at(top, "zeta copy")), 0)
+}
+
+fn test_rename_moves_a_folder_on_disk_keeps_it_open_and_retargets_a_tab_below_it(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    files_click(r, 150.0, files_row_y(1))
+    files_settle(t, r)
+    files_click(r, 150.0, files_row_y(3))
+    files_await_tabs(t, r, 1)
+    files_edit_choose(t, r, 1, 6)
+    t.is_true(files_edit_name_open(r))
+    files_edit_type(r, "omega")
+    files_edit_press(t, r, "dialog-confirm")
+    t.is_false(files_edit_name_open(r))
+    files_settle(t, r)
+    let omega = files_at(top, "omega")
+    t.is_true(file.is_file(files_at(omega, "inner.sql")))
+    t.is_false(file.exists(files_at(top, "zeta")))
+    t.equal_slice(files_texts_of(r)[0..5], ["0 Apple/", "0 omega/*", "1 deep/", "1 inner.sql", "0 Alpha.SQL"])
+    t.equal_slice(files_tab_paths(r), [files_at(omega, "inner.sql")])
+    t.equal(ui.get(r.state).tabs.items[0].document.title, "inner.sql")
+    t.equal(files_edit_selected(r), omega)
+}
+
+fn test_rename_of_a_file_retitles_the_tab_that_shows_it(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    files_click(r, 150.0, files_row_y(2))
+    files_await_tabs(t, r, 1)
+    files_edit_choose(t, r, 2, 4)
+    files_edit_type(r, "Omega.sql")
+    files_edit_press(t, r, "dialog-confirm")
+    files_settle(t, r)
+    let renamed = files_at(top, "Omega.sql")
+    t.is_true(file.is_file(renamed))
+    t.is_false(file.exists(files_at(top, "Alpha.SQL")))
+    t.equal_slice(files_tab_paths(r), [renamed])
+    t.equal(ui.get(r.state).tabs.items[0].document.title, "Omega.sql")
+    t.equal_slice(files_texts_of(r), ["0 Apple/", "0 zeta/", "0 beta.txt", "0 Omega.sql", "0 readme.md"])
+    t.equal(files_edit_selected(r), renamed)
+}
+
+fn test_rename_may_change_only_the_case_of_a_name(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    files_edit_choose(t, r, 1, 6)
+    files_edit_type(r, "Zeta")
+    files_edit_press(t, r, "dialog-confirm")
+    t.is_false(files_edit_name_open(r))
+    files_settle(t, r)
+    let names = files_edit_names(t, top)
+    t.is_true(slices.contains(names, "Zeta"))
+    t.is_false(slices.contains(names, "zeta"))
+    t.equal_slice(files_texts_of(r)[0..3], ["0 Apple/", "0 Zeta/", "0 Alpha.SQL"])
+}
+
+fn test_rename_to_the_same_name_closes_the_dialog_and_changes_nothing(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    files_edit_choose(t, r, 1, 6)
+    files_edit_press(t, r, "dialog-confirm")
+    t.is_false(files_edit_name_open(r))
+    t.is_false(files_loading(r))
+    t.is_true(file.is_dir(files_at(top, "zeta")))
+    t.equal(files_edit_status(r), "")
+}
+
+fn test_rename_refuses_the_name_of_another_entry_and_leaves_the_disk_alone(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    let before = files_edit_count(t, top)
+    files_edit_choose(t, r, 1, 6)
+    files_edit_type(r, "Apple")
+    files_edit_press(t, r, "dialog-confirm")
+    t.is_true(files_edit_name_open(r))
+    t.is_true(files_edit_refusal_drawn(r))
+    t.is_true(file.is_file(files_at(files_at(top, "zeta"), "inner.sql")))
+    t.equal(files_edit_count(t, top), before)
+    files_edit_type(r, "Apple2")
+    t.is_false(files_edit_refusal_drawn(r))
+    files_edit_press(t, r, "dialog-cancel")
+    t.is_false(files_edit_name_open(r))
+    t.is_true(file.is_dir(files_at(top, "zeta")))
+    t.is_false(file.exists(files_at(top, "Apple2")))
+}
+
+fn test_rename_refuses_a_name_with_a_reserved_character(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    let before = files_edit_count(t, top)
+    files_edit_choose(t, r, 1, 6)
+    files_edit_type(r, "a:b")
+    files_edit_press(t, r, "dialog-confirm")
+    t.is_true(files_edit_name_open(r))
+    t.is_true(files_edit_refusal_drawn(r))
+    t.equal(files_edit_count(t, top), before)
+    t.is_true(file.is_dir(files_at(top, "zeta")))
+}
+
+fn test_rename_refuses_an_empty_name(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    files_edit_choose(t, r, 1, 6)
+    files_edit_clear(r)
+    files_edit_press(t, r, "dialog-confirm")
+    t.is_true(files_edit_name_open(r))
+    t.is_true(files_edit_refusal_drawn(r))
+    t.is_true(file.is_dir(files_at(top, "zeta")))
+}
+
+fn test_delete_asks_first_and_cancelling_leaves_the_file(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    files_edit_choose(t, r, 2, 5)
+    t.is_true(files_edit_delete_open(r))
+    t.is_true(file.is_file(files_at(top, "Alpha.SQL")))
+    files_edit_press(t, r, "dialog-cancel")
+    t.is_false(files_edit_delete_open(r))
+    files_frame(r)
+    t.is_true(file.is_file(files_at(top, "Alpha.SQL")))
+    t.equal(files_texts_of(r).len, 5)
+}
+
+fn test_confirming_a_delete_recycles_the_file_and_drops_it_from_the_tree(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    files_edit_choose(t, r, 2, 5)
+    files_edit_press(t, r, "dialog-confirm")
+    t.is_false(files_edit_delete_open(r))
+    files_edit_await_rows(t, r, ["0 Apple/", "0 zeta/", "0 beta.txt", "0 readme.md"])
+    t.is_false(file.exists(files_at(top, "Alpha.SQL")))
+    t.equal(files_edit_selected(r), "")
+}
+
+fn test_confirming_a_delete_of_an_open_folder_forgets_what_was_known_below_it(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    files_click(r, 150.0, files_row_y(1))
+    files_settle(t, r)
+    files_edit_choose(t, r, 1, 7)
+    files_edit_press(t, r, "dialog-confirm")
+    files_edit_await_rows(t, r, ["0 Apple/", "0 Alpha.SQL", "0 beta.txt", "0 readme.md"])
+    let zeta = files_at(top, "zeta")
+    let tree = ui.get(r.state).files.tree
+    t.is_false(file.exists(zeta))
+    t.is_false(maps.has(tree.cache, zeta))
+    t.is_false(files_is_open(tree, zeta))
+}
+
+fn test_a_delete_with_no_recycle_bin_attached_reports_it_and_keeps_the_file(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_edit_hosted(r, none)
+    files_settle(t, r)
+    files_edit_choose(t, r, 2, 5)
+    files_edit_press(t, r, "dialog-confirm")
+    files_frame(r)
+    t.equal(files_edit_status(r), files_recycler_missing_notice)
+    t.is_true(file.is_file(files_at(top, "Alpha.SQL")))
+}
+
+fn test_a_delete_the_recycle_bin_refuses_is_reported_and_keeps_the_file_in_the_tree(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_edit_hosted(r, some(files_edit_refusing_recycler()))
+    files_settle(t, r)
+    files_edit_choose(t, r, 2, 5)
+    files_edit_press(t, r, "dialog-confirm")
+    files_edit_await(t, r, fn(s: Shell) -> bool { s.files.tree.status != none })
+    t.equal(files_edit_status(r), "{files_at(top, "Alpha.SQL")} is in use.")
+    t.is_true(file.is_file(files_at(top, "Alpha.SQL")))
+    t.equal(files_texts_of(r).len, 5)
+}
+
+fn test_a_root_row_offers_no_duplicate_rename_or_delete(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    let location = files_workspace_pair(t, top)
+    let r = files_edit_rig(["datum", location])
+    files_settle(t, r)
+    files_right_click(r, 150.0, files_row_y(0))
+    for label in files_menu_labels(r) {
+        t.not_equal(label, "Duplicate…")
+        t.not_equal(label, "Rename…")
+        t.not_equal(label, "Delete")
+    }
+    t.equal(files_menu_dangerous(r).len, 0)
+}

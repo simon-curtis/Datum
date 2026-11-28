@@ -1,0 +1,187 @@
+import search
+import std/atomic
+import std/time
+import std/time/duration
+import std/ui
+
+const search_debounce_ms: i64 = 300
+const search_flush_nanos: i64 = 30000000
+
+fn search_roots(shell: Shell) -> str[] {
+    match shell.search.scope {
+        some(folder) => [folder]
+        none => {
+            var roots: str[] = []
+            for root in shell.files.tree.workspace.roots {
+                roots.push(root.path)
+            }
+            roots
+        }
+    }
+}
+
+fn search_stopped(state: SearchState) {
+    match state.cancel {
+        some(token) => atomic.store_int(token, 1)
+        none => {}
+    }
+}
+
+fn search_replaced(state: ui.Signal[Shell], next: SearchState) {
+    ui.update(state, fn(shell: Shell) -> Shell { with_search(shell, next) })
+}
+
+fn search_received(state: ui.Signal[Shell], generation: i64, batch: search.Progress[]) {
+    let shell = ui.get(state)
+    if shell.search.generation != generation {
+        return
+    }
+    search_replaced(state, search_batch_applied(shell.search, batch))
+}
+
+struct SearchBatch {
+    pending: search.Progress[] = []
+    flushed: i64 = 0
+}
+
+/// Takes one report of a search at time `now` and returns the reports to send on, which are none until `search_flush_nanos` have passed since the last send. Every report, a walk tick included, can be the one that finds the interval over, and the end of the search always sends.
+fn search_batch_taken(mut batch: SearchBatch, progress: search.Progress, now: i64) -> search.Progress[] {
+    var finished = false
+    match progress {
+        File(_) => batch.pending.push(progress)
+        Walking => {}
+        _ => {
+            batch.pending.push(progress)
+            finished = true
+        }
+    }
+    if !finished && now - batch.flushed < search_flush_nanos {
+        let waiting: search.Progress[] = []
+        return waiting
+    }
+    let ready = batch.pending
+    batch.pending = []
+    batch.flushed = now
+    ready
+}
+
+fn search_job(post: ui.Handle, state: ui.Signal[Shell], generation: i64, roots: str[], query: search.Query, token: atomic.Int) {
+    var batch = SearchBatch { flushed: time.monotonic() }
+    search.run(roots, query, token, fn(progress: search.Progress) {
+        let ready = batch.search_batch_taken(progress, time.monotonic())
+        if ready.len > 0 {
+            ui.post(post, fn() { search_received(state, generation, ready) })
+        }
+    })
+}
+
+/// Cancels the search in flight, clears what it found and starts the search the panel now describes. Nothing runs for an empty query or when there is no folder to search.
+pub fn search_start(state: ui.Signal[Shell]) {
+    let shell = ui.get(state)
+    search_stopped(shell.search)
+    let roots = search_roots(shell)
+    let query = search_query_of(shell.search)
+    var next = search_cleared(shell.search)
+    next.generation = shell.search.generation + 1
+    next.cancel = none
+    next.phase = SearchPhase.Idle
+    let post = shell.host.post ?? {
+        search_replaced(state, next)
+        return
+    }
+    if query.text == "" || roots.len == 0 {
+        search_replaced(state, next)
+        return
+    }
+    let token = atomic.int(0)
+    next.phase = SearchPhase.Running
+    next.cancel = some(token)
+    search_replaced(state, next)
+    spawn search_job(post, state, next.generation, roots, query, token)
+}
+
+fn search_due(state: ui.Signal[Shell], generation: i64) {
+    if ui.get(state).search.generation == generation {
+        search_start(state)
+    }
+}
+
+fn search_waited(post: ui.Handle, state: ui.Signal[Shell], generation: i64) {
+    time.sleep_for(duration.milliseconds(search_debounce_ms))
+    ui.post(post, fn() { search_due(state, generation) })
+}
+
+/// Starts the search once typing has paused for the debounce interval.
+pub fn search_scheduled(state: ui.Signal[Shell]) {
+    let shell = ui.get(state)
+    var next = shell.search
+    next.generation += 1
+    search_replaced(state, next)
+    let post = shell.host.post ?? return
+    spawn search_waited(post, state, next.generation)
+}
+
+pub fn search_query_typed(state: ui.Signal[Shell]) -> fn(str) {
+    fn(value: str) {
+        ui.update(state, fn(shell: Shell) -> Shell { search_with_query(shell, value) })
+        search_scheduled(state)
+    }
+}
+
+pub fn search_include_typed(state: ui.Signal[Shell]) -> fn(str) {
+    fn(value: str) {
+        ui.update(state, fn(shell: Shell) -> Shell { search_with_include(shell, value) })
+        search_scheduled(state)
+    }
+}
+
+pub fn search_option_toggled(state: ui.Signal[Shell], flip: fn(SearchState) -> SearchState) -> fn() {
+    fn() {
+        ui.update(state, fn(shell: Shell) -> Shell { with_search(shell, flip(shell.search)) })
+        search_start(state)
+    }
+}
+
+pub fn search_scope_cleared(state: ui.Signal[Shell]) -> fn() {
+    fn() {
+        ui.update(state, fn(shell: Shell) -> Shell { with_search(shell, search_scoped(shell.search, none)) })
+        search_start(state)
+    }
+}
+
+/// Opens the Search panel on `folder`, focuses the query and runs the search there.
+pub fn search_in(state: ui.Signal[Shell], folder: str) {
+    ui.update(state, fn(shell: Shell) -> Shell { with_search(panel_opened(shell, Panel.Search), search_scoped(shell.search, some(folder))) })
+    match ui.get(state).host.context {
+        some(cx) => ui.set_focus(cx, search_field_id)
+        none => {}
+    }
+    search_start(state)
+}
+
+pub fn search_file_clicked(state: ui.Signal[Shell], path: str) -> fn() {
+    fn() { ui.update(state, fn(shell: Shell) -> Shell { with_search(shell, search_file_toggled(shell.search, path)) }) }
+}
+
+pub fn search_collapsed_all(state: ui.Signal[Shell]) -> fn() {
+    fn() { ui.update(state, fn(shell: Shell) -> Shell { with_search(shell, search_all_collapsed(shell.search)) }) }
+}
+
+/// Chooses a hit and opens its file with the match selected.
+pub fn search_hit_opened(state: ui.Signal[Shell], file: i64, hit: i64) {
+    let current = ui.get(state)
+    if file >= current.search.results.len {
+        return
+    }
+    let found = current.search.results[file]
+    if hit >= found.hits.len {
+        return
+    }
+    let chosen = found.hits[hit]
+    ui.update(state, fn(shell: Shell) -> Shell { with_search(shell, search_chose(shell.search, found.path, hit)) })
+    open_in_tab_at(state, found.path, some(Reveal { line: chosen.line, first: chosen.start, last: chosen.end }))
+}
+
+pub fn search_hit_clicked(state: ui.Signal[Shell], file: i64, hit: i64) -> fn() {
+    fn() { search_hit_opened(state, file, hit) }
+}

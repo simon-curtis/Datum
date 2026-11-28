@@ -1,0 +1,107 @@
+import core
+import islands = std/ui/islands
+import pg
+import profiles
+import std/sync
+import std/ui
+
+const psql_width: i64 = 1100
+const psql_height: i64 = 760
+
+struct PsqlLaunch {
+    command: pg.PsqlCommand?
+    failure: str
+    label: str
+    read_only: bool
+}
+
+/// The label a connection's console carries: `PSQL · ` and the connection's own label.
+pub fn psql_console_title(label: str) -> str {
+    "PSQL · {label}"
+}
+
+/// The key a console window is kept under, so a second request for the same database shows the first.
+pub fn psql_window_key(console: str, database: str) -> str {
+    "psql:{console}:{database}"
+}
+
+/// The title of a console window.
+pub fn psql_window_title(console: str) -> str {
+    "psql · {console}"
+}
+
+fn psql_database_of(path: core.Path) -> str? {
+    match path {
+        Database(name) => some(name)
+        _ => none
+    }
+}
+
+fn psql_endpoint(link: *EngineLink) -> profiles.Endpoint? {
+    sync.lock(link.lock)
+    defer sync.unlock(link.lock)
+    link.endpoint
+}
+
+fn psql_command_of(conninfo: str, database: str) -> pg.PsqlCommand ! pg.ConninfoError {
+    let parsed = pg.conninfo_parse(conninfo)?
+    pg.psql_command(pg.conninfo_text(pg.conninfo_with_database(parsed, database)))?
+}
+
+fn psql_launch_of(endpoint: profiles.Endpoint, database: str) -> PsqlLaunch {
+    match endpoint {
+        Postgres(target, label) => {
+            let read_only = pg.target_read_only(target)
+            let command = psql_command_of(target.conninfo, database) catch {
+                Invalid(reason) => return PsqlLaunch { command: none, failure: reason, label, read_only }
+            }
+            PsqlLaunch { command: some(command), failure: "", label, read_only }
+        }
+        SqlServer(target) => PsqlLaunch { command: none, failure: pg.psql_postgres_only, label: "{target.user}@{target.server}", read_only: target.read_only }
+    }
+}
+
+/// Opens the console of the PostgreSQL database under `path`, or brings forward the one that is open. Starting psql, and every line it writes, stay off the window thread.
+pub fn psql_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let database = psql_database_of(path) ?? return
+    let shell = ui.get(state)
+    let registry = shell.host.psql ?? return
+    let cx = shell.host.context ?? return
+    let link = tree_link(shell, subject.server) ?? {
+        tree_connection_lost(state)
+        return
+    }
+    let endpoint = psql_endpoint(link) ?? {
+        tree_connection_lost(state)
+        return
+    }
+    let launch = psql_launch_of(endpoint, database)
+    let console = psql_console_title(launch.label)
+    let key = psql_window_key(console, database)
+    match tool_shown(shell, key) {
+        some(window) => {
+            ui.activate_window(window)
+            return
+        }
+        none => {}
+    }
+    if !link.engine_link_hold() {
+        tree_connection_lost(state)
+        return
+    }
+    let session = registry.psql_session_opened(cx, database, launch.read_only, launch.command, launch.failure, some(link))
+    let title = psql_window_title(console)
+    let opening = islands.ToolWindow { title, width: psql_width, height: psql_height }
+    let closing = fn() { registry.psql_registry_closed(session) }
+    let opened = tool_opened_closing(state, key, opening, psql_view(state, session, title), closing)
+    match opened {
+        some(window) => ui.set_focus(ui.window_context(window), "{psql_entry_id}-entry")
+        none => registry.psql_registry_closed(session)
+    }
+}
+
+/// Ends the psql of every console, for when the application quits.
+pub fn psql_quit(state: ui.Signal[Shell]) {
+    let registry = ui.get(state).host.psql ?? return
+    registry.psql_registry_quit()
+}

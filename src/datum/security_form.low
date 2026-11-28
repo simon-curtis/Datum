@@ -1,0 +1,188 @@
+import core
+import islands = std/ui/islands
+import mssql
+import std/text
+import std/ui
+
+pub const security_nothing: str = "-- Nothing to change"
+
+/// What a security form saves for the values in it: the steps, in order, and why it cannot save yet when it cannot.
+pub struct SecurityPlan {
+    pub steps: mssql.SecurityStep[]
+    pub problem: str?
+}
+
+/// The text of the cell at `at`, empty for a missing or null one.
+pub fn security_cell(row: core.Cell[], at: i64) -> str {
+    if at >= row.len {
+        return ""
+    }
+    text.trim(row[at].value ?? "")
+}
+
+/// Whether the cell at `at` holds a set flag.
+pub fn security_flag(row: core.Cell[], at: i64) -> bool {
+    let value = security_cell(row, at)
+    value == "1" || value == "true"
+}
+
+/// The text of column `at` in every row of the table.
+pub fn security_column(table: core.Table, at: i64) -> str[] {
+    var found: str[] = []
+    for row in table.rows {
+        found.push(security_cell(row, at))
+    }
+    found
+}
+
+/// `flags` for each of `labels`: set for the ones `chosen` names.
+pub fn security_flags_of(labels: str[], chosen: str[]) -> bool[] {
+    var flags: bool[] = []
+    for label in labels {
+        flags.push(security_listed(chosen, label))
+    }
+    flags
+}
+
+fn security_listed(names: str[], name: str) -> bool {
+    for other in names {
+        if other == name {
+            return true
+        }
+    }
+    false
+}
+
+/// The labels whose flag is set.
+pub fn security_chosen(labels: str[], flags: bool[]) -> str[] {
+    var found: str[] = []
+    for position, label in labels {
+        if position < flags.len && flags[position] {
+            found.push(label)
+        }
+    }
+    found
+}
+
+/// `names` with `extra` added at the end of the ones missing it.
+pub fn security_with(names: str[], extra: str[]) -> str[] {
+    var found = names
+    for name in extra {
+        if !security_listed(found, name) {
+            found.push(name)
+        }
+    }
+    found
+}
+
+/// `names` without `name`.
+pub fn security_without(names: str[], name: str) -> str[] {
+    var found: str[] = []
+    for other in names {
+        if other != name {
+            found.push(other)
+        }
+    }
+    found
+}
+
+fn security_tables_read(link: *EngineLink, statements: str[]) -> core.Answer[core.Table[]] {
+    var tables: core.Table[] = []
+    for sql in statements {
+        let answer = engine_table(link, "", sql)
+        match answer.failure {
+            some(reason) => return core.unanswered_by[core.Table[]](reason)
+            none => {}
+        }
+        tables.push(answer.value ?? core.Table { columns: [], rows: [], truncated: false })
+    }
+    core.answered(tables)
+}
+
+/// Hands the tables of a read to `shown` unless another form was asked for since `ticket` was given. A failure is reported in the Servers status strip.
+pub fn security_read_settled(state: ui.Signal[Shell], ticket: i64, answer: core.Answer[core.Table[]], shown: fn(core.Table[])) {
+    let current = fn() -> bool { tree_form_awaited(state, ticket) }
+    let failed = fn(reason: str) { tree_edit_failed(state, reason) }
+    security_read_answered(answer, current, shown, failed)
+}
+
+/// Runs each of `statements` on the connection under `server` away from the window thread, then hands the tables they answered, one for each, to `shown`.
+pub fn security_read_opened(state: ui.Signal[Shell], server: str, statements: str[], shown: fn(core.Table[])) {
+    let ticket = tree_form_asked(state)
+    let work = fn(link: *EngineLink) -> core.Answer[core.Table[]] { security_tables_read(link, statements) }
+    let done = fn(answer: core.Answer[core.Table[]]) { security_read_settled(state, ticket, answer, shown) }
+    tree_sql(state, server, work, done)
+}
+
+/// Hands the tables of a read to `shown` while `current` says the question they answer is still the one being asked, and the reason it failed to `failed`. A reply to an older question is dropped.
+pub fn security_read_answered(answer: core.Answer[core.Table[]], current: fn() -> bool, shown: fn(core.Table[]), failed: fn(str)) {
+    if !current() {
+        return
+    }
+    match answer.failure {
+        some(reason) => return failed(reason)
+        none => {}
+    }
+    let tables = answer.value ?? return
+    shown(tables)
+}
+
+/// Reads again for a form that is already open, dropping the reply when `current` says the question it answers has been superseded.
+pub fn security_read_again(state: ui.Signal[Shell], server: str, statements: str[], current: fn() -> bool, shown: fn(core.Table[]), failed: fn(str)) {
+    let work = fn(link: *EngineLink) -> core.Answer[core.Table[]] { security_tables_read(link, statements) }
+    let done = fn(answer: core.Answer[core.Table[]]) { security_read_answered(answer, current, shown, failed) }
+    tree_sql(state, server, work, done)
+}
+
+/// Reports why a form cannot open in the Servers status strip.
+pub fn security_refused(state: ui.Signal[Shell], reason: str) {
+    tree_edit_failed(state, reason)
+}
+
+/// The statement a form hands the runner: the steps as one script, shown as `summary` in the status strip.
+pub fn security_statement(server: str, path: core.Path, steps: mssql.SecurityStep[], after: TreeAfter, summary: str) -> TreeStatement {
+    let script = mssql.security_script(steps)
+    TreeStatement { server, path, sql: script.run, after, shown: some(summary), parts: [script.run] }
+}
+
+/// Closes the dialog `id`, then runs the steps through `run` and reloads what `after` says they changed.
+pub fn security_saved(cx: ui.Context, run: fn(TreeStatement), id: str, server: str, path: core.Path, steps: mssql.SecurityStep[], after: TreeAfter, summary: str) {
+    ui.close_overlay(cx, id)
+    run(security_statement(server, path, steps, after, summary))
+}
+
+/// The card of a form that runs a plan: Save waits for a plan with steps and no problem, the problem stands under the statement, and `empty` stands in for it until there are steps.
+pub fn security_card(cx: ui.Context, look: islands.Theme, id: str, title: str, verb: str, plan: SecurityPlan, fields: ui.Element[], save: fn()) -> ui.Element {
+    let ready = plan.problem == none && plan.steps.len > 0
+    var preview = security_nothing
+    if plan.steps.len > 0 {
+        preview = mssql.security_script(plan.steps).shown
+    }
+    let card = islands.FormCard { id, title, verb, verb_id: "dialog-save", ready, preview, draft: plan.problem != none, note: plan.problem }
+    islands.form_card(cx, look, card, fields, save, dialog_kept)
+}
+
+/// Opens the dialog `id` holding the card `card` draws, and focuses `focus` when it names a field.
+pub fn security_shown(state: ui.Signal[Shell], id: str, focus: str, card: fn(ui.Context, islands.Theme) -> ui.Element) {
+    tree_admin_shown(state, id, focus, card)
+}
+
+/// A heading above a group of fields.
+pub fn security_heading(look: islands.Theme, content: str) -> ui.Element {
+    islands.field_label(look, content)
+}
+
+/// The statement `steps` as a confirm that names what the change does, run through `run` when Drop is pressed.
+pub fn security_confirm_opened(state: ui.Signal[Shell], run: fn(TreeStatement), id: str, title: str, verb: str, note: str, server: str, path: core.Path, steps: mssql.SecurityStep[], after: TreeAfter, summary: str) {
+    let card = fn(cx: ui.Context, look: islands.Theme) -> ui.Element {
+        let save = fn() { security_saved(cx, run, id, server, path, steps, after, summary) }
+        let form = islands.FormCard { id, title, verb, verb_id: "dialog-save", preview: mssql.security_script(steps).shown, note: some(note) }
+        islands.form_card(cx, look, form, [], save, dialog_kept)
+    }
+    security_shown(state, id, "", card)
+}
+
+/// The runner a menu entry composes for the forms it opens: the statement goes to the connection the entry was chosen on.
+pub fn security_run(state: ui.Signal[Shell]) -> fn(TreeStatement) {
+    fn(statement: TreeStatement) { tree_statement_run(state, statement) }
+}

@@ -1,0 +1,232 @@
+import core
+import islands = std/ui/islands
+import profiles
+import std/testing
+import std/time
+import std/time/duration
+import std/ui
+import std/ui/geometry
+import std/ui/scene
+
+fn details_test_link() -> *EngineLink {
+    let engine = engine_new(fn(endpoint: profiles.Endpoint, link: *EngineLink) {}, fn(e: *Engine) {})
+    engine_link_new(engine, "server:details", "details")
+}
+
+fn details_test_target() -> Target {
+    Target { id: "server:details", label: "details", kind: profiles.Kind.Postgres, database: none }
+}
+
+fn details_test_shell(target: Target?) -> Shell {
+    let subject = DetailsSubject { link: details_test_link(), path: core.Path.Database("sales"), target }
+    var s = details_subject_set(initial(), some(subject))
+    s.details_open = true
+    s
+}
+
+fn details_test_pairs() -> core.Table {
+    let rows = [
+        [core.Cell { value: some("Name") }, core.Cell { value: some("orders") }],
+        [core.Cell { value: some("Owner") }, core.Cell { value: some("app") }],
+        [core.Cell { value: some("Comment") }, core.Cell { value: none }],
+        [core.Cell { value: some("Tablespace") }, core.Cell { value: some("") }],
+        [core.Cell { value: some("Persistence") }, core.Cell { value: some("unlogged") }],
+        [core.Cell { value: some("Partitioned") }, core.Cell { value: some("true") }]
+    ]
+    core.Table { columns: ["Property", "Value"], rows, truncated: false }
+}
+
+fn details_test_list() -> core.Table {
+    let rows = [[core.Cell { value: some("id") }, core.Cell { value: some("bigint") }]]
+    core.Table { columns: ["Column", "Type"], rows, truncated: false }
+}
+
+fn details_test_hosted(s: Shell) -> Rig {
+    let r = rig(s)
+    ui.update(r.state, fn(next: Shell) -> Shell { with_host(next, Host { post: ui.handle(r.cx), context: some(r.cx) }) })
+    r
+}
+
+fn details_test_shown(r: Rig, id: str) -> bool {
+    shot(r)
+    match ui.bounds_of(r.cx, id) {
+        some(_) => true
+        none => false
+    }
+}
+
+fn test_an_answer_for_a_superseded_read_leaves_the_pane_alone(t: *testing.T) {
+    let s = details_test_shell(none)
+    let stale = details_settled(s, s.details.generation - 1, core.answered(core.Inspection.Text("SELECT 1")))
+    t.equal(details_script(stale.details), none)
+    t.equal(stale.details.generation, s.details.generation)
+}
+
+fn test_a_script_answer_is_split_into_lines_with_the_lexer_state_each_starts_in(t: *testing.T) {
+    let s = details_test_shell(none)
+    let settled = details_settled(s, s.details.generation, core.answered(core.Inspection.Text("SELECT 1 /* a\nb */ + 2;")))
+    t.equal_slice(settled.details.lines, ["SELECT 1 /* a", "b */ + 2;"])
+    t.equal(settled.details.starts.len, 2)
+    t.equal(details_script(settled.details), some("SELECT 1 /* a\nb */ + 2;"))
+}
+
+fn test_a_failed_answer_shows_its_reason_and_no_script(t: *testing.T) {
+    let s = details_test_shell(none)
+    let settled = details_settled(s, s.details.generation, core.unanswered_by[core.Inspection]("The server went away"))
+    t.equal(details_script(settled.details), none)
+    match settled.details.load {
+        Failed(reason) => t.equal(reason, "The server went away")
+        _ => t.fatal("the pane did not fail")
+    }
+}
+
+fn test_choosing_a_subject_arms_the_rail_and_clearing_it_disarms_it(t: *testing.T) {
+    let r = rig(initial())
+    let link = details_test_link()
+    details_show(r.state, link, core.Path.Database("sales"), none)
+    let shown = ui.get(r.state)
+    t.is_true(shown.has_subject)
+    t.is_false(details_idle(shown))
+    details_show(r.state, link, core.Path.Database("sales"), none)
+    t.equal(ui.get(r.state).details.generation, shown.details.generation)
+    details_clear(r.state)
+    let cleared = ui.get(r.state)
+    t.is_false(cleared.has_subject)
+    t.is_true(details_idle(cleared))
+}
+
+fn test_the_pane_reads_nothing_while_it_is_closed(t: *testing.T) {
+    let r = details_test_hosted(initial())
+    details_show(r.state, details_test_link(), core.Path.Database("sales"), none)
+    t.equal(ui.get(r.state).details.generation, 1)
+    details_refresh(r.state)
+    t.equal(ui.get(r.state).details.generation, 1)
+}
+
+fn test_opening_the_pane_reads_the_subject_and_a_link_that_is_still_opening_says_so(t: *testing.T) {
+    let r = details_test_hosted(initial())
+    details_show(r.state, details_test_link(), core.Path.Database("sales"), none)
+    details_inspect(r.state, Aspect.Properties)
+    var reason = ""
+    for attempt in 0..400 {
+        shot(r)
+        match ui.get(r.state).details.load {
+            Failed(found) => {
+                reason = found
+                break
+            }
+            _ => time.sleep_for(duration.milliseconds(5))
+        }
+    }
+    t.equal(reason, engine_opening_reason)
+}
+
+fn test_a_dash_stands_for_a_blank_cell_and_a_property_table_reads_in_words(t: *testing.T) {
+    let dash = details_cell_text([core.Cell { value: some("Comment") }, core.Cell { value: none }], 1, true)
+    t.equal(dash, details_cell_text([core.Cell { value: some("x") }, core.Cell { value: some("") }], 1, false))
+    t.is_true(dash != "")
+    t.equal(details_cell_text([core.Cell { value: some("Replicated") }, core.Cell { value: some("true") }], 1, true), "Yes")
+    t.equal(details_cell_text([core.Cell { value: some("Replicated") }, core.Cell { value: some("false") }], 1, true), "No")
+    t.equal(details_cell_text([core.Cell { value: some("Collation") }, core.Cell { value: some("(database default)") }], 1, true), "Default")
+    t.equal(details_cell_text([core.Cell { value: some("Persistence") }, core.Cell { value: some("unlogged") }], 1, true), "Unlogged")
+    t.equal(details_cell_text([core.Cell { value: some("flag") }, core.Cell { value: some("true") }], 1, false), "true")
+}
+
+fn test_properties_with_no_value_are_listed_apart_as_not_set(t: *testing.T) {
+    t.equal_slice(details_unset_names(details_test_pairs()), ["Comment", "Tablespace"])
+    t.equal_slice(details_unset_names(details_test_list()), [])
+}
+
+fn test_the_place_under_a_name_gives_its_kind_schema_and_database(t: *testing.T) {
+    t.equal(details_place(core.Path.Database("sales")), "· Database")
+    t.equal(details_place(core.Path.Object("sales", core.Folder.Tables, "public", "orders")), "· Table · public · sales")
+    t.equal(details_place(core.Path.Server), "")
+}
+
+fn test_the_pane_without_a_subject_asks_for_one_and_the_loaded_kinds_each_draw_their_view(t: *testing.T) {
+    let idle = details_test_hosted(initial())
+    t.is_false(details_test_shown(idle, "details-body"))
+
+    let s = details_test_shell(some(details_test_target()))
+    let loading = details_test_hosted(s)
+    t.is_true(details_test_shown(loading, "details-body"))
+    t.is_false(details_test_shown(loading, "details-table"))
+    t.is_false(details_test_shown(loading, "details-text"))
+
+    let tabled = details_test_hosted(details_settled(s, s.details.generation, core.answered(core.Inspection.Table(details_test_pairs()))))
+    t.is_true(details_test_shown(tabled, "details-table"))
+    t.is_false(details_test_shown(tabled, "inspect-copy"))
+
+    let scripted = details_test_hosted(details_settled(s, s.details.generation, core.answered(core.Inspection.Text("SELECT 1;"))))
+    t.is_true(details_test_shown(scripted, "details-text"))
+    t.is_true(details_test_shown(scripted, "inspect-copy"))
+    t.is_true(details_test_shown(scripted, "inspect-open"))
+}
+
+fn test_a_script_without_a_connection_can_be_copied_but_not_opened_in_a_tab(t: *testing.T) {
+    let s = details_test_shell(none)
+    let scripted = details_test_hosted(details_settled(s, s.details.generation, core.answered(core.Inspection.Text("SELECT 1;"))))
+    t.is_true(details_test_shown(scripted, "inspect-copy"))
+    t.is_false(details_test_shown(scripted, "inspect-open"))
+}
+
+fn test_opening_a_script_adds_a_query_tab_on_the_subjects_database(t: *testing.T) {
+    let s = details_test_shell(some(details_test_target()))
+    let r = details_test_hosted(details_settled(s, s.details.generation, core.answered(core.Inspection.Text("SELECT 1;"))))
+    let before = ui.get(r.state).tabs.items.len
+    details_open_script(r.state)
+    let after = ui.get(r.state).tabs
+    t.equal(after.items.len, before + 1)
+    let tab = tabs_active(after) ?? {
+        t.fatal("no active tab")
+        return
+    }
+    t.equal(tab_line_text(tab, 0), "SELECT 1;")
+    let target = tab.target ?? {
+        t.fatal("the tab has no connection")
+        return
+    }
+    t.equal(target.database, some("sales"))
+}
+
+fn details_test_gutter_rows(sc: scene.Scene, area: geometry.Rect) -> i64 {
+    var tops: i64[] = []
+    for sprite in sc.sprites {
+        let x = sprite.bounds.x + sprite.bounds.width / 2.0
+        let y = sprite.bounds.y + sprite.bounds.height / 2.0
+        let row = i64(floor((y - area.y) / islands.code_row))
+        if x >= area.x - islands.code_gutter && x < area.x && y >= area.y && y < area.y + area.height && !details_test_has(tops, row) {
+            tops.push(row)
+        }
+    }
+    tops.len
+}
+
+fn details_test_text_start(sc: scene.Scene, area: geometry.Rect) -> f32 {
+    var start = area.x + area.width
+    for sprite in sc.sprites {
+        if sprite.bounds.x >= area.x && sprite.bounds.y >= area.y && sprite.bounds.x < start {
+            start = sprite.bounds.x
+        }
+    }
+    start
+}
+
+fn details_test_has(values: i64[], wanted: i64) -> bool {
+    for value in values {
+        if value == wanted {
+            return true
+        }
+    }
+    false
+}
+
+fn test_a_script_is_numbered_one_line_to_a_row_down_a_gutter_that_ends_where_its_text_begins(t: *testing.T) {
+    let s = details_test_shell(none)
+    let script = "SELECT 1\nFROM a\nWHERE b\nORDER BY c\nGO"
+    let r = details_test_hosted(details_settled(s, s.details.generation, core.answered(core.Inspection.Text(script))))
+    let sc = shot(r)
+    let area = ui.bounds_of(r.cx, "details-text") ?? geometry.Rect {}
+    t.equal(details_test_gutter_rows(sc, area), 5)
+    t.is_true(details_test_text_start(sc, area) - area.x < islands.step(1.0))
+}

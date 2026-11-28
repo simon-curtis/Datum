@@ -1,0 +1,405 @@
+import core
+import islands = std/ui/islands
+import pg
+import std/ui
+import std/ui/geometry
+
+const pgagent_list_width: f32 = 360.0
+const pgagent_job_height: f32 = 48.0
+const pgagent_name_width: f32 = 180.0
+const pgagent_database_width: f32 = 160.0
+const pgagent_date_width: f32 = 220.0
+const pgagent_flags_width: f32 = 260.0
+
+fn pgagent_history_widths() -> f32[] {
+    [60.0, 120.0, 160.0, 80.0, 160.0, 110.0, 60.0, 400.0]
+}
+
+fn pgagent_weekday_names() -> str[] {
+    ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+}
+
+fn pgagent_job_text(look: islands.Theme, job: pg.AgentJob) -> ui.Element {
+    let name = ui.text(job.name).text_color(look.text).nowrap().ellipsis()
+    let summary = ui.text(pg.agent_job_summary(job)).text_size(islands.small_size).text_color(look.faint).nowrap().ellipsis()
+    ui.column(ui.div()).grow(1.0).basis(0.0).min_width(0.0).overflow_hidden().child(name).child(summary)
+}
+
+fn pgagent_status_colour(look: islands.Theme, run: pg.AgentRun) -> geometry.Color {
+    match run {
+        Succeeded => look.ok
+        Failed => look.danger
+        Running => look.accent
+        Aborted => look.warn
+        NotRun => look.faint
+    }
+}
+
+fn pgagent_job_row(state: ui.Signal[Shell], pane: PgAgentPane, look: islands.Theme, job: pg.AgentJob, selected: bool) -> ui.Element {
+    let run = pg.agent_run_of(job.status)
+    let status = ui.text(pg.agent_run_label(run)).text_size(islands.small_size).text_color(pgagent_status_colour(look, run)).nowrap()
+    let chosen = fn(event: ui.ClickEvent) { pgagent_selected(state, pane, job) }
+    islands.row_with_clicks(look, "pgagent-job-{job.id}", selected, chosen).height(pgagent_job_height).child(pgagent_job_text(look, job)).child(status)
+}
+
+fn pgagent_list_rows(state: ui.Signal[Shell], pane: PgAgentPane, look: islands.Theme) -> ui.Element {
+    let jobs = ui.get(pane.jobs)
+    let selected = ui.get(pane.selected)
+    var rows: ui.Element[] = []
+    for job in jobs {
+        rows.push(pgagent_job_row(state, pane, look, job, job.id == selected))
+    }
+    if rows.len == 0 {
+        rows.push(islands.empty(look, pgagent_no_jobs_note))
+    }
+    ui.column(ui.div()).id("pgagent-jobs").grow(1.0).overflow_y_scroll().padding(islands.step(2.0)).gap(2.0).children(rows).scrollbar(islands.scrollbars(look))
+}
+
+fn pgagent_list_header(state: ui.Signal[Shell], cx: ui.Context, pane: PgAgentPane, look: islands.Theme) -> ui.Element {
+    let create = fn() { pgagent_created(cx, pane) }
+    let refresh = fn() { pgagent_reload(state, pane) }
+    let buttons = ui.row(ui.div()).items_center().gap(islands.step(1.0)).child(islands.button(look, "pgagent-new", "New job", islands.ButtonKind.Primary, create)).child(islands.button(look, "pgagent-refresh", "Refresh", islands.ButtonKind.Secondary, refresh))
+    let title = ui.text("Jobs").text_size(islands.small_size).text_color(look.text).font_weight(islands.medium)
+    let content = ui.row(ui.div()).grow(1.0).items_center().justify_between().padding_xy(islands.step(3.0), 0.0).child(title).child(buttons)
+    islands.band(look, content)
+}
+
+fn pgagent_list(state: ui.Signal[Shell], cx: ui.Context, pane: PgAgentPane, look: islands.Theme) -> ui.Element {
+    ui.column(ui.div()).width(pgagent_list_width).shrink(0.0).border_right(1.0).border_color(look.border).child(pgagent_list_header(state, cx, pane, look)).child(pgagent_list_rows(state, pane, look))
+}
+
+fn pgagent_page_chosen(pane: PgAgentPane, page: PgAgentPage) -> fn() {
+    fn() { ui.set(pane.page, page) }
+}
+
+fn pgagent_pages(look: islands.Theme, pane: PgAgentPane, draft: pg.AgentDraft) -> ui.Element {
+    let page = ui.get(pane.page)
+    var items: ui.Element[] = []
+    items.push(islands.segment(look, "pgagent-page-general", "General", page == PgAgentPage.General, pgagent_page_chosen(pane, PgAgentPage.General)))
+    items.push(islands.segment(look, "pgagent-page-steps", "Steps", page == PgAgentPage.Steps, pgagent_page_chosen(pane, PgAgentPage.Steps)))
+    items.push(islands.segment(look, "pgagent-page-schedules", "Schedules", page == PgAgentPage.Schedules, pgagent_page_chosen(pane, PgAgentPage.Schedules)))
+    if draft.id != none {
+        items.push(islands.segment(look, "pgagent-page-history", "History", page == PgAgentPage.History, pgagent_page_chosen(pane, PgAgentPage.History)))
+    }
+    islands.segmented(look, items)
+}
+
+fn pgagent_job_field(pane: PgAgentPane, field: str) -> fn(str) {
+    fn(value: str) {
+        pgagent_job_edited(pane, fn(draft: pg.AgentDraft) -> pg.AgentDraft {
+            var next = draft
+            match field {
+                "name" => { next.name = value }
+                "class" => { next.class = value }
+                "description" => { next.description = value }
+                _ => { next.host = value }
+            }
+            next
+        })
+    }
+}
+
+fn pgagent_enabled_flipped(pane: PgAgentPane) -> fn() {
+    fn() {
+        pgagent_job_edited(pane, fn(draft: pg.AgentDraft) -> pg.AgentDraft {
+            var next = draft
+            next.enabled = !draft.enabled
+            next
+        })
+    }
+}
+
+fn pgagent_general(look: islands.Theme, pane: PgAgentPane, draft: pg.AgentDraft) -> ui.Element {
+    let name = islands.form_input(look, "pgagent-name", draft.name, "Job name", pgagent_job_field(pane, "name"))
+    let class = islands.form_input(look, "pgagent-class", draft.class, "Class", pgagent_job_field(pane, "class"))
+    let description = islands.form_input(look, "pgagent-description", draft.description, "Description (optional)", pgagent_job_field(pane, "description"))
+    let host = islands.form_input(look, "pgagent-host", draft.host, "Host agent (optional; any agent when empty)", pgagent_job_field(pane, "host"))
+    let enabled = islands.checkbox(look, "pgagent-enabled", "Enabled", draft.enabled, pgagent_enabled_flipped(pane))
+    ui.column(ui.div()).shrink(0.0).gap(islands.step(3.0)).child(name).child(class).child(description).child(host).child(enabled)
+}
+
+fn pgagent_step_field(pane: PgAgentPane, index: i64, field: str) -> fn(str) {
+    fn(value: str) {
+        pgagent_step_edited(pane, index, fn(step: pg.AgentStep) -> pg.AgentStep {
+            var next = step
+            match field {
+                "name" => { next.name = value }
+                "database" => { next.database = value }
+                _ => { next.code = value }
+            }
+            next
+        })
+    }
+}
+
+fn pgagent_step_kind(pane: PgAgentPane, index: i64, sql: bool) -> fn() {
+    fn() {
+        pgagent_step_edited(pane, index, fn(step: pg.AgentStep) -> pg.AgentStep {
+            var next = step
+            next.sql = sql
+            next
+        })
+    }
+}
+
+fn pgagent_step_on_error(pane: PgAgentPane, index: i64, on_error: str) -> fn() {
+    fn() {
+        pgagent_step_edited(pane, index, fn(step: pg.AgentStep) -> pg.AgentStep {
+            var next = step
+            next.on_error = on_error
+            next
+        })
+    }
+}
+
+fn pgagent_step_flipped(pane: PgAgentPane, index: i64) -> fn() {
+    fn() {
+        pgagent_step_edited(pane, index, fn(step: pg.AgentStep) -> pg.AgentStep {
+            var next = step
+            next.enabled = !step.enabled
+            next
+        })
+    }
+}
+
+fn pgagent_step_code(pane: PgAgentPane, index: i64) -> fn() -> str {
+    fn() -> str {
+        let draft = ui.get(pane.draft) ?? return ""
+        if index >= draft.steps.len {
+            return ""
+        }
+        draft.steps[index].code
+    }
+}
+
+fn pgagent_step_removal(pane: PgAgentPane, index: i64) -> fn() {
+    fn() { pgagent_step_removed(pane, index) }
+}
+
+fn pgagent_step_head(look: islands.Theme, pane: PgAgentPane, index: i64, step: pg.AgentStep) -> ui.Element {
+    let id = "pgagent-step-{index}"
+    let name = islands.form_input(look, "{id}-name", step.name, "Step name", pgagent_step_field(pane, index, "name")).width(pgagent_name_width).shrink(0.0)
+    let kind = islands.segmented(look, [islands.segment(look, "{id}-sql", "SQL", step.sql, pgagent_step_kind(pane, index, true)), islands.segment(look, "{id}-batch", "Batch", !step.sql, pgagent_step_kind(pane, index, false))])
+    let on_error = islands.segmented(look, [islands.segment(look, "{id}-fail", "Fail", step.on_error == pg.agent_on_error_fail, pgagent_step_on_error(pane, index, pg.agent_on_error_fail)), islands.segment(look, "{id}-succeed", "Succeed", step.on_error == pg.agent_on_error_succeed, pgagent_step_on_error(pane, index, pg.agent_on_error_succeed)), islands.segment(look, "{id}-ignore", "Ignore", step.on_error == pg.agent_on_error_ignore, pgagent_step_on_error(pane, index, pg.agent_on_error_ignore))])
+    var parts: ui.Element[] = [name, kind]
+    if step.sql {
+        parts.push(islands.form_input(look, "{id}-database", step.database, "Database", pgagent_step_field(pane, index, "database")).width(pgagent_database_width).shrink(0.0))
+    }
+    parts.push(ui.text("On error").text_size(islands.small_size).text_color(look.muted).shrink(0.0))
+    parts.push(on_error)
+    parts.push(islands.checkbox(look, "{id}-enabled", "Enabled", step.enabled, pgagent_step_flipped(pane, index)))
+    parts.push(ui.div().grow(1.0))
+    parts.push(islands.icon_button(look, "{id}-remove", "x", pgagent_step_removal(pane, index)))
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(2.0)).children(parts)
+}
+
+fn pgagent_step_card(look: islands.Theme, pane: PgAgentPane, index: i64, step: pg.AgentStep) -> ui.Element {
+    let code = islands.form_area(look, "pgagent-step-{index}-code", "", "SQL, or a batch script for the agent's machine", pgagent_step_code(pane, index), pgagent_step_code_edited(pane, index))
+    ui.column(ui.div()).shrink(0.0).gap(islands.step(2.0)).padding(islands.step(3.0)).rounded(islands.radius).border(1.0, look.border).child(pgagent_step_head(look, pane, index, step)).child(code)
+}
+
+fn pgagent_step_code_edited(pane: PgAgentPane, index: i64) -> fn(str) {
+    pgagent_step_field(pane, index, "code")
+}
+
+fn pgagent_add_kind(pane: PgAgentPane) -> islands.ButtonKind {
+    if ui.get(pane.detailed) {
+        return islands.ButtonKind.Secondary
+    }
+    islands.ButtonKind.Unavailable
+}
+
+fn pgagent_steps(look: islands.Theme, pane: PgAgentPane, draft: pg.AgentDraft) -> ui.Element {
+    var cards: ui.Element[] = []
+    for index, step in draft.steps {
+        cards.push(pgagent_step_card(look, pane, index, step))
+    }
+    let add = fn() { pgagent_step_added(pane) }
+    cards.push(ui.row(ui.div()).shrink(0.0).child(islands.button(look, "pgagent-step-add", "Add a step", pgagent_add_kind(pane), add)))
+    ui.column(ui.div()).shrink(0.0).gap(islands.step(3.0)).children(cards)
+}
+
+fn pgagent_schedule_field(pane: PgAgentPane, index: i64, field: str) -> fn(str) {
+    fn(value: str) {
+        pgagent_schedule_edited(pane, index, fn(schedule: pg.AgentSchedule) -> pg.AgentSchedule {
+            var next = schedule
+            match field {
+                "name" => { next.name = value }
+                "start" => { next.start = value }
+                "end" => { next.end = value }
+                "minutes" => { next.minutes = value }
+                "hours" => { next.hours = value }
+                "monthdays" => { next.monthdays = value }
+                _ => { next.months = value }
+            }
+            next
+        })
+    }
+}
+
+fn pgagent_schedule_flipped(pane: PgAgentPane, index: i64) -> fn() {
+    fn() {
+        pgagent_schedule_edited(pane, index, fn(schedule: pg.AgentSchedule) -> pg.AgentSchedule {
+            var next = schedule
+            next.enabled = !schedule.enabled
+            next
+        })
+    }
+}
+
+fn pgagent_weekday_toggled(pane: PgAgentPane, index: i64, day: i64) -> fn() {
+    fn() {
+        pgagent_schedule_edited(pane, index, fn(schedule: pg.AgentSchedule) -> pg.AgentSchedule { pgagent_weekday_flipped(schedule, day) })
+    }
+}
+
+fn pgagent_schedule_removal(pane: PgAgentPane, index: i64) -> fn() {
+    fn() { pgagent_schedule_removed(pane, index) }
+}
+
+fn pgagent_schedule_head(look: islands.Theme, pane: PgAgentPane, index: i64, schedule: pg.AgentSchedule) -> ui.Element {
+    let id = "pgagent-schedule-{index}"
+    let name = islands.form_input(look, "{id}-name", schedule.name, "Schedule name", pgagent_schedule_field(pane, index, "name")).width(pgagent_name_width).shrink(0.0)
+    let start = islands.form_input(look, "{id}-start", schedule.start, "Start, such as 2026-11-01 00:00", pgagent_schedule_field(pane, index, "start")).width(pgagent_date_width).shrink(0.0)
+    let end = islands.form_input(look, "{id}-end", schedule.end, "End (optional)", pgagent_schedule_field(pane, index, "end")).width(pgagent_date_width).shrink(0.0)
+    let enabled = islands.checkbox(look, "{id}-enabled", "Enabled", schedule.enabled, pgagent_schedule_flipped(pane, index))
+    let remove = islands.icon_button(look, "{id}-remove", "x", pgagent_schedule_removal(pane, index))
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(2.0)).child(name).child(start).child(end).child(enabled).child(ui.div().grow(1.0)).child(remove)
+}
+
+fn pgagent_flag_column(look: islands.Theme, id: str, label: str, value: str, hint: str, edited: fn(str)) -> ui.Element {
+    let input = islands.form_input(look, id, value, hint, edited).width(pgagent_flags_width).shrink(0.0)
+    ui.column(ui.div()).shrink(0.0).gap(islands.step(1.0)).child(islands.field_label(look, label)).child(input)
+}
+
+fn pgagent_schedule_flags(look: islands.Theme, pane: PgAgentPane, index: i64, schedule: pg.AgentSchedule) -> ui.Element {
+    let id = "pgagent-schedule-{index}"
+    let minutes = pgagent_flag_column(look, "{id}-minutes", "Minutes", schedule.minutes, "0-59, such as 0,30; empty for every", pgagent_schedule_field(pane, index, "minutes"))
+    let hours = pgagent_flag_column(look, "{id}-hours", "Hours", schedule.hours, "0-23; empty for every", pgagent_schedule_field(pane, index, "hours"))
+    let monthdays = pgagent_flag_column(look, "{id}-monthdays", "Days of the month", schedule.monthdays, "1-31 or last; empty for every", pgagent_schedule_field(pane, index, "monthdays"))
+    let months = pgagent_flag_column(look, "{id}-months", "Months", schedule.months, "1-12; empty for every", pgagent_schedule_field(pane, index, "months"))
+    ui.row(ui.div()).shrink(0.0).gap(islands.step(2.0)).child(minutes).child(hours).child(monthdays).child(months)
+}
+
+fn pgagent_schedule_weekdays(look: islands.Theme, pane: PgAgentPane, index: i64, schedule: pg.AgentSchedule) -> ui.Element {
+    var days: ui.Element[] = []
+    for day, label in pgagent_weekday_names() {
+        let on = day < schedule.weekdays.len && schedule.weekdays[day]
+        days.push(islands.checkbox(look, "pgagent-schedule-{index}-day-{day}", label, on, pgagent_weekday_toggled(pane, index, day)))
+    }
+    let row = ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(3.0)).children(days)
+    ui.column(ui.div()).shrink(0.0).gap(islands.step(1.0)).child(islands.field_label(look, "Weekdays (none for every day)")).child(row)
+}
+
+fn pgagent_schedule_card(look: islands.Theme, pane: PgAgentPane, index: i64, schedule: pg.AgentSchedule) -> ui.Element {
+    ui.column(ui.div()).shrink(0.0).gap(islands.step(3.0)).padding(islands.step(3.0)).rounded(islands.radius).border(1.0, look.border).child(pgagent_schedule_head(look, pane, index, schedule)).child(pgagent_schedule_flags(look, pane, index, schedule)).child(pgagent_schedule_weekdays(look, pane, index, schedule))
+}
+
+fn pgagent_schedules(look: islands.Theme, pane: PgAgentPane, draft: pg.AgentDraft) -> ui.Element {
+    var cards: ui.Element[] = []
+    for index, schedule in draft.schedules {
+        cards.push(pgagent_schedule_card(look, pane, index, schedule))
+    }
+    let add = fn() { pgagent_schedule_added(pane) }
+    cards.push(ui.row(ui.div()).shrink(0.0).child(islands.button(look, "pgagent-schedule-add", "Add a schedule", pgagent_add_kind(pane), add)))
+    ui.column(ui.div()).shrink(0.0).gap(islands.step(3.0)).children(cards)
+}
+
+fn pgagent_history_cell(look: islands.Theme, text: str, width: f32) -> ui.Element {
+    ui.row(ui.div()).width(width).shrink(0.0).min_width(0.0).overflow_hidden().child(ui.text(text).text_color(look.text).nowrap().ellipsis())
+}
+
+fn pgagent_history_row(look: islands.Theme, row: core.Cell[]) -> ui.Element {
+    var cells: ui.Element[] = []
+    for at, width in pgagent_history_widths() {
+        let shown = if at < row.len { row[at].value ?? "" } else { "" }
+        cells.push(pgagent_history_cell(look, shown, width))
+    }
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(2.0)).height(islands.control_height).children(cells)
+}
+
+fn pgagent_history_head(look: islands.Theme, table: core.Table) -> ui.Element {
+    var cells: ui.Element[] = []
+    for at, width in pgagent_history_widths() {
+        let shown = if at < table.columns.len { table.columns[at] } else { "" }
+        cells.push(ui.row(ui.div()).width(width).shrink(0.0).child(islands.field_label(look, shown)))
+    }
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(2.0)).children(cells)
+}
+
+fn pgagent_history(look: islands.Theme, pane: PgAgentPane) -> ui.Element {
+    let table = ui.get(pane.history) ?? return islands.empty(look, "")
+    if table.rows.len == 0 {
+        return islands.empty(look, pgagent_not_run_note)
+    }
+    var rows: ui.Element[] = [pgagent_history_head(look, table)]
+    for row in table.rows {
+        rows.push(pgagent_history_row(look, row))
+    }
+    ui.column(ui.div()).shrink(0.0).gap(2.0).children(rows)
+}
+
+fn pgagent_page_body(look: islands.Theme, pane: PgAgentPane, draft: pg.AgentDraft) -> ui.Element {
+    match ui.get(pane.page) {
+        General => pgagent_general(look, pane, draft)
+        Steps => pgagent_steps(look, pane, draft)
+        Schedules => pgagent_schedules(look, pane, draft)
+        History => pgagent_history(look, pane)
+    }
+}
+
+fn pgagent_actions(state: ui.Signal[Shell], cx: ui.Context, pane: PgAgentPane, look: islands.Theme, draft: pg.AgentDraft) -> ui.Element {
+    let existing = draft.id != none
+    let label = if existing { "Save" } else { "Create" }
+    let save = fn() { pgagent_saved(state, pane) }
+    let run = fn() { pgagent_run_now(state, pane) }
+    let remove = fn() { pgagent_delete_asked(state, cx, look, pane) }
+    var buttons: ui.Element[] = [islands.button(look, "pgagent-save", label, islands.ButtonKind.Primary, save)]
+    if existing {
+        buttons.push(islands.button(look, "pgagent-run", "Run now", islands.ButtonKind.Secondary, run))
+        buttons.push(islands.button(look, "pgagent-delete", "Delete", islands.ButtonKind.Secondary, remove))
+    }
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(2.0)).children(buttons)
+}
+
+fn pgagent_detail_header(state: ui.Signal[Shell], cx: ui.Context, pane: PgAgentPane, look: islands.Theme, draft: pg.AgentDraft) -> ui.Element {
+    let shown = if draft.name == "" { "New job" } else { draft.name }
+    let title = ui.text(shown).text_size(islands.heading_size).text_color(look.text).font_weight(islands.semibold).nowrap().ellipsis()
+    let heading = ui.row(ui.div()).grow(1.0).min_width(0.0).overflow_hidden().child(title)
+    let content = ui.row(ui.div()).grow(1.0).items_center().gap(islands.step(3.0)).padding_xy(islands.step(4.0), 0.0).child(heading).child(pgagent_pages(look, pane, draft)).child(pgagent_actions(state, cx, pane, look, draft))
+    islands.band(look, content)
+}
+
+fn pgagent_detail(state: ui.Signal[Shell], cx: ui.Context, pane: PgAgentPane, look: islands.Theme) -> ui.Element {
+    let held = ui.get(pane.draft)
+    let draft = held ?? return ui.column(ui.div()).grow(1.0).min_width(0.0).child(islands.empty(look, pgagent_no_selection_note))
+    let content = ui.column(ui.div()).id("pgagent-detail").grow(1.0).overflow_y_scroll().padding(islands.step(4.0)).child(pgagent_page_body(look, pane, draft)).scrollbar(islands.scrollbars(look))
+    ui.column(ui.div()).grow(1.0).min_width(0.0).child(pgagent_detail_header(state, cx, pane, look, draft)).child(content)
+}
+
+fn pgagent_status(pane: PgAgentPane, look: islands.Theme) -> ui.Element {
+    let note = ui.get(pane.note)
+    let shown = note ?? return ui.row(ui.div()).id("pgagent-status").grow(1.0)
+    let colour = if shown.failed { look.danger } else { look.muted }
+    ui.row(ui.div()).id("pgagent-status").grow(1.0).min_width(0.0).overflow_hidden().child(ui.text(shown.text).text_color(colour).nowrap().ellipsis())
+}
+
+fn pgagent_body(state: ui.Signal[Shell], cx: ui.Context, pane: PgAgentPane, look: islands.Theme) -> ui.Element {
+    let panes = ui.row(ui.div()).grow(1.0).min_height(0.0).overflow_hidden().child(pgagent_list(state, cx, pane, look)).child(pgagent_detail(state, cx, pane, look))
+    let status = islands.status_strip(look, [pgagent_status(pane, look)])
+    ui.column(ui.div()).id(pgagent_body_id).grow(1.0).min_width(0.0).overflow_hidden().child(panes).child(status)
+}
+
+fn pgagent_window(state: ui.Signal[Shell], pane: PgAgentPane, window: ui.Window) -> ui.Element {
+    let shell = ui.get(state)
+    let look = islands.theme(shell.scheme)
+    let cx = ui.window_context(window)
+    let closed = fn() { ui.close_window(window) }
+    let body = pgagent_body(state, cx, pane, look).focusable().on_key(islands.escape_key(closed))
+    islands.tool_window(cx, look, shell.art, shell.scheme, pane.title, brand(look, shell), body)
+}
+
+/// The view of a pgAgent window over `pane`.
+pub fn pgagent_view(state: ui.Signal[Shell], pane: PgAgentPane) -> fn(ui.Window) -> ui.Element {
+    fn(window: ui.Window) -> ui.Element { pgagent_window(state, pane, window) }
+}

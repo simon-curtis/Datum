@@ -1,0 +1,321 @@
+fn parse_statement(grammar: *Grammar) {
+    if at_word(grammar, "SELECT") || at_word(grammar, "WITH") || at_symbol(grammar, "(") {
+        grammar.parse_select()
+    } else if at_word(grammar, "INSERT") {
+        grammar.parse_insert()
+    } else if at_word(grammar, "UPDATE") {
+        grammar.parse_update()
+    } else if at_word(grammar, "DELETE") {
+        grammar.parse_delete()
+    } else if at_word(grammar, "MERGE") {
+        grammar.parse_merge()
+    } else {
+        grammar.bail = true
+    }
+}
+
+fn parse_row(grammar: *Grammar) -> i64 {
+    grammar.step()
+    if at_symbol(grammar, ")") {
+        grammar.bail = true
+        return -1
+    }
+    var count = 0
+    for !grammar.bail {
+        grammar.parse_expression()
+        if grammar.bail {
+            return -1
+        }
+        count += 1
+        if at_symbol(grammar, ",") {
+            let comma = grammar.at
+            grammar.step()
+            if !grammar.after_comma(comma) {
+                return -1
+            }
+            continue
+        }
+        break
+    }
+    grammar.expect_symbol(")")
+    if grammar.bail {
+        return -1
+    }
+    count
+}
+
+fn parse_values(grammar: *Grammar, columns: i64) {
+    grammar.step()
+    var first = -1
+    for !grammar.bail {
+        let open = grammar.at
+        if !at_symbol(grammar, "(") {
+            grammar.bail = true
+            return
+        }
+        let count = grammar.parse_row()
+        if grammar.bail {
+            return
+        }
+        if columns >= 0 && count != columns {
+            grammar.report(open, "INSERT lists {columns} columns but this row has {count} values")
+            return
+        }
+        if columns < 0 && first >= 0 && count != first {
+            grammar.report(open, "This row has {count} values but the first has {first}")
+            return
+        }
+        if first < 0 {
+            first = count
+        }
+        if at_symbol(grammar, ",") {
+            let comma = grammar.at
+            grammar.step()
+            if !grammar.after_comma(comma) {
+                return
+            }
+            continue
+        }
+        break
+    }
+}
+
+fn parse_target(grammar: *Grammar) {
+    let named = at_kind(grammar, GrammarKind.Name) || at_kind(grammar, GrammarKind.Variable) || at_plain_word(grammar)
+    if !named {
+        grammar.bail = true
+        return
+    }
+    grammar.parse_name()
+    if grammar.bail {
+        return
+    }
+    if at_word(grammar, "AS") {
+        grammar.step()
+        if at_name(grammar) {
+            grammar.step()
+        } else {
+            grammar.bail = true
+            return
+        }
+    }
+    if grammar.dialect == Dialect.TSql && at_word(grammar, "WITH") && at_symbol_after(grammar, 1, "(") {
+        grammar.step()
+        grammar.skip_balanced()
+    }
+}
+
+fn parse_insert(grammar: *Grammar) {
+    grammar.step()
+    if grammar.dialect == Dialect.TSql && at_word(grammar, "TOP") {
+        grammar.parse_top()
+        if grammar.bail {
+            return
+        }
+    }
+    if at_word(grammar, "INTO") {
+        grammar.step()
+    }
+    grammar.parse_target()
+    if grammar.bail {
+        return
+    }
+    var columns = -1
+    if at_symbol(grammar, "(") {
+        columns = grammar.parse_column_names()
+        if grammar.bail {
+            return
+        }
+    }
+    if at_word(grammar, "VALUES") {
+        grammar.parse_values(columns)
+    } else if at_word(grammar, "SELECT") || at_word(grammar, "WITH") || at_symbol(grammar, "(") {
+        grammar.parse_select()
+    } else if at_word(grammar, "DEFAULT") && at_word_after(grammar, 1, "VALUES") {
+        grammar.step()
+        grammar.step()
+    } else {
+        grammar.bail = true
+    }
+}
+
+fn parse_assignments(grammar: *Grammar) {
+    grammar.parse_expression_list()
+}
+
+fn parse_update(grammar: *Grammar) {
+    grammar.step()
+    if grammar.dialect == Dialect.TSql && at_word(grammar, "TOP") {
+        grammar.parse_top()
+        if grammar.bail {
+            return
+        }
+    }
+    if grammar.dialect == Dialect.Postgres && at_word(grammar, "ONLY") {
+        grammar.step()
+    }
+    grammar.parse_target()
+    if grammar.bail {
+        return
+    }
+    if is_alias_candidate(grammar) {
+        grammar.step()
+    }
+    grammar.expect_word("SET")
+    if grammar.bail {
+        return
+    }
+    grammar.parse_assignments()
+    if grammar.bail {
+        return
+    }
+    grammar.parse_modify_tail()
+}
+
+fn parse_delete(grammar: *Grammar) {
+    grammar.step()
+    if grammar.dialect == Dialect.TSql && at_word(grammar, "TOP") {
+        grammar.parse_top()
+        if grammar.bail {
+            return
+        }
+    }
+    if at_word(grammar, "FROM") {
+        grammar.step()
+    }
+    if grammar.dialect == Dialect.Postgres && at_word(grammar, "ONLY") {
+        grammar.step()
+    }
+    grammar.parse_target()
+    if grammar.bail {
+        return
+    }
+    if is_alias_candidate(grammar) {
+        grammar.step()
+    }
+    grammar.parse_modify_tail()
+}
+
+fn parse_modify_tail(grammar: *Grammar) {
+    if at_word(grammar, "FROM") || (grammar.dialect == Dialect.Postgres && at_word(grammar, "USING")) {
+        grammar.step()
+        grammar.parse_from()
+        if grammar.bail {
+            return
+        }
+    }
+    if at_word(grammar, "WHERE") {
+        grammar.parse_where()
+        if grammar.bail {
+            return
+        }
+    }
+    if grammar.dialect == Dialect.Postgres && at_word(grammar, "RETURNING") {
+        grammar.step()
+        grammar.parse_select_list()
+        return
+    }
+    if grammar.dialect == Dialect.TSql && at_word(grammar, "OPTION") && at_symbol_after(grammar, 1, "(") {
+        grammar.step()
+        grammar.skip_balanced()
+    }
+}
+
+fn parse_merge(grammar: *Grammar) {
+    grammar.step()
+    if grammar.dialect == Dialect.TSql && at_word(grammar, "TOP") {
+        grammar.parse_top()
+        if grammar.bail {
+            return
+        }
+    }
+    if at_word(grammar, "INTO") {
+        grammar.step()
+    }
+    grammar.parse_target()
+    if grammar.bail {
+        return
+    }
+    if is_alias_candidate(grammar) {
+        grammar.step()
+    }
+    grammar.expect_word("USING")
+    if grammar.bail {
+        return
+    }
+    grammar.parse_table_source()
+    if grammar.bail {
+        return
+    }
+    grammar.expect_word("ON")
+    if grammar.bail {
+        return
+    }
+    grammar.parse_expression()
+    for !grammar.bail && at_word(grammar, "WHEN") {
+        grammar.parse_merge_branch()
+    }
+}
+
+fn parse_merge_branch(grammar: *Grammar) {
+    grammar.step()
+    if at_word(grammar, "NOT") {
+        grammar.step()
+    }
+    grammar.expect_word("MATCHED")
+    if grammar.bail {
+        return
+    }
+    if at_word(grammar, "BY") && (at_word_after(grammar, 1, "TARGET") || at_word_after(grammar, 1, "SOURCE")) {
+        grammar.step()
+        grammar.step()
+    }
+    if at_word(grammar, "AND") {
+        grammar.step()
+        grammar.parse_expression()
+        if grammar.bail {
+            return
+        }
+    }
+    grammar.expect_word("THEN")
+    if grammar.bail {
+        return
+    }
+    grammar.parse_merge_action()
+}
+
+fn parse_merge_action(grammar: *Grammar) {
+    if at_word(grammar, "UPDATE") && at_word_after(grammar, 1, "SET") {
+        grammar.step()
+        grammar.step()
+        grammar.parse_assignments()
+    } else if at_word(grammar, "DELETE") {
+        grammar.step()
+    } else if grammar.dialect == Dialect.Postgres && at_word(grammar, "DO") && at_word_after(grammar, 1, "NOTHING") {
+        grammar.step()
+        grammar.step()
+    } else if at_word(grammar, "INSERT") {
+        grammar.parse_merge_insert()
+    } else {
+        grammar.bail = true
+    }
+}
+
+fn parse_merge_insert(grammar: *Grammar) {
+    grammar.step()
+    var columns = -1
+    if at_symbol(grammar, "(") {
+        columns = grammar.parse_column_names()
+        if grammar.bail {
+            return
+        }
+    }
+    if at_word(grammar, "VALUES") {
+        grammar.parse_values(columns)
+    } else if at_word(grammar, "DEFAULT") && at_word_after(grammar, 1, "VALUES") {
+        grammar.step()
+        grammar.step()
+    } else {
+        grammar.bail = true
+    }
+}

@@ -1,0 +1,128 @@
+import std/slices
+import std/text
+
+/// The most occurrences Select every occurrence takes.
+pub const most_occurrences: i64 = 10_000
+
+fn selection_lo(selection: Selection) -> i64 {
+    if selection.anchor < selection.head { selection.anchor } else { selection.head }
+}
+
+fn selection_hi(selection: Selection) -> i64 {
+    if selection.anchor < selection.head { selection.head } else { selection.anchor }
+}
+
+fn selection_before(left: Selection, selection: Selection) -> bool {
+    let left_lo = selection_lo(left)
+    let right_lo = selection_lo(selection)
+    if left_lo == right_lo {
+        return selection_hi(left) < selection_hi(selection)
+    }
+    left_lo < right_lo
+}
+
+fn caret_at(offset: i64) -> Selection {
+    Selection { anchor: offset, head: offset }
+}
+
+/// Returns `selections` in document order.
+pub fn selections_sorted(selections: Selection[]) -> Selection[] {
+    var ordered = true
+    for at in 1..selections.len {
+        if selection_before(selections[at], selections[at - 1]) {
+            ordered = false
+            break
+        }
+    }
+    if ordered {
+        return selections
+    }
+    var sorted = slices.clone(selections)
+    slices.sort_by(mut sorted, fn(left: Selection, right: Selection) -> bool { selection_before(left, right) })
+    sorted
+}
+
+/// Returns whether `sorted`, in document order, holds a selection that covers exactly the characters from `start` up to `end`.
+pub fn selections_cover(sorted: Selection[], start: i64, end: i64) -> bool {
+    var low = 0
+    var high = sorted.len
+    for low < high {
+        let middle = low + (high - low) / 2
+        if selection_lo(sorted[middle]) < start {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    for at in low..sorted.len {
+        if selection_lo(sorted[at]) != start {
+            break
+        }
+        if selection_hi(sorted[at]) == end {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the carets of a step that applied `edits`, last position first and each in the text as it stood before the step, to the selections `before`, which are in document order: one caret after the text each edit inserted, and a caret kept where a selection was empty and nothing was edited at it.
+pub fn selections_landed(before: Selection[], edits: Edit[]) -> Selection[] {
+    var landed: i64[] = []
+    var shift = 0
+    var at = edits.len - 1
+    for at >= 0 {
+        let edit = edits[at]
+        let inserted = text.char_count(edit.inserted)
+        landed.push(edit.start + shift + inserted)
+        shift += inserted - text.char_count(edit.removed)
+        at -= 1
+    }
+    var passed = 0
+    var behind = 0
+    for selection in before {
+        if selection.anchor != selection.head {
+            continue
+        }
+        let place = selection.head
+        for passed < edits.len {
+            let edit = edits[edits.len - 1 - passed]
+            let end = edit.start + text.char_count(edit.removed)
+            if end >= place {
+                break
+            }
+            behind += text.char_count(edit.inserted) - text.char_count(edit.removed)
+            passed += 1
+        }
+        var touched = false
+        if passed < edits.len {
+            let edit = edits[edits.len - 1 - passed]
+            touched = edit.start == place || edit.start + text.char_count(edit.removed) == place
+        }
+        if !touched {
+            landed.push(place + behind)
+        }
+    }
+    slices.sort(mut landed)
+    var carets: Selection[] = []
+    for at, place in landed {
+        if at == 0 || place != landed[at - 1] {
+            carets.push(caret_at(place))
+        }
+    }
+    carets
+}
+
+/// Returns `others` after the characters from `from` up to `to` became `inserted` characters: a selection the replaced characters overlap is dropped, and one after them moves with the text.
+pub fn selections_spliced(others: Selection[], from: i64, to: i64, inserted: i64) -> Selection[] {
+    let shifted = fn(offset: i64) -> i64 { if offset >= to { offset + inserted - (to - from) } else { offset } }
+    var kept: Selection[] = []
+    for selection in others {
+        let lo = selection_lo(selection)
+        let hi = selection_hi(selection)
+        if hi > from && lo < to {
+            continue
+        }
+        kept.push(Selection { anchor: shifted(selection.anchor), head: shifted(selection.head) })
+    }
+    kept
+}

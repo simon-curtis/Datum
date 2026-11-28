@@ -1,0 +1,377 @@
+import std/atomic
+import std/builder
+import std/file
+import std/io
+import std/regex
+import std/simd
+import std/text
+import std/unicode
+import std/unicode/utf16
+
+pub const result_limit: i64 = 10000
+const lead_columns: i64 = 12
+const shown_bytes: i64 = 240
+const read_bytes: i64 = 65536
+const longest_line: i64 = 33554432
+const ellipsis: str = "…"
+
+/// What a search looks for: the text, its switches and the comma separated globs that choose files.
+pub struct Query {
+    pub text: str = ""
+    pub case: bool = false
+    pub word: bool = false
+    pub regex: bool = false
+    pub include: str = ""
+}
+
+/// A byte range of a line.
+pub struct Span {
+    pub start: i64
+    pub end: i64
+}
+
+/// One matching line: its number from 1, the characters its first match covers from 0, the text shown for it and the byte ranges of `shown` to highlight.
+pub struct Hit {
+    pub line: i64
+    pub start: i64
+    pub end: i64
+    pub shown: str
+    pub marks: Span[]
+}
+
+pub enum SearchError {
+    Invalid(message: str)
+}
+
+/// How a query finds matches in a line.
+pub enum Matcher {
+    Plain(needle: str, fold: bool, word: bool)
+    Pattern(expression: regex.Regex, literal: str, fold: bool)
+}
+
+/// Builds the matcher for a query. Fails when a regular expression is not valid.
+pub fn matcher_new(query: Query) -> Matcher ! SearchError {
+    if !query.regex {
+        let needle = if query.case { query.text } else { text.lower(query.text) }
+        return Matcher.Plain(needle, !query.case, query.word)
+    }
+    let source = if query.word { "\\b(?:{query.text})\\b" } else { query.text }
+    let expression = regex.compile_with(source, regex.Flags { ignore_case: !query.case, multiline: true }) catch {
+        Invalid(at, message) => fail SearchError.Invalid(message)
+    }
+    Matcher.Pattern(expression, required_literal(query.text, !query.case), !query.case)
+}
+
+fn word_code(code: u32) -> bool {
+    if code < 128 {
+        return code == 95 || (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+    }
+    unicode.is_letter(code) || unicode.is_mark(code) || unicode.is_number(code)
+}
+
+fn word_before(line: str, at: i64) -> bool {
+    var first = at - 1
+    for first > 0 && (line[first] & 192) == 128 {
+        first -= 1
+    }
+    word_code(unicode.decode_rune(line, first).code)
+}
+
+fn word_at(line: str, at: i64) -> bool {
+    word_code(unicode.decode_rune(line, at).code)
+}
+
+fn bounded(line: str, start: i64, end: i64) -> bool {
+    (start == 0 || !word_before(line, start)) && (end >= line.len || !word_at(line, end))
+}
+
+fn plain_spans(needle: str, word: bool, line: str, haystack: str) -> Span[] {
+    var spans: Span[] = []
+    var from = 0
+    for from <= haystack.len {
+        let found = text.index(haystack[from..], needle)
+        if found < 0 {
+            break
+        }
+        let start = from + found
+        let end = start + needle.len
+        if word && !bounded(line, start, end) {
+            from = start + 1
+            continue
+        }
+        spans.push(Span { start, end })
+        from = end
+    }
+    spans
+}
+
+fn pattern_spans(expression: regex.Regex, line: str) -> Span[] {
+    var spans: Span[] = []
+    for found in regex.find_all(expression, line) {
+        spans.push(Span { start: regex.start(found), end: regex.end(found) })
+    }
+    spans
+}
+
+fn boundary_floor(line: str, index: i64) -> i64 {
+    var at = index
+    for at > 0 && at < line.len && (line[at] & 192) == 128 {
+        at -= 1
+    }
+    at
+}
+
+fn smaller(left: i64, right: i64) -> i64 {
+    if left < right { left } else { right }
+}
+
+fn indent_of(line: str) -> i64 {
+    var at = 0
+    for at < line.len {
+        let rune = unicode.decode_rune(line, at)
+        if !unicode.is_space(rune.code) {
+            break
+        }
+        at += rune.size
+    }
+    at
+}
+
+/// Builds the hit for a line from the ranges its matches cover, or none when there are no matches. The text shown starts just before the first match, with a leading ellipsis when the line is cut there.
+pub fn hit_new(number: i64, line: str, found: Span[]) -> Hit? {
+    if found.len == 0 {
+        return none
+    }
+    let first = found[0]
+    let first_end = smaller(first.end, line.len)
+    let start_column = text.char_count(line[..first.start])
+    let end_column = text.char_count(line[..first_end])
+    let indent = indent_of(line)
+    let before = if first.start > indent { first.start - indent } else { 0 }
+    var start = smaller(indent, first.start)
+    var prefix = ""
+    if before > lead_columns {
+        start = boundary_floor(line, first.start - lead_columns)
+        prefix = ellipsis
+    }
+    let end = boundary_floor(line, smaller(start + shown_bytes, line.len))
+    let shown = "{prefix}{line[start..end]}"
+    var marks: Span[] = []
+    for range in found {
+        if range.start >= start && range.start < end {
+            marks.push(Span { start: range.start - start + prefix.len, end: smaller(range.end, end) - start + prefix.len })
+        }
+    }
+    some(Hit { line: number, start: start_column, end: end_column, shown, marks })
+}
+
+fn trimmed(raw: str) -> str {
+    if raw.len > 0 && raw[raw.len - 1] == '\r' {
+        return raw[..raw.len - 1]
+    }
+    raw
+}
+
+struct Hits {
+    items: Hit[] = []
+}
+
+fn lines_hit(expression: regex.Regex, body: str, first_line: i64, mut hits: Hits) {
+    var at = 0
+    var number = first_line
+    for at < body.len {
+        let found = regex.find(expression, body[at..]) ?? break
+        let position = at + regex.start(found)
+        let before = text.last_index_byte(body[at..position], '\n')
+        let line_start = if before < 0 { at } else { at + before + 1 }
+        number += text.count(body[at..line_start], "\n")
+        let newline = text.index_byte(body[position..], '\n')
+        let line_end = if newline < 0 { body.len } else { position + newline }
+        let line = trimmed(body[line_start..line_end])
+        match hit_new(number, line, pattern_spans(expression, line)) {
+            some(hit) => hits.items.push(hit)
+            none => {}
+        }
+        number += 1
+        at = line_end + 1
+    }
+}
+
+fn lines_containing(needle: str, fold: bool, body: str, first_line: i64, spans_of: fn(str, str) -> Span[], mut hits: Hits) {
+    let haystack = if fold { text.lower(body) } else { body }
+    var cursor = 0
+    var number = first_line
+    var counted = 0
+    for cursor < body.len {
+        let found = text.index(haystack[cursor..], needle)
+        if found < 0 {
+            break
+        }
+        let at = cursor + found
+        var line_start = 0
+        if at > 0 {
+            line_start = text.last_index_byte(body[..at], '\n') + 1
+        }
+        let newline = text.index_byte(body[at..], '\n')
+        let line_end = if newline < 0 { body.len } else { at + newline }
+        number += text.count(body[counted..line_start], "\n")
+        counted = line_start
+        let line = trimmed(body[line_start..line_end])
+        let folded = if fold { trimmed(haystack[line_start..line_end]) } else { line }
+        match hit_new(number, line, spans_of(line, folded)) {
+            some(hit) => hits.items.push(hit)
+            none => {}
+        }
+        cursor = line_end + 1
+    }
+}
+
+fn plain_hit(needle: str, word: bool, fold: bool, body: str, first_line: i64, mut hits: Hits) {
+    if needle == "" {
+        return
+    }
+    lines_containing(needle, fold, body, first_line, fn(line: str, folded: str) -> Span[] { plain_spans(needle, word, line, folded) }, mut hits)
+}
+
+fn folding_hazard(body: str) -> bool {
+    text.contains(body, "K") || text.contains(body, "ſ")
+}
+
+fn pattern_hit(expression: regex.Regex, literal: str, fold: bool, body: str, first_line: i64, mut hits: Hits) {
+    if literal == "" || (fold && folding_hazard(body)) {
+        lines_hit(expression, body, first_line, mut hits)
+        return
+    }
+    lines_containing(literal, fold, body, first_line, fn(line: str, folded: str) -> Span[] { pattern_spans(expression, line) }, mut hits)
+}
+
+fn body_hit(matcher: Matcher, body: str, first_line: i64, mut hits: Hits) {
+    match matcher {
+        Plain(needle, fold, word) => plain_hit(needle, word, fold, body, first_line, mut hits)
+        Pattern(expression, literal, fold) => pattern_hit(expression, literal, fold, body, first_line, mut hits)
+    }
+}
+
+struct Scan {
+    matcher: Matcher
+    hits: Hits = Hits {}
+    carry: builder.Builder
+    line: i64 = 1
+    skipping: bool = false
+}
+
+fn partial_searched(mut scan: Scan) {
+    let whole = builder.to_str(scan.carry)
+    body_hit(scan.matcher, whole, scan.line, mut scan.hits)
+    builder.reset(mut scan.carry)
+    scan.skipping = true
+}
+
+fn fed(mut scan: Scan, fresh: str) {
+    var rest = fresh
+    if scan.skipping {
+        let newline = text.index_byte(rest, '\n')
+        if newline < 0 {
+            return
+        }
+        scan.skipping = false
+        scan.line += 1
+        rest = rest[newline + 1..]
+    }
+    let last = text.last_index_byte(rest, '\n')
+    if last < 0 {
+        builder.write(mut scan.carry, rest)
+        if builder.len(scan.carry) > longest_line {
+            scan.partial_searched()
+        }
+        return
+    }
+    var body = rest[..last + 1]
+    if builder.len(scan.carry) > 0 {
+        builder.write(mut scan.carry, body)
+        body = builder.to_str(scan.carry)
+        builder.reset(mut scan.carry)
+    }
+    builder.write(mut scan.carry, rest[last + 1..])
+    body_hit(scan.matcher, body, scan.line, mut scan.hits)
+    scan.line += text.count(body, "\n")
+}
+
+fn finished(mut scan: Scan) {
+    if scan.skipping || builder.len(scan.carry) == 0 {
+        return
+    }
+    let whole = builder.to_str(scan.carry)
+    body_hit(scan.matcher, whole, scan.line, mut scan.hits)
+}
+
+fn mark_width(buffer: u8[], count: i64) -> i64 {
+    if count >= 3 && buffer[0] == 239 && buffer[1] == 187 && buffer[2] == 191 {
+        return 3
+    }
+    0
+}
+
+fn utf16_text(buffer: u8[], from: i64, to: i64, order: unicode.Order, mut spare: u8[]) -> str {
+    var data: u8[] = []
+    for held in spare {
+        data.push(held)
+    }
+    for at in from..to {
+        data.push(buffer[at])
+    }
+    var cut = data.len - (data.len & 1)
+    if cut >= 2 {
+        let low = u16(data[cut - 2])
+        let high = u16(data[cut - 1])
+        let unit = if order == unicode.Order.Little { low | (high << 8) } else { (low << 8) | high }
+        if utf16.is_high_surrogate(unit) {
+            cut -= 2
+        }
+    }
+    spare = data[cut..]
+    utf16.decode_bytes_lossy(data[..cut], order)
+}
+
+/// Returns the hits in the file at `path`, reading it in 64 KiB pieces so that a large file is never held whole. A UTF-16 file with a byte order mark is read as text. A piece that holds a NUL byte marks a binary file: that piece is dropped and the search ends there. Stops early, with the hits so far, once `cancel` is set.
+pub fn file_hits(path: str, matcher: Matcher, cancel: atomic.Int) -> Hit[] ! io.Error {
+    using source = file.open(path)?
+    let buffer = io.buffer(read_bytes)
+    var scan = Scan { matcher, carry: builder.builder() }
+    var spare: u8[] = []
+    var order: unicode.Order? = none
+    var first = true
+    for {
+        if atomic.load_int(cancel) != 0 {
+            return scan.hits.items
+        }
+        let count = file.read(source, buffer)?
+        if count == 0 {
+            break
+        }
+        var skip = 0
+        if first {
+            first = false
+            order = unicode.bom_order(buffer[..count], 2)
+            skip = if order != none { 2 } else { mark_width(buffer, count) }
+        }
+        var fresh = ""
+        match order {
+            some(found) => {
+                fresh = utf16_text(buffer, skip, count, found, mut spare)
+                if text.index_byte(fresh, 0) >= 0 {
+                    return scan.hits.items
+                }
+            }
+            none => {
+                if simd.find_byte(buffer, skip, count, 0) >= 0 {
+                    return scan.hits.items
+                }
+                fresh = str(buffer[skip..count])
+            }
+        }
+        scan.fed(fresh)
+    }
+    scan.finished()
+    scan.hits.items
+}

@@ -1,0 +1,244 @@
+import core
+import std/testing
+import std/text
+
+fn mt_database() -> MaintainTarget {
+    MaintainTarget { scope: MaintainScope.Database, database: "O'Brien [x]" }
+}
+
+fn mt_table() -> MaintainTarget {
+    MaintainTarget { scope: MaintainScope.Table, database: "Sales", schema: "d'bo", object: "Or]ders" }
+}
+
+fn mt_index() -> MaintainTarget {
+    MaintainTarget { scope: MaintainScope.Index, database: "Sales", schema: "dbo", object: "Orders", index: "IX [a]'b" }
+}
+
+fn mt_enterprise() -> MaintainServer {
+    MaintainServer { online_indexes: true, extended_checks: true }
+}
+
+fn mt_standard() -> MaintainServer {
+    MaintainServer { online_indexes: false, extended_checks: false }
+}
+
+fn mt_sql(t: *testing.T, server: MaintainServer, target: MaintainTarget, operation: MaintainOperation, input: MaintainInput) -> str {
+    maintain_statement(server, target, operation, input) catch {
+        Message(reason) => {
+            t.fatal("expected a statement, got: {reason}")
+            return ""
+        }
+    }
+}
+
+fn mt_reason(server: MaintainServer, target: MaintainTarget, operation: MaintainOperation, input: MaintainInput) -> str {
+    maintain_statement(server, target, operation, input) catch {
+        Message(reason) => return reason
+    }
+    ""
+}
+
+fn mt_table_of(cells: str[]) -> core.Table {
+    var row: core.Cell[] = []
+    for cell in cells {
+        row.push(core.Cell { value: some(cell) })
+    }
+    core.Table { columns: [], rows: [row], truncated: false }
+}
+
+fn test_a_database_check_lists_only_the_ticked_options_and_quotes_the_name_as_a_string(t: *testing.T) {
+    let none_ticked = MaintainInput { no_info_messages: false }
+    t.equal(mt_sql(t, mt_enterprise(), mt_database(), MaintainOperation.Check, none_ticked), "DBCC CHECKDB (N'O''Brien [x]');")
+    t.equal(mt_sql(t, mt_enterprise(), mt_database(), MaintainOperation.Check, MaintainInput {}), "DBCC CHECKDB (N'O''Brien [x]') WITH NO_INFOMSGS;")
+    let everything = MaintainInput { all_error_messages: true, data_purity: true, extended_logical: true }
+    t.equal(mt_sql(t, mt_enterprise(), mt_database(), MaintainOperation.Check, everything), "DBCC CHECKDB (N'O''Brien [x]') WITH NO_INFOMSGS, ALL_ERRORMSGS, EXTENDED_LOGICAL_CHECKS, DATA_PURITY;")
+}
+
+fn test_physical_only_leaves_out_the_logical_checks_and_a_server_before_2016_leaves_out_extended_checks(t: *testing.T) {
+    let physical = MaintainInput { physical_only: true, data_purity: true, extended_logical: true }
+    t.equal(mt_sql(t, mt_enterprise(), mt_database(), MaintainOperation.Check, physical), "DBCC CHECKDB (N'O''Brien [x]') WITH NO_INFOMSGS, PHYSICAL_ONLY;")
+    let extended = MaintainInput { extended_logical: true }
+    t.equal(mt_sql(t, mt_standard(), mt_database(), MaintainOperation.Check, extended), "DBCC CHECKDB (N'O''Brien [x]') WITH NO_INFOMSGS;")
+}
+
+fn test_a_table_check_names_the_bracket_quoted_table_inside_a_string(t: *testing.T) {
+    t.equal(mt_sql(t, mt_enterprise(), mt_table(), MaintainOperation.Check, MaintainInput { all_error_messages: true }), "DBCC CHECKTABLE (N'[d''bo].[Or]]ders]') WITH NO_INFOMSGS, ALL_ERRORMSGS;")
+}
+
+fn test_statistics_on_a_table_or_index_scan_every_row_or_a_percentage_and_refuse_a_bad_percentage(t: *testing.T) {
+    t.equal(mt_sql(t, mt_standard(), mt_table(), MaintainOperation.Statistics, MaintainInput {}), "UPDATE STATISTICS [d'bo].[Or]]ders];")
+    t.equal(mt_sql(t, mt_standard(), mt_table(), MaintainOperation.Statistics, MaintainInput { scan: MaintainScan.Full }), "UPDATE STATISTICS [d'bo].[Or]]ders] WITH FULLSCAN;")
+    t.equal(mt_sql(t, mt_standard(), mt_index(), MaintainOperation.Statistics, MaintainInput { scan: MaintainScan.Sample, sample_percent: " 25 " }), "UPDATE STATISTICS [dbo].[Orders] [IX [a]]'b] WITH SAMPLE 25 PERCENT;")
+    for bad in ["", "0", "100", "ten", "2.5"] {
+        t.equal(mt_reason(mt_standard(), mt_table(), MaintainOperation.Statistics, MaintainInput { scan: MaintainScan.Sample, sample_percent: bad }), "The sample is a whole number from 1 to 99")
+    }
+}
+
+fn test_statistics_on_a_database_use_sp_updatestats_unless_a_scan_is_asked_for(t: *testing.T) {
+    t.equal(mt_sql(t, mt_standard(), mt_database(), MaintainOperation.Statistics, MaintainInput {}), "EXEC sys.sp_updatestats;")
+    let full = mt_sql(t, mt_standard(), mt_database(), MaintainOperation.Statistics, MaintainInput { scan: MaintainScan.Full })
+    t.is_true(text.contains(full, "SELECT N'UPDATE STATISTICS ' + QUOTENAME(s.name) + N'.' + QUOTENAME(t.name) + N' WITH FULLSCAN' FROM sys.tables t"))
+    t.is_true(text.contains(full, "RAISERROR(N'%s', 0, 1, @statement) WITH NOWAIT;"))
+    t.is_true(text.contains(full, "EXEC sys.sp_executesql @statement;"))
+    t.is_false(text.contains(full, "is_memory_optimized"))
+    let sampled = mt_sql(t, mt_standard(), mt_database(), MaintainOperation.Statistics, MaintainInput { scan: MaintainScan.Sample, sample_percent: "5" })
+    t.is_true(text.contains(sampled, "N' WITH SAMPLE 5 PERCENT'"))
+    t.is_true(text.contains(sampled, "AND t.is_memory_optimized = 0"))
+}
+
+fn test_an_index_rebuild_lists_only_the_options_typed_and_online_only_where_the_server_allows_it(t: *testing.T) {
+    t.equal(mt_sql(t, mt_standard(), mt_index(), MaintainOperation.Rebuild, MaintainInput {}), "ALTER INDEX [IX [a]]'b] ON [dbo].[Orders] REBUILD;")
+    let all = MaintainInput { fill_factor: "80", sort_in_tempdb: true, max_dop: "4", online: true, compression: "PAGE" }
+    t.equal(mt_sql(t, mt_enterprise(), mt_index(), MaintainOperation.Rebuild, all), "ALTER INDEX [IX [a]]'b] ON [dbo].[Orders] REBUILD WITH (FILLFACTOR = 80, SORT_IN_TEMPDB = ON, MAXDOP = 4, ONLINE = ON, DATA_COMPRESSION = PAGE);")
+    t.equal(mt_sql(t, mt_standard(), mt_index(), MaintainOperation.Rebuild, all), "ALTER INDEX [IX [a]]'b] ON [dbo].[Orders] REBUILD WITH (FILLFACTOR = 80, SORT_IN_TEMPDB = ON, MAXDOP = 4, DATA_COMPRESSION = PAGE);")
+    t.equal(mt_sql(t, mt_standard(), mt_index(), MaintainOperation.Rebuild, MaintainInput { compression: "COLUMNSTORE" }), "ALTER INDEX [IX [a]]'b] ON [dbo].[Orders] REBUILD;")
+}
+
+fn test_a_table_rebuild_covers_every_index_and_names_no_compression(t: *testing.T) {
+    let input = MaintainInput { fill_factor: "100", online: true, compression: "ROW" }
+    t.equal(mt_sql(t, mt_enterprise(), mt_table(), MaintainOperation.Rebuild, input), "ALTER INDEX ALL ON [d'bo].[Or]]ders] REBUILD WITH (FILLFACTOR = 100, ONLINE = ON);")
+}
+
+fn test_rebuild_options_that_are_not_whole_numbers_in_range_are_refused_with_the_field_named(t: *testing.T) {
+    t.equal(mt_reason(mt_standard(), mt_index(), MaintainOperation.Rebuild, MaintainInput { fill_factor: "0" }), "The fill factor is a whole number from 1 to 100")
+    t.equal(mt_reason(mt_standard(), mt_index(), MaintainOperation.Rebuild, MaintainInput { fill_factor: "101" }), "The fill factor is a whole number from 1 to 100")
+    t.equal(mt_reason(mt_standard(), mt_index(), MaintainOperation.Rebuild, MaintainInput { fill_factor: "x" }), "The fill factor is a whole number from 1 to 100")
+    t.equal(mt_reason(mt_standard(), mt_index(), MaintainOperation.Rebuild, MaintainInput { max_dop: "-1" }), "The maximum degree of parallelism is a whole number from 0 to 32767")
+    t.equal(mt_reason(mt_standard(), mt_index(), MaintainOperation.Rebuild, MaintainInput { max_dop: "32768" }), "The maximum degree of parallelism is a whole number from 0 to 32767")
+}
+
+fn test_a_reorganize_always_states_lob_compaction_and_takes_none_of_the_rebuild_options(t: *testing.T) {
+    let rebuild_options = MaintainInput { fill_factor: "80", online: true, sort_in_tempdb: true }
+    t.equal(mt_sql(t, mt_enterprise(), mt_index(), MaintainOperation.Reorganize, rebuild_options), "ALTER INDEX [IX [a]]'b] ON [dbo].[Orders] REORGANIZE WITH (LOB_COMPACTION = ON);")
+}
+
+fn test_a_table_reorganize_visits_each_index_that_allows_page_locks_instead_of_naming_all(t: *testing.T) {
+    let script = mt_sql(t, mt_enterprise(), mt_table(), MaintainOperation.Reorganize, MaintainInput { lob_compaction: false })
+    t.is_false(text.contains(script, "ALTER INDEX ALL"))
+    t.is_true(text.contains(script, "N' REORGANIZE WITH (LOB_COMPACTION = OFF)'"))
+    t.is_true(text.contains(script, "AND i.allow_page_locks = 1"))
+    t.is_true(text.contains(script, "AND o.object_id = OBJECT_ID(N'[d''bo].[Or]]ders]')"))
+    t.is_true(text.contains(script, "i.is_disabled = 0"))
+    t.is_false(text.contains(script, "dm_db_index_physical_stats"))
+    t.is_true(text.contains(script, "EXEC sys.sp_executesql @statement;"))
+}
+
+fn test_a_database_reorganize_is_not_narrowed_to_a_table(t: *testing.T) {
+    let script = mt_sql(t, mt_standard(), mt_database(), MaintainOperation.Reorganize, MaintainInput {})
+    t.is_false(text.contains(script, "OBJECT_ID"))
+}
+
+fn test_a_columnstore_index_offers_the_columnstore_compressions_and_any_other_the_row_and_page_ones(t: *testing.T) {
+    t.equal_slice(maintain_compressions(false), ["NONE", "ROW", "PAGE"])
+    t.equal_slice(maintain_compressions(true), ["COLUMNSTORE", "COLUMNSTORE_ARCHIVE"])
+    let columnstore = MaintainServer { online_indexes: false, extended_checks: false, columnstore: true }
+    t.equal(mt_sql(t, columnstore, mt_index(), MaintainOperation.Rebuild, MaintainInput { compression: "COLUMNSTORE_ARCHIVE" }), "ALTER INDEX [IX [a]]'b] ON [dbo].[Orders] REBUILD WITH (DATA_COMPRESSION = COLUMNSTORE_ARCHIVE);")
+    t.equal(mt_sql(t, columnstore, mt_index(), MaintainOperation.Rebuild, MaintainInput { compression: "PAGE" }), "ALTER INDEX [IX [a]]'b] ON [dbo].[Orders] REBUILD;")
+}
+
+fn test_a_database_rebuild_reads_fragmentation_in_limited_mode_and_defaults_to_30_percent_over_1000_pages(t: *testing.T) {
+    let script = mt_sql(t, mt_enterprise(), mt_database(), MaintainOperation.Rebuild, MaintainInput { fill_factor: "90", online: true, compression: "PAGE" })
+    t.is_true(text.contains(script, "FROM sys.dm_db_index_physical_stats(DB_ID(), NULL, NULL, NULL, N'LIMITED') ps"))
+    t.is_true(text.contains(script, "N' REBUILD WITH (FILLFACTOR = 90)'"))
+    t.is_true(text.contains(script, "HAVING MAX(ps.avg_fragmentation_in_percent) >= 30 AND SUM(ps.page_count) >= 1000"))
+    t.is_true(text.contains(script, "i.is_disabled = 0"))
+    t.is_false(text.contains(script, "ONLINE"))
+    t.is_false(text.contains(script, "DATA_COMPRESSION"))
+    t.is_false(text.contains(script, "allow_page_locks"))
+}
+
+fn test_a_database_reorganize_defaults_to_10_percent_skips_indexes_that_forbid_page_locks_and_takes_a_typed_threshold(t: *testing.T) {
+    let script = mt_sql(t, mt_standard(), mt_database(), MaintainOperation.Reorganize, MaintainInput {})
+    t.is_true(text.contains(script, "N' REORGANIZE WITH (LOB_COMPACTION = ON)'"))
+    t.is_true(text.contains(script, "AND i.allow_page_locks = 1"))
+    t.is_true(text.contains(script, ">= 10 AND SUM(ps.page_count) >= 1000"))
+    let typed = mt_sql(t, mt_standard(), mt_database(), MaintainOperation.Reorganize, MaintainInput { fragmentation: "5", minimum_pages: "200" })
+    t.is_true(text.contains(typed, ">= 5 AND SUM(ps.page_count) >= 200"))
+}
+
+fn test_a_database_maintenance_with_no_threshold_reads_no_fragmentation_and_covers_every_index(t: *testing.T) {
+    let script = mt_sql(t, mt_standard(), mt_database(), MaintainOperation.Rebuild, MaintainInput { fragmentation: "0", minimum_pages: "0" })
+    t.is_false(text.contains(script, "dm_db_index_physical_stats"))
+    t.is_true(text.contains(script, "FROM sys.indexes i JOIN sys.objects o"))
+    t.is_true(text.contains(script, "ORDER BY s.name, o.name, i.index_id"))
+}
+
+fn test_a_database_threshold_that_is_not_a_percentage_is_refused(t: *testing.T) {
+    t.equal(mt_reason(mt_standard(), mt_database(), MaintainOperation.Rebuild, MaintainInput { fragmentation: "101" }), "The fragmentation is a whole number from 0 to 100")
+    t.equal(mt_reason(mt_standard(), mt_database(), MaintainOperation.Rebuild, MaintainInput { minimum_pages: "many" }), "The minimum page count is a whole number from 0 to 2147483647")
+}
+
+fn test_an_index_has_no_check_and_the_other_scopes_start_on_check(t: *testing.T) {
+    t.equal_slice(maintain_operations(MaintainScope.Index), [MaintainOperation.Statistics, MaintainOperation.Rebuild, MaintainOperation.Reorganize])
+    t.is_true(maintain_operations(MaintainScope.Database)[0] == MaintainOperation.Check)
+    t.is_true(maintain_operations(MaintainScope.Table)[0] == MaintainOperation.Check)
+}
+
+fn test_the_context_query_looks_the_object_up_by_a_three_part_name_in_its_own_database(t: *testing.T) {
+    let table = maintain_context_query(mt_table())
+    t.is_true(text.contains(table, "OBJECT_ID(N'[Sales].[d''bo].[Or]]ders]') IS NOT NULL"))
+    t.is_true(text.contains(table, "FROM [Sales].sys.indexes x WHERE x.object_id = OBJECT_ID(N'[Sales].[d''bo].[Or]]ders]') AND x.type > 0"))
+    let index = maintain_context_query(mt_index())
+    t.is_true(text.contains(index, "AND x.name = N'IX [a]''b'"))
+    let database = maintain_context_query(mt_database())
+    t.is_true(text.contains(database, "DB_ID(N'O''Brien [x]') IS NOT NULL"))
+}
+
+fn test_the_context_query_asks_whether_an_index_forbids_online_and_whether_the_target_is_columnstore(t: *testing.T) {
+    let table = maintain_context_query(mt_table())
+    t.is_true(text.contains(table, "FROM [Sales].sys.indexes x WHERE x.object_id = OBJECT_ID(N'[Sales].[d''bo].[Or]]ders]') AND (x.type IN (3, 4)"))
+    t.is_true(text.contains(table, "x.type = 5 AND"))
+    t.is_true(text.contains(table, "x.type = 6 AND"))
+    t.is_true(text.contains(table, "x.is_disabled = 1"))
+    t.is_true(text.contains(table, "c.system_type_id IN (34, 35, 99)"))
+    t.is_false(text.contains(table, "AND x.name = N'"))
+    t.is_true(text.contains(table, "CASE WHEN 1 = 0 THEN 1 ELSE 0 END"))
+    let index = maintain_context_query(mt_index())
+    t.is_true(text.contains(index, "AND x.name = N'IX [a]''b' AND (x.type IN (3, 4)"))
+    t.is_true(text.contains(index, "AND x.name = N'IX [a]''b' AND x.type IN (5, 6)"))
+    let database = maintain_context_query(mt_database())
+    t.is_false(text.contains(database, "x.type IN (3, 4)"))
+    t.is_false(text.contains(database, "x.type IN (5, 6)"))
+}
+
+fn test_an_index_that_forbids_online_turns_it_off_even_on_enterprise_and_a_columnstore_target_is_flagged(t: *testing.T) {
+    let blocked = maintain_context_read(mt_table_of(["3", "16", "1", "1", "1", "0"])) ?? MaintainContext {}
+    t.is_false(blocked.server.online_indexes)
+    t.is_false(blocked.server.columnstore)
+    let free = maintain_context_read(mt_table_of(["3", "16", "1", "1", "0", "0"])) ?? MaintainContext {}
+    t.is_true(free.server.online_indexes)
+    let hosted = maintain_context_read(mt_table_of(["5", "12", "1", "1", "1", "0"])) ?? MaintainContext {}
+    t.is_false(hosted.server.online_indexes)
+    let standard = maintain_context_read(mt_table_of(["2", "16", "1", "1", "0", "1"])) ?? MaintainContext {}
+    t.is_false(standard.server.online_indexes)
+    t.is_true(standard.server.columnstore)
+}
+
+fn test_the_context_answer_allows_online_only_on_enterprise_azure_and_managed_instance(t: *testing.T) {
+    let enterprise = maintain_context_read(mt_table_of(["3", "16", "1", "1"])) ?? MaintainContext {}
+    t.is_true(enterprise.server.online_indexes)
+    t.is_true(enterprise.present)
+    t.is_true(enterprise.indexed)
+    for edition in ["5", "8"] {
+        let hosted = maintain_context_read(mt_table_of([edition, "12", "1", "0"])) ?? MaintainContext {}
+        t.is_true(hosted.server.online_indexes)
+        t.is_true(hosted.server.extended_checks)
+        t.is_false(hosted.indexed)
+    }
+    for edition in ["2", "4", "9"] {
+        let limited = maintain_context_read(mt_table_of([edition, "15", "1", "1"])) ?? MaintainContext {}
+        t.is_false(limited.server.online_indexes)
+    }
+}
+
+fn test_the_context_answer_allows_extended_checks_from_2016_and_reports_a_missing_object(t: *testing.T) {
+    let old = maintain_context_read(mt_table_of(["2", "12", "0", "0"])) ?? MaintainContext { present: true }
+    t.is_false(old.server.extended_checks)
+    t.is_false(old.present)
+    let current = maintain_context_read(mt_table_of(["2", "13", "1", "1"])) ?? MaintainContext {}
+    t.is_true(current.server.extended_checks)
+    let unknown = maintain_context_read(mt_table_of(["", "", "", ""])) ?? MaintainContext { present: true }
+    t.is_false(unknown.present)
+    t.is_false(unknown.server.online_indexes)
+    t.is_none(maintain_context_read(core.Table { columns: [], rows: [], truncated: false }))
+}

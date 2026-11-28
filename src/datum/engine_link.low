@@ -1,0 +1,378 @@
+import core
+import mssql
+import profiles
+import std/atomic
+import std/sync
+import std/text
+
+pub const engine_server_prefix: str = "server:"
+pub const engine_tab_prefix: str = "tab:"
+pub const engine_closed_reason: str = core.lane_closed_reason
+pub const engine_ending_closed_reason: str = "the connection is closed"
+pub const engine_busy_reason: str = "The connection has too many runs waiting"
+pub const engine_wrong_work_reason: str = "the script was prepared for a different engine"
+const engine_queue_depth = 16
+
+pub enum EngineWork {
+    Batches(batches: mssql.Batch[])
+    Script(text: str, line: i64)
+    Ending(commit: bool)
+}
+
+pub struct EngineSettled {
+    pub failure: str?
+    pub committed: bool
+}
+
+pub struct EngineJob {
+    pub work: EngineWork
+    pub output: *core.Output
+    pub cancel: *core.Cancel
+    pub transactions: chan[i64]? = none
+    pub autocommit: bool? = none
+    pub plan_option: str? = none
+    pub ended: chan[EngineSettled]? = none
+}
+
+pub enum EnginePhase {
+    Opening
+    Open
+    Failed
+}
+
+pub struct EngineStatus {
+    pub phase: EnginePhase
+    pub failure: str
+}
+
+pub struct EngineLink {
+    pub key: str
+    pub profile: str
+    pub lock: sync.Mutex
+    pub jobs: chan[EngineJob]
+    pub phase: EnginePhase
+    pub failure: str
+    pub closed: bool
+    pub holds: i64
+    pub closing: bool
+    pub active: *core.Cancel?
+    pub owner: *Engine
+    pub endpoint: profiles.Endpoint?
+    pub lanes: *core.Lanes[EngineCatalog]?
+    pub columns: EngineColumns?
+    pub session_lock: sync.Mutex
+    pub system: atomic.Bool
+}
+
+pub struct Engine {
+    pub lock: sync.Mutex
+    pub links: *EngineLink[]
+    pub serve: fn(profiles.Endpoint, *EngineLink)
+    pub on_change: fn(*Engine)
+}
+
+pub fn engine_new(serve: fn(profiles.Endpoint, *EngineLink), on_change: fn(*Engine)) -> *Engine {
+    new(Engine { lock: sync.mutex(), links: [], serve, on_change })
+}
+
+pub fn engine_notify(engine: *Engine) {
+    engine.on_change(engine)
+}
+
+pub fn engine_lost(output: *core.Output, reason: str) {
+    core.record(output, core.Entry.Finished(core.Outcome.Lost(reason))) or {}
+}
+
+pub fn engine_job_ended(job: EngineJob, open_transactions: i64) {
+    let reply = job.transactions ?? return
+    select {
+        reply <- open_transactions => {}
+        else => {}
+    }
+}
+
+/// Answers the end of a commit or roll back job with why the session refused it, or none once it took, and whether the session committed.
+pub fn engine_job_settled(job: EngineJob, failure: str?, committed: bool) {
+    let reply = job.ended ?? return
+    select {
+        reply <- EngineSettled { failure, committed } => {}
+        else => {}
+    }
+}
+
+/// Records that a job was lost on its output, unless the job only ends a transaction and so shares the output of a run that already finished.
+pub fn engine_job_lost(job: EngineJob, reason: str) {
+    match job.work {
+        Ending(_) => {}
+        _ => job.output.engine_lost(reason)
+    }
+}
+
+pub fn engine_link_jobs(link: *EngineLink) -> chan[EngineJob] {
+    link.jobs
+}
+
+pub fn engine_link_status(link: *EngineLink) -> EngineStatus {
+    sync.lock(link.lock)
+    defer sync.unlock(link.lock)
+    EngineStatus { phase: link.phase, failure: link.failure }
+}
+
+pub fn engine_link_closed(link: *EngineLink) -> bool {
+    sync.lock(link.lock)
+    defer sync.unlock(link.lock)
+    link.closed
+}
+
+pub fn engine_link_opened(link: *EngineLink) {
+    sync.lock(link.lock)
+    link.phase = EnginePhase.Open
+    sync.unlock(link.lock)
+    link.owner.engine_notify()
+}
+
+fn engine_drain(link: *EngineLink, reason: str) {
+    for {
+        let pending = select {
+            job = <-link.jobs => job ?? return
+            else => return
+        }
+        pending.engine_job_lost(reason)
+        engine_job_ended(pending, 0)
+        engine_job_settled(pending, some(reason), false)
+    }
+}
+
+pub fn engine_link_failed(link: *EngineLink, reason: str) {
+    sync.lock(link.lock)
+    link.phase = EnginePhase.Failed
+    link.failure = reason
+    link.closed = true
+    sync.unlock(link.lock)
+    engine_link_lanes_closed(link)
+    engine_drain(link, reason)
+    link.owner.engine_notify()
+}
+
+pub fn engine_link_lost(link: *EngineLink, reason: str) {
+    sync.lock(link.lock)
+    link.phase = EnginePhase.Failed
+    link.failure = reason
+    link.closed = true
+    sync.unlock(link.lock)
+    engine_link_lanes_closed(link)
+    engine_drain(link, reason)
+    link.owner.engine_notify()
+}
+
+pub fn engine_link_broken(link: *EngineLink, reason: str) {
+    link.engine_link_shut(some(reason))
+    engine_drain(link, reason)
+    link.owner.engine_notify()
+}
+
+pub fn engine_link_close(link: *EngineLink) {
+    link.engine_link_shut(none)
+}
+
+fn engine_link_shut(link: *EngineLink, failure: str?) {
+    sync.lock(link.lock)
+    match failure {
+        some(reason) => {
+            link.phase = EnginePhase.Failed
+            link.failure = reason
+        }
+        none => {}
+    }
+    if link.closed {
+        sync.unlock(link.lock)
+        return
+    }
+    link.closed = true
+    let running = link.active
+    let held = link.holds > 0
+    link.closing = held
+    sync.unlock(link.lock)
+    engine_link_lanes_closed(link)
+    match running {
+        some(cancel) => core.cancel_request(cancel)
+        none => {}
+    }
+    if !held {
+        close(link.jobs)
+    }
+}
+
+/// Keeps the link's session, and the SSH tunnel under it, serving after the link is closed, for a child process that connects through the tunnel. Returns false when the link is already closed. Every hold that succeeds is given back with `engine_link_unhold`.
+pub fn engine_link_hold(link: *EngineLink) -> bool {
+    sync.lock(link.lock)
+    defer sync.unlock(link.lock)
+    if link.closed {
+        return false
+    }
+    link.holds += 1
+    true
+}
+
+/// Gives back a hold. The last one given back on a link that was closed meanwhile ends its session.
+pub fn engine_link_unhold(link: *EngineLink) {
+    sync.lock(link.lock)
+    link.holds -= 1
+    let finish = link.holds == 0 && link.closing
+    if finish {
+        link.closing = false
+    }
+    sync.unlock(link.lock)
+    if finish {
+        close(link.jobs)
+    }
+}
+
+pub fn engine_link_begin(link: *EngineLink, cancel: *core.Cancel) -> bool {
+    sync.lock(link.session_lock)
+    sync.lock(link.lock)
+    defer sync.unlock(link.lock)
+    if link.closed {
+        sync.unlock(link.session_lock)
+        return false
+    }
+    link.active = cancel
+    true
+}
+
+pub fn engine_link_end(link: *EngineLink) {
+    sync.lock(link.lock)
+    link.active = none
+    sync.unlock(link.lock)
+    sync.unlock(link.session_lock)
+}
+
+pub fn engine_submit(link: *EngineLink, job: EngineJob) -> str? {
+    sync.lock(link.lock)
+    defer sync.unlock(link.lock)
+    if link.closed {
+        if link.failure.len > 0 {
+            return link.failure
+        }
+        return engine_closed_reason
+    }
+    select {
+        link.jobs <- job => return none
+        else => return engine_busy_reason
+    }
+}
+
+fn engine_link_new(engine: *Engine, key: str, profile: str) -> *EngineLink {
+    new(EngineLink { key, profile, lock: sync.mutex(), jobs: chan[EngineJob](engine_queue_depth), phase: EnginePhase.Opening, failure: "", closed: false, holds: 0, closing: false, active: none, owner: engine, endpoint: none, lanes: none, columns: none, session_lock: sync.mutex(), system: atomic.boolean(false) })
+}
+
+fn engine_link_started(engine: *Engine, key: str, profile: str, start: fn(*EngineLink)) -> *EngineLink {
+    sync.lock(engine.lock)
+    var kept: *EngineLink[] = []
+    var stale: *EngineLink[] = []
+    for link in engine.links {
+        if link.key != key {
+            kept.push(link)
+        } else if link.profile == profile && !engine_link_closed(link) {
+            sync.unlock(engine.lock)
+            return link
+        } else {
+            stale.push(link)
+        }
+    }
+    let fresh = engine_link_new(engine, key, profile)
+    kept.push(fresh)
+    engine.links = kept
+    sync.unlock(engine.lock)
+    for old in stale {
+        old.engine_link_close()
+    }
+    spawn start(fresh)
+    engine.engine_notify()
+    fresh
+}
+
+/// Names what a link is connected to, so a link is reused only for the same connection. A SQL Server session changes database with USE and keeps its state, so its link outlives a change of database; a PostgreSQL session is bound to its database, so each database has a link of its own.
+pub fn engine_link_source(id: str, kind: profiles.Kind, database: str) -> str {
+    match kind {
+        SqlServer => id
+        Postgres => "{id}/{database}"
+    }
+}
+
+pub fn engine_link_for(engine: *Engine, key: str, store: profiles.Profiles, profile: profiles.Profile) -> *EngineLink {
+    let serve = engine.serve
+    engine.engine_link_started(key, engine_link_source(profile.id, profile.kind, profile.database), fn(link: *EngineLink) { engine_actor(serve, store, profile, link) })
+}
+
+pub fn engine_link_for_endpoint(engine: *Engine, key: str, source: str, endpoint: profiles.Endpoint) -> *EngineLink {
+    let serve = engine.serve
+    engine.engine_link_started(key, source, fn(link: *EngineLink) { serve(endpoint, link) })
+}
+
+pub fn engine_link_find(engine: *Engine, key: str) -> *EngineLink? {
+    sync.lock(engine.lock)
+    defer sync.unlock(engine.lock)
+    for link in engine.links {
+        if link.key == key {
+            return link
+        }
+    }
+    none
+}
+
+pub fn engine_link_release(engine: *Engine, key: str) {
+    sync.lock(engine.lock)
+    var kept: *EngineLink[] = []
+    var released: *EngineLink[] = []
+    for link in engine.links {
+        if link.key == key {
+            released.push(link)
+        } else {
+            kept.push(link)
+        }
+    }
+    engine.links = kept
+    sync.unlock(engine.lock)
+    for link in released {
+        link.engine_link_close()
+    }
+    engine.engine_notify()
+}
+
+pub fn engine_links_keeping(engine: *Engine, prefix: str, keep: fn(str) -> bool) {
+    sync.lock(engine.lock)
+    var kept: *EngineLink[] = []
+    var released: *EngineLink[] = []
+    for link in engine.links {
+        if text.starts_with(link.key, prefix) && !keep(link.key) {
+            released.push(link)
+        } else {
+            kept.push(link)
+        }
+    }
+    engine.links = kept
+    sync.unlock(engine.lock)
+    for link in released {
+        link.engine_link_close()
+    }
+    if released.len > 0 {
+        engine.engine_notify()
+    }
+}
+
+pub fn engine_open_count(engine: *Engine) -> i64 {
+    sync.lock(engine.lock)
+    var snapshot: *EngineLink[] = []
+    for link in engine.links {
+        snapshot.push(link)
+    }
+    sync.unlock(engine.lock)
+    var count = 0
+    for link in snapshot {
+        if text.starts_with(link.key, engine_server_prefix) && engine_link_status(link).phase == EnginePhase.Open {
+            count += 1
+        }
+    }
+    count
+}

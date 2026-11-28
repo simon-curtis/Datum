@@ -1,0 +1,263 @@
+import app
+import std/file
+import std/filepath
+import std/maps
+import std/testing
+
+fn files_ops_document(path: str) -> app.Document {
+    app.Document { path: some(path), title: filepath.base(path), bom: false, line_ending: "\r\n", modified: none }
+}
+
+fn files_ops_tabs(paths: str[]) -> Tabs {
+    var tabs = Tabs {}
+    for path in paths {
+        tabs = tabs_added(tabs, files_ops_document(path), "", none)
+    }
+    tabs = tabs_untitled(tabs, "", none)
+    tabs
+}
+
+fn files_ops_tab_paths(tabs: Tabs) -> str[] {
+    var paths: str[] = []
+    for tab in tabs.items {
+        paths.push(tab.document.path ?? "")
+    }
+    paths
+}
+
+fn files_ops_tab_titles(tabs: Tabs) -> str[] {
+    var titles: str[] = []
+    for tab in tabs.items {
+        titles.push(tab.document.title)
+    }
+    titles
+}
+
+fn files_ops_loaded_names(tree: FilesTree, path: str) -> str[] {
+    var names: str[] = []
+    match tree.cache[path] {
+        some(load) => {
+            match load {
+                Loaded(entries) => {
+                    for entry in entries {
+                        names.push(entry.path)
+                    }
+                }
+                _ => {}
+            }
+        }
+        none => {}
+    }
+    names
+}
+
+fn test_a_name_is_valid_unless_it_holds_a_reserved_character_or_ends_in_a_dot_or_space(t: *testing.T) {
+    for name in ["report.sql", "two words", "é.sql", ".gitignore", "v1.2", "a-b_c"] {
+        t.is_true(files_valid_name(name))
+    }
+    for name in ["a:b", "a/b", "a\\b", "a*", "a?", "a\"b", "a<b", "a>b", "a|b", "a\tb", "a\nb", ".", "..", "name.", "name "] {
+        t.is_false(files_valid_name(name))
+    }
+}
+
+fn test_an_empty_name_is_refused_before_anything_else(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    t.equal(files_refusal(top, "", none) ?? "", "A name is needed.")
+}
+
+fn test_an_invalid_name_is_refused_with_the_name_in_the_message(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    t.equal(files_refusal(top, "a:b", none) ?? "", "a:b is not a valid file or folder name.")
+    t.equal(files_refusal(top, "..", none) ?? "", ".. is not a valid file or folder name.")
+}
+
+fn test_a_name_that_exists_is_refused_naming_the_folder_and_a_free_name_is_not(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    t.equal(files_refusal(top, "zeta", none) ?? "", "zeta already exists in {filepath.base(top)}.")
+    t.equal(files_refusal(top, "ZETA", none) ?? "", "ZETA already exists in {filepath.base(top)}.")
+    t.equal(files_refusal(top, "readme.md", none) ?? "", "readme.md already exists in {filepath.base(top)}.")
+    t.is_none(files_refusal(top, "fresh.sql", none))
+}
+
+fn test_a_rename_may_change_only_the_case_of_its_own_name_but_not_take_another_entrys(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let zeta = files_at(top, "zeta")
+    t.is_none(files_refusal(top, "Zeta", some(zeta)))
+    t.is_none(files_refusal(top, "zeta", some(zeta)))
+    t.equal(files_refusal(top, "Apple", some(zeta)) ?? "", "Apple already exists in {filepath.base(top)}.")
+    t.is_none(files_refusal(top, "omega", some(zeta)))
+}
+
+fn test_a_copy_is_named_after_its_original_with_the_extension_kept(t: *testing.T) {
+    t.equal(files_copy_name("report.sql", false), "report copy.sql")
+    t.equal(files_copy_name("archive", false), "archive copy")
+    t.equal(files_copy_name("a.tar.gz", false), "a.tar copy.gz")
+    t.equal(files_copy_name(".gitignore", false), ".gitignore copy")
+    t.equal(files_copy_name("data", true), "data copy")
+    t.equal(files_copy_name("v1.2", true), "v1.2 copy")
+}
+
+fn test_a_file_name_is_offered_with_its_stem_selected_and_a_folder_name_whole(t: *testing.T) {
+    t.equal(files_name_selected("report copy.sql", false) ?? -1, 11)
+    t.is_none(files_name_selected(".gitignore", false))
+    t.is_none(files_name_selected("Version 3.2.0", true))
+}
+
+fn test_reloading_a_loaded_folder_marks_it_loading_and_queues_one_read(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let tree = files_opened_tree(top)
+    let again = files_reloaded(tree, top)
+    t.equal_slice(again.queued, [top])
+    t.equal_slice(files_texts(again), ["0 note Loading…"])
+    let twice = files_reloaded(again, top)
+    t.equal_slice(twice.queued, [top])
+}
+
+fn test_reloading_reuses_the_cache_key_a_root_was_opened_under(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let spelled = "{top}\\"
+    let tree = files_settled_tree(files_opened(app.folder_workspace(spelled)))
+    let again = files_reloaded(tree, top)
+    t.equal_slice(again.queued, [spelled])
+    t.equal(maps.keys(again.cache).len, 1)
+}
+
+fn test_creating_an_entry_reads_its_folder_once_opens_it_and_selects_the_entry(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let zeta = files_at(top, "zeta")
+    let made = files_at(zeta, "n.sql")
+    let tree = files_created(files_opened_tree(top), zeta, made)
+    t.equal_slice(tree.queued, [zeta])
+    t.is_true(files_is_open(tree, zeta))
+    t.equal(tree.selected ?? "", made)
+    t.equal_slice(files_texts(tree)[0..3], ["0 Apple/", "0 zeta/*", "1 note Loading…"])
+}
+
+fn test_creating_in_a_folder_that_was_already_open_reads_it_again(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let zeta = files_at(top, "zeta")
+    let opened = files_settled_tree(files_toggled(files_opened_tree(top), zeta))
+    let tree = files_created(opened, zeta, files_at(zeta, "n.sql"))
+    t.equal_slice(tree.queued, [zeta])
+    t.equal_slice(files_texts(tree)[0..3], ["0 Apple/", "0 zeta/*", "1 note Loading…"])
+}
+
+fn test_a_copy_selects_itself_and_reads_the_folder_it_landed_in(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let copy = files_at(top, "zeta copy")
+    let tree = files_placed(files_opened_tree(top), copy)
+    t.equal_slice(tree.queued, [top])
+    t.equal(tree.selected ?? "", copy)
+}
+
+fn files_ops_renamed_sample(t: *testing.T) -> FilesTree {
+    let top = files_sample(t)
+    let zeta = files_at(top, "zeta")
+    let other = files_at(top, "zeta2")
+    files_folder(t, other)
+    var tree = files_settled_tree(files_toggled(files_opened_tree(top), zeta))
+    tree = files_settled_tree(files_toggled(tree, other))
+    tree.selected = files_at(zeta, "inner.sql")
+    tree.compared = files_at(zeta, "inner.sql")
+    tree
+}
+
+fn test_renaming_a_folder_moves_its_listings_open_state_selection_and_compared_file(t: *testing.T) {
+    let tree = files_ops_renamed_sample(t)
+    let top = tree.workspace.roots[0].path
+    defer file.remove_all(top) or {}
+    let zeta = files_at(top, "zeta")
+    let omega = files_at(top, "omega")
+    let renamed = files_renamed(tree, zeta, omega)
+    t.is_false(maps.has(renamed.cache, zeta))
+    t.is_false(maps.has(renamed.expanded, zeta))
+    t.is_true(maps.has(renamed.expanded, omega))
+    t.equal_slice(files_ops_loaded_names(renamed, omega), [files_at(omega, "deep"), files_at(omega, "inner.sql")])
+    t.equal(renamed.selected ?? "", omega)
+    t.equal(renamed.compared ?? "", files_at(omega, "inner.sql"))
+    t.equal_slice(renamed.queued, [top])
+}
+
+fn test_renaming_a_folder_leaves_a_sibling_that_shares_its_prefix_alone(t: *testing.T) {
+    let tree = files_ops_renamed_sample(t)
+    let top = tree.workspace.roots[0].path
+    defer file.remove_all(top) or {}
+    let other = files_at(top, "zeta2")
+    let renamed = files_renamed(tree, files_at(top, "zeta"), files_at(top, "omega"))
+    t.is_true(maps.has(renamed.cache, other))
+    t.is_true(maps.has(renamed.expanded, other))
+}
+
+fn test_renaming_a_folder_whose_listing_is_still_loading_reads_it_under_its_new_name(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let zeta = files_at(top, "zeta")
+    let omega = files_at(top, "omega")
+    let loading = files_toggled(files_opened_tree(top), zeta)
+    let renamed = files_renamed(loading, zeta, omega)
+    t.is_false(maps.has(renamed.cache, zeta))
+    t.equal_slice(renamed.queued, [omega, top])
+    t.equal_slice(files_texts(renamed)[0..1], ["0 note Loading…"])
+}
+
+fn test_renaming_a_file_selects_it_under_its_new_name_and_reads_its_folder(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let old = files_at(top, "beta.txt")
+    let renamed = files_renamed(files_activated(files_opened_tree(top), old, false), old, files_at(top, "gamma.txt"))
+    t.equal(renamed.selected ?? "", files_at(top, "gamma.txt"))
+    t.equal_slice(renamed.queued, [top])
+}
+
+fn test_deleting_a_folder_drops_what_was_known_below_it_and_reads_its_folder(t: *testing.T) {
+    let tree = files_ops_renamed_sample(t)
+    let top = tree.workspace.roots[0].path
+    defer file.remove_all(top) or {}
+    let zeta = files_at(top, "zeta")
+    let deleted = files_deleted(tree, zeta)
+    t.is_false(maps.has(deleted.cache, zeta))
+    t.is_false(maps.has(deleted.expanded, zeta))
+    t.is_true(maps.has(deleted.expanded, files_at(top, "zeta2")))
+    t.is_none(deleted.selected)
+    t.is_none(deleted.compared)
+    t.equal_slice(deleted.queued, [top])
+}
+
+fn test_deleting_a_file_keeps_a_selection_elsewhere(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let kept = files_at(top, "readme.md")
+    let tree = files_activated(files_opened_tree(top), kept, false)
+    let deleted = files_deleted(tree, files_at(top, "beta.txt"))
+    t.equal(deleted.selected ?? "", kept)
+}
+
+fn test_tabs_below_a_renamed_folder_follow_it_and_other_tabs_stay(t: *testing.T) {
+    let tabs = files_ops_tabs(["C:\\w\\zeta\\a.sql", "C:\\w\\zeta\\deep\\b.sql", "C:\\w\\zeta2\\c.sql"])
+    let moved = files_retargeted(tabs, "C:\\w\\zeta", "C:\\w\\omega")
+    t.equal_slice(files_ops_tab_paths(moved), ["C:\\w\\omega\\a.sql", "C:\\w\\omega\\deep\\b.sql", "C:\\w\\zeta2\\c.sql", ""])
+    t.equal_slice(files_ops_tab_titles(moved), ["a.sql", "b.sql", "c.sql", "SQLQuery1.sql"])
+}
+
+fn test_tabs_are_matched_to_a_renamed_folder_whatever_the_case_of_their_path(t: *testing.T) {
+    let tabs = files_ops_tabs(["C:\\w\\Zeta\\a.sql", "C:\\w\\ZETA2\\c.sql"])
+    let moved = files_retargeted(tabs, "C:\\w\\zeta", "C:\\w\\omega")
+    t.equal_slice(files_ops_tab_paths(moved), ["C:\\w\\omega\\a.sql", "C:\\w\\ZETA2\\c.sql", ""])
+}
+
+fn test_a_renamed_file_retitles_its_tab(t: *testing.T) {
+    let tabs = files_ops_tabs(["C:\\w\\a.sql", "C:\\w\\b.sql"])
+    let moved = files_retargeted(tabs, "C:\\w\\a.sql", "C:\\w\\c.sql")
+    t.equal_slice(files_ops_tab_paths(moved), ["C:\\w\\c.sql", "C:\\w\\b.sql", ""])
+    t.equal(files_ops_tab_titles(moved)[0], "c.sql")
+    t.equal(files_ops_tab_titles(moved)[1], "b.sql")
+}

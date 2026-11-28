@@ -1,0 +1,240 @@
+import std/file
+import std/io
+import std/slices
+import std/text
+
+const head_length = 262144
+const binary_probe = 4096
+
+pub enum Archive {
+    Unchosen
+    Missing
+    Unknown(problem: str)
+    Custom
+    Directory
+    Tar
+    Script(cluster: bool, creates: bool)
+}
+
+pub struct Entry {
+    pub line: str
+    pub shown: str
+    pub on: bool
+}
+
+pub struct Contents {
+    pub summary: str = ""
+    pub database: str? = none
+    header: str[] = []
+    pub entries: Entry[] = []
+}
+
+struct Fact {
+    name: str
+    value: str
+}
+
+pub fn archive_describe(archive: Archive) -> str {
+    match archive {
+        Unchosen => "Choose a backup file or directory"
+        Missing => "The file does not exist"
+        Unknown(problem) => problem
+        Custom => "Custom archive, restored with pg_restore"
+        Directory => "Directory archive, restored with pg_restore"
+        Tar => "Tar archive, restored with pg_restore"
+        Script(cluster, creates) => {
+            if cluster {
+                "Whole-server script from pg_dumpall, run with psql"
+            } else if creates {
+                "SQL script that creates its database, run with psql"
+            } else {
+                "SQL script, run with psql"
+            }
+        }
+    }
+}
+
+pub fn archive_listed(archive: Archive) -> bool {
+    match archive {
+        Custom => true
+        Directory => true
+        Tar => true
+        _ => false
+    }
+}
+
+fn read_head(location: str) -> u8[] ! io.Error {
+    using opened = file.open(location)?
+    let buffer = io.buffer(head_length)
+    var filled = 0
+    for filled < head_length {
+        let read = file.read(opened, buffer[filled..])?
+        if read == 0 {
+            break
+        }
+        filled += read
+    }
+    buffer[..filled]
+}
+
+pub fn detect(location: str) -> Archive {
+    let chosen = text.trim(location)
+    if chosen.len == 0 {
+        return Archive.Unchosen
+    }
+    let info = file.stat(chosen) catch {
+        NotFound => return Archive.Missing
+        error => return Archive.Unknown("The file could not be read: {error}")
+    }
+    if info.dir {
+        let table_of_contents = file.child_path(chosen, "toc.dat")
+        if file.is_file(table_of_contents) {
+            return Archive.Directory
+        }
+        return Archive.Unknown("The folder holds no toc.dat, so it is not a directory backup")
+    }
+    let head = read_head(chosen) catch {
+        error => return Archive.Unknown("The file could not be read: {error}")
+    }
+    classify(head)
+}
+
+fn has_line_starting(lines: str[], prefix: str) -> bool {
+    for line in lines {
+        if text.starts_with(line, prefix) {
+            return true
+        }
+    }
+    false
+}
+
+fn classify(head: u8[]) -> Archive {
+    if slices.starts_with(head, bytes("PGDMP")) {
+        return Archive.Custom
+    }
+    if head.len >= 262 && str(head[257..262]) == "ustar" {
+        return Archive.Tar
+    }
+    if slices.starts_with(head, [0x1f, 0x8b]) || slices.starts_with(head, [0x28, 0xb5, 0x2f, 0xfd]) || slices.starts_with(head, [0x04, 0x22, 0x4d, 0x18]) {
+        return Archive.Unknown("The script is compressed; decompress it before restoring")
+    }
+    let probed = if head.len < binary_probe { head.len } else { binary_probe }
+    for at in 0..probed {
+        if head[at] == 0 {
+            return Archive.Unknown("The file is not a PostgreSQL backup")
+        }
+    }
+    let content = str(head)
+    let cluster = text.contains(content, "PostgreSQL database cluster dump")
+    let lines = text.lines(content)
+    let creates = has_line_starting(lines, "CREATE DATABASE ") && has_line_starting(lines, "\\connect ")
+    Archive.Script(cluster, creates)
+}
+
+fn fact_of(facts: Fact[], name: str) -> str? {
+    for fact in facts {
+        if fact.name == name {
+            return fact.value
+        }
+    }
+    none
+}
+
+fn sentence(word: str) -> str {
+    let lower = text.lower(word)
+    let letters = text.chars(lower)
+    if letters.len == 0 {
+        return ""
+    }
+    let first = letters[0]
+    let rest = lower[first.len..]
+    "{text.upper(first)}{rest}"
+}
+
+fn shown_of(line: str) -> str {
+    let cut = text.cut(line, "; ")
+    let shown = if cut.found { cut.after } else { line }
+    let words = text.split_n(text.trim_start(shown), " ", 3)
+    if words.len > 2 {
+        return words[2]
+    }
+    shown
+}
+
+pub fn parse_contents(source: str) -> Contents {
+    var contents = Contents {}
+    var facts: Fact[] = []
+    for line in text.lines(source) {
+        if text.trim(line).len == 0 {
+            continue
+        }
+        match text.strip_prefix(line, ";") {
+            some(comment) => {
+                let body = text.trim(comment)
+                match text.strip_prefix(body, "Archive created at ") {
+                    some(created) => facts.push(Fact { name: "created", value: text.trim(created) })
+                    none => {
+                        let cut = text.cut(body, ": ")
+                        if cut.found {
+                            facts.push(Fact { name: text.trim(cut.before), value: text.trim(cut.after) })
+                        }
+                    }
+                }
+                contents.header.push(line)
+                continue
+            }
+            none => {}
+        }
+        contents.entries.push(Entry { line, shown: shown_of(line), on: true })
+    }
+    contents.database = fact_of(facts, "dbname")
+    let format = match fact_of(facts, "Format") {
+        some(found) => sentence(found)
+        none => "An"
+    }
+    var summary = "{format} archive"
+    match contents.database {
+        some(database) => {
+            summary = "{summary} of {database}"
+        }
+        none => {}
+    }
+    match fact_of(facts, "Dumped from database version") {
+        some(version) => {
+            summary = "{summary} from PostgreSQL {version}"
+        }
+        none => {}
+    }
+    match fact_of(facts, "created") {
+        some(created) => {
+            summary = "{summary}, made {created}"
+        }
+        none => {}
+    }
+    contents.summary = "{summary}; {contents.entries.len} entries"
+    contents
+}
+
+pub fn contents_chosen(contents: Contents) -> i64 {
+    var count = 0
+    for entry in contents.entries {
+        if entry.on {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn contents_list(contents: Contents) -> str? {
+    if contents_chosen(contents) == contents.entries.len {
+        return none
+    }
+    var lines: str[] = []
+    for line in contents.header {
+        lines.push(line)
+    }
+    for entry in contents.entries {
+        lines.push(if entry.on { entry.line } else { ";{entry.line}" })
+    }
+    text.join(lines, "\n")
+}

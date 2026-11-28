@@ -1,0 +1,219 @@
+import complete
+import core
+import profiles
+import rope
+import std/text
+import std/ui
+
+const completion_script_chars: i64 = 128000
+
+fn completion_script_job(post: ui.Handle, state: ui.Signal[Shell], id: i64, revision: u64, document: rope.Rope, caret: i64) {
+    let total = rope.len_chars(document)
+    let from = if caret > completion_script_chars { caret - completion_script_chars } else { 0 }
+    let to = if caret + completion_script_chars < total { caret + completion_script_chars } else { total }
+    let span = rope.slice(document, from, to)
+    let body = rope.slice_to_string(span)
+    let defined = complete.defined_tables(body)
+    ui.post(post, fn() { completion_script_read(state, id, revision, defined) })
+}
+
+fn completion_script_read(state: ui.Signal[Shell], id: i64, revision: u64, defined: complete.Defined[]) {
+    let before = ui.get(state)
+    let changed = completion_script_changed(before, id, defined)
+    ui.update(state, fn(shell: Shell) -> Shell { completion_script_answered_in(shell, id, defined, revision) })
+    if changed {
+        completion_answered(state)
+    }
+}
+
+fn completion_script_current(held: CompletionScript, revision: u64) -> bool {
+    let scanned = held.scanned ?? return false
+    scanned == revision
+}
+
+/// Reads the temporary tables and table variables the script of `tab` defines around `caret`, off the frame, unless a read is under way or the text is as the last read found it.
+pub fn completion_scan(state: ui.Signal[Shell], tab: Tab, caret: i64) {
+    let shell = ui.get(state)
+    let post = shell.host.post ?? return
+    let held = shell.completion.tabs[completion_tab_key(tab.id)] ?? CompletionTab {}
+    if held.script.scanning || completion_script_current(held.script, tab.revision) {
+        return
+    }
+    ui.update(state, fn(current: Shell) -> Shell { completion_script_scanning_in(current, tab.id) })
+    spawn completion_script_job(post, state, tab.id, tab.revision, tab.text, caret)
+}
+
+/// Returns the session of `tab` when it is on the connection and database of `target`, opening one for a tab that has none. A session that has closed is not replaced here, so a server that cannot be reached is not tried again at every word; the next run opens a new one. A session left over from another connection is not asked, as it would answer for that one.
+fn completion_link(shell: Shell, tab: Tab, target: Target) -> *EngineLink? {
+    let engine = shell.host.engine ?? return none
+    let key = engine_tab_key(tab.id)
+    var held = engine_link_find(engine, key)
+    if held == none {
+        held = engine_tab_link(shell, tab.id, target)
+    }
+    let link = held ?? return none
+    if engine_link_closed(link) {
+        return none
+    }
+    let source = engine_link_source(target.id, target.kind, target.database ?? "")
+    if link.profile != source {
+        return none
+    }
+    some(link)
+}
+
+fn completion_lookup_job(post: ui.Handle, state: ui.Signal[Shell], link: *EngineLink, lookup: EngineLookup, key: str, load: str, kept: fn(Shell, core.Node[]) -> Shell, then: fn(ui.Signal[Shell])) {
+    let waited = engine_awaited(link)
+    let answer = match waited {
+        some(reason) => core.unanswered_by[core.Node[]](reason)
+        none => engine_lookup(link, lookup)
+    }
+    let found = answer.value
+    ui.post(post, fn() {
+        match found {
+            some(nodes) => {
+                ui.update(state, fn(shell: Shell) -> Shell { kept(shell, nodes) })
+                then(state)
+            }
+            none => {
+                ui.update(state, fn(shell: Shell) -> Shell { completion_read_failed_in(shell, key, load, link) })
+                star_abandoned(state)
+            }
+        }
+    })
+}
+
+fn completion_session_job(post: ui.Handle, state: ui.Signal[Shell], link: *EngineLink, id: i64, key: str, table: str) {
+    let waited = engine_awaited(link)
+    let answer = match waited {
+        some(reason) => core.unanswered_by[core.TemporaryColumn[]](reason)
+        none => engine_session_columns(link, table)
+    }
+    var columns: complete.Column[]? = none
+    let listed = answer.value
+    match listed {
+        some(found) => {
+            var named: complete.Column[] = []
+            for column in found {
+                named.push(complete.Column { name: column.name, detail: some(column.kind) })
+            }
+            columns = some(named)
+        }
+        none => {}
+    }
+    ui.post(post, fn() {
+        ui.update(state, fn(shell: Shell) -> Shell { completion_session_answered_in(shell, id, key, table, columns) })
+        if columns != none {
+            completion_answered(state)
+        } else {
+            star_abandoned(state)
+        }
+    })
+}
+
+fn completion_names_lookup(target: Target) -> EngineLookup {
+    let database = target.database ?? return EngineLookup.Names
+    match target.kind {
+        SqlServer => EngineLookup.NamesIn(database)
+        Postgres => EngineLookup.Names
+    }
+}
+
+fn completion_read_due(entry: CompletionEntry, load: str, link: *EngineLink) -> bool {
+    if entry.loading[load] ?? false {
+        return false
+    }
+    entry.failed[load] != some(link)
+}
+
+/// Starts reading the objects of the database of `tab`'s target, and the databases of its server on SQL Server, unless they have been answered, are being read, or failed on the session the tab has now. Nothing starts without a session on that target's connection, so the lists try again at the next word.
+pub fn completion_names_loaded(state: ui.Signal[Shell], tab: Tab) {
+    let shell = ui.get(state)
+    let post = shell.host.post ?? return
+    let target = tab.target ?? return
+    let key = completion_key(target)
+    let entry = shell.completion.entries[key] ?? CompletionEntry {}
+    let lacks_names = entry.objects == none
+    let lacks_databases = target.kind == profiles.Kind.SqlServer && entry.databases == none
+    if !lacks_names && !lacks_databases {
+        return
+    }
+    let link = completion_link(shell, tab, target) ?? return
+    if lacks_names && completion_read_due(entry, completion_names_load, link) {
+        ui.update(state, fn(current: Shell) -> Shell { completion_loading_in(current, key, completion_names_load) })
+        let lookup = completion_names_lookup(target)
+        let kept = fn(current: Shell, nodes: core.Node[]) -> Shell { completion_names_answered_in(current, key, nodes) }
+        spawn completion_lookup_job(post, state, link, lookup, key, completion_names_load, kept, completion_answered)
+    }
+    if lacks_databases && completion_read_due(entry, completion_databases_load, link) {
+        ui.update(state, fn(current: Shell) -> Shell { completion_loading_in(current, key, completion_databases_load) })
+        let kept = fn(current: Shell, nodes: core.Node[]) -> Shell { completion_databases_answered_in(current, key, nodes) }
+        let lookup = EngineLookup.Children(core.Path.Server)
+        spawn completion_lookup_job(post, state, link, lookup, key, completion_databases_load, kept, completion_refreshed)
+    }
+}
+
+fn completion_want_waiting(shell: Shell, tab: Tab, key: str, want: complete.Want) -> bool {
+    match want {
+        Session(table) => {
+            let held = shell.completion.tabs[completion_tab_key(tab.id)] ?? CompletionTab {}
+            held.asking[text.lower(table)] ?? false
+        }
+        _ => {
+            let entry = shell.completion.entries[key] ?? CompletionEntry {}
+            let load = complete.want_key(want)
+            entry.loading[load] ?? false
+        }
+    }
+}
+
+fn completion_want_due(shell: Shell, tab: Tab, key: str, want: complete.Want, link: *EngineLink) -> bool {
+    match want {
+        Session(_) => !completion_want_waiting(shell, tab, key, want)
+        _ => {
+            let entry = shell.completion.entries[key] ?? CompletionEntry {}
+            let load = complete.want_key(want)
+            completion_read_due(entry, load, link)
+        }
+    }
+}
+
+fn completion_want_sent(state: ui.Signal[Shell], post: ui.Handle, link: *EngineLink, tab: Tab, key: str, want: complete.Want) {
+    let load = complete.want_key(want)
+    match want {
+        Objects(database) => {
+            ui.update(state, fn(current: Shell) -> Shell { completion_loading_in(current, key, load) })
+            let kept = fn(current: Shell, nodes: core.Node[]) -> Shell { completion_others_answered_in(current, key, database, nodes) }
+            let lookup = EngineLookup.NamesIn(database)
+            spawn completion_lookup_job(post, state, link, lookup, key, load, kept, completion_answered)
+        }
+        Columns(path) => {
+            ui.update(state, fn(current: Shell) -> Shell { completion_loading_in(current, key, load) })
+            let kept = fn(current: Shell, nodes: core.Node[]) -> Shell { completion_columns_answered_in(current, key, path, nodes) }
+            let lookup = EngineLookup.Columns(path)
+            spawn completion_lookup_job(post, state, link, lookup, key, load, kept, completion_answered)
+        }
+        Session(table) => {
+            let id = tab.id
+            ui.update(state, fn(current: Shell) -> Shell { completion_asking_in(current, id, table) })
+            spawn completion_session_job(post, state, link, id, key, table)
+        }
+    }
+}
+
+/// Starts reading what a list or a star found it still lacked, once for each, from the session of `tab`, unless it is being read or failed on the session the tab has now.
+pub fn completion_wants_sent(state: ui.Signal[Shell], tab: Tab, wants: complete.Want[]) {
+    if wants.len == 0 {
+        return
+    }
+    let shell = ui.get(state)
+    let post = shell.host.post ?? return
+    let target = tab.target ?? return
+    let key = completion_key(target)
+    let link = completion_link(shell, tab, target) ?? return
+    for want in wants {
+        if completion_want_due(shell, tab, key, want, link) {
+            completion_want_sent(state, post, link, tab, key, want)
+        }
+    }
+}

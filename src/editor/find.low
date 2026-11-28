@@ -1,0 +1,303 @@
+import std/builder
+import std/regex
+import std/text
+
+pub const plain_slice_lines: i64 = 16384
+pub const pattern_slice_lines: i64 = 1024
+
+/// The switches of a search: letter case, whole words and regular expressions.
+pub struct Options {
+    pub case: bool = false
+    pub word: bool = false
+    pub regex: bool = false
+}
+
+/// A match as the characters from `start` up to `end` into the text.
+pub struct Hit {
+    pub start: i64
+    pub end: i64
+}
+
+/// A match with the text that replaces it.
+pub struct Replacement {
+    pub start: i64
+    pub end: i64
+    pub text: str
+}
+
+pub enum FindError {
+    Invalid(message: str)
+}
+
+/// What a query looks for. A query with no switch set is a case-insensitive text; anything else is a regular expression.
+pub enum Matcher {
+    Plain(needle: str)
+    Pattern(expression: regex.Regex)
+}
+
+struct CaptureRef {
+    name: str
+    end: i64
+}
+
+fn is_metacharacter(byte: u8) -> bool {
+    byte == '\\' || byte == '.' || byte == '+' || byte == '*' || byte == '?' || byte == '(' || byte == ')' || byte == '|' || byte == '[' || byte == ']' || byte == '{' || byte == '}' || byte == '^' || byte == '$'
+}
+
+fn pattern_escaped(query: str) -> str {
+    var out = builder.builder()
+    for at in 0..query.len {
+        let byte = query[at]
+        if is_metacharacter(byte) {
+            builder.write_byte(mut out, '\\')
+        }
+        builder.write_byte(mut out, byte)
+    }
+    builder.to_str(out)
+}
+
+/// Builds the matcher for `query`, or none when the query is empty. Fails when a regular expression is not valid.
+pub fn matcher_new(query: str, options: Options) -> Matcher? ! FindError {
+    if query == "" {
+        return none
+    }
+    if !options.case && !options.word && !options.regex {
+        return some(Matcher.Plain(text.lower(query)))
+    }
+    var pattern = if options.regex { query } else { pattern_escaped(query) }
+    if options.word {
+        pattern = "\\b(?:{pattern})\\b"
+    }
+    let expression = regex.compile_with(pattern, regex.Flags { ignore_case: !options.case }) catch {
+        Invalid(at, message) => fail FindError.Invalid(message)
+    }
+    some(Matcher.Pattern(expression))
+}
+
+/// Returns how many lines to search at once: a slice is sized so that finding in it is shorter than a frame.
+pub fn matcher_slice_lines(matcher: Matcher) -> i64 {
+    match matcher {
+        Plain(_) => plain_slice_lines
+        Pattern(_) => pattern_slice_lines
+    }
+}
+
+fn plain_hits(needle: str, body: str, base: i64) -> Hit[] {
+    var hits: Hit[] = []
+    let haystack = text.lower(body)
+    let ascii = text.is_ascii(body)
+    let width = if ascii { needle.len } else { text.char_count(needle) }
+    var from = 0
+    var counted = 0
+    var chars = 0
+    for {
+        let found = text.index(haystack[from..], needle)
+        if found < 0 {
+            break
+        }
+        let start = from + found
+        chars += if ascii { start - counted } else { text.char_count(haystack[counted..start]) }
+        counted = start
+        hits.push(Hit { start: base + chars, end: base + chars + width })
+        from = start + needle.len
+    }
+    hits
+}
+
+fn line_of(raw: str) -> str {
+    if raw.len > 0 && raw[raw.len - 1] == '\r' {
+        return raw[..raw.len - 1]
+    }
+    raw
+}
+
+fn chars_in(content: str, ascii: bool) -> i64 {
+    if ascii { content.len } else { text.char_count(content) }
+}
+
+fn pattern_hits(expression: regex.Regex, body: str, base: i64) -> Hit[] {
+    var hits: Hit[] = []
+    let ascii = text.is_ascii(body)
+    var line_start = base
+    for raw in text.split(body, '\n') {
+        let line = line_of(raw)
+        for found in regex.find_all(expression, line) {
+            let from = regex.start(found)
+            let to = regex.end(found)
+            if to > from {
+                hits.push(Hit { start: line_start + chars_in(line[..from], ascii), end: line_start + chars_in(line[..to], ascii) })
+            }
+        }
+        line_start += chars_in(raw, ascii) + 1
+    }
+    hits
+}
+
+/// Finds the matches in `body`, whose first character is at `base` in the text it was cut from and which holds whole lines. A match never crosses a line.
+pub fn matcher_hits(matcher: Matcher, body: str, base: i64) -> Hit[] {
+    match matcher {
+        Plain(needle) => plain_hits(needle, body, base)
+        Pattern(expression) => pattern_hits(expression, body, base)
+    }
+}
+
+fn is_name_byte(byte: u8) -> bool {
+    byte == '_' || (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+}
+
+fn name_end(with: str, from: i64) -> i64 {
+    var end = from
+    for end < with.len && is_name_byte(with[end]) {
+        end += 1
+    }
+    end
+}
+
+fn reference_at(with: str, dollar: i64) -> CaptureRef? {
+    let open = dollar + 1
+    if open < with.len && with[open] == '{' {
+        let end = name_end(with, open + 1)
+        if end == open + 1 || end >= with.len || with[end] != '}' {
+            return none
+        }
+        return some(CaptureRef { name: with[open + 1..end], end: end + 1 })
+    }
+    let end = name_end(with, open)
+    if end == open {
+        return none
+    }
+    some(CaptureRef { name: with[open..end], end })
+}
+
+fn group_text(found: regex.Match, groups: i64, name: str) -> str {
+    if !text.is_digits(name) {
+        return ""
+    }
+    let index = text.parse_int(name) or -1
+    if index < 0 || index > groups {
+        return ""
+    }
+    regex.group(found, index) ?? ""
+}
+
+fn expanded(found: regex.Match, groups: i64, with: str) -> str {
+    if text.index_byte(with, '$') < 0 {
+        return with
+    }
+    var out = builder.builder()
+    var at = 0
+    for at < with.len {
+        let byte = with[at]
+        if byte != '$' {
+            builder.write_byte(mut out, byte)
+            at += 1
+            continue
+        }
+        if at + 1 < with.len && with[at + 1] == '$' {
+            builder.write_byte(mut out, '$')
+            at += 2
+            continue
+        }
+        match reference_at(with, at) {
+            some(reference) => {
+                builder.write(mut out, group_text(found, groups, reference.name))
+                at = reference.end
+            }
+            none => {
+                builder.write_byte(mut out, '$')
+                at += 1
+            }
+        }
+    }
+    builder.to_str(out)
+}
+
+fn pattern_replacements(expression: regex.Regex, body: str, base: i64, with: str) -> Replacement[] {
+    var planned: Replacement[] = []
+    let ascii = text.is_ascii(body)
+    let groups = regex.group_count(expression)
+    var line_start = base
+    for raw in text.split(body, '\n') {
+        let line = line_of(raw)
+        for found in regex.find_all(expression, line) {
+            let from = regex.start(found)
+            let to = regex.end(found)
+            if to > from {
+                planned.push(Replacement { start: line_start + chars_in(line[..from], ascii), end: line_start + chars_in(line[..to], ascii), text: expanded(found, groups, with) })
+            }
+        }
+        line_start += chars_in(raw, ascii) + 1
+    }
+    planned
+}
+
+/// Plans the replacement of every match in `body` by `with`, which a regular expression expands with `$1`, `${1}` and `$$`. `body` is cut and placed as for `matcher_hits`.
+pub fn matcher_replacements(matcher: Matcher, body: str, base: i64, with: str) -> Replacement[] {
+    match matcher {
+        Plain(needle) => {
+            var planned: Replacement[] = []
+            for hit in plain_hits(needle, body, base) {
+                planned.push(Replacement { start: hit.start, end: hit.end, text: with })
+            }
+            planned
+        }
+        Pattern(expression) => pattern_replacements(expression, body, base, with)
+    }
+}
+
+/// Returns the text that replaces the match of `line` that starts at the byte `start`.
+pub fn matcher_replacement(matcher: Matcher, line: str, start: i64, with: str) -> str {
+    match matcher {
+        Plain(_) => with
+        Pattern(expression) => {
+            let groups = regex.group_count(expression)
+            for found in regex.find_all(expression, line) {
+                if regex.start(found) == start && regex.end(found) > start {
+                    return expanded(found, groups, with)
+                }
+            }
+            with
+        }
+    }
+}
+
+/// Returns the index of the first match that starts at `offset` or after it, which is the number of matches when none does.
+pub fn hits_from(hits: Hit[], offset: i64) -> i64 {
+    var low = 0
+    var high = hits.len
+    for low < high {
+        let middle = low + (high - low) / 2
+        if hits[middle].start < offset {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+/// Returns the index of the first match that starts at `offset` or after it, wrapping to the first match, or none when there is no match.
+pub fn hits_after(hits: Hit[], offset: i64) -> i64? {
+    if hits.len == 0 {
+        return none
+    }
+    some(hits_from(hits, offset) % hits.len)
+}
+
+/// Returns the index of the last match that starts before `offset`, wrapping to the last match, or none when there is no match.
+pub fn hits_before(hits: Hit[], offset: i64) -> i64? {
+    if hits.len == 0 {
+        return none
+    }
+    some((hits_from(hits, offset) + hits.len - 1) % hits.len)
+}
+
+/// Returns the index of the first match among `hits` from `from` on that starts at `offset` or after it.
+pub fn hits_found_from(hits: Hit[], from: i64, offset: i64) -> i64? {
+    for at in from..hits.len {
+        if hits[at].start >= offset {
+            return some(at)
+        }
+    }
+    none
+}

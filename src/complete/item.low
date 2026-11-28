@@ -1,0 +1,280 @@
+import core
+import sql
+import std/text
+import std/unicode
+
+pub const name_limit: i64 = 256
+pub const qualifier_parts: i64 = 3
+pub const session_schema: str = "pg_temp"
+
+/// What a suggestion names. The order is the order suggestions of the same rank are listed in.
+pub enum Kind {
+    Column
+    Table
+    View
+    Function
+    Procedure
+    Schema
+    Database
+    Keyword
+}
+
+/// One suggestion: the text shown, what it names, a faint detail beside it and the schema it must be written with when it is not the default one.
+pub struct Item {
+    pub label: str
+    pub kind: Kind
+    pub detail: str? = none
+    pub schema: str? = none
+}
+
+/// A column of a table, with its type when it is known.
+pub struct Column {
+    pub name: str
+    pub detail: str? = none
+}
+
+/// The word at the caret: where it starts in the text before the caret, the part typed so far and the dotted names in front of it.
+pub struct Word {
+    pub start: i64
+    pub prefix: str
+    pub qualifier: str[]
+}
+
+/// A table named by FROM, JOIN, UPDATE or INTO, with the alias it is given.
+pub struct Reference {
+    pub database: str? = none
+    pub schema: str? = none
+    pub table: str
+    pub alias: str? = none
+}
+
+/// A temporary table or table variable a script creates, with the columns it gives it.
+pub struct Defined {
+    pub table: str
+    pub columns: Column[]
+}
+
+fn columns_equal(left: Column[], right: Column[]) -> bool {
+    if left.len != right.len {
+        return false
+    }
+    for at, column in left {
+        if column.name != right[at].name || column.detail != right[at].detail {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns whether two lists name the same tables with the same columns, in the same order.
+pub fn defined_equal(left: Defined[], right: Defined[]) -> bool {
+    if left.len != right.len {
+        return false
+    }
+    for at, table in left {
+        if table.table != right[at].table || !columns_equal(table.columns, right[at].columns) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn kind_rank(kind: Kind) -> i64 {
+    match kind {
+        Column => 0
+        Table => 1
+        View => 2
+        Function => 3
+        Procedure => 4
+        Schema => 5
+        Database => 6
+        Keyword => 7
+    }
+}
+
+pub fn kind_icon(kind: Kind) -> str {
+    match kind {
+        Column => "columns-2"
+        Table => "table"
+        View => "eye"
+        Function => "square-function"
+        Procedure => "workflow"
+        Schema => "layers"
+        Database => "database"
+        Keyword => "code-xml"
+    }
+}
+
+pub fn named_item(label: str, kind: Kind, detail: str?) -> Item {
+    Item { label, kind, detail, schema: none }
+}
+
+/// Whether the code point `code` may be part of a name written without quotes: a letter or digit of any script, or `_`, `#`, `$` or `@`.
+pub fn is_word_rune(code: u32) -> bool {
+    if code < 0x80 {
+        return (code >= 'a' && code <= 'z') || (code >= 'A' && code <= 'Z') || (code >= '0' && code <= '9') || code == '_' || code == '#' || code == '$' || code == '@'
+    }
+    unicode.is_alphanumeric(code)
+}
+
+fn rune_before(value: str, end: i64) -> unicode.Rune {
+    var at = end - 1
+    if at < 0 {
+        return unicode.Rune { code: 0xFFFD, size: 0 }
+    }
+    let last = value[at]
+    if last < 0x80 {
+        return unicode.Rune { code: u32(last), size: 1 }
+    }
+    var steps = 0
+    for at > 0 && steps < 3 && value[at] >= 0x80 && value[at] < 0xC0 {
+        at -= 1
+        steps += 1
+    }
+    let found = unicode.decode_rune(value, at)
+    if at + found.size != end {
+        return unicode.Rune { code: 0xFFFD, size: 1 }
+    }
+    found
+}
+
+/// Whether the code point that ends at byte `end` of `value` may be part of a name written without quotes.
+pub fn is_word_before(value: str, end: i64) -> bool {
+    let found = rune_before(value, end)
+    found.size > 0 && is_word_rune(found.code)
+}
+
+/// Whether the code point that starts at byte `at` of `value` may be part of a name written without quotes.
+pub fn is_word_at(value: str, at: i64) -> bool {
+    if at >= value.len {
+        return false
+    }
+    let byte = value[at]
+    if byte < 0x80 {
+        return is_word_rune(u32(byte))
+    }
+    is_word_rune(unicode.decode_rune(value, at).code)
+}
+
+/// Where the run of word characters that ends at byte `end` of `value` starts, going back no further than `floor`.
+pub fn word_start(value: str, end: i64, floor: i64) -> i64 {
+    var start = end
+    for start > floor {
+        let found = rune_before(value, start)
+        if found.size == 0 || !is_word_rune(found.code) || start - found.size < floor {
+            break
+        }
+        start -= found.size
+    }
+    start
+}
+
+/// Where the run of word characters that starts at byte `start` of `value` ends.
+pub fn word_end(value: str, start: i64) -> i64 {
+    var end = start
+    for end < value.len {
+        let byte = value[end]
+        if byte < 0x80 {
+            if !is_word_rune(u32(byte)) {
+                break
+            }
+            end += 1
+            continue
+        }
+        let found = unicode.decode_rune(value, end)
+        if !is_word_rune(found.code) {
+            break
+        }
+        end += found.size
+    }
+    end
+}
+
+pub fn is_session_scoped(name: str) -> bool {
+    name.len > 0 && (name[0] == '#' || name[0] == '@')
+}
+
+pub fn default_schema(dialect: sql.Dialect) -> str {
+    match dialect {
+        Postgres => "public"
+        TSql => "dbo"
+    }
+}
+
+fn is_plain_start(label: str) -> bool {
+    let first = unicode.decode_rune(label, 0)
+    first.code == '_' || unicode.is_letter(first.code)
+}
+
+fn doubled(label: str, quote: u8) -> str {
+    var out: u8[] = []
+    for at in 0..label.len {
+        out.push(label[at])
+        if label[at] == quote {
+            out.push(quote)
+        }
+    }
+    str(out)
+}
+
+/// Writes a name as the dialect reads it: bare when it is a plain word, otherwise bracketed for SQL Server or double-quoted for PostgreSQL.
+pub fn quoted(label: str, dialect: sql.Dialect) -> str {
+    let session_scoped = dialect != sql.Dialect.Postgres && is_session_scoped(label)
+    let plain = label.len > 0 && (is_plain_start(label) || session_scoped) && word_end(label, 0) == label.len
+    if plain {
+        return label
+    }
+    match dialect {
+        Postgres => {
+            let body = doubled(label, '"')
+            "\"{body}\""
+        }
+        TSql => {
+            let body = doubled(label, ']')
+            "[{body}]"
+        }
+    }
+}
+
+/// The text a chosen suggestion is replaced by: its label written for the dialect, behind its schema when that is not the dialect's default.
+pub fn item_insertion(item: Item, dialect: sql.Dialect) -> str {
+    if item.kind == Kind.Keyword {
+        return item.label
+    }
+    let label = quoted(item.label, dialect)
+    let owner = item.schema ?? return label
+    if text.equal_fold(owner, default_schema(dialect)) {
+        return label
+    }
+    "{quoted(owner, dialect)}.{label}"
+}
+
+pub fn is_keyword(word: str) -> bool {
+    for keyword in sql.keywords(sql.Dialect.TSql) {
+        if text.equal_fold(keyword, word) {
+            return true
+        }
+    }
+    for keyword in sql.keywords(sql.Dialect.Postgres) {
+        if text.equal_fold(keyword, word) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn path_item(node: core.Node, with_schema: bool) -> Item? {
+    match node.path {
+        Object(_, folder, schema, name) => {
+            let kind = match folder {
+                Tables => Kind.Table
+                Views => Kind.View
+                Functions => Kind.Function
+                Procedures => Kind.Procedure
+            }
+            let owner: str? = if with_schema { schema } else { none }
+            some(Item { label: name, kind, detail: owner, schema: owner })
+        }
+        _ => none
+    }
+}

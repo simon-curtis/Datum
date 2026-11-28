@@ -1,0 +1,96 @@
+import std/testing
+import std/ui
+import std/ui/geometry
+
+fn jobs_idle() -> i64? {
+    none
+}
+
+fn jobs_session_of(title: str, run: fn(*JobFeed) -> JobState) -> JobSession {
+    JobSession { title, shown: "pg_dump --file=a.dump", refresh: none, run, poll: jobs_idle, cancel: fn() {} }
+}
+
+fn jobs_hosted_rig() -> Rig {
+    let r = rig(initial())
+    let post = ui.handle(r.cx)
+    ui.update(r.state, fn(s: Shell) -> Shell { with_host(s, Host { post: some(post), context: some(r.cx) }) })
+    shot(r)
+    r
+}
+
+fn jobs_popover_bounds(r: Rig) -> geometry.Rect? {
+    shot(r)
+    ui.bounds_of(r.cx, jobs_popover_id)
+}
+
+fn test_jobs_popover_the_header_button_opens_the_jobs_popover_under_itself_and_closes_it_again(t: *testing.T) {
+    let r = jobs_hosted_rig()
+    t.is_true(jobs_popover_bounds(r) == none)
+    click_centre(r, jobs_button_id)
+    let bounds = jobs_popover_bounds(r) ?? panic("the popover did not open")
+    let button = ui.bounds_of(r.cx, jobs_button_id) ?? panic("no button")
+    t.equal(bounds.width, 620.0)
+    t.equal(bounds.height, 420.0)
+    t.equal(bounds.x, button.x)
+    t.is_true(bounds.y >= button.y + button.height)
+    click_centre(r, jobs_button_id)
+    t.is_true(jobs_popover_bounds(r) == none)
+}
+
+fn test_jobs_popover_a_press_outside_the_popover_closes_it(t: *testing.T) {
+    let r = jobs_hosted_rig()
+    click_centre(r, jobs_button_id)
+    t.is_true(ui.get(r.state).jobs.open)
+    click(r, window_w - 10.0, window_h - 10.0)
+    t.is_false(ui.get(r.state).jobs.open)
+}
+
+fn test_jobs_popover_an_empty_list_says_nothing_has_run(t: *testing.T) {
+    let r = jobs_hosted_rig()
+    click_centre(r, jobs_button_id)
+    t.is_true(ui.bounds_of(r.cx, jobs_list_id) != none)
+    t.is_true(ui.bounds_of(r.cx, "job-0") == none)
+}
+
+fn test_jobs_popover_starting_a_job_opens_the_popover_with_a_row_that_finishes_and_a_log(t: *testing.T) {
+    let r = jobs_hosted_rig()
+    let work = fn(feed: *JobFeed) -> JobState {
+        jobs_feed_line(feed, "dumping orders")
+        JobState.Finished("5 bytes")
+    }
+    let id = jobs_session_started(r.state, jobs_session_of("Backup of sales", work))
+    t.equal(id, 1)
+    t.is_true(ui.get(r.state).jobs.open)
+    t.is_true(engine_eventually(r, fn() -> bool { jobs_settled_state(r, id) }))
+    shot(r)
+    t.is_true(ui.bounds_of(r.cx, "job-0") != none)
+    t.is_true(ui.bounds_of(r.cx, "job-copy-0") != none)
+    t.is_true(ui.bounds_of(r.cx, "job-cancel-0") == none)
+    let job = jobs_find(ui.get(r.state).jobs, id) ?? panic("no job")
+    t.equal(jobs_feed_lines(job.feed)[0], "dumping orders")
+}
+
+fn jobs_settled_state(r: Rig, id: i64) -> bool {
+    let job = jobs_find(ui.get(r.state).jobs, id) ?? return false
+    job.settled
+}
+
+fn test_jobs_popover_cancelling_a_running_row_stops_the_session(t: *testing.T) {
+    let r = jobs_hosted_rig()
+    let released = chan[bool](2)
+    let work = fn(feed: *JobFeed) -> JobState {
+        <-released
+        JobState.Failed("it was cancelled")
+    }
+    var session = jobs_session_of("Backup of sales", work)
+    session.cancel = fn() {
+        released <- true
+    }
+    let id = jobs_session_started(r.state, session)
+    shot(r)
+    t.is_true(ui.bounds_of(r.cx, "job-cancel-0") != none)
+    click_centre(r, "job-cancel-0")
+    t.is_true(engine_eventually(r, fn() -> bool { jobs_settled_state(r, id) }))
+    let job = jobs_find(ui.get(r.state).jobs, id) ?? panic("no job")
+    t.is_false(jobs_is_running(jobs_feed_state(job.feed)))
+}

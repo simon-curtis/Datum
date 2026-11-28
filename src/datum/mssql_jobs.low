@@ -1,0 +1,206 @@
+import core
+import mssql
+import profiles
+import std/sync
+import std/text
+import std/ui
+
+const mssql_job_cancelled_reason: str = "it was cancelled"
+const mssql_job_unconnected_reason: str = "the server is not connected"
+const mssql_job_read_only_reason: str = "this connection is read-only, so it cannot run a backup or restore"
+const mssql_job_not_sql_server_reason: str = "this connection is not a SQL Server"
+
+/// A SQL Server backup or restore: its statements in the order they run, each as a batch of its own, and the tree node to read again once it has finished.
+pub struct MssqlJob {
+    pub title: str
+    pub statements: str[]
+    pub refresh: JobRefresh?
+}
+
+/// How a job reaches the server: `open` makes the session the statements run on, and `progress` answers the percent done of the request a session id is running.
+pub struct MssqlJobTools {
+    pub open: fn() -> mssql.Session ! mssql.SessionError
+    pub progress: fn(i64) -> i64?
+}
+
+struct MssqlRun {
+    lock: sync.Mutex
+    spid: i64?
+    cancel: *core.Cancel
+}
+
+struct MssqlJobTarget {
+    target: mssql.Target?
+    failure: str?
+}
+
+fn mssql_run_new() -> *MssqlRun {
+    new(MssqlRun { lock: sync.mutex(), spid: none, cancel: core.new_cancel() })
+}
+
+fn mssql_run_named(run: *MssqlRun, spid: i64) {
+    sync.lock(run.lock)
+    run.spid = some(spid)
+    sync.unlock(run.lock)
+}
+
+fn mssql_run_spid(run: *MssqlRun) -> i64? {
+    sync.lock(run.lock)
+    defer sync.unlock(run.lock)
+    run.spid
+}
+
+/// What the Jobs list shows and Copy copies: every statement, one after the other.
+pub fn mssql_job_shown(job: MssqlJob) -> str {
+    text.join(job.statements, "\n")
+}
+
+fn mssql_job_errors(count: u32) -> str {
+    if count == 1 {
+        return "the server reported an error"
+    }
+    "the server reported {count} errors"
+}
+
+fn mssql_job_stopped(applied: i64, total: i64, reason: str) -> JobState {
+    if total < 2 {
+        return JobState.Failed(reason)
+    }
+    JobState.Failed("{reason}; {applied} of {total} statements applied")
+}
+
+fn mssql_job_step(session: mssql.Session, statement: str, cancel: *core.Cancel, feed: *JobFeed) -> str? {
+    let note = fn(line: str) { feed.jobs_feed_line(line) }
+    let errors = mssql.session_perform(session, statement, cancel, note) catch {
+        error => {
+            if core.cancel_requested(cancel) {
+                return some(mssql_job_cancelled_reason)
+            }
+            return some(mssql.describe_session_error(error))
+        }
+    }
+    if errors == 0 {
+        return none
+    }
+    if core.cancel_requested(cancel) {
+        return some(mssql_job_cancelled_reason)
+    }
+    some(mssql_job_errors(errors))
+}
+
+fn mssql_job_statements(session: mssql.Session, job: MssqlJob, run: *MssqlRun, feed: *JobFeed) -> JobState {
+    let total = job.statements.len
+    for index, statement in job.statements {
+        if core.cancel_requested(run.cancel) {
+            return mssql_job_stopped(index, total, mssql_job_cancelled_reason)
+        }
+        feed.jobs_feed_line("» {statement}")
+        let failure = mssql_job_step(session, statement, run.cancel, feed)
+        match failure {
+            some(reason) => return mssql_job_stopped(index, total, reason)
+            none => {}
+        }
+    }
+    JobState.Finished("")
+}
+
+fn mssql_job_run(job: MssqlJob, tools: MssqlJobTools, run: *MssqlRun, feed: *JobFeed) -> JobState {
+    if core.cancel_requested(run.cancel) {
+        return mssql_job_stopped(0, job.statements.len, mssql_job_cancelled_reason)
+    }
+    using session = tools.open() catch {
+        error => return JobState.Failed(mssql.describe_session_error(error))
+    }
+    let id = mssql.session_id(session) catch { error => -1 }
+    if id >= 0 {
+        run.mssql_run_named(id)
+    }
+    mssql_job_statements(session, job, run, feed)
+}
+
+fn mssql_job_polled(run: *MssqlRun, tools: MssqlJobTools) -> i64? {
+    let spid = mssql_run_spid(run) ?? return none
+    tools.progress(spid)
+}
+
+/// The job as the Jobs list runs it: a worker that opens a session of its own and performs each statement on it, a poll of the percent done through the server's requests, and a cancel that lands as an attention on the running statement.
+pub fn mssql_job_session(job: MssqlJob, tools: MssqlJobTools) -> JobSession {
+    let run = mssql_run_new()
+    let work = fn(feed: *JobFeed) -> JobState { mssql_job_run(job, tools, run, feed) }
+    let poll = fn() -> i64? { mssql_job_polled(run, tools) }
+    let cancel = fn() { core.cancel_request(run.cancel) }
+    JobSession { title: job.title, shown: mssql_job_shown(job), refresh: job.refresh, run: work, poll, cancel }
+}
+
+fn mssql_job_endpoint(link: *EngineLink) -> profiles.Endpoint? {
+    sync.lock(link.lock)
+    defer sync.unlock(link.lock)
+    link.endpoint
+}
+
+fn mssql_job_target(link: *EngineLink) -> MssqlJobTarget {
+    let endpoint = mssql_job_endpoint(link) ?? return MssqlJobTarget { target: none, failure: some(mssql_job_unconnected_reason) }
+    match endpoint {
+        SqlServer(target) => {
+            if target.read_only {
+                return MssqlJobTarget { target: none, failure: some(mssql_job_read_only_reason) }
+            }
+            MssqlJobTarget { target: some(target), failure: none }
+        }
+        Postgres(_, _) => MssqlJobTarget { target: none, failure: some(mssql_job_not_sql_server_reason) }
+    }
+}
+
+fn mssql_job_percent(table: core.Table) -> i64? {
+    if table.rows.len == 0 || table.rows[0].len == 0 {
+        return none
+    }
+    let shown = table.rows[0][0].value ?? return none
+    let percent = text.parse_float(shown) or return none
+    if percent <= 0.0 {
+        return none
+    }
+    some(i64(percent))
+}
+
+fn mssql_job_polled_on(link: *EngineLink, spid: i64) -> i64? {
+    let answer = engine_poll(link, "", mssql.progress(i32(spid)))
+    let table = answer.value ?? return none
+    mssql_job_percent(table)
+}
+
+fn mssql_job_tools_on(link: *EngineLink, target: mssql.Target) -> MssqlJobTools {
+    let open = fn() -> mssql.Session ! mssql.SessionError { mssql.session_open(target) }
+    let progress = fn(spid: i64) -> i64? { mssql_job_polled_on(link, spid) }
+    MssqlJobTools { open, progress }
+}
+
+fn mssql_job_released(session: JobSession, link: *EngineLink) -> JobSession {
+    let work = session.run
+    let released = fn(feed: *JobFeed) -> JobState {
+        let outcome = work(feed)
+        link.engine_link_unhold()
+        outcome
+    }
+    JobSession { title: session.title, shown: session.shown, refresh: session.refresh, run: released, poll: session.poll, cancel: session.cancel }
+}
+
+/// Starts `job` on a session of its own to the server, keeping the server's link, and the SSH tunnel under it, open until the job ends. Returns why it could not start, or none once it is in the Jobs list.
+pub fn mssql_job_started(state: ui.Signal[Shell], server: str, job: MssqlJob) -> str? {
+    let link = tree_link(ui.get(state), server) ?? return some(mssql_job_unconnected_reason)
+    let found = mssql_job_target(link)
+    match found.failure {
+        some(reason) => return some(reason)
+        none => {}
+    }
+    let target = found.target ?? return some(mssql_job_unconnected_reason)
+    if !link.engine_link_hold() {
+        return some(mssql_job_unconnected_reason)
+    }
+    let session = mssql_job_released(mssql_job_session(job, mssql_job_tools_on(link, target)), link)
+    if jobs_session_started(state, session) < 0 {
+        link.engine_link_unhold()
+        return some("there is no window to report the job to")
+    }
+    none
+}

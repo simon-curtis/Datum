@@ -1,0 +1,108 @@
+import std/testing
+
+fn expect_parsed(t: *testing.T, value: str) -> Conninfo {
+    conninfo_parse(value) catch {
+        e => {
+            t.fatal("expected {value} to parse: {e}")
+            Conninfo { settings: [] }
+        }
+    }
+}
+
+fn same_settings(a: Setting[], b: Setting[]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i].key != b[i].key || a[i].value != b[i].value {
+            return false
+        }
+    }
+    true
+}
+
+fn is_error(value: str) -> bool {
+    var failed = false
+    conninfo_parse(value) catch {
+        _ => {
+            failed = true
+            Conninfo { settings: [] }
+        }
+    }
+    failed
+}
+
+fn read_only_of(options: str) -> bool {
+    var conninfo = Conninfo { settings: [] }
+    conninfo_set(mut conninfo, "options", options)
+    conninfo_read_only(conninfo)
+}
+
+fn test_key_value_settings_unquote_and_round_trip(t: *testing.T) {
+    let parsed = expect_parsed(t, "host=db01 dbname = 'it\\'s' password=pa\\ ss options='-c role=admin'")
+    t.equal(conninfo_get(parsed, "dbname"), "it's")
+    t.equal(conninfo_get(parsed, "password"), "pa ss")
+    t.equal(conninfo_get(parsed, "options"), "-c role=admin")
+    let again = expect_parsed(t, conninfo_text(parsed))
+    t.is_true(same_settings(again.settings, parsed.settings))
+    t.is_true(is_error("host='db"))
+    t.is_true(is_error("host"))
+}
+
+fn test_urls_become_settings(t: *testing.T) {
+    let parsed = expect_parsed(t, "postgres://reader:p%40ss@db.example:5433/my%20db?sslmode=require&application_name=x")
+    let expected = [
+        Setting { key: "user", value: "reader" },
+        Setting { key: "password", value: "p@ss" },
+        Setting { key: "host", value: "db.example" },
+        Setting { key: "port", value: "5433" },
+        Setting { key: "dbname", value: "my db" },
+        Setting { key: "sslmode", value: "require" },
+        Setting { key: "application_name", value: "x" }
+    ]
+    t.is_true(same_settings(parsed.settings, expected))
+    let ipv6 = expect_parsed(t, "postgresql://[::1]:6000,db2/")
+    t.equal(conninfo_get(ipv6, "host"), "::1,db2")
+    t.equal(conninfo_get(ipv6, "port"), "6000,5432")
+    t.equal(conninfo_label(expect_parsed(t, "postgres://db")), "db")
+}
+
+fn test_read_only_comes_from_the_last_matching_option(t: *testing.T) {
+    t.is_true(read_only_of(read_only_option))
+    t.is_true(read_only_of("-c role=report\\ writer -cdefault_transaction_read_only=true"))
+    t.is_true(read_only_of("--default-transaction-read-only=yes"))
+    t.is_false(read_only_of("-c default_transaction_read_only=on -c default_transaction_read_only=off"))
+    t.is_false(read_only_of("-c role=reader"))
+    t.is_false(conninfo_read_only(expect_parsed(t, "host=db")))
+}
+
+fn test_services_are_read_by_section(t: *testing.T) {
+    let contents = "# shared\n[reports]\nhost=db01\nport = 5433\n\n[sales]\nhost=db02\n"
+    match service_in(contents, "sales") {
+        some(settings) => t.is_true(same_settings(settings, [Setting { key: "host", value: "db02" }]))
+        none => t.fatal("expected the sales service")
+    }
+    match service_in(contents, "reports") {
+        some(settings) => t.equal(settings.len, 2)
+        none => t.fatal("expected the reports service")
+    }
+    t.is_none(service_in(contents, "missing"))
+}
+
+fn test_pgpass_matches_wildcards_and_escapes(t: *testing.T) {
+    let contents = "# comment\ndb01:5432:sales:reader:first\n*:*:*:admin:a\\:b\\\\c\r\n"
+    t.equal(pgpass_in(contents, ["db01", "5432", "sales", "reader"]), "first")
+    t.equal(pgpass_in(contents, ["db09", "6000", "hr", "admin"]), "a:b\\c")
+    t.is_none(pgpass_in(contents, ["db01", "5432", "hr", "reader"]))
+}
+
+fn test_options_list_each_assignment_in_order(t: *testing.T) {
+    let parsed = expect_parsed(t, "host=db options='-c search_path=a,b --statement-timeout=5s -c work_mem=1MB -d ignored -c'")
+    let expected = [
+        Setting { key: "search_path", value: "a,b" },
+        Setting { key: "statement-timeout", value: "5s" },
+        Setting { key: "work_mem", value: "1MB" },
+    ]
+    t.is_true(same_settings(conninfo_options(parsed), expected))
+    t.equal(conninfo_options(expect_parsed(t, "host=db")).len, 0)
+}

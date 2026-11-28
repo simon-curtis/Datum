@@ -1,0 +1,331 @@
+import std/file
+import std/io
+import std/os
+import std/filepath
+import std/process
+import std/testing
+import std/text
+import std/time
+
+struct Changes {
+    removed: i64[] = []
+    added: i64[] = []
+}
+
+struct Git {
+    directory: str
+    config: str
+}
+
+struct Case {
+    name: str
+    before: str
+    after: str
+}
+
+struct Random {
+    state: u64
+}
+
+fn algorithms() -> Algorithm[] {
+    [Histogram, Myers]
+}
+
+fn flag(a: Algorithm) -> str {
+    match a {
+        Histogram => "histogram"
+        Myers => "myers"
+    }
+}
+
+fn git_command(g: Git, args: str[]) -> process.Command {
+    let environment = os.environment()
+    environment["GIT_CONFIG_NOSYSTEM"] = "1"
+    environment["GIT_CONFIG_GLOBAL"] = g.config
+    var all = ["-c", "safe.directory=*"]
+    for a in args {
+        all.push(a)
+    }
+    process.Command { program: "git", args: all, env: environment, dir: g.directory }
+}
+
+fn git_output(g: Git, args: str[], input: str) -> str ! io.Error {
+    let output = process.run(git_command(g, args), bytes(input))?
+    str(output.stdout)
+}
+
+fn hunk_start(range: str) -> i64 {
+    let parts = text.split(range, ',')
+    let start = text.parse_int(parts[0]) or 0
+    let count = if parts.len > 1 { text.parse_int(parts[1]) or 0 } else { 1 }
+    if count == 0 { start } else { start - 1 }
+}
+
+fn git_changes(g: Git, mode: str[], algorithm: Algorithm, targets: str[]) -> Changes ! io.Error {
+    var args = ["diff"]
+    for m in mode {
+        args.push(m)
+    }
+    for a in ["--no-color", "--no-ext-diff", "--no-textconv", "--text", "--unified=1", "--indent-heuristic", "--diff-algorithm={flag(algorithm)}"] {
+        args.push(a)
+    }
+    for target in targets {
+        args.push(target)
+    }
+    let out = git_output(g, args, "")?
+    var changes = Changes {}
+    var old_line: i64? = none
+    var new_line: i64? = none
+    for line in text.split(out, '\n') {
+        match text.strip_prefix(line, "@@ -") {
+            some(header) => {
+                let sides = text.fields(text.split(header, '@')[0])
+                old_line = hunk_start(sides[0])
+                new_line = hunk_start(text.trim_prefix(sides[1], "+"))
+                continue
+            }
+            none => {}
+        }
+        let old = old_line ?? continue
+        let fresh = new_line ?? continue
+        if line.len == 0 {
+            continue
+        }
+        match line[0] {
+            ' ' => {
+                old_line = old + 1
+                new_line = fresh + 1
+            }
+            '-' => {
+                changes.removed.push(old)
+                old_line = old + 1
+            }
+            '+' => {
+                changes.added.push(fresh)
+                new_line = fresh + 1
+            }
+            _ => {}
+        }
+    }
+    changes
+}
+
+fn changes_of(d: Diff) -> Changes {
+    var changes = Changes {}
+    for h in hunks(d) {
+        for i in h.before.start..h.before.end {
+            changes.removed.push(i)
+        }
+        for i in h.after.start..h.after.end {
+            changes.added.push(i)
+        }
+    }
+    changes
+}
+
+fn first_mismatch(ours: i64[], theirs: i64[]) -> str {
+    for i in 0..ours.len {
+        if i >= theirs.len || ours[i] != theirs[i] {
+            let other = if i < theirs.len { "{theirs[i]}" } else { "nothing" }
+            return "{ours[i]} against {other}"
+        }
+    }
+    "none"
+}
+
+fn difference(ours: Changes, theirs: Changes) -> str {
+    "{ours.removed.len} removed and {ours.added.len} added against git's {theirs.removed.len} and {theirs.added.len}; first removal difference {first_mismatch(ours.removed, theirs.removed)}, first addition difference {first_mismatch(ours.added, theirs.added)}"
+}
+
+fn same(a: Changes, b: Changes) -> bool {
+    if a.removed.len != b.removed.len || a.added.len != b.added.len {
+        return false
+    }
+    for i in 0..a.removed.len {
+        if a.removed[i] != b.removed[i] {
+            return false
+        }
+    }
+    for i in 0..a.added.len {
+        if a.added[i] != b.added[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn next_random(mut r: Random, below: u64) -> u64 {
+    r.state = r.state * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407
+    (r.state >> 33) % below
+}
+
+fn generated(seed: u64, count: i64, alphabet: u64) -> str {
+    var r = Random { state: seed }
+    var out: str[] = []
+    for _ in 0..count {
+        out.push("    line {next_random(mut r, alphabet)}\n")
+    }
+    text.join(out, "")
+}
+
+fn mutated(source: str, seed: u64) -> str {
+    var r = Random { state: seed }
+    var out: str[] = []
+    for line in lines(source) {
+        match next_random(mut r, 10) {
+            0 => {}
+            1 => out.push("changed {next_random(mut r, 97)}\n")
+            2 => {
+                out.push(line)
+                out.push("\n")
+            }
+            _ => out.push(line)
+        }
+    }
+    text.join(out, "")
+}
+
+fn edge_cases() -> Case[] {
+    let block = "BEGIN\n    SELECT 1\nEND\n\n"
+    let separated = text.repeat("SELECT 1\nGO\n", 80)
+    let dense = generated(7, 20_000, 400)
+    let sparse = generated(5, 30_000, 20_000)
+    [
+        Case { name: "both empty", before: "", after: "" },
+        Case { name: "created", before: "", after: "a\nb\n" },
+        Case { name: "emptied", before: "a\nb\n", after: "" },
+        Case { name: "identical", before: "a\nb\nc\n", after: "a\nb\nc\n" },
+        Case { name: "final newline added", before: "a\nb", after: "a\nb\n" },
+        Case { name: "line ending changed", before: "a\r\nb\r\nc\r\n", after: "a\r\nb\nc\r\n" },
+        Case { name: "disjoint", before: "a\nb\nc\n", after: "x\ny\nz\n" },
+        Case { name: "identical block inserted between blocks", before: text.repeat(block, 3), after: text.repeat(block, 4) },
+        Case {
+            name: "block inserted where indentation decides the split",
+            before: "BEGIN\n    SELECT 1\n\n    SELECT 2\nEND\n\nBEGIN\n    SELECT 3\nEND\n",
+            after: "BEGIN\n    SELECT 1\n\n    SELECT 2\nEND\n\nBEGIN\n    SELECT 9\nEND\n\nBEGIN\n    SELECT 3\nEND\n",
+        },
+        Case {
+            name: "statement inserted after a blank line",
+            before: "IF 1 = 1\nBEGIN\n    SELECT 1\n\n    SELECT 2\nEND\n",
+            after: "IF 1 = 1\nBEGIN\n    SELECT 1\n\n    SELECT 3\n\n    SELECT 2\nEND\n",
+        },
+        Case {
+            name: "nested block inserted",
+            before: "IF 1 = 1\nBEGIN\n    SELECT 1\nEND\nGO\n",
+            after: "IF 1 = 1\nBEGIN\n    SELECT 1\nEND\nIF 2 = 2\nBEGIN\n    SELECT 1\nEND\nGO\n",
+        },
+        Case { name: "separators repeated past the histogram limit", before: separated, after: mutated(separated, 3) },
+        Case { name: "dense rewrite", before: dense, after: mutated(dense, 11) },
+        Case { name: "sparse rewrite", before: sparse, after: mutated(sparse, 13) },
+    ]
+}
+
+fn scratch_git(folder: str) -> Git ! io.Error {
+    let config = filepath.join([folder, "gitconfig"])
+    file.write_text(config, "")?
+    Git { directory: folder, config }
+}
+
+fn compare_edge_cases(t: *testing.T) ! io.Error {
+    let folder = file.temp_dir("datum-diff")?
+    defer file.remove_all(folder) or {}
+    let g = scratch_git(folder)?
+    let old_path = filepath.join([folder, "old"])
+    let new_path = filepath.join([folder, "new"])
+    var failures: str[] = []
+    for c in edge_cases() {
+        file.write_text(old_path, c.before)?
+        file.write_text(new_path, c.after)?
+        for algorithm in algorithms() {
+            let expected = git_changes(g, ["--no-index"], algorithm, [old_path, new_path])?
+            let ours = changes_of(between(algorithm, c.before, c.after))
+            if !same(ours, expected) {
+                failures.push("{c.name} ({flag(algorithm)}): {difference(ours, expected)}")
+            }
+        }
+    }
+    t.error_if(failures.len > 0, text.join(failures, "\n"))
+}
+
+fn test_hunks_match_git_on_edge_cases(t: *testing.T) {
+    compare_edge_cases(t) catch {
+        e => t.fatal("io: {e}")
+    }
+}
+
+fn changed_pairs(g: Git, wanted: i64) -> str[][] ! io.Error {
+    let log = git_output(g, ["log", "--no-merges", "--diff-filter=M", "--no-renames", "--raw", "--no-abbrev", "--format=tformat:@", "--max-count={wanted}"], "")?
+    var pairs: str[][] = []
+    var in_commit = 0
+    for line in text.split(log, '\n') {
+        if line == "@" {
+            in_commit = 0
+            continue
+        }
+        let fields = text.fields(line)
+        if !text.starts_with(line, ":") || fields.len < 5 || fields[4] != "M" || in_commit == 3 {
+            continue
+        }
+        in_commit += 1
+        pairs.push([fields[2], fields[3]])
+        if pairs.len == wanted {
+            break
+        }
+    }
+    pairs
+}
+
+fn blobs(g: Git, ids: str[]) -> [str: str] ! io.Error {
+    let out = git_output(g, ["cat-file", "--batch"], text.join(ids, "\n") + "\n")?
+    let found: [str: str] = [:]
+    var at = 0
+    for id in ids {
+        let header_end = at + text.index_byte(out[at..], '\n')
+        let size = text.parse_int(text.fields(out[at..header_end])[2]) or 0
+        found[id] = out[header_end + 1..header_end + 1 + size]
+        at = header_end + 1 + size + 1
+    }
+    found
+}
+
+fn compare_history(t: *testing.T, repository: str) ! io.Error {
+    let wanted = text.parse_int(os.env("DATUM_DIFF_PAIRS") ?? "600") or 600
+    let folder = file.temp_dir("datum-diff")?
+    defer file.remove_all(folder) or {}
+    let scratch = scratch_git(folder)?
+    let g = Git { directory: repository, config: scratch.config }
+    let pairs = changed_pairs(g, wanted)?
+    t.fatal_if(pairs.len == 0, "{repository} has no modified files in its history")
+    var ids: str[] = []
+    for pair in pairs {
+        ids.push(pair[0])
+        ids.push(pair[1])
+    }
+    let contents = blobs(g, ids)?
+    var failures: str[] = []
+    for algorithm in algorithms() {
+        var elapsed = 0
+        for pair in pairs {
+            let started = time.monotonic()
+            let d = between(algorithm, contents[pair[0]] ?? "", contents[pair[1]] ?? "")
+            elapsed += time.monotonic() - started
+            let ours = changes_of(d)
+            let expected = git_changes(g, [], algorithm, pair)?
+            if !same(ours, expected) {
+                failures.push("{pair[0]}..{pair[1]} ({flag(algorithm)}): {difference(ours, expected)}")
+            }
+        }
+        t.log("{flag(algorithm)}: {pairs.len} pairs in {elapsed / 1_000_000} ms")
+    }
+    t.error_if(failures.len > 0, "{failures.len} of {pairs.len * 2} differ from git:\n{text.join(failures, "\n")}")
+}
+
+fn test_hunks_match_git_on_history(t: *testing.T) {
+    let repository = os.env("DATUM_DIFF_REPO") ?? ""
+    if repository == "" {
+        t.skip("DATUM_DIFF_REPO names the git repository whose history is compared")
+    }
+    compare_history(t, repository) catch {
+        e => t.fatal("io: {e}")
+    }
+}

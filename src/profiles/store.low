@@ -1,0 +1,305 @@
+import app
+import std/file
+import std/json
+import std/os
+import std/slices
+import std/unicode
+import win32
+
+pub const credential_service = "Datum"
+pub const data_variable = "DATUM_USER_DATA"
+const connections_file = "connections.json"
+const groups_file = "groups.json"
+const data_folder = "Datum"
+
+pub struct Profiles {
+    pub directory: str
+    pub service: str
+    pub items: Profile[]
+    pub groups: str[]
+    pub writable: bool
+}
+
+pub struct Loaded {
+    pub store: Profiles
+    pub error: str?
+}
+
+pub struct Imported {
+    pub profile: Profile
+    pub password: str?
+}
+
+pub struct ImportCounts {
+    pub added: i64
+    pub without_password: i64
+}
+
+pub struct Beside {
+    pub anchor: str
+    pub after: bool
+}
+
+fn message(text: str) -> app.SettingsError {
+    app.SettingsError.Message(text)
+}
+
+pub fn failure_text(error: app.SettingsError) -> str {
+    match error {
+        Message(text) => text
+    }
+}
+
+pub fn data_directory() -> str {
+    let chosen = os.env(data_variable) ?? ""
+    if chosen.len > 0 {
+        return chosen
+    }
+    file.child_path(os.config_dir() ?? "", data_folder)
+}
+
+fn ssh_credential(id: str) -> str {
+    "{id}-ssh"
+}
+
+fn stored_secret(service: str, id: str, what: str) -> str? ! app.SettingsError {
+    win32.read_credential(service, id) catch {
+        Missing => return none
+        error => fail message("the {what} could not be read: {win32.describe_credential(error)}")
+    }
+}
+
+fn forget(service: str, id: str) ! app.SettingsError {
+    win32.delete_credential(service, id) catch {
+        Missing => return
+        error => fail message("the stored password could not be removed: {win32.describe_credential(error)}")
+    }
+}
+
+fn store_password(service: str, profile: Profile, password: str) ! app.SettingsError {
+    win32.write_credential(service, profile.id, password) catch {
+        error => fail message("the password for {profile.name} could not be stored: {win32.describe_credential(error)}")
+    }
+}
+
+fn store_ssh_secret(service: str, profile: Profile, secret: str) ! app.SettingsError {
+    win32.write_credential(service, ssh_credential(profile.id), secret) catch {
+        error => fail message("the SSH secret for {profile.name} could not be stored: {win32.describe_credential(error)}")
+    }
+}
+
+pub fn profile_password(store: Profiles, profile: Profile) -> str? ! app.SettingsError {
+    stored_secret(store.service, profile.id, "password for {profile.name}")?
+}
+
+pub fn profile_ssh_secret(store: Profiles, profile: Profile) -> str? ! app.SettingsError {
+    stored_secret(store.service, ssh_credential(profile.id), "SSH secret")?
+}
+
+fn read_document(path: str, list: str) -> json.Value? ! app.SettingsError {
+    let content = app.read_if_present(path) catch {
+        error => fail message("{path} cannot be read: {app.describe_io(error)}")
+    }
+    let found = content ?? return none
+    json.parse(bytes(found)) catch {
+        error => fail message("{path} is not a valid {list}: {app.describe_serde(error)}")
+    }
+}
+
+fn read_profiles(path: str) -> Profile[] ! app.SettingsError {
+    let document = read_document(path, "connection list")? ?? return []
+    profiles_of(document) catch {
+        Invalid(reason) => fail message("{path} is not a valid connection list: {reason}")
+    }
+}
+
+fn read_groups(path: str) -> str[] ! app.SettingsError {
+    let document = read_document(path, "group list")? ?? return []
+    groups_of(document) catch {
+        Invalid(reason) => fail message("{path} is not a valid group list: {reason}")
+    }
+}
+
+fn group_before(left: str, right: str) -> bool {
+    let folded_left = unicode.lower(left)
+    let folded_right = unicode.lower(right)
+    if folded_left != folded_right {
+        return folded_left < folded_right
+    }
+    left < right
+}
+
+pub fn profiles_load_with(directory: str, service: str) -> Loaded {
+    var failure: str? = none
+    let items: Profile[] = read_profiles(file.child_path(directory, connections_file)) catch {
+        Message(text) => {
+            failure = text
+            []
+        }
+    }
+    let listed: str[] = read_groups(file.child_path(directory, groups_file)) catch {
+        Message(text) => {
+            failure = failure ?? text
+            []
+        }
+    }
+    var store = Profiles { directory, service, items, groups: [], writable: failure == none }
+    for group in listed {
+        store.profiles_include(group)
+    }
+    for profile in items {
+        store.profiles_include(profile.group)
+    }
+    Loaded { store, error: failure }
+}
+
+pub fn profiles_load(directory: str) -> Loaded {
+    profiles_load_with(directory, credential_service)
+}
+
+pub fn profiles_include(mut store: Profiles, group: str) {
+    if group.len == 0 || slices.contains(store.groups, group) {
+        return
+    }
+    store.groups.push(group)
+    slices.sort_by(mut store.groups, group_before)
+}
+
+pub fn profiles_save(store: Profiles) ! app.SettingsError {
+    if !store.writable {
+        fail message("The connection files in {store.directory} could not be read, so they are left unchanged")
+    }
+    app.write_json_file(file.child_path(store.directory, connections_file), profiles_text(store.items))?
+    app.write_json_file(file.child_path(store.directory, groups_file), groups_text(store.groups))?
+}
+
+fn item_index(items: Profile[], id: str) -> i64? {
+    for at, profile in items {
+        if profile.id == id {
+            return at
+        }
+    }
+    none
+}
+
+fn keep_ssh_secret(store: Profiles, profile: Profile, secrets: Secrets) ! app.SettingsError {
+    let method = profile_ssh_method(profile)
+    if method == none || method == SshMethod.Agent {
+        forget(store.service, ssh_credential(profile.id))?
+        return
+    }
+    match secrets.ssh {
+        some(secret) => store_ssh_secret(store.service, profile, secret)?
+        none => {}
+    }
+}
+
+pub fn profiles_put(mut store: Profiles, profile: Profile, secrets: Secrets) ! app.SettingsError {
+    match secrets.password {
+        some(password) => store_password(store.service, profile, password)?
+        none => {}
+    }
+    keep_ssh_secret(store, profile, secrets)?
+    store.profiles_include(profile.group)
+    match item_index(store.items, profile.id) {
+        some(at) => {
+            store.items[at] = profile
+        }
+        none => {
+            store.items.push(profile)
+        }
+    }
+    profiles_save(store)?
+}
+
+pub fn profiles_import(mut store: Profiles, connections: Imported[], groups: str[]) -> ImportCounts ! app.SettingsError {
+    var added = 0
+    var without_password = 0
+    var stored: app.SettingsError? = none
+    for entry in connections {
+        if has_same_place(store.items, entry.profile) {
+            continue
+        }
+        match entry.password {
+            some(password) => {
+                store_password(store.service, entry.profile, password) catch {
+                    error => {
+                        stored = error
+                    }
+                }
+            }
+            none => {
+                without_password += 1
+            }
+        }
+        if stored != none {
+            break
+        }
+        store.profiles_include(entry.profile.group)
+        store.items.push(entry.profile)
+        added += 1
+    }
+    for group in groups {
+        store.profiles_include(group)
+    }
+    profiles_save(store)?
+    match stored {
+        some(error) => fail error
+        none => {}
+    }
+    ImportCounts { added, without_password }
+}
+
+fn has_same_place(items: Profile[], profile: Profile) -> bool {
+    for existing in items {
+        if profile_same_place(existing, profile) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn profiles_add_group(mut store: Profiles, name: str) ! app.SettingsError {
+    store.profiles_include(name)
+    profiles_save(store)?
+}
+
+fn insertion_index(items: Profile[], beside: Beside?) -> i64 {
+    let target = beside ?? return items.len
+    let anchor = item_index(items, target.anchor) ?? return items.len
+    if target.after {
+        return anchor + 1
+    }
+    anchor
+}
+
+pub fn profiles_place(mut store: Profiles, id: str, group: str, beside: Beside?) ! app.SettingsError {
+    let from = item_index(store.items, id) ?? return
+    let target = beside ?? Beside { anchor: "", after: false }
+    if beside != none && target.anchor == id {
+        return
+    }
+    var profile = slices.remove(mut store.items, from)
+    let to = insertion_index(store.items, beside)
+    let unchanged = to == from && profile.group == group
+    profile.group = group
+    slices.insert(mut store.items, to, profile)
+    if unchanged {
+        return
+    }
+    store.profiles_include(group)
+    profiles_save(store)?
+}
+
+pub fn profiles_remove(mut store: Profiles, id: str) ! app.SettingsError {
+    forget(store.service, id)?
+    forget(store.service, ssh_credential(id))?
+    var kept: Profile[] = []
+    for profile in store.items {
+        if profile.id != id {
+            kept.push(profile)
+        }
+    }
+    store.items = kept
+    profiles_save(store)?
+}

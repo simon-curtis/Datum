@@ -1,0 +1,157 @@
+import std/math
+import std/os
+import std/sys
+import std/time
+
+const bucket_nanos: i64 = 100_000
+const bucket_count = 1000
+
+pub struct Timing {
+    started: i64
+    first_frame: i64? = none
+    indexed: i64? = none
+    pending: i64? = none
+    output: i64? = none
+    buckets: i64[] = []
+    count: i64 = 0
+    worst: i64 = 0
+    trace: sys.FdHandle? = none
+    drop {
+        match trace {
+            some(handle) => sys.close_on(handle)
+            none => {}
+        }
+    }
+}
+
+fn milliseconds(nanos: i64) -> str {
+    let value = f64(nanos) / 1000000.0
+    "{value:f1} ms"
+}
+
+fn micros(nanos: i64) -> i64 {
+    nanos / 1000
+}
+
+fn open_trace() -> sys.FdHandle? {
+    let path = os.env("DATUM_TRACE") ?? return none
+    let handle = sys.open(path, sys.Open.Truncate, 0o644) or return none
+    handle
+}
+
+pub fn new_timing(started: i64) -> Timing {
+    var buckets: i64[] = []
+    for _ in 0..bucket_count {
+        buckets.push(0)
+    }
+    Timing { started, buckets, trace: open_trace() }
+}
+
+pub fn timing_input(mut timing: Timing) {
+    if timing.pending == none {
+        timing.pending = time.monotonic()
+    }
+}
+
+pub fn timing_output(mut timing: Timing, received: i64) {
+    if timing.output == none {
+        timing.output = received
+    }
+}
+
+pub fn timing_seen(mut timing: Timing, received: i64) {
+    let elapsed = time.monotonic() - received
+    timing.trace_line("seen,{micros(elapsed)}")
+}
+
+pub fn timing_indexed(mut timing: Timing) {
+    if timing.indexed == none {
+        let indexed = time.monotonic() - timing.started
+        timing.indexed = indexed
+        timing.trace_line("indexed,{micros(indexed)}")
+    }
+}
+
+pub fn timing_frame(mut timing: Timing, line: i64, column: i64, first_visible: i64) {
+    if timing.first_frame == none {
+        let painted = time.monotonic() - timing.started
+        timing.first_frame = painted
+        timing.trace_line("painted,{micros(painted)}")
+    }
+    let pending = timing.pending
+    timing.pending = none
+    match pending {
+        some(since) => timing.record_frame(time.monotonic() - since, line, column, first_visible)
+        none => {}
+    }
+    let received = timing.output
+    timing.output = none
+    match received {
+        some(since) => timing.trace_line("output,{micros(time.monotonic() - since)}")
+        none => {}
+    }
+}
+
+fn trace_line(mut timing: Timing, line: str) {
+    let handle = timing.trace ?? return
+    sys.write_all_on(handle, bytes("{line}\n")) catch {
+        error => {
+            sys.close_on(handle)
+            timing.trace = none
+        }
+    }
+}
+
+pub fn timing_finished(mut timing: Timing, outcome: str, batch: i64, cancel: i64?, open_transactions: i64) {
+    let waited = match cancel {
+        some(nanos) => "{micros(nanos)}"
+        none => ""
+    }
+    timing.trace_line("finished,{outcome},{batch},{waited},{open_transactions}")
+}
+
+fn record_frame(mut timing: Timing, elapsed: i64, line: i64, column: i64, first_visible: i64) {
+    let bucket = math.min(elapsed / bucket_nanos, bucket_count - 1)
+    timing.buckets[bucket] += 1
+    timing.count += 1
+    timing.worst = math.max(timing.worst, elapsed)
+    timing.trace_line("frame,{micros(elapsed)},{line + 1},{column + 1},{first_visible + 1}")
+}
+
+pub fn timing_found(mut timing: Timing, elapsed: i64, count: i64) {
+    timing.trace_line("find,{micros(elapsed)},{count}")
+}
+
+fn percentile(timing: Timing, fraction: f64) -> i64 {
+    let target = math.max(i64(math.ceil(f64(timing.count) * fraction)), 1)
+    var seen = 0
+    for bucket, held in timing.buckets {
+        seen += held
+        if seen >= target {
+            return bucket_nanos * (bucket + 1)
+        }
+    }
+    timing.worst
+}
+
+pub fn timing_summary(timing: Timing) -> str[] {
+    var parts: str[] = []
+    if timing.trace == none {
+        return parts
+    }
+    match timing.first_frame {
+        some(first_frame) => parts.push("first frame {milliseconds(first_frame)}")
+        none => {}
+    }
+    match timing.indexed {
+        some(indexed) => parts.push("indexed {milliseconds(indexed)}")
+        none => {}
+    }
+    if timing.count > 0 {
+        let median = milliseconds(percentile(timing, 0.5))
+        let slow = milliseconds(percentile(timing, 0.99))
+        let worst = milliseconds(timing.worst)
+        parts.push("input to frame p50 {median} · p99 {slow} · max {worst} ({timing.count})")
+    }
+    parts
+}

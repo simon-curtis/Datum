@@ -1,0 +1,151 @@
+import islands = std/ui/islands
+import std/time
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+pub const jobs_button_id: str = "show-jobs"
+pub const jobs_popover_id: str = "jobs-popover"
+pub const jobs_list_id: str = "job-list"
+pub const jobs_log_id: str = "job-log"
+pub const jobs_tip: str = "Backups, restores and other processes"
+pub const jobs_empty_text: str = "No backups, restores or other processes have run"
+const jobs_popover_width: f32 = 620.0
+const jobs_popover_height: f32 = 420.0
+const jobs_list_height: f32 = 160.0
+const jobs_row_height: f32 = 38.0
+const jobs_gap: f32 = 4.0
+const jobs_log_row: f32 = 16.0
+const jobs_nanos_per_second: i64 = 1000000000
+const jobs_nanos_per_tenth: i64 = 100000000
+
+struct JobShown {
+    glyph: str
+    colour: geometry.Color
+    text: str
+}
+
+fn jobs_tenths(nanos: i64) -> str {
+    let tenths = nanos / jobs_nanos_per_tenth
+    "{tenths / 10}.{tenths % 10}"
+}
+
+fn jobs_shown_of(look: islands.Theme, job: Job, now: i64) -> JobShown {
+    let state = jobs_feed_state(job.feed)
+    match state {
+        Running => {
+            let progress = jobs_feed_progress_of(job.feed)
+            var suffix = ""
+            match progress {
+                some(percent) => {
+                    suffix = " · {percent}%"
+                }
+                none => {}
+            }
+            JobShown { glyph: "loader-circle", colour: look.accent, text: "running {(now - job.started) / jobs_nanos_per_second} s{suffix}" }
+        }
+        Finished(detail) => {
+            let spent = jobs_tenths(jobs_feed_spent(job.feed))
+            if detail == "" {
+                JobShown { glyph: "check", colour: look.ok, text: "finished in {spent} s" }
+            } else {
+                JobShown { glyph: "check", colour: look.ok, text: "finished in {spent} s, {detail}" }
+            }
+        }
+        Failed(reason) => JobShown { glyph: "circle-x", colour: look.danger, text: reason }
+    }
+}
+
+fn jobs_copied(state: ui.Signal[Shell], job: Job) -> fn() {
+    fn() {
+        let shell = ui.get(state)
+        let cx = shell.host.context ?? return
+        ui.set_clipboard(cx, jobs_copy_text(job))
+    }
+}
+
+fn jobs_cancel_button(state: ui.Signal[Shell], look: islands.Theme, index: i64, job: Job) -> ui.Element {
+    if !jobs_is_running(jobs_feed_state(job.feed)) {
+        return ui.div().shrink(0.0)
+    }
+    let stopped = fn() { jobs_cancelled(state, job.id) }
+    islands.tooltip(look, islands.icon_button(look, "job-cancel-{index}", "square", stopped), "Cancel")
+}
+
+fn jobs_row(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, index: i64, job: Job, now: i64) -> ui.Element {
+    let shown = jobs_shown_of(look, job, now)
+    let picked = fn() { jobs_picked(state, job.id) }
+    let title = ui.div().overflow_hidden().child(ui.text(job.title).nowrap().ellipsis())
+    let detail = ui.div().overflow_hidden().text_size(islands.caption_size).text_color(look.faint).child(ui.text(shown.text).nowrap().ellipsis())
+    let words = ui.column(ui.div()).grow(1.0).min_width(0.0).child(title).child(detail)
+    let copy = islands.tooltip(look, islands.icon_button(look, "job-copy-{index}", "copy", jobs_copied(state, job)), "Copy the command and log")
+    let row = ui.row(ui.div()).id("job-{index}").height(jobs_row_height).shrink(0.0).items_center().gap(islands.step(2.0)).padding_xy(islands.step(2.0), 0.0).rounded(islands.radius).cursor(platform.Cursor.Pointer).on_click(islands.click(picked)).child(islands.small_icon_in(shown.glyph, shown.colour)).child(words).child(copy).child(jobs_cancel_button(state, look, index, job))
+    if job.id == shell.jobs.selected {
+        return row.background(look.accent_soft)
+    }
+    row.hover(fn(visual: ui.Visual) -> ui.Visual { visual.with_background(look.hover) })
+}
+
+fn jobs_list(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, now: i64) -> ui.Element {
+    var rows: ui.Element[] = []
+    for index, job in shell.jobs.entries {
+        rows.push(jobs_row(state, shell, look, index, job, now))
+    }
+    if rows.len == 0 {
+        rows.push(islands.empty(look, jobs_empty_text))
+    }
+    ui.column(ui.div()).id(jobs_list_id).shrink(0.0).max_height(jobs_list_height).overflow_y_scroll().padding(jobs_gap).children(rows).scrollbar(islands.scrollbars(look))
+}
+
+fn jobs_log_rows(look: islands.Theme, lines: str[]) -> fn(i64, i64) -> ui.Element[] {
+    fn(start: i64, end: i64) -> ui.Element[] {
+        var rows: ui.Element[] = []
+        for index in start..end {
+            rows.push(ui.div().height(jobs_log_row).shrink(0.0).child(ui.text(lines[index]).nowrap()))
+        }
+        rows
+    }
+}
+
+fn jobs_log(look: islands.Theme, job: Job) -> ui.Element {
+    let lines = jobs_feed_lines(job.feed)
+    let command = ui.div().padding_xy(islands.step(2.0), islands.step(1.0)).shrink(0.0).text_color(look.faint).child(ui.text(job.shown))
+    let list = ui.uniform_list("{jobs_log_id}-{job.id}", lines.len, jobs_log_rows(look, lines)).grow(1.0).min_height(0.0).padding_xy(islands.step(2.0), 0.0).scrollbar(islands.scrollbars(look))
+    ui.column(ui.div()).id(jobs_log_id).grow(1.0).min_height(0.0).font_family(islands.code_font).text_size(islands.small_size).child(command).child(list)
+}
+
+fn jobs_selected_log(shell: Shell, look: islands.Theme) -> ui.Element {
+    let job = jobs_find(shell.jobs, shell.jobs.selected) ?? return ui.div().grow(1.0)
+    jobs_log(look, job)
+}
+
+fn jobs_over_button(cx: ui.Context, position: geometry.Point) -> bool {
+    let bounds = ui.bounds_of(cx, jobs_button_id) ?? return false
+    geometry.contains(bounds, position)
+}
+
+fn jobs_pressed_outside(cx: ui.Context, state: ui.Signal[Shell]) -> fn(ui.MouseDownEvent) {
+    fn(event: ui.MouseDownEvent) {
+        if !jobs_over_button(cx, event.position) {
+            jobs_closed(state)
+        }
+    }
+}
+
+/// The header button that opens and closes the Jobs list, lit while it is open.
+pub fn jobs_button(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let toggled = fn() { jobs_toggled(state) }
+    islands.tooltip(look, islands.toggle_button(look, jobs_button_id, "activity", shell.jobs.open, islands.control_height, toggled), jobs_tip)
+}
+
+/// The Jobs list hanging under the header button while it is open.
+pub fn jobs_popover_added(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, root: ui.Element) -> ui.Element {
+    if !shell.jobs.open {
+        return root
+    }
+    let cx = shell.host.context ?? return root
+    let anchor = ui.bounds_of(cx, jobs_button_id) ?? return root
+    let now = time.monotonic()
+    let card = ui.column(islands.popover(look)).id(jobs_popover_id).occlude().overflow_hidden().width(jobs_popover_width).height(jobs_popover_height).on_mouse_down_out(jobs_pressed_outside(cx, state)).child(jobs_list(state, shell, look, now)).child(islands.line(look)).child(jobs_selected_log(shell, look))
+    root.child(ui.div().absolute().left(anchor.x).top(anchor.y + anchor.height + jobs_gap).child(card))
+}

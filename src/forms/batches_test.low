@@ -1,0 +1,163 @@
+import core
+import std/testing
+import std/text
+
+struct Alone {
+    statement: str
+    alone: bool
+}
+
+fn refused_in_a_transaction() -> Alone[] {
+    [
+        Alone { statement: "VACUUM (ANALYZE) \"shop\".\"orders\";", alone: true },
+        Alone { statement: "CLUSTER \"shop\".\"orders\" USING \"orders_pkey\";", alone: true },
+        Alone { statement: "REINDEX TABLE \"shop\".\"orders\";", alone: true },
+        Alone { statement: "CREATE DATABASE \"shop\";", alone: true },
+        Alone { statement: "CREATE TABLESPACE \"fast\" LOCATION '/ssd';", alone: true },
+        Alone { statement: "DROP DATABASE \"shop\";", alone: true },
+        Alone { statement: "DROP TABLESPACE \"fast\";", alone: true },
+        Alone { statement: "DROP SUBSCRIPTION \"feed\";", alone: true },
+        Alone { statement: "ALTER SYSTEM SET work_mem = '64MB';", alone: true },
+        Alone { statement: "ALTER DATABASE \"shop\" SET TABLESPACE \"fast\";", alone: true },
+        Alone { statement: "CREATE INDEX CONCURRENTLY \"ix\" ON \"shop\".\"orders\" (id);", alone: true },
+        Alone { statement: "CREATE UNIQUE INDEX CONCURRENTLY \"ix\" ON \"shop\".\"orders\" (id);", alone: true },
+        Alone { statement: "DROP INDEX CONCURRENTLY \"shop\".\"ix\";", alone: true },
+        Alone { statement: "CREATE SUBSCRIPTION \"feed\"\n    CONNECTION 'host=a'\n    PUBLICATION \"p\"\n    WITH (enabled = true, copy_data = true);", alone: true },
+        Alone { statement: "CREATE SUBSCRIPTION \"feed\"\n    CONNECTION 'host=a'\n    PUBLICATION \"p\"\n    WITH (connect = false, enabled = false, create_slot = false, copy_data = false);", alone: false },
+        Alone { statement: "ALTER SUBSCRIPTION \"feed\" SET PUBLICATION \"p\";", alone: true },
+        Alone { statement: "ALTER SUBSCRIPTION \"feed\" SET PUBLICATION \"p\" WITH (refresh = false);", alone: false },
+        Alone { statement: "ALTER SUBSCRIPTION \"feed\" REFRESH PUBLICATION;", alone: true },
+        Alone { statement: "ALTER SUBSCRIPTION \"feed\" CONNECTION 'host=b';", alone: false },
+        Alone { statement: "ALTER SUBSCRIPTION \"feed\" ENABLE;", alone: false },
+        Alone { statement: "CREATE VIEW \"shop\".\"v\" AS\nSELECT 1;", alone: false },
+        Alone { statement: "CREATE INDEX \"ix\" ON \"shop\".\"orders\" (id);", alone: false },
+        Alone { statement: "DROP INDEX \"shop\".\"ix\";", alone: false },
+        Alone { statement: "COMMENT ON TABLESPACE \"fast\" IS 'quick';", alone: false },
+        Alone { statement: "ALTER TABLE \"shop\".\"orders\" RENAME TO \"sales\";", alone: false },
+        Alone { statement: "ALTER TYPE \"shop\".\"status\" ADD VALUE 'draft';", alone: false },
+        Alone { statement: "", alone: false },
+    ]
+}
+
+fn test_a_statement_runs_alone_exactly_when_postgresql_refuses_it_in_a_transaction_block(t: *testing.T) {
+    for each in refused_in_a_transaction() {
+        t.equal(runs_alone(each.statement), each.alone)
+    }
+}
+
+fn counts(found: Batch[]) -> i64[] {
+    var out: i64[] = []
+    for batch in found {
+        out.push(batch.count)
+    }
+    out
+}
+
+fn test_statements_that_may_share_a_transaction_are_one_text_and_the_rest_stand_alone(t: *testing.T) {
+    let none_given: str[] = []
+    t.equal(batches(none_given).len, 0)
+
+    let together = batches(["DROP INDEX \"ix\";", "CREATE INDEX \"ix\" ON t (a);", "COMMENT ON INDEX \"ix\" IS 'c';"])
+    t.equal(together.len, 1)
+    t.equal(together[0].count, 3)
+    t.equal(together[0].sql, "DROP INDEX \"ix\";\nCREATE INDEX \"ix\" ON t (a);\nCOMMENT ON INDEX \"ix\" IS 'c';")
+
+    let split = batches(["COMMENT ON VIEW v IS 'a';", "VACUUM v;", "ALTER TABLE v RENAME TO w;", "ALTER TABLE w SET SCHEMA s;", "REINDEX TABLE s.w;", "REINDEX TABLE s.x;"])
+    t.equal_slice(counts(split), [1, 1, 2, 1, 1])
+    t.equal(split[0].sql, "COMMENT ON VIEW v IS 'a';")
+    t.equal(split[1].sql, "VACUUM v;")
+    t.equal(split[2].sql, "ALTER TABLE v RENAME TO w;\nALTER TABLE w SET SCHEMA s;")
+    t.equal(split[4].sql, "REINDEX TABLE s.x;")
+}
+
+fn test_a_tablespace_or_a_subscription_with_a_comment_is_created_in_a_text_of_its_own(t: *testing.T) {
+    let tablespace = form(core.Kind.Tablespace, none, [])
+    let space = written(t, tablespace, [pair("name", "fast"), pair("location", "/ssd"), pair("comment", "Quick")])
+    let space_texts = batches(space)
+    t.equal_slice(counts(space_texts), [1, 1])
+    t.equal(space_texts[0].sql, "CREATE TABLESPACE \"fast\" LOCATION '/ssd';")
+    t.equal(space_texts[1].sql, "COMMENT ON TABLESPACE \"fast\" IS 'Quick';")
+
+    let subscription = form(core.Kind.Subscription, none, [])
+    let slotted = batches(written(t, subscription, [pair("name", "feed"), pair("connection", "host=a"), pair("publications", "p"), pair("comment", "Feed")]))
+    t.equal_slice(counts(slotted), [1, 1])
+    t.is_true(text.starts_with(slotted[0].sql, "CREATE SUBSCRIPTION \"feed\""))
+    t.equal(slotted[1].sql, "COMMENT ON SUBSCRIPTION \"feed\" IS 'Feed';")
+
+    let slotless = batches(written(t, subscription, [pair("name", "feed"), pair("connection", "host=a"), pair("publications", "p"), pair("connect", "false"), pair("comment", "Feed")]))
+    t.equal_slice(counts(slotless), [2])
+
+    let view = batches(written(t, form(core.Kind.View, none, []), [pair("name", "v"), pair("definition", "SELECT 1"), pair("comment", "One")]))
+    t.equal_slice(counts(view), [2])
+}
+
+fn test_a_connection_limit_is_a_whole_number_of_minus_one_or_more(t: *testing.T) {
+    t.equal(connection_limit("-1") catch { e => "refused" }, "-1")
+    t.equal(connection_limit("0") catch { e => "refused" }, "0")
+    t.equal(connection_limit(" 25 ") catch { e => "refused" }, "25")
+    t.equal(connection_limit("+5") catch { e => "refused" }, "5")
+    t.equal(connection_limit("2147483647") catch { e => "refused" }, "2147483647")
+    for bad in ["abc", "-2", "1; DROP ROLE x", "", "5 5", "1.5", "2147483648", "99999999999999999999"] {
+        t.equal(connection_limit(bad) catch { Message(reason) => reason }, "The connection limit is a whole number, -1 or more")
+    }
+}
+
+fn test_a_role_form_refuses_a_connection_limit_that_is_not_a_number(t: *testing.T) {
+    let reason = "The connection limit is a whole number, -1 or more"
+    t.equal(admin_refusal(AdminForm.Role, [pair("name", "ann"), pair("limit", "5; DROP ROLE x")]), reason)
+    t.equal(admin_refusal(AdminForm.RoleEdit(the_role([])), [pair("limit", "-7")]), reason)
+    t.equal_slice(admin_written(t, AdminForm.RoleEdit(the_role([])), [pair("limit", " +10 ")]), ["ALTER ROLE \"app\" WITH CONNECTION LIMIT 10;"])
+}
+
+fn test_a_user_mapping_never_shows_its_password_and_an_untouched_one_changes_nothing(t: *testing.T) {
+    let mapping = form(core.Kind.UserMapping, some("FOR app SERVER \"remote\""), [pair("options", "user=app, password=********")])
+    t.equal(refusal(mapping, []), "Nothing has changed")
+    let typed = [pair("options", "user=app, password=hunter2")]
+    let run = written(t, mapping, typed)
+    t.equal_slice(run, ["ALTER USER MAPPING FOR app SERVER \"remote\" OPTIONS (SET password 'hunter2');"])
+    let masked = sql_masked(mapping, typed)
+    t.equal_slice(masked, ["ALTER USER MAPPING FOR app SERVER \"remote\" OPTIONS (SET password '********');"])
+
+    let created = form(core.Kind.UserMapping, none, [])
+    let entered = [pair("user", "app"), pair("options", "user=app, password=hunter2, sslpassword=other")]
+    t.equal_slice(written(t, created, entered), ["CREATE USER MAPPING FOR app SERVER \"remote\" OPTIONS (user 'app', password 'hunter2', sslpassword 'other');"])
+    t.equal_slice(sql_masked(created, entered), ["CREATE USER MAPPING FOR app SERVER \"remote\" OPTIONS (user 'app', password '********', sslpassword '********');"])
+}
+
+fn test_a_subscription_connection_string_with_a_password_is_masked_unless_it_runs(t: *testing.T) {
+    let created = form(core.Kind.Subscription, none, [])
+    let entered = [pair("name", "feed"), pair("connection", "host=a user=u password=hunter2"), pair("publications", "p"), pair("connect", "false")]
+    let run = written(t, created, entered)
+    t.is_true(text.contains(run[0], "CONNECTION 'host=a user=u password=hunter2'"))
+    let shown = sql_masked(created, entered)
+    t.is_true(text.contains(shown[0], "CONNECTION '********'"))
+    t.is_false(text.contains(shown[0], "hunter2"))
+
+    let uri = [pair("name", "feed"), pair("connection", "postgresql://u:hunter2@a/db"), pair("publications", "p"), pair("connect", "false")]
+    t.is_false(text.contains(sql_masked(created, uri)[0], "hunter2"))
+
+    let plain = [pair("name", "feed"), pair("connection", "host=a dbname=db"), pair("publications", "p"), pair("connect", "false")]
+    t.is_true(text.contains(sql_masked(created, plain)[0], "CONNECTION 'host=a dbname=db'"))
+
+    let editing = form(core.Kind.Subscription, some("\"feed\""), [pair("enabled", "true"), pair("connection", ""), pair("publications", "p")])
+    t.equal(refusal(editing, []), "Nothing has changed")
+    let retyped = [pair("connection", "host=b password=hunter2")]
+    t.equal_slice(written(t, editing, retyped), ["ALTER SUBSCRIPTION \"feed\" CONNECTION 'host=b password=hunter2';"])
+    t.equal_slice(sql_masked(editing, retyped), ["ALTER SUBSCRIPTION \"feed\" CONNECTION '********';"])
+}
+
+fn test_the_catalog_hides_a_user_mapping_password_and_a_subscription_connection(t: *testing.T) {
+    let mapping = edit_query(core.Kind.UserMapping, 7, 0) ?? "none"
+    t.is_true(text.contains(mapping, "'password', 'sslpassword'"))
+    t.is_true(text.contains(mapping, "'=********'"))
+    let subscription = edit_query(core.Kind.Subscription, 7, 0) ?? "none"
+    t.is_false(text.contains(subscription, "subconninfo"))
+}
+
+fn test_every_statement_a_form_writes_ends_with_a_semicolon_so_a_batch_can_join_them(t: *testing.T) {
+    for c in cases() {
+        for statement in written(t, c.form, c.entered) {
+            t.is_true(text.ends_with(statement, ";"))
+        }
+    }
+}

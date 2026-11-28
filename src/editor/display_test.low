@@ -1,0 +1,213 @@
+import std/math
+import std/testing
+import std/text
+
+struct Reference {
+    shown: str
+    offsets: i64[]
+    sources: i64[]
+}
+
+fn new_reference(line: str, tab_size: i64) -> Reference {
+    var out: u8[] = []
+    var offsets: i64[] = []
+    var sources: i64[] = []
+    var column = 0
+    for byte, character in line {
+        offsets.push(out.len)
+        sources.push(byte)
+        if character == '\t' {
+            let width = tab_size - column % tab_size
+            for _ in 0..width {
+                out.push(' ')
+            }
+            column += width
+        } else {
+            text.append_char(mut out, character)
+            column += 1
+        }
+    }
+    offsets.push(out.len)
+    sources.push(line.len)
+    Reference { shown: str(out), offsets, sources }
+}
+
+fn reference_byte(reference: Reference, character: i64) -> i64 {
+    reference.offsets[math.min(character, reference.offsets.len - 1)]
+}
+
+fn below(values: i64[], limit: i64) -> i64 {
+    var count = 0
+    for value in values {
+        if value < limit {
+            count += 1
+        }
+    }
+    count
+}
+
+fn reference_column(reference: Reference, byte: i64) -> i64 {
+    let after = below(reference.offsets, byte)
+    if after == 0 {
+        return 0
+    }
+    if after >= reference.offsets.len {
+        return reference.offsets.len - 1
+    }
+    if reference.offsets[after] - byte <= byte - reference.offsets[after - 1] {
+        return after
+    }
+    after - 1
+}
+
+fn reference_span(reference: Reference, source: Range) -> Range {
+    let start = below(reference.sources, source.start)
+    let end = below(reference.sources, source.end)
+    Range { start: reference.offsets[start], end: reference.offsets[end] }
+}
+
+fn reference_byte_at_column(reference: Reference, column: i64) -> i64 {
+    var seen = 0
+    for byte, character in reference.shown {
+        if seen == column {
+            return byte
+        }
+        seen += 1
+    }
+    reference.shown.len
+}
+
+fn reference_columns_before(reference: Reference, byte: i64) -> i64 {
+    text.char_count(reference.shown[..byte])
+}
+
+fn is_boundary(value: str, at: i64) -> bool {
+    at == 0 || at >= value.len || value[at] & 0xC0 != 0x80
+}
+
+
+fn test_tabs_expand_to_the_given_column_stops_and_columns_map_both_ways(t: *testing.T) {
+    let display = new_display("--\t|\tSUMMARY:\t\tWEB", 4)
+    t.equal(display.text, "--  |   SUMMARY:        WEB")
+    t.equal(byte_at_character(display, 3), 4)
+    t.equal(byte_at_character(display, 5), 8)
+    t.equal(column_at_byte(display, 6), 4)
+    t.equal(column_at_byte(display, 7), 5)
+    t.equal(display_span(display, Range { start: 5, end: 13 }), Range { start: 8, end: 16 })
+    t.equal(display_width(display), 27)
+}
+
+fn test_a_tab_stop_of_five_pads_each_tab_to_the_next_multiple(t: *testing.T) {
+    let display = new_display("ab\tc\td", 5)
+    t.equal(display.text, "ab   c    d")
+    t.equal(display_width(display), 11)
+    t.equal(display_width(owned_display("\t\t", 5)), 10)
+    t.equal(display_width(owned_display("     ", 5)), 5)
+}
+
+fn test_blanks_mark_each_space_and_the_first_column_of_each_tab(t: *testing.T) {
+    let display = new_display("a b\t\tc é \td", 4)
+    t.equal(display.text, "a b     c é     d")
+    let all = display_blanks(display, Range { start: 0, end: display.text.len })
+    t.equal_slice(all, [
+        BlankMark { offset: 1, blank: Blank.Space },
+        BlankMark { offset: 3, blank: Blank.Tab },
+        BlankMark { offset: 4, blank: Blank.Tab },
+        BlankMark { offset: 9, blank: Blank.Space },
+        BlankMark { offset: 13, blank: Blank.Space },
+        BlankMark { offset: 14, blank: Blank.Tab },
+    ])
+    t.equal_slice(display_blanks(display, Range { start: 4, end: 11 }), [
+        BlankMark { offset: 0, blank: Blank.Tab },
+        BlankMark { offset: 5, blank: Blank.Space },
+    ])
+    t.equal(display_blanks(display, Range { start: 5, end: 8 }).len, 0)
+    t.equal(display_blanks(new_display("SELECT", 4), Range { start: 0, end: 6 }).len, 0)
+}
+
+fn check_marks_for(t: *testing.T, line: str, tab_size: i64) {
+    let display = new_display(line, tab_size)
+    let reference = new_reference(line, tab_size)
+    t.equal(display.text, reference.shown)
+    t.equal(owned_display(line, tab_size).text, reference.shown)
+    t.equal(display_width(display), text.char_count(reference.shown))
+    for character in 0..text.char_count(line) + 3 {
+        t.equal(byte_at_character(display, character), reference_byte(reference, character))
+    }
+    for byte in 0..reference.shown.len + 1 {
+        if !is_boundary(reference.shown, byte) {
+            continue
+        }
+        t.equal(column_at_byte(display, byte), reference_column(reference, byte))
+        t.equal(columns_before(display, byte), reference_columns_before(reference, byte))
+    }
+    for column in 0..text.char_count(reference.shown) + 3 {
+        t.equal(byte_at_column(display, column), reference_byte_at_column(reference, column))
+    }
+    var boundaries: i64[] = []
+    for byte in 0..line.len + 1 {
+        if is_boundary(line, byte) {
+            boundaries.push(byte)
+        }
+    }
+    for start in boundaries {
+        for end in boundaries {
+            if end >= start {
+                let source = Range { start, end }
+                t.equal(display_span(display, source), reference_span(reference, source))
+            }
+        }
+    }
+}
+
+fn test_marks_map_every_position_as_the_full_tables_did(t: *testing.T) {
+    let lines = [
+        "",
+        "plain ascii",
+        "\tlead",
+        "a\tb\t\tc",
+        "é",
+        "naïve café",
+        "x\té\tñ ok",
+        "日本\t語 mixed\t",
+        "€€\t€",
+        "ééé日本語€€ñ",
+        "\t\t日本\tКириллица",
+        "à​\U0001F600\U0001F600é",
+        "abc\t日本語日本語\téé",
+        "a\U0001F600\tb",
+        "é\tx",
+        "́́\t\U0001F600é́",
+    ]
+    for size in [1, 4, 5, 8] {
+        for line in lines {
+            check_marks_for(t, line, size)
+        }
+    }
+}
+
+fn test_lines_longer_than_one_block_map_every_position_as_the_reference_does(t: *testing.T) {
+    let line = text.repeat("a\u00e9\u65e5\t\U0001F600 ", 150)
+    let display = new_display(line, 5)
+    let reference = new_reference(line, 5)
+    t.equal(display.text, reference.shown)
+    t.equal(display_width(display), text.char_count(reference.shown))
+    for character in 0..text.char_count(line) + 3 {
+        t.equal(byte_at_character(display, character), reference_byte(reference, character))
+    }
+    for byte in 0..reference.shown.len + 1 {
+        if is_boundary(reference.shown, byte) {
+            t.equal(column_at_byte(display, byte), reference_column(reference, byte))
+            t.equal(columns_before(display, byte), reference_columns_before(reference, byte))
+        }
+    }
+    for column in 0..text.char_count(reference.shown) + 3 {
+        t.equal(byte_at_column(display, column), reference_byte_at_column(reference, column))
+    }
+    for start in 0..line.len + 1 {
+        if is_boundary(line, start) && start % 7 == 0 {
+            let source = Range { start, end: line.len }
+            t.equal(display_span(display, source), reference_span(reference, source))
+        }
+    }
+}

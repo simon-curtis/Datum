@@ -1,0 +1,287 @@
+import app
+import ignore
+import std/file
+import std/filepath
+import std/slices
+import std/testing
+import std/text
+
+fn ignore_scratch(t: *testing.T) -> str {
+    file.temp_dir("datum-ignore-") catch { e => t.unexpected(e, "") }
+}
+
+fn ignore_put(t: *testing.T, top: str, relative: str, content: str) {
+    let target = filepath.join([top, relative])
+    file.mkdir_all(filepath.dir(target)) catch { e => t.fatal("{target} was not created: {app.describe_io(e)}") }
+    file.write_text(target, content) catch { e => t.fatal("{target} was not written: {app.describe_io(e)}") }
+}
+
+fn ignore_listed_by(top: str, host: ignore.Host) -> str[] {
+    let roots = [app.Root { path: top, name: "work" }]
+    var names: str[] = []
+    for candidate in palette_walk_with(roots, host) {
+        if candidate.folder == "" {
+            names.push(candidate.name)
+        } else {
+            names.push("{text.replace(candidate.folder, "\\", "/")}/{candidate.name}")
+        }
+    }
+    slices.sort(mut names)
+    names
+}
+
+fn ignore_listed(top: str) -> str[] {
+    ignore_listed_by(top, ignore.host_of("", "", "", "", ""))
+}
+
+fn ignore_repository(t: *testing.T, top: str) {
+    file.mkdir_all(filepath.join([top, ".git", "info"])) catch { e => t.fatal("{top} has no repository: {app.describe_io(e)}") }
+}
+
+fn test_a_gitignore_is_applied_inside_a_git_repository(t: *testing.T) {
+    let top = ignore_scratch(t)
+    defer file.remove_all(top) or {}
+    ignore_repository(t, top)
+    ignore_put(t, top, ".gitignore", "*.log\nbuild/\n/root_only.txt\n!keep.log\n# comment\ndocs/*.tmp\n**/gen/**\n")
+    for name in ["a.txt", "debug.log", "keep.log", "root_only.txt", "build/out.txt", "src/build", "src/root_only.txt", "docs/a.tmp", "docs/a.md", "docs/sub/b.tmp", "src/gen/x.rs", "gen/y.rs", ".hidden.txt"] {
+        ignore_put(t, top, name, "x")
+    }
+    t.equal_slice(ignore_listed(top), ["a.txt", "docs/a.md", "docs/sub/b.tmp", "keep.log", "src/build", "src/root_only.txt"])
+}
+
+fn test_a_gitignore_is_not_applied_outside_a_git_repository(t: *testing.T) {
+    let top = ignore_scratch(t)
+    defer file.remove_all(top) or {}
+    ignore_put(t, top, ".gitignore", "*.log\n")
+    ignore_put(t, top, "a.log", "x")
+    ignore_put(t, top, "b.txt", "x")
+    t.equal_slice(ignore_listed(top), ["a.log", "b.txt"])
+}
+
+fn test_an_ignore_file_is_applied_without_a_repository_and_outranks_a_gitignore(t: *testing.T) {
+    let top = ignore_scratch(t)
+    defer file.remove_all(top) or {}
+    ignore_put(t, top, ".ignore", "*.tmp\n!wanted.log\n")
+    ignore_put(t, top, "a.tmp", "x")
+    ignore_put(t, top, "wanted.log", "x")
+    ignore_put(t, top, "other.log", "x")
+    t.equal_slice(ignore_listed(top), ["other.log", "wanted.log"])
+    ignore_repository(t, top)
+    ignore_put(t, top, ".gitignore", "*.log\n")
+    t.equal_slice(ignore_listed(top), ["wanted.log"])
+}
+
+fn test_a_nested_ignore_file_decides_before_its_parent_and_only_for_its_folder(t: *testing.T) {
+    let top = ignore_scratch(t)
+    defer file.remove_all(top) or {}
+    ignore_repository(t, top)
+    ignore_put(t, top, ".gitignore", "*.log\n")
+    ignore_put(t, top, "inner/.gitignore", "!*.log\n/local.txt\n")
+    ignore_put(t, top, "inner/a.log", "x")
+    ignore_put(t, top, "inner/local.txt", "x")
+    ignore_put(t, top, "inner/deep/local.txt", "x")
+    ignore_put(t, top, "outer.log", "x")
+    ignore_put(t, top, "sibling/b.log", "x")
+    t.equal_slice(ignore_listed(top), ["inner/a.log", "inner/deep/local.txt"])
+}
+
+fn test_the_repository_exclude_file_is_applied(t: *testing.T) {
+    let top = ignore_scratch(t)
+    defer file.remove_all(top) or {}
+    ignore_repository(t, top)
+    ignore_put(t, top, ".git/info/exclude", "secret.txt\n")
+    ignore_put(t, top, "secret.txt", "x")
+    ignore_put(t, top, "open.txt", "x")
+    t.equal_slice(ignore_listed(top), ["open.txt"])
+}
+
+fn test_a_folder_below_a_repository_root_follows_the_gitignore_above_it(t: *testing.T) {
+    let top = ignore_scratch(t)
+    defer file.remove_all(top) or {}
+    ignore_repository(t, top)
+    ignore_put(t, top, ".gitignore", "*.log\n/sub/skip.txt\n")
+    ignore_put(t, top, "sub/a.log", "x")
+    ignore_put(t, top, "sub/skip.txt", "x")
+    ignore_put(t, top, "sub/keep.txt", "x")
+    t.equal_slice(ignore_listed(filepath.join([top, "sub"])), ["keep.txt"])
+}
+
+fn test_an_ignored_folder_is_not_entered_even_when_a_rule_names_a_file_in_it(t: *testing.T) {
+    let top = ignore_scratch(t)
+    defer file.remove_all(top) or {}
+    ignore_repository(t, top)
+    ignore_put(t, top, ".gitignore", "vendor\n!vendor/keep.txt\n")
+    ignore_put(t, top, "vendor/keep.txt", "x")
+    ignore_put(t, top, "own.txt", "x")
+    t.equal_slice(ignore_listed(top), ["own.txt"])
+}
+
+fn test_an_ignore_file_above_decides_before_a_gitignore_below_it(t: *testing.T) {
+    let top = ignore_scratch(t)
+    defer file.remove_all(top) or {}
+    ignore_repository(t, top)
+    ignore_put(t, top, ".ignore", "*.log\n")
+    ignore_put(t, top, "inner/.gitignore", "!keep.log\n")
+    ignore_put(t, top, "inner/keep.log", "x")
+    ignore_put(t, top, "inner/other.txt", "x")
+    t.equal_slice(ignore_listed(top), ["inner/other.txt"])
+}
+
+fn test_a_gitignore_above_a_nested_repository_does_not_reach_into_it(t: *testing.T) {
+    let top = ignore_scratch(t)
+    defer file.remove_all(top) or {}
+    ignore_repository(t, top)
+    ignore_put(t, top, ".gitignore", "*.log\n")
+    ignore_repository(t, filepath.join([top, "nested"]))
+    ignore_put(t, top, "nested/a.log", "x")
+    ignore_put(t, top, "nested/b.txt", "x")
+    ignore_put(t, top, "outer.log", "x")
+    t.equal_slice(ignore_listed(top), ["nested/a.log", "nested/b.txt"])
+}
+
+fn test_a_worktree_whose_dot_git_is_a_file_reads_the_exclude_of_the_common_directory(t: *testing.T) {
+    let top = ignore_scratch(t)
+    defer file.remove_all(top) or {}
+    let shared = filepath.join([top, "shared"])
+    ignore_put(t, shared, "info/exclude", "private.txt\n")
+    ignore_put(t, shared, "worktrees/w/commondir", "../..\n")
+    let tree = filepath.join([top, "tree"])
+    ignore_put(t, tree, ".git", "gitdir: {filepath.join([shared, "worktrees", "w"])}\n")
+    ignore_put(t, tree, "private.txt", "x")
+    ignore_put(t, tree, "public.txt", "x")
+    t.equal_slice(ignore_listed(tree), ["public.txt"])
+}
+
+fn ignore_slashed(location: str) -> str {
+    text.replace(location, "\\", "/")
+}
+
+fn ignore_global_file(t: *testing.T, top: str, rules: str) -> str {
+    ignore_put(t, top, "global_ignore", rules)
+    ignore_put(t, top, "config", "[core]\n\texcludesFile = {ignore_slashed(filepath.join([top, "global_ignore"]))}\n")
+    filepath.join([top, "config"])
+}
+
+fn ignore_host_in(top: str, global_config: str, cwd: str) -> ignore.Host {
+    ignore.host_of(filepath.join([top, "home"]), "", global_config, filepath.join([top, "no-system-config"]), cwd)
+}
+
+fn test_the_global_gitignore_named_by_the_git_config_applies_inside_a_repository(t: *testing.T) {
+    let top = ignore_scratch(t)
+    defer file.remove_all(top) or {}
+    let config = ignore_global_file(t, top, "*.noise\n")
+    let work = filepath.join([top, "work"])
+    ignore_repository(t, work)
+    ignore_put(t, work, "a.noise", "x")
+    ignore_put(t, work, "a.txt", "x")
+    t.equal_slice(ignore_listed_by(work, ignore_host_in(top, config, top)), ["a.txt"])
+}
+
+fn test_a_global_gitignore_applies_in_a_repository_nested_under_a_folder_that_is_not_one(t: *testing.T) {
+    let top = ignore_scratch(t)
+    defer file.remove_all(top) or {}
+    let config = ignore_global_file(t, top, "*.noise\n")
+    let work = filepath.join([top, "work"])
+    ignore_repository(t, filepath.join([work, "nested"]))
+    ignore_put(t, work, "nested/a.noise", "x")
+    ignore_put(t, work, "nested/a.txt", "x")
+    ignore_put(t, work, "outer.noise", "x")
+    ignore_put(t, work, "outer.txt", "x")
+    t.equal_slice(ignore_listed_by(work, ignore_host_in(top, config, top)), ["nested/a.txt", "outer.noise", "outer.txt"])
+}
+
+fn test_the_git_config_in_the_home_folder_is_read_when_the_named_one_has_no_excludes_file(t: *testing.T) {
+    let top = ignore_scratch(t)
+    defer file.remove_all(top) or {}
+    ignore_put(t, top, "global_ignore", "*.noise\n")
+    ignore_put(t, top, "home/.gitconfig", "[core]\n\texcludesFile = {ignore_slashed(filepath.join([top, "global_ignore"]))}\n")
+    ignore_put(t, top, "named", "[user]\n\tname = nobody\n")
+    let work = filepath.join([top, "work"])
+    ignore_repository(t, work)
+    ignore_put(t, work, "a.noise", "x")
+    ignore_put(t, work, "a.txt", "x")
+    t.equal_slice(ignore_listed_by(work, ignore_host_in(top, filepath.join([top, "named"]), top)), ["a.txt"])
+}
+
+fn test_an_empty_config_variable_is_taken_as_unset(t: *testing.T) {
+    let top = ignore_scratch(t)
+    defer file.remove_all(top) or {}
+    ignore_put(t, top, "home/.config/git/ignore", "*.noise\n")
+    let work = filepath.join([top, "work"])
+    ignore_repository(t, work)
+    ignore_put(t, work, "a.noise", "x")
+    ignore_put(t, work, "a.txt", "x")
+    let host = ignore.host_of(filepath.join([top, "home"]), "", "", "", top)
+    t.equal_slice(ignore_listed_by(work, host), ["a.txt"])
+    ignore_put(t, top, "other/git/ignore", "*.txt\n")
+    let moved = ignore.host_of(filepath.join([top, "home"]), filepath.join([top, "other"]), "", "", top)
+    t.equal_slice(ignore_listed_by(work, moved), ["a.noise"])
+}
+
+fn test_a_global_rule_with_a_slash_is_matched_below_the_working_folder_when_the_entry_lies_under_it(t: *testing.T) {
+    let top = ignore_scratch(t)
+    defer file.remove_all(top) or {}
+    let config = ignore_global_file(t, top, "work/gen.txt\n/gen2.txt\n")
+    let work = filepath.join([top, "work"])
+    ignore_repository(t, work)
+    for name in ["gen.txt", "gen2.txt", "keep.txt"] {
+        ignore_put(t, work, name, "x")
+    }
+    t.equal_slice(ignore_listed_by(work, ignore_host_in(top, config, top)), ["gen2.txt", "keep.txt"])
+    t.equal_slice(ignore_listed_by(work, ignore_host_in(top, config, filepath.join([top, "elsewhere"]))), ["gen.txt", "gen2.txt", "keep.txt"])
+}
+
+fn test_a_byte_order_mark_does_not_hide_the_first_rule_of_a_gitignore(t: *testing.T) {
+    let top = ignore_scratch(t)
+    defer file.remove_all(top) or {}
+    ignore_repository(t, top)
+    ignore_put(t, top, ".gitignore", "\xef\xbb\xbf*.log\n*.tmp\n")
+    ignore_put(t, top, "a.log", "x")
+    ignore_put(t, top, "a.tmp", "x")
+    ignore_put(t, top, "a.txt", "x")
+    t.equal_slice(ignore_listed(top), ["a.txt"])
+}
+
+fn test_a_trailing_tab_is_not_part_of_a_rule(t: *testing.T) {
+    let top = ignore_scratch(t)
+    defer file.remove_all(top) or {}
+    ignore_repository(t, top)
+    ignore_put(t, top, ".gitignore", "*.log\t\nbuild/ \t \n")
+    ignore_put(t, top, "a.log", "x")
+    ignore_put(t, top, "build/out.txt", "x")
+    ignore_put(t, top, "a.txt", "x")
+    t.equal_slice(ignore_listed(top), ["a.txt"])
+}
+
+fn test_a_rule_that_names_a_hidden_entry_brings_it_back(t: *testing.T) {
+    let top = ignore_scratch(t)
+    defer file.remove_all(top) or {}
+    ignore_repository(t, top)
+    ignore_put(t, top, ".gitignore", "!.env\n!.github/\n")
+    ignore_put(t, top, ".env", "x")
+    ignore_put(t, top, ".github/ci.yml", "x")
+    ignore_put(t, top, ".other", "x")
+    ignore_put(t, top, ".hidden/inside.txt", "x")
+    ignore_put(t, top, "a.txt", "x")
+    t.equal_slice(ignore_listed(top), [".env", ".github/ci.yml", "a.txt"])
+}
+
+fn test_an_ignore_rule_still_hides_what_it_names_and_a_whitelisted_hidden_folder_is_entered(t: *testing.T) {
+    let top = ignore_scratch(t)
+    defer file.remove_all(top) or {}
+    ignore_put(t, top, ".ignore", "!.config/\n*.tmp\n")
+    ignore_put(t, top, ".config/a.tmp", "x")
+    ignore_put(t, top, ".config/a.txt", "x")
+    ignore_put(t, top, ".config/.secret", "x")
+    t.equal_slice(ignore_listed(top), [".config/a.txt"])
+}
+
+fn test_a_jj_folder_makes_a_repository_as_a_git_folder_does(t: *testing.T) {
+    let top = ignore_scratch(t)
+    defer file.remove_all(top) or {}
+    file.mkdir_all(filepath.join([top, ".jj"])) catch { e => t.fatal("{top} has no jj repository") }
+    ignore_put(t, top, ".gitignore", "*.log\n")
+    ignore_put(t, top, "a.log", "x")
+    ignore_put(t, top, "a.txt", "x")
+    t.equal_slice(ignore_listed(top), ["a.txt"])
+}

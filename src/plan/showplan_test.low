@@ -1,0 +1,65 @@
+import mssql
+import std/testing
+
+const estimated_showplan: str = "<ShowPlanXML xmlns=\"http://schemas.microsoft.com/sqlserver/2004/07/showplan\" Version=\"1.6\"><BatchSequence><Batch><Statements><StmtSimple StatementText=\"SELECT\" StatementType=\"SELECT\"><QueryPlan CompileTime=\"2\"><RelOp NodeId=\"0\" PhysicalOp=\"Sort\" LogicalOp=\"Sort\" EstimateRows=\"40\" EstimatedTotalSubtreeCost=\"0.5\"><OutputList/><Sort><RelOp NodeId=\"1\" PhysicalOp=\"Hash Match\" LogicalOp=\"Inner Join\" EstimateRows=\"40\" EstimatedTotalSubtreeCost=\"0.3\"><Hash><RelOp NodeId=\"2\" PhysicalOp=\"Clustered Index Scan\" LogicalOp=\"Clustered Index Scan\" EstimateRows=\"60\" EstimatedTotalSubtreeCost=\"0.1\"><IndexScan><Object Database=\"[Harbour]\" Schema=\"[dbo]\" Table=\"[Customers]\" Index=\"[PK_Customers]\" Alias=\"[c]\"/></IndexScan></RelOp><RelOp NodeId=\"3\" PhysicalOp=\"Table Scan\" LogicalOp=\"Table Scan\" EstimateRows=\"500\" EstimatedTotalSubtreeCost=\"0.15\"><TableScan><Object Database=\"[Harbour]\" Schema=\"[dbo]\" Table=\"[Orders]\" Alias=\"[o]\"/></TableScan></RelOp></Hash></RelOp></Sort></RelOp></QueryPlan></StmtSimple></Statements></Batch></BatchSequence></ShowPlanXML>"
+
+const actual_showplan: str = "<ShowPlanXML xmlns=\"http://schemas.microsoft.com/sqlserver/2004/07/showplan\"><BatchSequence><Batch><Statements><StmtSimple><QueryPlan CompileTime=\"1\"><QueryTimeStats CpuTime=\"3\" ElapsedTime=\"7\"/><RelOp NodeId=\"0\" PhysicalOp=\"Nested Loops\" LogicalOp=\"Inner Join\" EstimateRows=\"10\" EstimatedTotalSubtreeCost=\"0.2\"><RunTimeInformation><RunTimeCountersPerThread Thread=\"0\" ActualRows=\"12\" ActualExecutions=\"1\" ActualElapsedms=\"6\"/></RunTimeInformation><NestedLoops><RelOp NodeId=\"1\" PhysicalOp=\"Index Seek\" LogicalOp=\"Index Seek\" EstimateRows=\"1\" EstimatedTotalSubtreeCost=\"0.01\"><RunTimeInformation><RunTimeCountersPerThread Thread=\"0\" ActualRows=\"12\" ActualExecutions=\"12\" ActualElapsedms=\"2\"/></RunTimeInformation><IndexScan><Object Schema=\"[dbo]\" Table=\"[Orders]\" Index=\"[IX_Customer]\"/></IndexScan></RelOp></NestedLoops></RelOp></QueryPlan></StmtSimple></Statements></Batch></BatchSequence></ShowPlanXML>"
+
+fn parsed_showplan(t: *testing.T, documents: str[]) -> Plan {
+    parse_showplan(documents) catch { e => t.unexpected(describe_plan_error(e), Plan { root: Node { kind: "", detail: "", total_cost: 0.0, plan_rows: 0.0, actual_rows: none, loops: 1.0, inclusive: none, exclusive: none, exclusive_cost: 0.0, relation: none, children: [] }, planning: none, execution: none, analyzed: false }) }
+}
+
+fn showplan_refusal(documents: str[]) -> str {
+    let plan = parse_showplan(documents) catch { e => return describe_plan_error(e) }
+    "parsed {plan.root.kind}"
+}
+
+fn batch_texts(batches: mssql.Batch[]) -> str[] {
+    var texts: str[] = []
+    for batch in batches {
+        texts.push(batch.text)
+    }
+    texts
+}
+
+fn script_batches() -> mssql.Batch[] {
+    [mssql.Batch { text: "SELECT 1", line: 4, repeat: 1 }]
+}
+
+fn test_estimated_showplans_become_trees_with_objects_and_costs(t: *testing.T) {
+    let plan = parsed_showplan(t, [estimated_showplan])
+    t.is_false(plan.analyzed)
+    t.equal(plan.planning, some(2.0))
+    t.equal(plan.root.kind, "Sort")
+    let join = plan.root.children[0]
+    t.equal(join.kind, "Hash Match")
+    t.equal(join.detail, "Inner Join")
+    t.equal(join.children[0].detail, "on dbo.Customers c using PK_Customers")
+    t.equal(join.children[1].detail, "on dbo.Orders o")
+    t.close_to(plan.root.exclusive_cost, 0.2, 0.000000001)
+}
+
+fn test_actual_showplans_carry_rows_executions_and_times(t: *testing.T) {
+    let plan = parsed_showplan(t, [actual_showplan])
+    t.is_true(plan.analyzed)
+    t.equal(plan.execution, some(7.0))
+    let seek = plan.root.children[0]
+    t.equal(seek.actual_rows, some(12.0))
+    t.equal(seek.loops, 12.0)
+    t.equal(seek.inclusive, some(2.0))
+    t.equal(plan.root.exclusive, some(4.0))
+}
+
+fn test_several_statements_gather_under_one_batch_and_an_empty_plan_is_reported(t: *testing.T) {
+    let plan = parsed_showplan(t, [estimated_showplan, estimated_showplan])
+    t.equal(plan.root.kind, "Batch")
+    t.equal(plan.root.children.len, 2)
+    t.equal(showplan_refusal([]), "The server returned no plan for this statement")
+}
+
+fn test_plans_wrap_the_script_in_its_own_setting_batches(t: *testing.T) {
+    t.equal_slice(batch_texts(showplan_wrap(script_batches(), some(false), 4)), ["SET SHOWPLAN_XML ON", "SELECT 1", "SET SHOWPLAN_XML OFF"])
+    t.equal_slice(batch_texts(showplan_wrap(script_batches(), some(true), 4)), ["SET STATISTICS XML ON", "SELECT 1", "SET STATISTICS XML OFF"])
+    let unchanged: bool? = none
+    t.equal_slice(batch_texts(showplan_wrap(script_batches(), unchanged, 4)), ["SELECT 1"])
+}

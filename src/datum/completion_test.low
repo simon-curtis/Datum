@@ -1,0 +1,1111 @@
+import app
+import complete
+import core
+import pg
+import profiles
+import sql
+import std/testing
+import std/text
+import std/ui
+import std/ui/platform
+
+fn completion_target(id: str, kind: profiles.Kind, database: str?) -> Target {
+    Target { id, label: id, kind, database }
+}
+
+fn completion_node(database: str, schema: str, name: str) -> core.Node {
+    core.new_node(core.Path.Object(database, core.Folder.Tables, schema, name), none)
+}
+
+fn completion_targeted(target: Target) -> Shell {
+    let s = editing("")
+    with_tabs(s, tabs_targeted(s.tabs, target))
+}
+
+fn completion_known_of(s: Shell) -> complete.Known {
+    completion_known(s, s.tabs.items[0])
+}
+
+fn test_completion_keys_name_the_connection_and_the_database(t: *testing.T) {
+    t.equal(completion_key(completion_target("server:a", profiles.Kind.SqlServer, some("shop"))), "server:a|shop")
+    t.equal(completion_key(completion_target("server:a", profiles.Kind.SqlServer, none)), "server:a|")
+    t.equal(completion_tab_key(7), "7")
+}
+
+fn test_completion_of_a_tab_without_a_target_holds_only_its_script_and_session(t: *testing.T) {
+    var s = editing("")
+    s = completion_script_answered_in(s, 1, [complete.Defined { table: "#Work", columns: [complete.Column { name: "Id" }] }], 4)
+    s = completion_session_answered_in(s, 1, "", "#Work", some([complete.Column { name: "Id" }]))
+    let known = completion_known_of(s)
+    t.is_true(known.objects == none)
+    t.is_false(known.linked)
+    t.equal(known.defined.len, 1)
+    t.equal(known.session.len, 1)
+    t.equal(known.dialect, sql.Dialect.TSql)
+}
+
+fn test_completion_answers_are_kept_by_connection_and_database(t: *testing.T) {
+    let target = completion_target("server:a", profiles.Kind.SqlServer, some("shop"))
+    var s = completion_targeted(target)
+    t.is_true(completion_known_of(s).objects == none)
+    t.is_true(completion_known_of(s).linked)
+    s = completion_names_answered_in(s, completion_key(target), [completion_node("shop", "dbo", "Class"), completion_node("shop", "lookup", "Status")])
+    let known = completion_known_of(s)
+    t.equal((known.objects ?? []).len, 2)
+    t.equal(known.database, "shop")
+    let elsewhere = completion_target("server:a", profiles.Kind.SqlServer, some("other"))
+    s = with_tabs(s, tabs_targeted(s.tabs, elsewhere))
+    let moved = completion_known_of(s)
+    t.is_true(moved.objects == none)
+    t.equal(moved.database, "other")
+    s = with_tabs(s, tabs_targeted(s.tabs, target))
+    t.equal((completion_known_of(s).objects ?? []).len, 2)
+}
+
+fn test_completion_database_is_the_one_the_objects_sit_in_before_the_one_the_target_names(t: *testing.T) {
+    let target = completion_target("server:a", profiles.Kind.SqlServer, none)
+    var s = completion_targeted(target)
+    t.equal(completion_known_of(s).database, "")
+    s = completion_names_answered_in(s, completion_key(target), [completion_node("master", "dbo", "T")])
+    t.equal(completion_known_of(s).database, "master")
+}
+
+fn test_completion_databases_keep_only_the_names_of_databases(t: *testing.T) {
+    let target = completion_target("server:a", profiles.Kind.SqlServer, some("shop"))
+    var s = completion_targeted(target)
+    let nodes = [core.new_node(core.Path.Database("Warehouse"), none), completion_node("shop", "dbo", "Class"), core.new_node(core.Path.Database("Identity"), none)]
+    s = completion_databases_answered_in(s, completion_key(target), nodes)
+    t.equal(text.join(completion_known_of(s).databases, ","), "Warehouse,Identity")
+}
+
+fn test_completion_other_databases_are_kept_by_lowercased_name_and_end_their_read(t: *testing.T) {
+    let target = completion_target("server:a", profiles.Kind.SqlServer, some("shop"))
+    var s = completion_targeted(target)
+    let key = completion_key(target)
+    let want = complete.Want.Objects("Warehouse")
+    let tab = s.tabs.items[0]
+    s = completion_loading_in(s, key, complete.want_key(want))
+    t.is_true(completion_want_waiting(s, tab, key, want))
+    s = completion_others_answered_in(s, key, "Warehouse", [completion_node("Warehouse", "dbo", "Aisle")])
+    t.equal(completion_known_of(s).others.len, 1)
+    t.equal((completion_known_of(s).others["warehouse"] ?? []).len, 1)
+    t.is_false(completion_want_waiting(s, tab, key, want))
+}
+
+fn test_completion_columns_are_kept_by_table_from_the_nodes_the_catalog_lists(t: *testing.T) {
+    let target = completion_target("server:a", profiles.Kind.SqlServer, some("shop"))
+    let path = core.Path.Object("shop", core.Folder.Tables, "dbo", "Class")
+    var s = completion_targeted(target)
+    let nodes = [core.new_node(core.Path.Column("shop", core.Folder.Tables, "dbo", "Class", "Grade"), some("int")), core.new_node(core.Path.Column("shop", core.Folder.Tables, "dbo", "Class", "Label"), none)]
+    s = completion_columns_answered_in(s, completion_key(target), path, nodes)
+    let held = completion_known_of(s).columns[complete.column_key(path)] ?? []
+    t.equal(held.len, 2)
+    t.equal(held[0].name, "Grade")
+    t.equal(held[0].detail, some("int"))
+    t.equal(held[1].detail, none)
+    t.equal(completion_known_of(s).columns.len, 1)
+}
+
+fn test_completion_session_columns_end_their_question_and_are_forgotten_together(t: *testing.T) {
+    var s = editing("")
+    let tab = s.tabs.items[0]
+    let want = complete.Want.Session("#Temp")
+    s = completion_asking_in(s, 1, "#Temp")
+    t.is_true(completion_want_waiting(s, tab, "", want))
+    s = completion_session_answered_in(s, 1, "", "#Temp", none)
+    t.equal(completion_known_of(s).session.len, 0)
+    t.is_false(completion_want_waiting(s, tab, "", want))
+    s = completion_session_answered_in(s, 1, "", "#Temp", some([complete.Column { name: "Id" }]))
+    t.equal((completion_known_of(s).session["#temp"] ?? []).len, 1)
+    s = completion_session_answered_in(s, 1, "", "@Seen", some([]))
+    t.equal(completion_known_of(s).session.len, 2)
+    s = completion_session_forgotten_in(s, 1)
+    t.equal(completion_known_of(s).session.len, 0)
+}
+
+fn test_completion_a_failed_read_ends_without_an_answer_and_is_not_asked_again_on_the_same_link(t: *testing.T) {
+    let engine = engine_new(fn(endpoint: profiles.Endpoint, link: *EngineLink) {}, fn(e: *Engine) {})
+    let failed = engine_link_new(engine, "server:a", "a")
+    let other = engine_link_new(engine, "server:a", "a")
+    let target = completion_target("server:a", profiles.Kind.SqlServer, some("shop"))
+    let key = completion_key(target)
+    var s = completion_targeted(target)
+    let tab = s.tabs.items[0]
+    s = completion_loading_in(s, key, completion_names_load)
+    t.is_true(completion_names_waiting(s, tab))
+    s = completion_read_failed_in(s, key, completion_names_load, failed)
+    let entry = s.completion.entries[key] ?? CompletionEntry {}
+    t.is_false(completion_names_waiting(s, tab))
+    t.is_true(completion_known_of(s).objects == none)
+    t.is_false(completion_read_due(entry, completion_names_load, failed))
+    t.is_true(completion_read_due(entry, completion_names_load, other))
+    s = completion_loading_in(s, key, completion_names_load)
+    t.is_false(completion_read_due(s.completion.entries[key] ?? CompletionEntry {}, completion_names_load, other))
+    engine_link_close(failed)
+    engine_link_close(other)
+}
+
+fn test_completion_scripts_changed_only_when_the_tables_they_define_differ_from_those_kept(t: *testing.T) {
+    var s = editing("")
+    let work = [complete.Defined { table: "#Work", columns: [complete.Column { name: "Id" }] }]
+    s = completion_script_answered_in(s, 1, work, 1)
+    t.is_false(completion_script_changed(s, 1, work))
+    t.is_true(completion_script_changed(s, 1, []))
+    t.is_true(completion_script_changed(s, 1, [complete.Defined { table: "#Work", columns: [complete.Column { name: "Id" }, complete.Column { name: "Name" }] }]))
+    t.is_true(completion_script_changed(s, 1, [complete.Defined { table: "#Other", columns: [complete.Column { name: "Id" }] }]))
+}
+
+fn test_completion_a_session_is_not_forgotten_for_a_tab_that_has_closed(t: *testing.T) {
+    var s = editing("")
+    let before = s.completion.tabs.len
+    s = completion_session_forgotten_in(s, 9)
+    t.equal(s.completion.tabs.len, before)
+}
+
+fn test_completion_script_tables_replace_those_read_before_and_mark_their_revision(t: *testing.T) {
+    var s = editing("")
+    s = completion_script_answered_in(s, 1, [complete.Defined { table: "#A", columns: [] }], 3)
+    s = completion_script_answered_in(s, 1, [complete.Defined { table: "#B", columns: [] }, complete.Defined { table: "#C", columns: [] }], 5)
+    t.equal(completion_known_of(s).defined.len, 2)
+    let scanned = completion_tab_of(s.completion, 1)
+    t.is_true(completion_script_current(scanned.script, 5))
+    t.is_false(completion_script_current(scanned.script, 4))
+    t.is_false(scanned.script.scanning)
+    s = completion_session_forgotten_in(s, 1)
+    t.equal(completion_known_of(s).defined.len, 2)
+}
+
+fn completion_shown(r: Rig) -> CompletionPopup? {
+    completion_live(ui.get(r.state), ed_tab(r))
+}
+
+fn completion_opens(r: Rig) -> bool {
+    engine_eventually(r, fn() -> bool { completion_shown(r) != none })
+}
+
+fn completion_quiet(r: Rig) -> bool {
+    for _ in 0..4 {
+        shot(r)
+    }
+    completion_shown(r) == none
+}
+
+fn completion_popup_of(r: Rig) -> CompletionPopup {
+    completion_shown(r) ?? panic("no list is showing")
+}
+
+fn completion_labels(r: Rig) -> str[] {
+    var labels: str[] = []
+    for item in completion_popup_of(r).items {
+        labels.push(item.label)
+    }
+    labels
+}
+
+fn completion_offers(r: Rig, label: str) -> bool {
+    for item in completion_labels(r) {
+        if item == label {
+            return true
+        }
+    }
+    false
+}
+
+fn completion_typed_open(typed: str) -> Rig {
+    let r = commands_open("")
+    ed_type(r, typed)
+    r
+}
+
+fn completion_ctrl_space(r: Rig) {
+    ed_ctrl(r, " ")
+}
+
+fn completion_row_click(r: Rig, index: i64) {
+    let place = ui.bounds_of(r.cx, "completion-1-{index}") ?? panic("the list shows no row {index}")
+    click(r, place.x + place.width / 2.0, place.y + place.height / 2.0)
+    shot(r)
+}
+
+fn test_completion_two_letters_of_a_keyword_open_the_list_and_one_does_not(t: *testing.T) {
+    let r = completion_typed_open("s")
+    t.is_true(completion_quiet(r))
+    ed_type(r, "e")
+    t.is_true(completion_opens(r))
+    t.is_true(completion_offers(r, "SELECT"))
+    t.equal(completion_popup_of(r).selected, 0)
+}
+
+fn test_completion_control_space_opens_the_list_and_inserts_nothing(t: *testing.T) {
+    let r = commands_open("")
+    completion_ctrl_space(r)
+    t.is_true(completion_opens(r))
+    t.equal(ed_body(r), "")
+    t.is_true(completion_popup_of(r).items.len > 10)
+    t.is_true(ui.bounds_of(r.cx, "completion-1") != none)
+}
+
+fn test_completion_control_space_over_a_word_nothing_matches_says_no_suggestions(t: *testing.T) {
+    let r = completion_typed_open("zzzzzz")
+    t.is_true(completion_quiet(r))
+    completion_ctrl_space(r)
+    t.is_true(completion_opens(r))
+    t.equal(completion_popup_of(r).items.len, 0)
+    t.is_true(ui.bounds_of(r.cx, "completion-1") != none)
+    t.is_true(ui.bounds_of(r.cx, "completion-1-list") == none)
+    t.equal(ed_body(r), "zzzzzz")
+}
+
+fn test_completion_a_space_or_punctuation_closes_the_list(t: *testing.T) {
+    let r = completion_typed_open("se")
+    t.is_true(completion_opens(r))
+    ed_type(r, " ")
+    t.is_true(completion_quiet(r))
+    ed_type(r, "se")
+    t.is_true(completion_opens(r))
+    ed_type(r, "(")
+    t.is_true(completion_quiet(r))
+}
+
+fn test_completion_backspace_lists_again_and_closes_below_two_letters(t: *testing.T) {
+    let r = completion_typed_open("sel")
+    t.is_true(completion_opens(r))
+    ed_press(r, platform.NamedKey.Backspace)
+    t.is_true(completion_opens(r))
+    t.equal(ed_body(r), "se")
+    t.is_true(completion_offers(r, "SELECT"))
+    ed_press(r, platform.NamedKey.Backspace)
+    t.is_true(completion_quiet(r))
+    t.equal(ed_body(r), "s")
+}
+
+fn test_completion_up_down_and_pages_move_the_chosen_row_and_stop_at_the_ends(t: *testing.T) {
+    let r = commands_open("one\r\ntwo\r\nthree")
+    ed_put(r, 0, 0)
+    completion_ctrl_space(r)
+    t.is_true(completion_opens(r))
+    let count = completion_popup_of(r).items.len
+    ed_press(r, platform.NamedKey.Up)
+    t.equal(completion_popup_of(r).selected, 0)
+    ed_press(r, platform.NamedKey.Down)
+    t.equal(completion_popup_of(r).selected, 1)
+    ed_press(r, platform.NamedKey.Down)
+    ed_press(r, platform.NamedKey.Up)
+    t.equal(completion_popup_of(r).selected, 1)
+    ed_press(r, platform.NamedKey.PageDown)
+    t.equal(completion_popup_of(r).selected, 11)
+    ed_press(r, platform.NamedKey.PageUp)
+    t.equal(completion_popup_of(r).selected, 1)
+    for _ in 0..count / 10 + 2 {
+        ed_press(r, platform.NamedKey.PageDown)
+    }
+    t.equal(completion_popup_of(r).selected, count - 1)
+    ed_press(r, platform.NamedKey.Down)
+    t.equal(completion_popup_of(r).selected, count - 1)
+    t.equal(ed_caret(r).line, 0)
+}
+
+fn test_completion_up_and_down_move_the_caret_when_no_list_is_showing(t: *testing.T) {
+    let r = commands_open("one\r\ntwo\r\nthree")
+    ed_press(r, platform.NamedKey.Down)
+    t.equal(ed_caret(r).line, 1)
+    ed_press(r, platform.NamedKey.Down)
+    ed_press(r, platform.NamedKey.Up)
+    t.equal(ed_caret(r).line, 1)
+}
+
+fn test_completion_enter_replaces_the_typed_word_and_breaks_no_line(t: *testing.T) {
+    let r = completion_typed_open("sel")
+    t.is_true(completion_opens(r))
+    ed_press(r, platform.NamedKey.Enter)
+    t.equal(ed_body(r), "SELECT")
+    t.is_true(completion_quiet(r))
+    t.equal(ed_caret(r).column, 6)
+}
+
+fn test_completion_tab_replaces_the_typed_word_and_adds_no_indent(t: *testing.T) {
+    let r = completion_typed_open("sel")
+    t.is_true(completion_opens(r))
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(ed_body(r), "SELECT")
+}
+
+fn test_completion_enter_with_no_list_breaks_the_line(t: *testing.T) {
+    let r = completion_typed_open("s")
+    ed_press(r, platform.NamedKey.Enter)
+    t.equal(ed_body(r), "s\r\n")
+}
+
+fn test_completion_the_chosen_row_is_the_one_enter_takes(t: *testing.T) {
+    let r = completion_typed_open("se")
+    t.is_true(completion_opens(r))
+    ed_press(r, platform.NamedKey.Down)
+    let want = completion_labels(r)[1]
+    ed_press(r, platform.NamedKey.Enter)
+    t.equal(ed_body(r), want)
+}
+
+fn test_completion_undo_takes_back_an_accepted_item(t: *testing.T) {
+    let r = completion_typed_open("sel")
+    t.is_true(completion_opens(r))
+    ed_press(r, platform.NamedKey.Enter)
+    t.equal(ed_body(r), "SELECT")
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "sel")
+    t.is_true(completion_quiet(r))
+}
+
+fn test_completion_escape_closes_the_list_and_leaves_the_text(t: *testing.T) {
+    let r = completion_typed_open("sel")
+    t.is_true(completion_opens(r))
+    ed_press(r, platform.NamedKey.Escape)
+    t.is_true(completion_quiet(r))
+    t.equal(ed_body(r), "sel")
+}
+
+fn test_completion_escape_with_no_list_still_closes_the_editor_menu(t: *testing.T) {
+    let r = commands_open("select 1")
+    text_menu_right_click(r)
+    t.is_true(text_menu_shown(r))
+    ed_press(r, platform.NamedKey.Escape)
+    t.is_false(text_menu_shown(r))
+}
+
+fn test_completion_moving_the_caret_closes_the_list(t: *testing.T) {
+    let r = completion_typed_open("sel")
+    t.is_true(completion_opens(r))
+    ed_press(r, platform.NamedKey.Left)
+    t.is_true(completion_quiet(r))
+    ed_press(r, platform.NamedKey.Right)
+    t.is_true(completion_quiet(r))
+}
+
+fn test_completion_placing_the_caret_elsewhere_closes_the_list(t: *testing.T) {
+    let r = completion_typed_open("sel")
+    t.is_true(completion_opens(r))
+    ed_put(r, 0, 1)
+    t.is_true(completion_quiet(r))
+}
+
+fn test_completion_pressing_the_text_closes_the_list_for_good(t: *testing.T) {
+    let r = completion_typed_open("sel")
+    t.is_true(completion_opens(r))
+    let place = ui.bounds_of(r.cx, editor_key(1)) ?? panic("the editor is not drawn")
+    click(r, place.x + place.width / 2.0, place.y + place.height / 2.0)
+    shot(r)
+    ed_put(r, 0, 3)
+    t.is_true(completion_quiet(r))
+    t.is_true(ui.get(r.state).completion.popup == none)
+}
+
+fn test_completion_a_pressed_row_is_accepted_and_the_editor_keeps_focus(t: *testing.T) {
+    let r = completion_typed_open("se")
+    t.is_true(completion_opens(r))
+    let want = completion_labels(r)[1]
+    completion_row_click(r, 1)
+    t.equal(ed_body(r), want)
+    t.is_true(completion_quiet(r))
+    t.equal(ui.focused(r.cx), editor_key(1))
+}
+
+fn test_completion_a_temporary_table_the_script_creates_is_offered(t: *testing.T) {
+    let r = commands_open("create table #Work (Id int, Name varchar(10));\r\nselect ")
+    ed_put(r, 1, 7)
+    ed_type(r, "#W")
+    t.is_true(completion_opens(r))
+    t.is_true(completion_offers(r, "#Work"))
+    ed_press(r, platform.NamedKey.Enter)
+    t.equal(tab_line_text(ed_tab(r), 1), "select #Work")
+}
+
+fn completion_script_settled(r: Rig) -> bool {
+    let held = completion_tab_of(ui.get(r.state).completion, 1)
+    !held.script.scanning && completion_script_current(held.script, ed_tab(r).revision)
+}
+
+fn test_completion_a_scan_that_finds_the_same_tables_does_not_list_again_and_one_that_finds_others_does(t: *testing.T) {
+    let r = commands_open("create table #Work (Id int);\r\nselect ")
+    ed_put(r, 1, 7)
+    ed_type(r, "#W")
+    t.is_true(completion_opens(r))
+    t.is_true(engine_eventually(r, fn() -> bool { completion_script_settled(r) && completion_offers(r, "#Work") }))
+    let revision = ed_tab(r).revision
+    let defined = completion_known_of(ui.get(r.state)).defined
+    ui.update(r.state, fn(s: Shell) -> Shell {
+        var popup = s.completion.popup ?? panic("no list is open")
+        popup.items = [popup.items[0]]
+        completion_listed_in(s, some(popup), none)
+    })
+    t.equal(completion_labels(r).len, 1)
+    completion_script_read(r.state, 1, revision, defined)
+    shot(r)
+    t.equal(completion_labels(r).len, 1)
+    let more = [defined[0], complete.Defined { table: "#Wip", columns: [] }]
+    completion_script_read(r.state, 1, revision, more)
+    shot(r)
+    t.is_true(completion_offers(r, "#Wip"))
+    t.is_true(completion_labels(r).len > 1)
+}
+
+fn test_completion_an_alias_followed_by_a_dot_lists_the_columns_of_a_script_table(t: *testing.T) {
+    let r = commands_open("create table #Work (Id int, Name varchar(10));\r\nselect w from #Work w")
+    ed_put(r, 1, 8)
+    ed_type(r, ".")
+    t.is_true(completion_opens(r))
+    t.equal(text.join(completion_labels(r), ","), "Id,Name")
+    ed_type(r, "na")
+    t.is_true(engine_eventually(r, fn() -> bool { completion_shown(r) != none && completion_labels(r).len == 1 }))
+    ed_press(r, platform.NamedKey.Enter)
+    t.equal(tab_line_text(ed_tab(r), 1), "select w.Name from #Work w")
+}
+
+fn test_completion_list_sits_below_the_caret(t: *testing.T) {
+    let r = completion_typed_open("se")
+    t.is_true(completion_opens(r))
+    shot(r)
+    let caret = ui.text_input(r.cx) ?? panic("the editor shows no caret")
+    let panel = ui.bounds_of(r.cx, "completion-1") ?? panic("the list is not drawn")
+    t.is_true(ed_within(panel.x, f32(caret.x)))
+    t.is_true(ed_within(panel.y, f32(caret.y + caret.height)))
+}
+
+fn test_completion_the_list_closes_when_the_editor_loses_focus_and_stays_shut_when_it_is_back(t: *testing.T) {
+    let r = completion_typed_open("sel")
+    t.is_true(completion_opens(r))
+    t.is_true(ui.bounds_of(r.cx, "completion-1") != none)
+    ed_ctrl(r, "f")
+    t.is_true(ui.focused(r.cx) != editor_key(1))
+    shot(r)
+    t.is_true(ui.get(r.state).completion.popup == none)
+    t.is_true(ui.bounds_of(r.cx, "completion-1") == none)
+    ui.set_focus(r.cx, editor_key(1))
+    shot(r)
+    t.is_true(completion_quiet(r))
+    t.is_true(ui.bounds_of(r.cx, "completion-1") == none)
+}
+
+fn test_completion_is_in_the_palette_with_control_space(t: *testing.T) {
+    let r = commands_open("select 1")
+    let commands = palette_commands(r.state, ui.get(r.state))
+    t.equal(palette_chord_for(commands, "Edit: Complete"), "Ctrl+Space")
+}
+
+fn completion_sql_target(database: str) -> Target {
+    completion_target("server:a", profiles.Kind.SqlServer, some(database))
+}
+
+fn completion_open_with(body: str, target: Target) -> Rig {
+    let r = commands_open(body)
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, tabs_targeted(s.tabs, target)) })
+    shot(r)
+    r
+}
+
+fn completion_open_on(target: Target) -> Rig {
+    completion_open_with("", target)
+}
+
+const completion_unreachable: str = "postgres://nobody@127.0.0.1:1/none"
+
+struct CompletionHeld {
+    r: Rig
+    link: *EngineLink
+    gate: chan[bool]
+}
+
+fn completion_pg_target() -> Target {
+    completion_target("one", profiles.Kind.Postgres, some("sales"))
+}
+
+fn completion_link_started(r: Rig, target: Target) -> *EngineLink {
+    let engine = ui.get(r.state).host.engine ?? panic("the rig has no engine")
+    let database = target.database ?? ""
+    let endpoint = profiles.Endpoint.Postgres(pg.target_new(completion_unreachable), database)
+    let source = engine_link_source(target.id, target.kind, database)
+    engine_link_for_endpoint(engine, engine_tab_key(1), source, endpoint)
+}
+
+fn completion_engine_rig(body: str, target: Target, serve: fn(profiles.Endpoint, *EngineLink)) -> Rig {
+    let r = commands_open(body)
+    engine_attach_serving(r.state, ui.handle(r.cx), serve)
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, tabs_targeted(s.tabs, target)) })
+    shot(r)
+    r
+}
+
+fn completion_held_rig(body: str, target: Target) -> CompletionHeld {
+    let gate = chan[bool](8)
+    let starts = chan[bool](8)
+    let r = completion_engine_rig(body, target, tree_gated_serve(gate, starts))
+    let link = completion_link_started(r, target)
+    CompletionHeld { r, link, gate }
+}
+
+fn completion_names_waiting(s: Shell, tab: Tab) -> bool {
+    let target = tab.target ?? return false
+    let entry = s.completion.entries[completion_key(target)] ?? CompletionEntry {}
+    entry.objects == none && (entry.loading[completion_names_load] ?? false)
+}
+
+fn completion_names_asked(r: Rig) {
+    completion_names_loaded(r.state, ed_tab(r))
+}
+
+fn completion_names_pending(r: Rig) -> bool {
+    completion_names_waiting(ui.get(r.state), ed_tab(r))
+}
+
+fn completion_want_pending(r: Rig, want: complete.Want) -> bool {
+    let tab = ed_tab(r)
+    let target = tab.target ?? panic("the tab has no target")
+    completion_want_waiting(ui.get(r.state), tab, completion_key(target), want)
+}
+
+fn completion_want_asked(r: Rig, want: complete.Want) {
+    completion_wants_sent(r.state, ed_tab(r), [want])
+}
+
+fn test_completion_a_failed_names_read_is_not_kept_and_is_asked_again_only_on_another_session(t: *testing.T) {
+    let target = completion_pg_target()
+    let held = completion_held_rig("", target)
+    let r = held.r
+    let engine = ui.get(r.state).host.engine ?? panic("the rig has no engine")
+    held.gate <- true
+    completion_names_asked(r)
+    t.is_true(completion_names_pending(r))
+    t.is_true(engine_eventually(r, fn() -> bool { !completion_names_pending(r) }))
+    t.is_true(completion_known_of(ui.get(r.state)).objects == none)
+    completion_names_asked(r)
+    t.is_false(completion_names_pending(r))
+    engine_link_close(held.link)
+    completion_names_asked(r)
+    t.is_false(completion_names_pending(r))
+    t.is_true(engine_link_find(engine, engine_tab_key(1)) == some(held.link))
+    held.gate <- true
+    let again = completion_link_started(r, target)
+    t.is_true(again != held.link)
+    completion_names_asked(r)
+    t.is_true(completion_names_pending(r))
+    t.is_true(engine_eventually(r, fn() -> bool { !completion_names_pending(r) }))
+    t.is_true(completion_known_of(ui.get(r.state)).objects == none)
+    engine_link_close(again)
+}
+
+fn test_completion_a_failed_columns_read_is_not_kept_and_is_asked_again_only_on_another_session(t: *testing.T) {
+    let target = completion_pg_target()
+    let held = completion_held_rig("", target)
+    let r = held.r
+    let path = core.Path.Object("sales", core.Folder.Tables, "dbo", "Class")
+    let want = complete.Want.Columns(path)
+    held.gate <- true
+    completion_want_asked(r, want)
+    t.is_true(completion_want_pending(r, want))
+    t.is_true(engine_eventually(r, fn() -> bool { !completion_want_pending(r, want) }))
+    t.equal(completion_known_of(ui.get(r.state)).columns.len, 0)
+    completion_want_asked(r, want)
+    t.is_false(completion_want_pending(r, want))
+    engine_link_close(held.link)
+    held.gate <- true
+    let again = completion_link_started(r, target)
+    completion_want_asked(r, want)
+    t.is_true(completion_want_pending(r, want))
+    t.is_true(engine_eventually(r, fn() -> bool { !completion_want_pending(r, want) }))
+    t.equal(completion_known_of(ui.get(r.state)).columns.len, 0)
+    engine_link_close(again)
+}
+
+fn test_completion_a_lookup_that_is_answered_keeps_its_nodes_and_runs_what_follows(t: *testing.T) {
+    let target = completion_pg_target()
+    let held = completion_held_rig("", target)
+    let r = held.r
+    held.gate <- true
+    let key = completion_key(target)
+    let done = chan[bool](1)
+    let kept = fn(s: Shell, nodes: core.Node[]) -> Shell { completion_names_answered_in(s, key, nodes) }
+    let then = fn(state: ui.Signal[Shell]) { done <- true }
+    let lookup = EngineLookup.Children(core.Path.Database("sales"))
+    completion_lookup_job(ui.handle(r.cx), r.state, held.link, lookup, key, completion_names_load, kept, then)
+    t.is_true(engine_eventually(r, fn() -> bool { completion_known_of(ui.get(r.state)).objects != none }))
+    t.is_true((completion_known_of(ui.get(r.state)).objects ?? []).len > 0)
+    t.equal(<-done, some(true))
+    engine_link_close(held.link)
+}
+
+fn completion_serving_columns(read: fn(str) -> core.Answer[core.TemporaryColumn[]]) -> fn(profiles.Endpoint, *EngineLink) {
+    fn(endpoint: profiles.Endpoint, link: *EngineLink) {
+        engine_link_routed(link, endpoint)
+        engine_link_columns(link, EngineColumns { read })
+        engine_link_opened(link)
+        for job in engine_link_jobs(link) {
+            engine_lost(job.output, engine_closed_reason)
+        }
+    }
+}
+
+fn completion_session_rig(read: fn(str) -> core.Answer[core.TemporaryColumn[]], target: Target) -> CompletionHeld {
+    let r = completion_engine_rig("", target, completion_serving_columns(read))
+    let link = completion_link_started(r, target)
+    CompletionHeld { r, link, gate: chan[bool](1) }
+}
+
+fn test_completion_a_session_that_answers_keeps_the_columns_of_its_table(t: *testing.T) {
+    let target = completion_pg_target()
+    let read = fn(table: str) -> core.Answer[core.TemporaryColumn[]] {
+        core.answered([core.TemporaryColumn { name: "Id", kind: "int" }])
+    }
+    let held = completion_session_rig(read, target)
+    let r = held.r
+    let want = complete.Want.Session("#Work")
+    completion_want_asked(r, want)
+    t.is_true(completion_want_pending(r, want))
+    t.is_true(engine_eventually(r, fn() -> bool { !completion_want_pending(r, want) }))
+    let known = completion_known_of(ui.get(r.state))
+    let columns = known.session["#work"] ?? []
+    t.equal(columns.len, 1)
+    t.equal(columns[0].name, "Id")
+    t.equal(columns[0].detail, some("int"))
+    engine_link_close(held.link)
+}
+
+fn test_completion_a_session_that_cannot_answer_ends_the_question_and_is_asked_again(t: *testing.T) {
+    let target = completion_pg_target()
+    let read = fn(table: str) -> core.Answer[core.TemporaryColumn[]] {
+        core.unanswered_by[core.TemporaryColumn[]]("the session is busy")
+    }
+    let held = completion_session_rig(read, target)
+    let r = held.r
+    let want = complete.Want.Session("#Work")
+    completion_want_asked(r, want)
+    t.is_true(completion_want_pending(r, want))
+    t.is_true(engine_eventually(r, fn() -> bool { !completion_want_pending(r, want) }))
+    t.equal(completion_known_of(ui.get(r.state)).session.len, 0)
+    completion_want_asked(r, want)
+    t.is_true(completion_want_pending(r, want))
+    engine_link_close(held.link)
+}
+
+fn star_column(table: str, name: str) -> core.Node {
+    core.new_node(core.Path.Column("shop", core.Folder.Tables, "dbo", table, name), some("int"))
+}
+
+fn star_columns_arrive(r: Rig, target: Target, table: str, names: str[]) {
+    var nodes: core.Node[] = []
+    for name in names {
+        nodes.push(star_column(table, name))
+    }
+    let path = core.Path.Object("shop", core.Folder.Tables, "dbo", table)
+    ui.update(r.state, fn(s: Shell) -> Shell { completion_columns_answered_in(s, completion_key(target), path, nodes) })
+}
+
+fn star_open(body: str, line: i64, column: i64) -> Rig {
+    let target = completion_sql_target("shop")
+    let r = completion_open_with(body, target)
+    completion_names_arrive(r, target, [completion_node("shop", "dbo", "Class"), completion_node("shop", "dbo", "Status")])
+    star_columns_arrive(r, target, "Class", ["Id", "Name"])
+    star_columns_arrive(r, target, "Status", ["Code"])
+    ed_put(r, line, column)
+    r
+}
+
+fn star_lines(r: Rig) -> str {
+    var lines: str[] = []
+    for at in 0..ed_tab(r).lines.len {
+        lines.push(tab_line_text(ed_tab(r), at))
+    }
+    text.join(lines, "|")
+}
+
+fn test_completion_tab_after_a_star_expands_the_columns_one_to_a_line(t: *testing.T) {
+    let r = star_open("select *\r\nfrom Class", 0, 8)
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(star_lines(r), "select Id|     , Name|from Class")
+    t.equal(ed_caret(r).line, 1)
+    t.equal(ed_caret(r).column, 11)
+}
+
+fn test_completion_a_star_before_a_clause_on_its_line_moves_the_clause_below_at_the_select_indent(t: *testing.T) {
+    let r = star_open("select * from Class", 0, 8)
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(star_lines(r), "select Id|     , Name|from Class")
+    let indented = star_open("begin\r\n    select * from Class", 1, 12)
+    ed_press(indented, platform.NamedKey.Tab)
+    t.equal(star_lines(indented), "begin|    select Id|         , Name|    from Class")
+}
+
+fn test_completion_a_single_column_keeps_its_clause_on_the_line(t: *testing.T) {
+    let r = star_open("select * from Status", 0, 8)
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(star_lines(r), "select Code from Status")
+}
+
+fn test_completion_a_qualified_star_keeps_the_first_column_bare(t: *testing.T) {
+    let r = star_open("select c.* from Class c", 0, 10)
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(star_lines(r), "select c.Id|     , c.Name|from Class c")
+}
+
+fn test_completion_several_tables_prefix_each_column_with_its_alias_or_name(t: *testing.T) {
+    let r = star_open("select * from Class c join Status on 1 = 1", 0, 8)
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(star_lines(r), "select c.Id|     , c.Name|     , Status.Code|from Class c join Status on 1 = 1")
+}
+
+fn test_completion_columns_still_loading_say_listing_the_columns_and_expand_when_they_arrive(t: *testing.T) {
+    let target = completion_sql_target("shop")
+    let held = completion_held_rig("select *\r\nfrom Class", target)
+    let r = held.r
+    completion_names_arrive(r, target, [completion_node("shop", "dbo", "Class")])
+    ed_put(r, 0, 8)
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(star_lines(r), "select *|from Class")
+    t.equal(ed_tab(r).notice, some("Listing the columns…"))
+    t.is_true(ui.get(r.state).completion.star != none)
+    star_columns_arrive(r, target, "Class", ["Id", "Name"])
+    completion_answered(r.state)
+    shot(r)
+    t.equal(star_lines(r), "select Id|     , Name|from Class")
+    t.is_none(ed_tab(r).notice)
+    t.is_true(ui.get(r.state).completion.star == none)
+    engine_link_close(held.link)
+}
+
+fn test_completion_a_star_waiting_for_the_names_expands_when_they_arrive(t: *testing.T) {
+    let target = completion_sql_target("shop")
+    let held = completion_held_rig("select *\r\nfrom Class", target)
+    let r = held.r
+    ed_put(r, 0, 8)
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(ed_tab(r).notice, some("Listing the columns…"))
+    t.is_true(ui.get(r.state).completion.star != none)
+    star_columns_arrive(r, target, "Class", ["Id"])
+    completion_names_arrive(r, target, [completion_node("shop", "dbo", "Class")])
+    t.equal(star_lines(r), "select Id|from Class")
+    t.is_none(ed_tab(r).notice)
+    engine_link_close(held.link)
+}
+
+fn test_completion_a_star_whose_read_fails_is_given_up_and_clears_its_notice_on_its_own_tab(t: *testing.T) {
+    let target = completion_pg_target()
+    let held = completion_held_rig("select *\r\nfrom Class", target)
+    let r = held.r
+    ed_put(r, 0, 8)
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(ed_tab(r).notice, some("Listing the columns…"))
+    let opened = app.untitled_document("b.sql", "")
+    ui.update(r.state, fn(s: Shell) -> Shell {
+        let added = tabs_added(s.tabs, opened.document, "", some(target))
+        with_tabs(s, tabs_noticed(added, some("Saved")))
+    })
+    shot(r)
+    held.gate <- true
+    t.is_true(engine_eventually(r, fn() -> bool { ui.get(r.state).completion.star == none }))
+    let first = tabs_find(ui.get(r.state).tabs, 1) ?? panic("the first tab is gone")
+    let second = tabs_find(ui.get(r.state).tabs, 2) ?? panic("the second tab is gone")
+    t.is_none(first.notice)
+    t.equal(second.notice, some("Saved"))
+    t.equal(tab_line_text(first, 0), "select *")
+    engine_link_close(held.link)
+}
+
+fn test_completion_a_star_gives_up_without_touching_a_notice_that_is_not_its_own(t: *testing.T) {
+    let target = completion_pg_target()
+    let held = completion_held_rig("select *\r\nfrom Class", target)
+    let r = held.r
+    ed_put(r, 0, 8)
+    ed_press(r, platform.NamedKey.Tab)
+    t.is_true(ui.get(r.state).completion.star != none)
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, tabs_noticed(s.tabs, some("Saved"))) })
+    held.gate <- true
+    t.is_true(engine_eventually(r, fn() -> bool { ui.get(r.state).completion.star == none }))
+    t.equal(ed_tab(r).notice, some("Saved"))
+    engine_link_close(held.link)
+}
+
+fn test_completion_a_star_over_several_tables_one_of_which_is_missing_stays_pending_and_takes_the_tab(t: *testing.T) {
+    let target = completion_sql_target("shop")
+    let held = completion_held_rig("select * from Class c join Missing m on 1 = 1", target)
+    let r = held.r
+    completion_names_arrive(r, target, [completion_node("shop", "dbo", "Class")])
+    star_columns_arrive(r, target, "Class", ["Id", "Name"])
+    ed_put(r, 0, 8)
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(ed_tab(r).notice, some("Listing the columns…"))
+    t.is_true(ui.get(r.state).completion.star != none)
+    t.equal(star_lines(r), "select * from Class c join Missing m on 1 = 1")
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(ed_tab(r).notice, some("Listing the columns…"))
+    t.equal(star_lines(r), "select * from Class c join Missing m on 1 = 1")
+    engine_link_close(held.link)
+}
+
+fn test_completion_a_star_over_several_tables_waits_for_the_columns_of_the_one_not_yet_read(t: *testing.T) {
+    let target = completion_sql_target("shop")
+    let held = completion_held_rig("select *\r\nfrom Class c join Status s on 1 = 1", target)
+    let r = held.r
+    completion_names_arrive(r, target, [completion_node("shop", "dbo", "Class"), completion_node("shop", "dbo", "Status")])
+    star_columns_arrive(r, target, "Class", ["Id", "Name"])
+    ed_put(r, 0, 8)
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(star_lines(r), "select *|from Class c join Status s on 1 = 1")
+    t.equal(ed_tab(r).notice, some("Listing the columns…"))
+    t.is_true(ui.get(r.state).completion.star != none)
+    star_columns_arrive(r, target, "Status", ["Code"])
+    completion_answered(r.state)
+    shot(r)
+    t.equal(star_lines(r), "select c.Id|     , c.Name|     , s.Code|from Class c join Status s on 1 = 1")
+    t.is_none(ed_tab(r).notice)
+    t.is_true(ui.get(r.state).completion.star == none)
+    engine_link_close(held.link)
+}
+
+fn test_completion_a_star_nothing_can_read_indents_like_any_tab(t: *testing.T) {
+    let target = completion_sql_target("shop")
+    let r = completion_open_with("select *\r\nfrom Class", target)
+    ed_put(r, 0, 8)
+    ed_press(r, platform.NamedKey.Tab)
+    t.is_none(ed_tab(r).notice)
+    t.is_true(ui.get(r.state).completion.star == none)
+    t.equal(star_lines(r), "select *  |from Class")
+}
+
+fn test_completion_a_star_over_a_script_table_expands_without_a_connection(t: *testing.T) {
+    let r = commands_open("create table #Work (Id int, Name varchar(10));\r\nselect \r\nfrom #Work")
+    ed_put(r, 1, 7)
+    ed_type(r, "*")
+    t.is_true(engine_eventually(r, fn() -> bool { ui.bounds_of(r.cx, "star-hint") != none }))
+    ed_press(r, platform.NamedKey.Tab)
+    t.equal(star_lines(r), "create table #Work (Id int, Name varchar(10));|select Id|     , Name|from #Work")
+}
+
+fn test_completion_the_star_hint_names_the_tables_and_hides_while_the_list_is_open(t: *testing.T) {
+    let r = star_open("select \r\nfrom Class c join Status s on 1 = 1", 0, 7)
+    t.is_true(ui.bounds_of(r.cx, "star-hint") == none)
+    ed_type(r, "*")
+    t.is_true(engine_eventually(r, fn() -> bool { ui.bounds_of(r.cx, "star-hint") != none }))
+    t.equal(star_hint_tables(r), some("c, s"))
+    completion_ctrl_space(r)
+    t.is_true(completion_opens(r))
+    t.is_true(ui.bounds_of(r.cx, "star-hint") == none)
+    ed_press(r, platform.NamedKey.Escape)
+    ed_press(r, platform.NamedKey.Backspace)
+    t.is_true(ui.bounds_of(r.cx, "star-hint") == none)
+}
+
+fn star_hint_tables(r: Rig) -> str? {
+    let hint = ui.get(r.state).completion.hint ?? return none
+    hint.tables
+}
+
+fn star_hint_shown(r: Rig) -> bool {
+    ui.bounds_of(r.cx, "star-hint") != none
+}
+
+fn star_hint_quiet(r: Rig) -> bool {
+    for _ in 0..8 {
+        shot(r)
+    }
+    !star_hint_shown(r)
+}
+
+fn test_completion_a_star_that_stands_for_nothing_has_no_hint(t: *testing.T) {
+    let r = star_open("select 2 ", 0, 9)
+    ed_type(r, "*")
+    t.is_true(star_hint_quiet(r))
+    t.is_true(star_hint_tables(r) == none)
+}
+
+fn test_completion_the_star_hint_shows_wherever_the_caret_comes_to_stand_after_a_star(t: *testing.T) {
+    let r = star_open("select *\r\nfrom Class", 0, 0)
+    t.is_true(star_hint_quiet(r))
+    ed_put(r, 0, 8)
+    t.is_true(engine_eventually(r, fn() -> bool { star_hint_shown(r) }))
+    t.equal(star_hint_tables(r), some("Class"))
+    ed_put(r, 0, 3)
+    t.is_true(star_hint_quiet(r))
+    ed_put(r, 0, 8)
+    t.is_true(engine_eventually(r, fn() -> bool { star_hint_shown(r) }))
+    ed_press(r, platform.NamedKey.Left)
+    t.is_true(star_hint_quiet(r))
+    ed_press(r, platform.NamedKey.Right)
+    t.is_true(engine_eventually(r, fn() -> bool { star_hint_shown(r) }))
+}
+
+fn test_completion_undoing_a_deleted_star_brings_the_star_hint_back(t: *testing.T) {
+    let r = star_open("select *\r\nfrom Class", 0, 8)
+    t.is_true(engine_eventually(r, fn() -> bool { star_hint_shown(r) }))
+    ed_press(r, platform.NamedKey.Backspace)
+    t.equal(ed_body(r), "select \r\nfrom Class")
+    t.is_true(star_hint_quiet(r))
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "select *\r\nfrom Class")
+    t.is_true(engine_eventually(r, fn() -> bool { star_hint_shown(r) }))
+}
+
+fn completion_names_arrive(r: Rig, target: Target, nodes: core.Node[]) {
+    ui.update(r.state, fn(s: Shell) -> Shell { completion_names_answered_in(s, completion_key(target), nodes) })
+    completion_answered(r.state)
+    shot(r)
+}
+
+fn test_completion_catalog_objects_outside_the_default_schema_are_inserted_with_it(t: *testing.T) {
+    let target = completion_sql_target("shop")
+    let r = completion_open_on(target)
+    completion_names_arrive(r, target, [completion_node("shop", "dbo", "Class"), completion_node("shop", "lookup", "Status")])
+    ed_type(r, "Statu")
+    t.is_true(completion_opens(r))
+    t.is_true(completion_offers(r, "Status"))
+    ed_press(r, platform.NamedKey.Enter)
+    t.equal(ed_body(r), "lookup.Status")
+    ed_type(r, " ")
+    ed_type(r, "Clas")
+    t.is_true(completion_opens(r))
+    ed_press(r, platform.NamedKey.Enter)
+    t.equal(ed_body(r), "lookup.Status Class")
+}
+
+fn test_completion_names_arriving_later_open_the_list_for_a_word_that_waited_for_them(t: *testing.T) {
+    let target = completion_sql_target("shop")
+    let r = completion_open_on(target)
+    ed_type(r, "Class")
+    t.is_true(completion_quiet(r))
+    t.is_true(ui.get(r.state).completion.wanted != none)
+    completion_names_arrive(r, target, [completion_node("shop", "dbo", "Class")])
+    t.is_true(completion_opens(r))
+    t.is_true(completion_offers(r, "Class"))
+    t.is_true(ui.get(r.state).completion.wanted == none)
+}
+
+fn test_completion_names_arriving_later_refresh_the_list_that_is_open(t: *testing.T) {
+    let target = completion_sql_target("shop")
+    let r = completion_open_on(target)
+    ed_type(r, "se")
+    t.is_true(completion_opens(r))
+    t.is_false(completion_offers(r, "SessionLog"))
+    completion_names_arrive(r, target, [completion_node("shop", "dbo", "SessionLog")])
+    t.is_true(completion_opens(r))
+    t.is_true(completion_offers(r, "SessionLog"))
+    t.is_true(completion_offers(r, "SELECT"))
+}
+
+fn test_completion_an_empty_answer_from_the_catalog_leaves_the_list_its_keywords(t: *testing.T) {
+    let target = completion_sql_target("shop")
+    let r = completion_open_on(target)
+    completion_names_arrive(r, target, [])
+    ed_type(r, "se")
+    t.is_true(completion_opens(r))
+    t.is_true(completion_offers(r, "SELECT"))
+    t.is_true(completion_known_of(ui.get(r.state)).objects != none)
+}
+
+fn test_completion_another_database_uses_its_own_names_and_closes_the_list(t: *testing.T) {
+    let first = completion_sql_target("alpha_db")
+    let second = completion_sql_target("beta_db")
+    let r = completion_open_on(first)
+    completion_names_arrive(r, first, [completion_node("alpha_db", "dbo", "Qzxone")])
+    completion_names_arrive(r, second, [completion_node("beta_db", "dbo", "Qzxtwo")])
+    ed_type(r, "qzxn")
+    t.is_true(completion_opens(r))
+    t.is_true(completion_offers(r, "Qzxone"))
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, tabs_targeted(s.tabs, second)) })
+    t.is_true(completion_quiet(r))
+    ed_press(r, platform.NamedKey.Backspace)
+    t.is_true(completion_quiet(r))
+    ed_type(r, "n")
+    t.is_true(completion_quiet(r))
+    t.is_true(ui.get(r.state).completion.wanted != none)
+    for _ in 0..4 {
+        ed_press(r, platform.NamedKey.Backspace)
+    }
+    t.equal(ed_body(r), "")
+    ed_type(r, "qzxt")
+    t.is_true(completion_opens(r))
+    t.is_true(completion_offers(r, "Qzxtwo"))
+    t.is_false(completion_offers(r, "Qzxone"))
+}
+
+fn test_completion_another_connection_uses_its_own_names(t: *testing.T) {
+    let first = completion_target("server:a", profiles.Kind.SqlServer, some("shop"))
+    let second = completion_target("server:b", profiles.Kind.SqlServer, some("shop"))
+    let r = completion_open_on(second)
+    completion_names_arrive(r, first, [completion_node("shop", "dbo", "Qzxone")])
+    ed_type(r, "qzxo")
+    t.is_true(completion_quiet(r))
+    completion_names_arrive(r, second, [completion_node("shop", "dbo", "Qzxonely")])
+    t.is_true(completion_opens(r))
+    t.is_true(completion_offers(r, "Qzxonely"))
+    t.is_false(completion_offers(r, "Qzxone"))
+}
+
+fn test_completion_session_answers_for_another_connection_or_a_closed_tab_are_not_kept(t: *testing.T) {
+    let first = completion_sql_target("shop")
+    let second = completion_sql_target("other")
+    var s = completion_targeted(first)
+    s = completion_session_answered_in(s, 1, completion_key(first), "#W", some([complete.Column { name: "Id" }]))
+    t.equal(completion_known_of(s).session.len, 1)
+    s = with_tabs(s, tabs_targeted(s.tabs, second))
+    t.equal(completion_known_of(s).session.len, 0)
+    s = completion_session_answered_in(s, 1, completion_key(first), "#V", some([complete.Column { name: "Id" }]))
+    t.equal(completion_known_of(s).session.len, 0)
+    s = completion_session_answered_in(s, 1, completion_key(second), "#V", some([complete.Column { name: "Id" }]))
+    t.equal(completion_known_of(s).session.len, 1)
+    t.is_true(completion_known_of(s).session["#v"] != none)
+    let held = s.completion.tabs.len
+    s = completion_session_answered_in(s, 9, completion_key(second), "#X", some([]))
+    t.equal(s.completion.tabs.len, held)
+    s = completion_script_answered_in(s, 9, [complete.Defined { table: "#Gone", columns: [] }], 1)
+    t.equal(s.completion.tabs.len, held)
+}
+
+fn test_completion_a_finished_run_forgets_the_session_columns(t: *testing.T) {
+    let done = chan[bool](1)
+    let r = hosted(recording_runner(done), true)
+    let target = engine_target()
+    ui.update(r.state, fn(s: Shell) -> Shell { completion_session_answered_in(s, 1, completion_key(target), "#W", some([complete.Column { name: "Id" }])) })
+    t.equal(completion_known_of(ui.get(r.state)).session.len, 1)
+    press(r, "run")
+    <-done
+    t.is_true(settled(r))
+    t.is_true(engine_eventually(r, fn() -> bool { completion_known_of(ui.get(r.state)).session.len == 0 }))
+    core.release_output(active_tab(r).output)
+}
+
+fn test_completion_forgets_the_tabs_that_have_closed(t: *testing.T) {
+    var s = editing("")
+    let opened = app.untitled_document("p.sql", "")
+    s.tabs = tabs_added(s.tabs, opened.document, "", none)
+    s = completion_script_answered_in(s, 1, [complete.Defined { table: "#A", columns: [] }], 1)
+    s = completion_script_answered_in(s, 2, [complete.Defined { table: "#B", columns: [] }, complete.Defined { table: "#C", columns: [] }], 1)
+    t.equal(s.completion.tabs.len, 2)
+    s.tabs = tabs_closed(s.tabs, 1)
+    s = completion_tabs_pruned_in(s)
+    t.equal(s.completion.tabs.len, 1)
+    t.equal(completion_known_of(s).defined.len, 1)
+}
+
+fn test_completion_notes_what_is_being_read_by_entry_and_by_tab(t: *testing.T) {
+    let target = completion_sql_target("shop")
+    var s = completion_targeted(target)
+    let tab = s.tabs.items[0]
+    t.is_false(completion_names_waiting(s, tab))
+    s = completion_loading_in(s, completion_key(target), completion_names_load)
+    s = completion_asking_in(s, 1, "#Work")
+    t.is_true(completion_names_waiting(s, tab))
+    t.is_true(completion_known_of(s).objects == none)
+    t.is_true(completion_want_waiting(s, tab, completion_key(target), complete.Want.Session("#WORK")))
+    s = completion_names_answered_in(s, completion_key(target), [])
+    t.is_false(completion_names_waiting(s, tab))
+}
+
+fn test_completion_asks_only_a_session_on_the_connection_and_database_of_the_target(t: *testing.T) {
+    let engine = engine_new(fn(endpoint: profiles.Endpoint, link: *EngineLink) {}, fn(e: *Engine) {})
+    let target = completion_target("one", profiles.Kind.Postgres, some("sales"))
+    var s = completion_targeted(target)
+    s = with_host(s, Host { engine: some(engine) })
+    let tab = s.tabs.items[0]
+    let stale = engine_link_started(engine, engine_tab_key(tab.id), "one/other", fn(link: *EngineLink) {})
+    t.is_true(completion_link(s, tab, target) == none)
+    engine_link_close(stale)
+    let fresh = engine_link_started(engine, engine_tab_key(tab.id), "one/sales", fn(link: *EngineLink) {})
+    t.is_true(completion_link(s, tab, target) == some(fresh))
+    engine_link_close(fresh)
+}

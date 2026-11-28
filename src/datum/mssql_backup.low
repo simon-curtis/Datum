@@ -1,0 +1,409 @@
+import core
+import islands = std/ui/islands
+import mssql
+import std/text
+import std/ui
+import std/unicode
+
+pub const mssql_backup_window_width: i64 = 1240
+pub const mssql_backup_window_height: i64 = 800
+pub const mssql_backup_body_id: str = "mssql-backup-body"
+pub const mssql_backup_database_menu: i64 = 0
+pub const mssql_backup_device_menu: i64 = 1
+pub const mssql_backup_credential_menu: i64 = 2
+pub const mssql_backup_encryptor_menu: i64 = 3
+pub const mssql_backup_files_title: str = "Backup file on the server"
+pub const mssql_backup_unconnected: str = "the server is not connected"
+
+/// A line for the status of the Back up window and whether it reports a failure.
+pub struct MssqlBackupNote {
+    pub text: str
+    pub failed: bool
+}
+
+/// The state of one Back up window: the draft, the status line, the menus of its dropdowns, the server files card, and two tickets, one for what the server says about the window and one for what it says about the chosen database, so an older reply is dropped.
+pub struct MssqlBackupPane {
+    pub server: str
+    pub title: str
+    pub draft: ui.Signal[MssqlBackupDraft]
+    pub note: ui.Signal[MssqlBackupNote?]
+    pub menus: ui.Signal[islands.OpenMenu[]]
+    pub files: MssqlFiles
+    pub session: ui.Signal[i64]
+    pub ticket: ui.Signal[i64]
+}
+
+fn mssql_backup_no_menus() -> islands.OpenMenu[] {
+    []
+}
+
+fn mssql_backup_no_note() -> MssqlBackupNote? {
+    none
+}
+
+/// A pane for a backup of `database` on `server` with nothing read yet.
+pub fn mssql_backup_pane_made(cx: ui.Context, server: str, title: str, database: str) -> MssqlBackupPane {
+    MssqlBackupPane {
+        server
+        title
+        draft: ui.signal(cx, mssql_backup_draft(database))
+        note: ui.signal(cx, mssql_backup_no_note())
+        menus: ui.signal(cx, mssql_backup_no_menus())
+        files: mssql_files_made(cx, server)
+        session: ui.signal(cx, 0)
+        ticket: ui.signal(cx, 0)
+    }
+}
+
+pub fn mssql_backup_key(server: str, database: str) -> str {
+    "backup:{server}:{database}"
+}
+
+pub fn mssql_backup_window_title(database: str) -> str {
+    "Back up · {database}"
+}
+
+fn mssql_backup_noted(pane: MssqlBackupPane, text: str, failed: bool) {
+    ui.set(pane.note, some(MssqlBackupNote { text, failed }))
+}
+
+fn mssql_backup_edited(pane: MssqlBackupPane, change: fn(MssqlBackupDraft) -> MssqlBackupDraft) {
+    ui.update(pane.draft, change)
+}
+
+fn mssql_backup_cell(row: core.Cell[], index: i64) -> str {
+    if index >= row.len {
+        return ""
+    }
+    row[index].value ?? ""
+}
+
+fn mssql_backup_names(table: core.Table, column: i64) -> str[] {
+    var names: str[] = []
+    for row in table.rows {
+        let name = mssql_backup_cell(row, column)
+        if name != "" {
+            names.push(name)
+        }
+    }
+    names
+}
+
+fn mssql_backup_encryptors_read(table: core.Table) -> MssqlBackupEncryptor[] {
+    var found: MssqlBackupEncryptor[] = []
+    for row in table.rows {
+        let name = mssql_backup_cell(row, 1)
+        var encryptor = mssql.Encryptor.AsymmetricKey(name)
+        if mssql_backup_cell(row, 0) == "certificate" {
+            encryptor = mssql.Encryptor.Certificate(name)
+        }
+        found.push(MssqlBackupEncryptor { encryptor, expires: mssql_backup_cell(row, 2) })
+    }
+    found
+}
+
+fn mssql_backup_devices_read(table: core.Table) -> MssqlBackupDevice[] {
+    var found: MssqlBackupDevice[] = []
+    for row in table.rows {
+        found.push(MssqlBackupDevice { name: mssql_backup_cell(row, 0), kind: unicode.lower(mssql_backup_cell(row, 1)), physical: mssql_backup_cell(row, 2) })
+    }
+    found
+}
+
+fn mssql_backup_parts_read(table: core.Table) -> MssqlBackupPart[] {
+    var found: MssqlBackupPart[] = []
+    for row in table.rows {
+        let name = mssql_backup_cell(row, 1)
+        var piece = mssql.Piece.File(name)
+        if mssql_backup_cell(row, 0) == "G" {
+            piece = mssql.Piece.Filegroup(name)
+        }
+        found.push(MssqlBackupPart { piece, detail: mssql_backup_cell(row, 2), chosen: false })
+    }
+    found
+}
+
+fn mssql_backup_current(pane: MssqlBackupPane, stamp: i64) -> bool {
+    ui.get(pane.session) == stamp
+}
+
+fn mssql_backup_server_settled(pane: MssqlBackupPane, stamp: i64, answer: core.Answer[core.Table]) {
+    if !mssql_backup_current(pane, stamp) {
+        return
+    }
+    match answer.failure {
+        some(reason) => {
+            mssql_backup_noted(pane, "The server's settings could not be read: {reason}", true)
+            return
+        }
+        none => {}
+    }
+    let table = answer.value ?? return
+    let server = mssql.read_server(table)
+    mssql_backup_edited(pane, fn(draft: MssqlBackupDraft) -> MssqlBackupDraft { mssql_backup_with_server(draft, server) })
+}
+
+fn mssql_backup_databases_settled(pane: MssqlBackupPane, stamp: i64, answer: core.Answer[core.Table]) {
+    if !mssql_backup_current(pane, stamp) {
+        return
+    }
+    let table = answer.value ?? return
+    let names = mssql_backup_names(table, 0)
+    mssql_backup_edited(pane, fn(draft: MssqlBackupDraft) -> MssqlBackupDraft {
+        var next = draft
+        next.databases = names
+        next
+    })
+}
+
+fn mssql_backup_credentials_settled(pane: MssqlBackupPane, stamp: i64, answer: core.Answer[core.Table]) {
+    if !mssql_backup_current(pane, stamp) {
+        return
+    }
+    let table = answer.value ?? return
+    let names = mssql_backup_names(table, 0)
+    mssql_backup_edited(pane, fn(draft: MssqlBackupDraft) -> MssqlBackupDraft {
+        var next = draft
+        next.credentials = names
+        next
+    })
+}
+
+fn mssql_backup_encryptors_settled(pane: MssqlBackupPane, stamp: i64, answer: core.Answer[core.Table]) {
+    if !mssql_backup_current(pane, stamp) {
+        return
+    }
+    let table = answer.value ?? return
+    let found = mssql_backup_encryptors_read(table)
+    mssql_backup_edited(pane, fn(draft: MssqlBackupDraft) -> MssqlBackupDraft {
+        var next = draft
+        next.encryptors = found
+        next
+    })
+}
+
+fn mssql_backup_devices_settled(pane: MssqlBackupPane, stamp: i64, answer: core.Answer[core.Table]) {
+    if !mssql_backup_current(pane, stamp) {
+        return
+    }
+    let table = answer.value ?? return
+    let found = mssql_backup_devices_read(table)
+    mssql_backup_edited(pane, fn(draft: MssqlBackupDraft) -> MssqlBackupDraft {
+        var next = draft
+        next.devices = found
+        next
+    })
+}
+
+fn mssql_backup_facts_settled(pane: MssqlBackupPane, stamp: i64, database: str, answer: core.Answer[core.Table]) {
+    if ui.get(pane.ticket) != stamp {
+        return
+    }
+    match answer.failure {
+        some(reason) => {
+            mssql_backup_noted(pane, reason, true)
+            return
+        }
+        none => {}
+    }
+    let table = answer.value ?? return
+    let facts = mssql.read_database(table) ?? {
+        mssql_backup_noted(pane, "{database} was not found on the server", true)
+        return
+    }
+    mssql_backup_edited(pane, fn(draft: MssqlBackupDraft) -> MssqlBackupDraft { mssql_backup_with_facts(draft, facts) })
+}
+
+fn mssql_backup_parts_settled(pane: MssqlBackupPane, stamp: i64, answer: core.Answer[core.Table]) {
+    if ui.get(pane.ticket) != stamp {
+        return
+    }
+    let table = answer.value ?? return
+    let found = mssql_backup_parts_read(table)
+    mssql_backup_edited(pane, fn(draft: MssqlBackupDraft) -> MssqlBackupDraft { mssql_backup_with_parts(draft, found) })
+}
+
+fn mssql_backup_asked(state: ui.Signal[Shell], pane: MssqlBackupPane, stamp: i64, sql: str, settled: fn(i64, core.Answer[core.Table])) {
+    let work = fn(link: *EngineLink) -> core.Answer[core.Table] { engine_table(link, "", sql) }
+    let done = fn(answer: core.Answer[core.Table]) { settled(stamp, answer) }
+    if !tree_sql(state, pane.server, work, done) {
+        settled(stamp, core.unanswered_by[core.Table](mssql_backup_unconnected))
+    }
+}
+
+fn mssql_backup_devices_loaded(state: ui.Signal[Shell], pane: MssqlBackupPane) {
+    let settled = fn(stamp: i64, answer: core.Answer[core.Table]) { mssql_backup_devices_settled(pane, stamp, answer) }
+    mssql_backup_asked(state, pane, ui.get(pane.session), mssql.devices_query, settled)
+}
+
+fn mssql_backup_database_loaded(state: ui.Signal[Shell], pane: MssqlBackupPane) {
+    let database = ui.get(pane.draft).database
+    let stamp = ui.get(pane.ticket)
+    let facts = fn(at: i64, answer: core.Answer[core.Table]) { mssql_backup_facts_settled(pane, at, database, answer) }
+    let parts = fn(at: i64, answer: core.Answer[core.Table]) { mssql_backup_parts_settled(pane, at, answer) }
+    mssql_backup_asked(state, pane, stamp, mssql.database_summary_query(database), facts)
+    mssql_backup_asked(state, pane, stamp, mssql.files_and_filegroups(database), parts)
+}
+
+/// Reads the server's folders and version, its databases, credentials, certificates and keys and backup devices, and the chosen database's recovery model and files.
+pub fn mssql_backup_loaded(state: ui.Signal[Shell], pane: MssqlBackupPane) {
+    let stamp = ui.get(pane.session)
+    let server = fn(at: i64, answer: core.Answer[core.Table]) { mssql_backup_server_settled(pane, at, answer) }
+    let databases = fn(at: i64, answer: core.Answer[core.Table]) { mssql_backup_databases_settled(pane, at, answer) }
+    let credentials = fn(at: i64, answer: core.Answer[core.Table]) { mssql_backup_credentials_settled(pane, at, answer) }
+    let encryptors = fn(at: i64, answer: core.Answer[core.Table]) { mssql_backup_encryptors_settled(pane, at, answer) }
+    mssql_backup_asked(state, pane, stamp, mssql.server_query, server)
+    mssql_backup_asked(state, pane, stamp, mssql.databases_query, databases)
+    mssql_backup_asked(state, pane, stamp, mssql.credentials_query, credentials)
+    mssql_backup_asked(state, pane, stamp, mssql.encryptors_query, encryptors)
+    mssql_backup_devices_loaded(state, pane)
+    mssql_backup_database_loaded(state, pane)
+}
+
+/// Chooses another database to back up and reads its facts and files; replies for the one it left are dropped.
+pub fn mssql_backup_database_picked(state: ui.Signal[Shell], pane: MssqlBackupPane, database: str) {
+    ui.set(pane.ticket, ui.get(pane.ticket) + 1)
+    mssql_backup_edited(pane, fn(draft: MssqlBackupDraft) -> MssqlBackupDraft { mssql_backup_database_chosen(draft, database) })
+    mssql_backup_database_loaded(state, pane)
+}
+
+/// Chooses the kind of backup, or says why it cannot be chosen.
+pub fn mssql_backup_kind_picked(pane: MssqlBackupPane, kind: mssql.BackupKind) {
+    let refusal = mssql_backup_kind_refusal(ui.get(pane.draft), kind)
+    match refusal {
+        some(reason) => mssql_backup_noted(pane, reason, true)
+        none => mssql_backup_edited(pane, fn(draft: MssqlBackupDraft) -> MssqlBackupDraft { mssql_backup_kind_chosen(draft, kind) })
+    }
+}
+
+fn mssql_backup_start(pane: MssqlBackupPane) -> str {
+    let draft = ui.get(pane.draft)
+    if draft.media.len > 0 {
+        return mssql.medium_shown(draft.media[0])
+    }
+    mssql.default_file(draft.server.backup_path, draft.database, draft.kind)
+}
+
+/// Opens the server files card on the window of `cx`, starting at the first destination, and adds the file chosen as a disk destination.
+pub fn mssql_backup_browsed(state: ui.Signal[Shell], cx: ui.Context, look: islands.Theme, pane: MssqlBackupPane) {
+    let chosen = fn(path: str) {
+        mssql_backup_edited(pane, fn(draft: MssqlBackupDraft) -> MssqlBackupDraft { mssql_backup_medium_pushed(draft, mssql.Medium.Disk(path)) })
+    }
+    mssql_files_opened(state, cx, look, pane.files, MssqlFilesPurpose.File, mssql_backup_files_title, mssql_backup_start(pane), chosen)
+}
+
+fn mssql_backup_device_settled(state: ui.Signal[Shell], pane: MssqlBackupPane, stamp: i64, name: str, answer: core.Answer[core.Table]) {
+    if !mssql_backup_current(pane, stamp) {
+        return
+    }
+    match answer.failure {
+        some(reason) => {
+            mssql_backup_noted(pane, reason, true)
+            return
+        }
+        none => {}
+    }
+    mssql_backup_noted(pane, "Created the backup device {name}", false)
+    mssql_backup_edited(pane, fn(draft: MssqlBackupDraft) -> MssqlBackupDraft {
+        var next = mssql_backup_medium_pushed(draft, mssql.Medium.Device(name))
+        next.device_name = ""
+        next.device_path = ""
+        next
+    })
+    mssql_backup_devices_loaded(state, pane)
+}
+
+/// Creates the backup device named in the form, adds it as a destination and reads the devices again.
+pub fn mssql_backup_device_created(state: ui.Signal[Shell], pane: MssqlBackupPane) {
+    let draft = ui.get(pane.draft)
+    let name = text.trim(draft.device_name)
+    let physical = text.trim(draft.device_path)
+    if name == "" || physical == "" {
+        mssql_backup_noted(pane, mssql_backup_no_device, true)
+        return
+    }
+    let url = text.starts_with(physical, "http") || text.starts_with(physical, "s3:")
+    let settled = fn(stamp: i64, answer: core.Answer[core.Table]) { mssql_backup_device_settled(state, pane, stamp, name, answer) }
+    mssql_backup_asked(state, pane, ui.get(pane.session), mssql.add_device(name, physical, url), settled)
+}
+
+fn mssql_backup_job_of(pane: MssqlBackupPane, backup: mssql.Backup, title: str) -> MssqlJob {
+    MssqlJob { title, statements: mssql.backup_statements(backup), refresh: some(JobRefresh { server: pane.server, path: core.Path.Server }) }
+}
+
+/// Starts the backup as a job and closes `w`. A draft that describes no backup, a connection that cannot run one or a missing window host leaves the window open with the reason in its status.
+pub fn mssql_backup_run(state: ui.Signal[Shell], pane: MssqlBackupPane, window: ui.Window) {
+    let draft = ui.get(pane.draft)
+    let built = mssql_backup_built(draft)
+    let backup = built.backup ?? {
+        mssql_backup_noted(pane, built.problem ?? "", true)
+        return
+    }
+    let refused = mssql_job_started(state, pane.server, mssql_backup_job_of(pane, backup, mssql_backup_title(draft)))
+    match refused {
+        some(reason) => mssql_backup_noted(pane, reason, true)
+        none => ui.close_window(window)
+    }
+}
+
+/// Opens the backup's statements as a script in a new query tab of the main window.
+pub fn mssql_backup_scripted(state: ui.Signal[Shell], pane: MssqlBackupPane) {
+    let built = mssql_backup_built(ui.get(pane.draft))
+    let backup = built.backup ?? {
+        mssql_backup_noted(pane, built.problem ?? "", true)
+        return
+    }
+    if tree_link(ui.get(state), pane.server) == none {
+        mssql_backup_noted(pane, mssql_backup_unconnected, true)
+        return
+    }
+    match ui.get(state).chrome {
+        some(held) => ui.activate_window(ui.main_window(held.cx))
+        none => {}
+    }
+    tree_query_opened_with(state, pane.server, some("master"), mssql_backup_script(mssql.backup_statements(backup)), false)
+}
+
+fn mssql_backup_menus_of(cx: ui.Context) -> islands.OpenMenu[] {
+    [
+        islands.open_menu_below(cx, "mssql-backup-database-menu", "mssql-backup-database")
+        islands.open_menu_below(cx, "mssql-backup-device-menu", "mssql-backup-device")
+        islands.open_menu_below(cx, "mssql-backup-credential-menu", "mssql-backup-credential")
+        islands.open_menu_below(cx, "mssql-backup-encryptor-menu", "mssql-backup-encryptor")
+    ]
+}
+
+fn mssql_backup_closed(pane: MssqlBackupPane) -> fn() {
+    fn() {
+        ui.set(pane.session, ui.get(pane.session) + 1)
+        ui.set(pane.ticket, ui.get(pane.ticket) + 1)
+    }
+}
+
+/// Opens a window of its own for `pane` under `key`, with its menus made on the window and its body focused. Returns false when the window could not open.
+pub fn mssql_backup_window_opened(state: ui.Signal[Shell], key: str, pane: MssqlBackupPane) -> bool {
+    let opening = islands.ToolWindow { title: pane.title, width: mssql_backup_window_width, height: mssql_backup_window_height }
+    let window = tool_opened_closing(state, key, opening, mssql_backup_view(state, pane), mssql_backup_closed(pane)) ?? return false
+    let cx = ui.window_context(window)
+    ui.set(pane.menus, mssql_backup_menus_of(cx))
+    ui.set_focus(cx, mssql_backup_body_id)
+    true
+}
+
+/// Opens the Back up window of `database` on the connection `server`, or brings the one that is open forward, and reads what the server holds.
+pub fn mssql_backup_opened(state: ui.Signal[Shell], server: str, database: str) {
+    let shell = ui.get(state)
+    let key = mssql_backup_key(server, database)
+    match tool_shown(shell, key) {
+        some(window) => {
+            ui.activate_window(window)
+            return
+        }
+        none => {}
+    }
+    let cx = shell.host.context ?? return
+    let pane = mssql_backup_pane_made(cx, server, mssql_backup_window_title(database), database)
+    if mssql_backup_window_opened(state, key, pane) {
+        mssql_backup_loaded(state, pane)
+    }
+}

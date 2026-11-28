@@ -1,0 +1,116 @@
+import core
+import profiles
+import std/testing
+import std/ui
+import std/ui/platform
+
+const toggle_chord_wait: i64 = 1000
+
+fn results_running(body: str) -> Rig {
+    let r = rig(running_shell(body))
+    ui.update(r.state, fn(s: Shell) -> Shell { linked(r.cx, s) })
+    shot(r)
+    ui.set_focus(r.cx, editor_key(1))
+    shot(r)
+    r
+}
+
+fn results_open(body: str) -> Rig {
+    let r = results_running(body)
+    core.record(ed_tab(r).output, core.Entry.Finished(core.Outcome.Completed)) or {}
+    shot(r)
+    r
+}
+
+fn results_transaction_left_open(r: Rig) {
+    let tab = ed_tab(r)
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, tabs_transactions_counted(s.tabs, tab.id, tab.output, 2)) })
+    shot(r)
+}
+
+fn results_pane_height(r: Rig) -> f32 {
+    let bounds = ui.bounds_of(r.cx, "output") ?? return 0.0
+    bounds.height
+}
+
+fn results_editor_height(r: Rig) -> f32 {
+    let bounds = ui.bounds_of(r.cx, "editor") ?? panic("no editor")
+    bounds.height
+}
+
+fn results_lone_control_r(r: Rig) {
+    transform_character(r, "r", control())
+    ui.advance_clock(r.cx, toggle_chord_wait)
+    shot(r)
+}
+
+fn test_a_lone_control_r_hides_the_results_after_the_chord_wait_and_shows_them_again(t: *testing.T) {
+    let r = results_open("select 1")
+    let split = results_editor_height(r)
+    t.is_true(results_pane_height(r) > 0.0)
+    transform_character(r, "r", control())
+    t.is_true(results_pane_height(r) > 0.0)
+    ui.advance_clock(r.cx, toggle_chord_wait)
+    shot(r)
+    t.equal(results_pane_height(r), 0.0)
+    t.is_true(results_editor_height(r) > split)
+    results_lone_control_r(r)
+    t.is_true(results_pane_height(r) > 0.0)
+    t.equal(results_editor_height(r), split)
+}
+
+fn test_control_r_control_w_toggles_the_whitespace_and_leaves_the_results(t: *testing.T) {
+    let r = results_open("select 1")
+    let before = ui.get(r.state).appearance.show_whitespace
+    transform_character(r, "r", control())
+    transform_character(r, "w", control())
+    ui.advance_clock(r.cx, toggle_chord_wait)
+    shot(r)
+    t.is_true(ui.get(r.state).appearance.show_whitespace != before)
+    t.is_true(results_pane_height(r) > 0.0)
+}
+
+fn test_the_results_stay_while_the_query_runs_and_can_be_hidden_once_it_ends(t: *testing.T) {
+    let r = results_running("select 1")
+    results_lone_control_r(r)
+    t.is_false(ed_tab(r).results_hidden)
+    t.is_true(results_pane_height(r) > 0.0)
+    core.record(ed_tab(r).output, core.Entry.Finished(core.Outcome.Completed)) or {}
+    shot(r)
+    results_lone_control_r(r)
+    t.is_true(ed_tab(r).results_hidden)
+}
+
+fn test_the_results_stay_while_a_transaction_is_open_and_can_be_hidden_once_it_ends(t: *testing.T) {
+    let r = results_open("select 1")
+    results_transaction_left_open(r)
+    t.is_true(transactions_open(ed_tab(r)))
+    results_lone_control_r(r)
+    t.is_false(ed_tab(r).results_hidden)
+    t.is_true(results_pane_height(r) > 0.0)
+    let tab = ed_tab(r)
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, tabs_transactions_counted(s.tabs, tab.id, tab.output, 0)) })
+    results_lone_control_r(r)
+    t.is_true(ed_tab(r).results_hidden)
+}
+
+fn test_a_query_that_has_not_run_has_no_results_to_hide(t: *testing.T) {
+    let r = commands_open("select 1")
+    results_lone_control_r(r)
+    t.is_false(ed_tab(r).results_hidden)
+}
+
+fn test_running_the_query_shows_the_hidden_results_again(t: *testing.T) {
+    let seen = chan[EngineWork](4)
+    let r = commands_rig("select 1;", profiles.Kind.Postgres, seen)
+    ed_press(r, platform.NamedKey.Function(5))
+    t.is_true(engine_pulled(seen) != none)
+    t.is_true(engine_eventually(r, fn() -> bool { !tab_running(ed_tab(r)) }))
+    results_lone_control_r(r)
+    t.is_true(ed_tab(r).results_hidden)
+    ed_press(r, platform.NamedKey.Function(5))
+    t.is_true(engine_pulled(seen) != none)
+    t.is_false(ed_tab(r).results_hidden)
+    t.is_true(engine_eventually(r, fn() -> bool { !tab_running(ed_tab(r)) }))
+    core.release_output(ed_tab(r).output)
+}

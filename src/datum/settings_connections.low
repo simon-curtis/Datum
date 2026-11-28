@@ -1,0 +1,117 @@
+import app
+import islands = std/ui/islands
+import profiles
+import std/file
+import std/process
+import std/text
+import std/ui
+
+const settings_connections_empty: str = "No saved connections"
+
+fn settings_connection_form_clicked(state: ui.Signal[Shell], shell: Shell, id: str) -> fn() {
+    match shell.chrome {
+        some(chrome) => in_main(chrome, profile_form_opened(state, chrome, id))
+        none => unavailable
+    }
+}
+
+fn settings_connection_remove_clicked(state: ui.Signal[Shell], shell: Shell, id: str) -> fn() {
+    match shell.chrome {
+        some(chrome) => in_main(chrome, connection_removal_asked(state, chrome, id))
+        none => unavailable
+    }
+}
+
+fn settings_connection_row(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, profile: profiles.Profile) -> ui.Element {
+    let icon = islands.small_icon_in("server", look.muted)
+    let name = ui.text(profile.name).text_size(islands.body_size).text_color(look.text)
+    let detail = ui.text(connection_detail(profile)).text_size(islands.small_size).text_color(look.faint).nowrap().ellipsis()
+    let labels = ui.column(ui.div()).grow(1.0).min_width(0.0).overflow_hidden().child(name).child(detail)
+    var items: ui.Element[] = [icon, labels]
+    if profile.group.len > 0 {
+        items.push(islands.kbd(look, profile.group))
+    }
+    items.push(islands.icon_button(look, "settings-edit-{profile.id}", "pencil", settings_connection_form_clicked(state, shell, profile.id)))
+    items.push(islands.icon_button(look, "settings-remove-{profile.id}", "trash", settings_connection_remove_clicked(state, shell, profile.id)))
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(3.0)).padding_xy(0.0, islands.step(2.0)).children(items)
+}
+
+fn settings_connection_rows(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element[] {
+    if shell.servers.items.len == 0 {
+        return [islands.empty(look, settings_connections_empty)]
+    }
+    var rows: ui.Element[] = []
+    for profile in shell.servers.items {
+        rows.push(settings_connection_row(state, shell, look, profile))
+    }
+    rows
+}
+
+fn settings_connection_saved(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let buttons = [
+        settings_button(look, "settings-add-connection", "Add connection", settings_connection_form_clicked(state, shell, "")),
+        settings_button(look, "settings-import-ads", "Import from Azure Data Studio", settings_import_ads_clicked(state)),
+        settings_button(look, "settings-import-pgadmin", "Import from pgAdmin", settings_import_pgadmin_clicked(state)),
+        settings_button(look, "settings-export-pgadmin", "Export for pgAdmin", settings_export_pgadmin_clicked(state)),
+    ]
+    var parts: ui.Element[] = [settings_buttons(buttons)]
+    match shell.settings_failure {
+        some(message) => parts.push(ui.text(message).text_size(islands.small_size).text_color(look.muted).wrapping().padding_top(islands.step(2.0)))
+        none => {}
+    }
+    parts.push(ui.column(ui.div()).shrink(0.0).padding_top(islands.step(2.0)).children(settings_connection_rows(state, shell, look)))
+    ui.column(ui.div()).shrink(0.0).children(parts)
+}
+
+fn settings_connection_folder_job(directory: str) {
+    let command = process.command("explorer.exe", [directory])
+    process.run(command, []) or return
+}
+
+fn settings_connection_folder_shown(directory: str) -> fn() {
+    fn() {
+        if directory.len > 0 {
+            spawn settings_connection_folder_job(directory)
+        }
+    }
+}
+
+fn settings_connection_files(shell: Shell, look: islands.Theme) -> ui.Element {
+    let place = ui.row(ui.div()).grow(1.0).min_width(0.0).overflow_hidden().child(ui.text(shell.host.directory).text_size(islands.small_size).text_color(look.muted).nowrap().ellipsis())
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(3.0)).child(place).child(settings_button(look, "settings-show-folder", "Show folder", settings_connection_folder_shown(shell.host.directory)))
+}
+
+fn settings_binaries_saved(shell: Shell) -> Shell {
+    let folder = text.trim(shell.settings.binaries)
+    if folder.len > 0 && !file.is_file(file.child_path(folder, "psql.exe")) {
+        return settings_failed(shell, some("{folder} holds no psql.exe"))
+    }
+    var form = shell.settings
+    form.binaries = folder
+    if settings_has_directory(shell) {
+        app.save_tools(app.Tools { binaries: folder }, shell.host.directory) catch {
+            error => return settings_failed(shell, some(failure_message(error)))
+        }
+        form.psql_found = settings_psql_text(shell.host.directory)
+    }
+    settings_failed(settings_with_form(shell, form), some("Saved the PostgreSQL tools folder."))
+}
+
+fn settings_binaries_clicked(state: ui.Signal[Shell]) -> fn() {
+    fn() { ui.update(state, settings_binaries_saved) }
+}
+
+fn settings_connection_binaries(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let entry = settings_input(look, "settings-binaries", shell.settings.binaries, "Found automatically when empty", settings_typed(state, "binaries"))
+    let top = ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(2.0)).child(entry).child(settings_button(look, "settings-save-binaries", "Save", settings_binaries_clicked(state)))
+    ui.column(ui.div()).shrink(0.0).gap(islands.step(2.0)).child(top).child(ui.text(shell.settings.psql_found).text_size(islands.small_size).text_color(look.faint).wrapping())
+}
+
+pub fn settings_connections_body(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let parts = [
+        section(look, "Saved connections", "Each password is kept in Windows Credential Manager, not in Datum's files.", settings_connection_saved(state, shell, look), true),
+        section(look, "PostgreSQL tools", "The folder holding pg_dump, pg_restore, pg_dumpall and psql for backups, restores, imports, exports and the PSQL tool. When empty, the newest PostgreSQL under Program Files is used, then PATH.", settings_connection_binaries(state, shell, look), false),
+        section(look, "Files", "connections.json lists the connections and groups.json the groups.", settings_connection_files(shell, look), false),
+    ]
+    ui.column(ui.div()).shrink(0.0).children(parts)
+}

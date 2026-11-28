@@ -1,0 +1,91 @@
+import mssql
+import std/testing
+
+fn sql_server_database(connection: Connection) -> str {
+    match connection.endpoint {
+        SqlServer(target) => target.database
+        Postgres(_, _) => ""
+    }
+}
+
+fn postgres_conninfo(connection: Connection) -> str {
+    match connection.endpoint {
+        SqlServer(_) => ""
+        Postgres(target, _) => target.conninfo
+    }
+}
+
+fn parsed(t: *testing.T, source: str) -> Connection {
+    connection_parse(source) catch { e => t.unexpected(failure_text(e), connection_new(Endpoint.SqlServer(mssql.Target { server: "", database: "", user: "", password: "", read_only: false }), "", none)) }
+}
+
+fn refused(source: str) -> bool {
+    connection_parse(source) catch { e => return true }
+    false
+}
+
+fn connection_strings_accept_the_usual_synonyms(t: *testing.T) {
+    let sql_server = parsed(t, "Data Source=SQL01; Initial Catalog=Reports;UID=app;PWD=secret;")
+    t.equal(connection_label(sql_server), "app@SQL01")
+    t.equal(sql_server_database(sql_server), "Reports")
+    t.equal(connection_kind(sql_server), Kind.SqlServer)
+}
+
+fn postgres_urls_are_recognised(t: *testing.T) {
+    let postgres = parsed(t, "postgres://reader:p%40ss@db.example:5433/sales")
+    t.equal(connection_kind(postgres), Kind.Postgres)
+    t.equal(connection_label(postgres), "reader@db.example")
+}
+
+fn incomplete_or_unknown_settings_are_refused(t: *testing.T) {
+    t.is_true(refused("Server=SQL01"))
+    t.is_true(refused("Server=SQL01;User=app;Colour=blue"))
+    t.is_true(refused("Server=SQL01;User=app;ApplicationIntent=Sometimes"))
+    t.is_true(refused("Server=SQL01;User=app;NoEquals"))
+}
+
+fn the_application_intent_sets_read_only(t: *testing.T) {
+    t.is_true(parsed(t, "Server=SQL01;User=app;ApplicationIntent=ReadOnly").read_only)
+    t.is_false(parsed(t, "Server=SQL01;User=app;Application Intent=readwrite").read_only)
+    t.is_false(parsed(t, "Server=SQL01;User=app").read_only)
+}
+
+fn a_postgres_url_can_ask_for_a_read_only_session(t: *testing.T) {
+    t.is_true(parsed(t, "postgres://reader@db/sales?options=-c%20default_transaction_read_only%3Don").read_only)
+}
+
+fn a_missing_database_defaults_to_master(t: *testing.T) {
+    t.equal(sql_server_database(parsed(t, "Server=SQL01;User=app")), "master")
+}
+
+fn a_postgres_connection_is_retargeted_to_another_database(t: *testing.T) {
+    let url = parsed(t, "postgres://reader@db:5433/sales?sslmode=require")
+    t.equal(postgres_conninfo(connection_with_database(url, "my db")), "user='reader' host='db' port='5433' sslmode='require' dbname='my db'")
+}
+
+fn a_sql_server_connection_is_retargeted_to_another_database(t: *testing.T) {
+    let sql_server = parsed(t, "Server=SQL01;User=app")
+    let moved = connection_with_database(sql_server, "Warehouse")
+    t.equal(sql_server_database(moved), "Warehouse")
+    t.equal(connection_label(moved), "app@SQL01")
+}
+
+fn the_kind_names_round_trip(t: *testing.T) {
+    t.equal(kind_named(kind_name(Kind.SqlServer)), Kind.SqlServer)
+    t.equal(kind_named(kind_name(Kind.Postgres)), Kind.Postgres)
+    t.equal(kind_named("oracle"), none)
+    t.equal(kind_default_schema(Kind.SqlServer), "dbo")
+    t.equal(kind_default_schema(Kind.Postgres), "public")
+}
+
+fn test_connections(t: *testing.T) {
+    t.sub("connection strings accept the usual synonyms", connection_strings_accept_the_usual_synonyms)
+    t.sub("postgres urls are recognised", postgres_urls_are_recognised)
+    t.sub("incomplete or unknown settings are refused", incomplete_or_unknown_settings_are_refused)
+    t.sub("the application intent sets read only", the_application_intent_sets_read_only)
+    t.sub("a postgres url can ask for a read only session", a_postgres_url_can_ask_for_a_read_only_session)
+    t.sub("a missing database defaults to master", a_missing_database_defaults_to_master)
+    t.sub("a postgres connection is retargeted to another database", a_postgres_connection_is_retargeted_to_another_database)
+    t.sub("a sql server connection is retargeted to another database", a_sql_server_connection_is_retargeted_to_another_database)
+    t.sub("the kind names round trip", the_kind_names_round_trip)
+}

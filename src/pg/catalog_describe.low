@@ -1,0 +1,134 @@
+import core
+import std/sql
+
+/// Why a query's rows cannot be edited, or why the server could not be asked.
+pub enum DescribeError {
+    ReadOnly(reason: str)
+    Failed(reason: str)
+}
+
+const describe_table_query = "SELECT format('%I.%I', n.nspname, c.relname), c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = $1"
+const describe_primary_query = "SELECT k::text FROM pg_index i, unnest(i.indkey) k WHERE i.indrelid = $1 AND i.indisprimary ORDER BY k"
+const describe_attributes_query = "SELECT a.attnum::text, a.attname::text FROM pg_attribute a WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
+
+struct Attribute {
+    number: i64
+    name: str
+}
+
+fn described_table_of(columns: sql.Column[]) -> i64? {
+    var found: i64? = none
+    for column in columns {
+        if column.table == 0 {
+            continue
+        }
+        match found {
+            some(table) => {
+                if table != column.table {
+                    return none
+                }
+            }
+            none => {
+                found = some(column.table)
+            }
+        }
+    }
+    found
+}
+
+fn describe_numbers(rows: core.Cell[][]) -> i64[] {
+    var numbers: i64[] = []
+    for row in rows {
+        let number = core.parse_oid(cell_text(row, 0)) ?? continue
+        numbers.push(i64(number))
+    }
+    numbers
+}
+
+fn describe_attributes(catalog: *Catalog, database: str, table: i64) -> Attribute[] ! SessionError {
+    let rows = catalog.catalog_rows(database, describe_attributes_query, [sql.Value.Int(table)])?
+    var attributes: Attribute[] = []
+    for row in rows.rows {
+        let number = core.parse_oid(cell_text(row, 0)) ?? continue
+        attributes.push(Attribute { number: i64(number), name: cell_text(row, 1) })
+    }
+    attributes
+}
+
+fn attribute_name(attributes: Attribute[], number: i64) -> str {
+    for attribute in attributes {
+        if attribute.number == number {
+            return attribute.name
+        }
+    }
+    ""
+}
+
+fn described_editable(catalog: *Catalog, database: str, columns: sql.Column[], table: i64) -> core.Editable ! DescribeError {
+    let values = [sql.Value.Int(table)]
+    let found = catalog.catalog_single(database, describe_table_query, values) catch {
+        error => fail DescribeError.Failed(describe_session_error(error))
+    }
+    let name = cell_text(found, 0)
+    let relkind = cell_text(found, 1)
+    if relkind != "r" && relkind != "p" {
+        fail DescribeError.ReadOnly("{name} is not a table")
+    }
+    let primary_rows = catalog.catalog_rows(database, describe_primary_query, values) catch {
+        error => fail DescribeError.Failed(describe_session_error(error))
+    }
+    let primary = describe_numbers(primary_rows.rows)
+    if primary.len == 0 {
+        fail DescribeError.ReadOnly("{name} has no primary key")
+    }
+    let attributes = catalog.describe_attributes(database, table) catch {
+        error => fail DescribeError.Failed(describe_session_error(error))
+    }
+    var edited: str[] = []
+    var numbered: i64[] = []
+    for column in columns {
+        var edit = ""
+        var number = 0
+        if column.table == table {
+            number = column.number
+            edit = attribute_name(attributes, number)
+        }
+        edited.push(edit)
+        numbered.push(number)
+    }
+    var keys: i64[] = []
+    for key in primary {
+        var position = -1
+        for index, number in numbered {
+            if position < 0 && number == key {
+                position = index
+            }
+        }
+        if position >= 0 {
+            keys.push(position)
+        }
+    }
+    if keys.len != primary.len {
+        fail DescribeError.ReadOnly("the results leave out part of {name}'s primary key")
+    }
+    core.Editable { table: name, columns: edited, keys }
+}
+
+/// Asks the server which table the text selects from and answers the table's editable form, or why the rows cannot be edited: the server refused to describe the query, the rows come from other than exactly one table, it is not a table, it has no primary key, or the query leaves out part of the key. `database` is the one the query runs against, or empty for the connection's own.
+pub fn catalog_describe(catalog: *Catalog, database: str, sql_text: str) -> core.Editable ! DescribeError {
+    let handle = catalog.catalog_handle(database) catch {
+        error => fail DescribeError.Failed(describe_session_error(error))
+    }
+    let described = handle.describe(statement_of(sql_text)) catch {
+        error => {
+            if !catalog_server_refused(error) {
+                catalog.catalog_dropped(database, handle)
+                fail DescribeError.Failed(core.describe_sql_error(error))
+            }
+            fail DescribeError.ReadOnly("the query could not be described: {core.describe_sql_error(error)}")
+        }
+    }
+    core.cancel_detach(catalog.cancel)
+    let table = described_table_of(described.columns) ?? fail DescribeError.ReadOnly("the results do not come from exactly one table")
+    catalog.described_editable(database, described.columns, table)?
+}

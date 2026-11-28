@@ -1,0 +1,318 @@
+import std/text
+
+pub enum LoginKind {
+    Windows
+    Sql
+}
+
+/// A database a login is mapped into: the user's name there and the database roles it belongs to. An `owner` mapping is the `dbo` of a database the login owns, which cannot be created, dropped or changed through the login.
+pub struct UserMapping {
+    pub database: str
+    pub user: str
+    pub roles: str[]
+    pub owner: bool
+}
+
+pub struct LoginSpec {
+    pub name: str
+    pub kind: LoginKind
+    pub password: str
+    pub check_policy: bool
+    pub check_expiration: bool
+    pub must_change: bool
+    pub default_database: str
+    pub default_language: str
+    pub disabled: bool
+    pub server_roles: str[]
+    pub mappings: UserMapping[]
+}
+
+/// A new login of `kind` with the defaults SSMS starts from: password policy and expiration on for a SQL login.
+pub fn security_login_new(name: str, kind: LoginKind) -> LoginSpec {
+    let sql = kind == LoginKind.Sql
+    LoginSpec { name, kind, password: "", check_policy: sql, check_expiration: sql, must_change: false, default_database: "", default_language: "", disabled: false, server_roles: [], mappings: [] }
+}
+
+/// Why the login cannot be saved as it stands, or none. `confirm` is the password typed a second time, and `creating` is true for a login that does not exist yet.
+pub fn security_login_error(spec: LoginSpec, confirm: str, creating: bool) -> str? {
+    let name = text.trim(spec.name)
+    match security_name_error(name, "login") {
+        some(reason) => return some(reason)
+        none => {}
+    }
+    if creating && text.starts_with(name, "##") {
+        return some("Names that start with ## are reserved for internal logins")
+    }
+    if spec.kind == LoginKind.Sql {
+        if text.contains(name, "\\") {
+            return some("A SQL login name cannot hold a backslash")
+        }
+        if spec.password != confirm {
+            return some("The passwords do not match")
+        }
+        if creating && spec.password == "" {
+            return some("A SQL login needs a password")
+        }
+        if spec.must_change && spec.password == "" {
+            return some("Changing the password at next login needs a new password")
+        }
+        if spec.must_change && !(spec.check_policy && spec.check_expiration) {
+            return some("Changing the password at next login needs the password policy and expiration on")
+        }
+        if spec.check_expiration && !spec.check_policy {
+            return some("Password expiration needs the password policy on")
+        }
+    }
+    none
+}
+
+fn security_must_change(spec: LoginSpec) -> bool {
+    spec.kind == LoginKind.Sql && spec.password != "" && spec.must_change && spec.check_policy && spec.check_expiration
+}
+
+fn security_on_off(flag: bool) -> str {
+    if flag { "ON" } else { "OFF" }
+}
+
+fn security_defaults(spec: LoginSpec, before_database: str, before_language: str) -> str[] {
+    var options: str[] = []
+    if spec.default_database != "" && spec.default_database != before_database {
+        options.push("DEFAULT_DATABASE = {identifier(spec.default_database)}")
+    }
+    if spec.default_language != "" && spec.default_language != before_language {
+        options.push("DEFAULT_LANGUAGE = {identifier(spec.default_language)}")
+    }
+    options
+}
+
+fn security_policy_options(spec: LoginSpec, before_policy: bool, before_expiration: bool, forced: bool) -> str[] {
+    var options: str[] = []
+    let policy = "CHECK_POLICY = {security_on_off(spec.check_policy)}"
+    let expiration = "CHECK_EXPIRATION = {security_on_off(spec.check_expiration)}"
+    let policy_changed = forced || spec.check_policy != before_policy
+    let expiration_changed = forced || spec.check_expiration != before_expiration
+    if spec.check_policy {
+        if policy_changed {
+            options.push(policy)
+        }
+        if expiration_changed {
+            options.push(expiration)
+        }
+        return options
+    }
+    if expiration_changed {
+        options.push(expiration)
+    }
+    if policy_changed {
+        options.push(policy)
+    }
+    options
+}
+
+fn security_password_option(spec: LoginSpec, masked: bool) -> str {
+    let shown = if masked { security_mask } else { spec.password }
+    let option = "PASSWORD = {literal(shown)}"
+    if security_must_change(spec) {
+        return "{option} MUST_CHANGE"
+    }
+    option
+}
+
+fn security_login_create_step(spec: LoginSpec) -> SecurityStep {
+    let name = identifier(spec.name)
+    if spec.kind == LoginKind.Windows {
+        let options = security_defaults(spec, "", "")
+        let tail = if options.len > 0 { " WITH {text.join(options, ", ")}" } else { "" }
+        return security_step("CREATE LOGIN {name} FROM WINDOWS{tail}")
+    }
+    var run: str[] = [security_password_option(spec, false)]
+    var shown: str[] = [security_password_option(spec, true)]
+    let rest = security_defaults(spec, "", "")
+    let policy = security_policy_options(spec, false, false, true)
+    for option in rest {
+        run.push(option)
+        shown.push(option)
+    }
+    for option in policy {
+        run.push(option)
+        shown.push(option)
+    }
+    security_secret_step("CREATE LOGIN {name} WITH {text.join(run, ", ")}", "CREATE LOGIN {name} WITH {text.join(shown, ", ")}")
+}
+
+/// The statement that enables or disables the login called `name`.
+pub fn security_login_enabled(name: str, enabled: bool) -> SecurityStep {
+    let word = if enabled { "ENABLE" } else { "DISABLE" }
+    security_step("ALTER LOGIN {identifier(name)} {word}")
+}
+
+/// The statement that drops the login called `name`.
+pub fn security_login_drop(name: str) -> SecurityStep {
+    security_step("DROP LOGIN {identifier(name)}")
+}
+
+fn security_membership_steps(role_kind: str, role: str, member: str, add: bool) -> SecurityStep {
+    let word = if add { "ADD" } else { "DROP" }
+    security_step("ALTER {role_kind} {identifier(role)} {word} MEMBER {identifier(member)}")
+}
+
+fn security_roles_of(role_kind: str, member: str, before: str[], after: str[]) -> SecurityStep[] {
+    var steps: SecurityStep[] = []
+    for role in security_removed(before, after) {
+        steps.push(security_membership_steps(role_kind, role, member, false))
+    }
+    for role in security_added(before, after) {
+        steps.push(security_membership_steps(role_kind, role, member, true))
+    }
+    steps
+}
+
+fn security_mapping_steps(login: str, before: UserMapping[], after: UserMapping[]) -> SecurityStep[] {
+    var steps: SecurityStep[] = []
+    for old in before {
+        if old.owner {
+            continue
+        }
+        var kept = false
+        for mapping in after {
+            if mapping.database == old.database {
+                kept = true
+            }
+        }
+        if !kept {
+            steps.push(security_in_database(old.database, security_step("DROP USER {identifier(old.user)}")))
+        }
+    }
+    for mapping in after {
+        if mapping.owner {
+            continue
+        }
+        var existing: UserMapping? = none
+        for old in before {
+            if old.database == mapping.database {
+                existing = some(old)
+            }
+        }
+        var prior: str[] = []
+        var user = mapping.user
+        match existing {
+            some(old) => {
+                prior = old.roles
+                user = old.user
+            }
+            none => {
+                user = if mapping.user == "" { login } else { mapping.user }
+                steps.push(security_in_database(mapping.database, security_step("CREATE USER {identifier(user)} FOR LOGIN {identifier(login)}")))
+            }
+        }
+        for step in security_roles_of("ROLE", user, prior, mapping.roles) {
+            steps.push(security_in_database(mapping.database, step))
+        }
+    }
+    steps
+}
+
+/// The steps that create the login: the login itself, its disabled state, its server roles and a user, with its database roles, in each database it is mapped into.
+pub fn security_login_create(spec: LoginSpec) -> SecurityStep[] {
+    var steps: SecurityStep[] = [security_login_create_step(spec)]
+    if spec.disabled {
+        steps.push(security_login_enabled(spec.name, false))
+    }
+    for step in security_roles_of("SERVER ROLE", spec.name, [], spec.server_roles) {
+        steps.push(step)
+    }
+    for step in security_mapping_steps(spec.name, [], spec.mappings) {
+        steps.push(step)
+    }
+    steps
+}
+
+/// The steps that bring the login from `before` to `after`, saying only what differs. A blank password keeps the old one.
+pub fn security_login_alter(before: LoginSpec, after: LoginSpec) -> SecurityStep[] {
+    var run: str[] = []
+    var shown: str[] = []
+    let sql = after.kind == LoginKind.Sql
+    let changes_password = sql && after.password != ""
+    if changes_password {
+        run.push(security_password_option(after, false))
+        shown.push(security_password_option(after, true))
+    }
+    let defaults = security_defaults(after, before.default_database, before.default_language)
+    var policy: str[] = []
+    if sql {
+        policy = security_policy_options(after, before.check_policy, before.check_expiration, security_must_change(after))
+    }
+    for option in defaults {
+        run.push(option)
+        shown.push(option)
+    }
+    for option in policy {
+        run.push(option)
+        shown.push(option)
+    }
+    var steps: SecurityStep[] = []
+    if run.len > 0 {
+        let name = identifier(after.name)
+        steps.push(security_secret_step("ALTER LOGIN {name} WITH {text.join(run, ", ")}", "ALTER LOGIN {name} WITH {text.join(shown, ", ")}"))
+    }
+    if after.disabled != before.disabled {
+        steps.push(security_login_enabled(after.name, !after.disabled))
+    }
+    for step in security_roles_of("SERVER ROLE", after.name, before.server_roles, after.server_roles) {
+        steps.push(step)
+    }
+    for step in security_mapping_steps(after.name, before.mappings, after.mappings) {
+        steps.push(step)
+    }
+    steps
+}
+
+pub struct ServerRoleSpec {
+    pub name: str
+    pub owner: str
+    pub members: str[]
+}
+
+fn security_authorization(owner: str) -> str {
+    if owner == "" {
+        return ""
+    }
+    " AUTHORIZATION {identifier(owner)}"
+}
+
+fn security_member_steps(role_kind: str, role: str, before: str[], after: str[]) -> SecurityStep[] {
+    var steps: SecurityStep[] = []
+    for member in security_removed(before, after) {
+        steps.push(security_membership_steps(role_kind, role, member, false))
+    }
+    for member in security_added(before, after) {
+        steps.push(security_membership_steps(role_kind, role, member, true))
+    }
+    steps
+}
+
+/// The steps that create a server role with its owner and members.
+pub fn security_server_role_create(spec: ServerRoleSpec) -> SecurityStep[] {
+    var steps: SecurityStep[] = [security_step("CREATE SERVER ROLE {identifier(spec.name)}{security_authorization(spec.owner)}")]
+    for step in security_member_steps("SERVER ROLE", spec.name, [], spec.members) {
+        steps.push(step)
+    }
+    steps
+}
+
+/// The steps that bring a server role from `before` to `after`: a new owner when one is named and differs, then the members dropped and added.
+pub fn security_server_role_alter(before: ServerRoleSpec, after: ServerRoleSpec) -> SecurityStep[] {
+    var steps: SecurityStep[] = []
+    if after.owner != "" && after.owner != before.owner {
+        steps.push(security_step("ALTER AUTHORIZATION ON SERVER ROLE::{identifier(after.name)} TO {identifier(after.owner)}"))
+    }
+    for step in security_member_steps("SERVER ROLE", after.name, before.members, after.members) {
+        steps.push(step)
+    }
+    steps
+}
+
+/// The statement that drops the user-defined server role called `name`.
+pub fn security_server_role_drop(name: str) -> SecurityStep {
+    security_step("DROP SERVER ROLE {identifier(name)}")
+}

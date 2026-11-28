@@ -1,0 +1,136 @@
+import core
+import pg
+import profiles
+import std/sync
+import std/testing
+
+const engine_lanes_unreachable: str = "postgres://nobody@127.0.0.1:1/none"
+
+fn engine_lanes_engine() -> *Engine {
+    let serve = fn(endpoint: profiles.Endpoint, link: *EngineLink) {}
+    engine_new(serve, fn(e: *Engine) {})
+}
+
+fn engine_lanes_link() -> *EngineLink {
+    let engine = engine_lanes_engine()
+    engine_link_new(engine, "server:lanes", "lanes")
+}
+
+fn engine_lanes_open_link() -> *EngineLink {
+    let link = engine_lanes_link()
+    let target = pg.target_new(engine_lanes_unreachable)
+    engine_link_routed(link, profiles.Endpoint.Postgres(target, "lanes"))
+    engine_link_opened(link)
+    link
+}
+
+fn engine_lanes_failure(answer: core.Answer[core.Table]) -> str {
+    answer.failure ?? ""
+}
+
+fn engine_lanes_generation(link: *EngineLink) -> i64 {
+    let lanes = link.lanes ?? return -1
+    core.lanes_generation(lanes)
+}
+
+fn test_requests_on_a_link_that_is_still_opening_say_so(t: *testing.T) {
+    let link = engine_lanes_link()
+    t.equal(engine_lanes_failure(engine_table(link, "", "SELECT 1")), engine_opening_reason)
+    t.equal(engine_lanes_failure(engine_poll(link, "", "SELECT 1")), engine_opening_reason)
+    t.equal(engine_lanes_failure(engine_read(link, "SELECT 1", 10)), engine_opening_reason)
+    t.equal(engine_explain(link, "SELECT 1").failure, some(engine_opening_reason))
+    t.equal(engine_execute(link, "", "SELECT 1").failure, some(engine_opening_reason))
+    t.equal(engine_session_columns(link, "t").failure, some(engine_opening_reason))
+}
+
+fn test_requests_on_a_failed_link_answer_why_it_failed(t: *testing.T) {
+    let link = engine_lanes_link()
+    engine_link_failed(link, "the server refused the connection")
+    t.equal(engine_lanes_failure(engine_table(link, "", "SELECT 1")), "the server refused the connection")
+    t.equal(engine_execute(link, "", "SELECT 1").failure, some("the server refused the connection"))
+    t.equal(engine_session_columns(link, "t").failure, some("the server refused the connection"))
+}
+
+fn test_requests_on_a_closed_link_say_the_connection_was_closed(t: *testing.T) {
+    let link = engine_lanes_open_link()
+    engine_link_close(link)
+    t.equal(engine_lanes_failure(engine_table(link, "", "SELECT 1")), engine_closed_reason)
+    t.equal(engine_lanes_failure(engine_read(link, "SELECT 1", 10)), engine_closed_reason)
+    t.equal(engine_explain(link, "SELECT 1").failure, some(engine_closed_reason))
+}
+
+fn test_closing_a_link_starts_a_new_generation_for_its_lanes(t: *testing.T) {
+    let link = engine_lanes_open_link()
+    let before = engine_lanes_generation(link)
+    engine_link_close(link)
+    t.equal(engine_lanes_generation(link), before + 1)
+}
+
+fn test_a_link_that_is_lost_starts_a_new_generation_for_its_lanes(t: *testing.T) {
+    let link = engine_lanes_open_link()
+    let before = engine_lanes_generation(link)
+    engine_link_lost(link, "the server went away")
+    t.equal(engine_lanes_generation(link), before + 1)
+}
+
+fn test_a_table_request_that_cannot_reach_the_server_answers_why_and_leaves_no_catalog_idle(t: *testing.T) {
+    let link = engine_lanes_open_link()
+    let answer = engine_table(link, "", "SELECT 1")
+    t.is_none(answer.value)
+    t.is_some(answer.failure)
+    let lanes = link.lanes ?? {
+        t.fatal("the link has no lanes")
+        return
+    }
+    t.equal(core.lanes_idle(lanes, core.Lane.Tools), 1)
+    t.equal(core.lanes_idle(lanes, core.Lane.Polls), 0)
+    engine_link_close(link)
+    t.equal(core.lanes_idle(lanes, core.Lane.Tools), 0)
+}
+
+fn test_each_request_kind_runs_on_its_own_lane(t: *testing.T) {
+    let link = engine_lanes_open_link()
+    engine_table(link, "", "SELECT 1")
+    engine_poll(link, "", "SELECT 1")
+    engine_execute(link, "", "SELECT 1")
+    let lanes = link.lanes ?? {
+        t.fatal("the link has no lanes")
+        return
+    }
+    t.equal(core.lanes_idle(lanes, core.Lane.Tools), 1)
+    t.equal(core.lanes_idle(lanes, core.Lane.Polls), 1)
+    t.equal(core.lanes_idle(lanes, core.Lane.Actions), 1)
+    t.equal(core.lanes_idle(lanes, core.Lane.Tree), 0)
+    engine_link_close(link)
+}
+
+fn test_an_explain_of_a_statement_that_writes_is_refused_before_connecting(t: *testing.T) {
+    let link = engine_lanes_open_link()
+    t.equal(engine_explain(link, "DELETE FROM t").failure, some("Only a SELECT, VALUES, TABLE or WITH query can run: agents only read."))
+    engine_link_close(link)
+}
+
+fn test_a_session_that_is_running_a_script_does_not_answer_a_column_lookup(t: *testing.T) {
+    let link = engine_lanes_open_link()
+    let read = fn(table: str) -> core.Answer[core.TemporaryColumn[]] {
+        core.answered([core.TemporaryColumn { name: table, kind: "int, not null" }])
+    }
+    engine_link_columns(link, EngineColumns { read })
+    let cancel = core.new_cancel()
+    t.is_true(engine_link_begin(link, cancel))
+    t.equal(engine_session_columns(link, "staged").failure, some(engine_session_busy_reason))
+    engine_link_end(link)
+    let idle = engine_session_columns(link, "staged")
+    t.is_none(idle.failure)
+    let columns = idle.value ?? []
+    t.equal(columns.len, 1)
+    t.equal(columns[0].name, "staged")
+    engine_link_close(link)
+}
+
+fn test_beginning_a_run_on_a_closed_link_does_not_keep_the_session_locked(t: *testing.T) {
+    let link = engine_lanes_open_link()
+    engine_link_close(link)
+    t.is_false(engine_link_begin(link, core.new_cancel()))
+    t.is_true(sync.try_lock(link.session_lock))
+}

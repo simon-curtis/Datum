@@ -1,0 +1,53 @@
+import editor
+import rope
+import sql
+import std/text
+import std/ui
+
+pub const format_changed_notice: str = "The script changed while it was being formatted, so it was left as it is"
+
+fn format_job(post: ui.Handle, state: ui.Signal[Shell], tab: Tab, first: i64, last: i64) {
+    let original = rope.slice_to_string(rope.slice(tab.text, first, last))
+    let formatted = sql.format_script(original, tab_dialect(tab), tab.document.line_ending)
+    var planned: Splice[] = []
+    if formatted != original {
+        planned.push(Splice { start: first, end: last, text: formatted })
+    }
+    let edits = edits_of(tab, planned)
+    var applied = tab
+    if planned.len > 0 {
+        applied = tab_applied(tab, edits)
+    }
+    let caret = first + text.char_count(formatted)
+    ui.post(post, fn() { format_planned(state, tab.id, tab.revision, planned.len, edits, applied, caret) })
+}
+
+fn format_planned(state: ui.Signal[Shell], id: i64, revision: u64, count: i64, edits: editor.Edit[], applied: Tab, caret: i64) {
+    let site = find_site(state, id) ?? return
+    if site.tab.revision != revision {
+        noticed(state, format_changed_notice)
+        return
+    }
+    if count == 0 {
+        return
+    }
+    let before = site_selections(site)
+    let chosen = editor.Selection { anchor: caret, head: caret }
+    editor.record_replacement(mut *site.tab.history, edits, before, [chosen])
+    tab_swapped(state, id, fn(current: Tab) -> Tab { tab_marked(tab_transplanted(current, applied)) })
+    site_selected(state, site, chosen)
+}
+
+/// Formats the selected text, or the whole script when nothing is selected, in the dialect of the tab as one undo step, and leaves the caret after it.
+pub fn sql_formatted(state: ui.Signal[Shell]) {
+    let site = editor_site(state) ?? return
+    let post = ui.get(state).host.post ?? return
+    let chosen = site_selection(site)
+    var first = selection_start(chosen)
+    var last = selection_end(chosen)
+    if first == last {
+        first = 0
+        last = rope.len_chars(site.tab.text)
+    }
+    spawn format_job(post, state, site.tab, first, last)
+}

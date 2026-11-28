@@ -1,0 +1,512 @@
+import std/text
+
+fn introducers() -> str[] {
+    ["FROM", "JOIN", "UPDATE", "INTO"]
+}
+
+fn constraint_words() -> str[] {
+    ["CONSTRAINT", "PRIMARY", "UNIQUE", "FOREIGN", "CHECK", "INDEX", "PERIOD", "LIKE", "EXCLUDE"]
+}
+
+fn temporary_words() -> str[] {
+    ["TEMP", "TEMPORARY"]
+}
+
+fn creating_words() -> str[] {
+    ["CREATE"]
+}
+
+fn declaring_words() -> str[] {
+    ["DECLARE"]
+}
+
+fn as_words() -> str[] {
+    ["AS"]
+}
+
+fn null_words() -> str[] {
+    ["NULL"]
+}
+
+fn not_words() -> str[] {
+    ["NOT"]
+}
+
+fn select_words() -> str[] {
+    ["SELECT"]
+}
+
+fn table_words() -> str[] {
+    ["TABLE"]
+}
+
+fn if_words() -> str[] {
+    ["IF"]
+}
+
+fn into_words() -> str[] {
+    ["INTO"]
+}
+
+fn distinct_words() -> str[] {
+    ["DISTINCT", "ALL"]
+}
+
+fn top_words() -> str[] {
+    ["TOP"]
+}
+
+fn top_tail_words() -> str[] {
+    ["PERCENT", "WITH", "TIES"]
+}
+
+fn select_end_words() -> str[] {
+    ["FROM", "INTO", "WHERE"]
+}
+
+fn select_reset_words() -> str[] {
+    ["FROM", "INSERT", "UPDATE", "DELETE", "MERGE"]
+}
+
+
+struct Dotted {
+    parts: str[]
+    cursor: i64
+}
+
+fn is_separator(line: str) -> bool {
+    text.equal_fold(text.trim(line), "go")
+}
+
+fn after_last_separator(body: str) -> i64 {
+    var position = 0
+    var end = 0
+    var begin = 0
+    for begin < body.len {
+        var stop = begin
+        for stop < body.len && body[stop] != '\n' {
+            stop += 1
+        }
+        let terminated = stop < body.len
+        let line = body[begin..if terminated { stop + 1 } else { stop }]
+        position += line.len
+        if terminated && is_separator(line) {
+            end = position
+        }
+        begin = if terminated { stop + 1 } else { stop }
+    }
+    end
+}
+
+fn first_separator(body: str) -> i64 {
+    var position = 0
+    var begin = 0
+    for begin < body.len {
+        var stop = begin
+        for stop < body.len && body[stop] != '\n' {
+            stop += 1
+        }
+        let line = body[begin..if stop < body.len { stop + 1 } else { stop }]
+        if position > 0 && is_separator(line) {
+            return position
+        }
+        position += line.len
+        begin = if stop < body.len { stop + 1 } else { stop }
+    }
+    body.len
+}
+
+fn index_from(body: str, from: i64, close: u8) -> i64 {
+    var at = from
+    for at < body.len {
+        if body[at] == close {
+            return at
+        }
+        at += 1
+    }
+    body.len
+}
+
+fn semicolons(body: str) -> i64[] {
+    var found: i64[] = []
+    var at = 0
+    for at < body.len {
+        let code = body[at]
+        let next = if at + 1 < body.len { body[at + 1] } else { 0 }
+        if code == ';' {
+            found.push(at)
+            at += 1
+        } else if code == '-' && next == '-' {
+            at = index_from(body, at, '\n')
+        } else if code == '/' && next == '*' {
+            let ended = text.index(body[at + 2..], "*/")
+            at = if ended < 0 { body.len } else { at + 2 + ended + 2 }
+        } else if code == '\'' || code == '"' {
+            at = skip_quoted(body, at, code)
+        } else if code == '[' {
+            let ended = index_from(body, at, ']')
+            at = if ended >= body.len { body.len } else { ended + 1 }
+        } else {
+            at += 1
+        }
+    }
+    found
+}
+
+/// The statement the byte offset `at` of `body` is in: the text between the semicolons around it, kept inside the `GO` lines around it.
+pub fn statement_around(body: str, at: i64) -> str {
+    let ends = semicolons(body)
+    var from = 0
+    for end in ends {
+        if end < at {
+            from = end + 1
+        }
+    }
+    let separator = after_last_separator(body[..at])
+    if separator > from {
+        from = separator
+    }
+    var to = body.len
+    for end in ends {
+        if end >= at {
+            to = end
+            break
+        }
+    }
+    let limit = at + first_separator(body[at..])
+    if limit < to {
+        to = limit
+    }
+    body[from..to]
+}
+
+fn dotted_name(tokens: Token[], start: i64) -> Dotted {
+    var parts: str[] = []
+    var cursor = start
+    for {
+        if kind_at(tokens, cursor, TokenKind.Name) {
+            parts.push(tokens[cursor].text)
+            cursor += 1
+        } else if parts.len > 0 {
+            parts.push("")
+        } else {
+            break
+        }
+        if !kind_at(tokens, cursor, TokenKind.Dot) {
+            break
+        }
+        cursor += 1
+    }
+    Dotted { parts, cursor }
+}
+
+fn part_back(parts: str[], back: i64) -> str? {
+    if back > parts.len {
+        return none
+    }
+    let part = parts[parts.len - back]
+    part when part.len > 0
+}
+
+fn introduces(word: str) -> bool {
+    for introducer in introducers() {
+        if text.equal_fold(introducer, word) {
+            return true
+        }
+    }
+    false
+}
+
+fn references_in(tokens: Token[]) -> Reference[] {
+    var found: Reference[] = []
+    for index, token in tokens {
+        if token.kind != TokenKind.Name || !introduces(token.text) {
+            continue
+        }
+        let dotted = dotted_name(tokens, index + 1)
+        let table = part_back(dotted.parts, 1) ?? continue
+        var cursor = dotted.cursor
+        if is_named_at(tokens, cursor, as_words()) {
+            cursor += 1
+        }
+        var alias: str? = none
+        if kind_at(tokens, cursor, TokenKind.Name) && !is_keyword(tokens[cursor].text) {
+            alias = tokens[cursor].text
+        }
+        found.push(Reference { database: part_back(dotted.parts, 3), schema: part_back(dotted.parts, 2), table, alias })
+    }
+    found
+}
+
+/// The tables a statement reads or writes through FROM, JOIN, UPDATE and INTO, in order, each with the database, schema and alias written with it.
+pub fn references(body: str) -> Reference[] {
+    references_in(tokens_of(body))
+}
+
+/// The reference of `body` an alias or a bare table name `qualifier` stands for.
+pub fn resolve(body: str, qualifier: str) -> Reference? {
+    for found in references(body) {
+        let aliased = match found.alias {
+            some(alias) => text.equal_fold(alias, qualifier)
+            none => false
+        }
+        if aliased || text.equal_fold(found.table, qualifier) {
+            return found
+        }
+    }
+    none
+}
+
+fn closing(tokens: Token[], open: i64) -> i64 {
+    var depth = 0
+    var at = open
+    for at < tokens.len {
+        let kind = tokens[at].kind
+        if kind == TokenKind.Open {
+            depth += 1
+        } else if kind == TokenKind.Close {
+            if depth <= 1 {
+                return at
+            }
+            depth -= 1
+        }
+        at += 1
+    }
+    tokens.len
+}
+
+fn elements(tokens: Token[]) -> Token[][] {
+    var depth = 0
+    var start = 0
+    var parts: Token[][] = []
+    for index, token in tokens {
+        if token.kind == TokenKind.Open {
+            depth += 1
+        } else if token.kind == TokenKind.Close {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if token.kind == TokenKind.Comma && depth == 0 {
+            parts.push(tokens[start..index])
+            start = index + 1
+        }
+    }
+    parts.push(tokens[start..])
+    parts
+}
+
+fn argument_text(element: Token[]) -> str {
+    var out: str[] = []
+    for at in 3..closing(element, 2) {
+        if element[at].kind == TokenKind.Name {
+            out.push(text.lower(element[at].text))
+        } else {
+            out.push(",")
+        }
+    }
+    text.join(out, "")
+}
+
+fn column_definition(element: Token[]) -> Column? {
+    if element.len == 0 || element[0].kind != TokenKind.Name || is_named_at(element, 0, constraint_words()) {
+        return none
+    }
+    var detail: str? = none
+    if kind_at(element, 1, TokenKind.Name) && !is_named_at(element, 1, as_words()) {
+        var described = text.lower(element[1].text)
+        if kind_at(element, 2, TokenKind.Open) {
+            described = "{described}({argument_text(element)})"
+        }
+        var not_null = false
+        var nullable = false
+        for at in 0..element.len {
+            if is_named_at(element, at, not_words()) && is_named_at(element, at + 1, null_words()) {
+                not_null = true
+            }
+            if is_named_at(element, at, null_words()) {
+                nullable = true
+            }
+        }
+        if not_null {
+            described = "{described}, not null"
+        } else if nullable {
+            described = "{described}, null"
+        }
+        detail = described
+    }
+    some(Column { name: element[0].text, detail })
+}
+
+fn select_name(element: Token[]) -> str? {
+    if element.len >= 2 && element[0].kind == TokenKind.Name && element[1].kind == TokenKind.Equals {
+        return element[0].text
+    }
+    if element.len == 0 || element[element.len - 1].kind != TokenKind.Name {
+        return none
+    }
+    let last = element[element.len - 1].text
+    if element.len >= 2 && is_keyword(last) && element[element.len - 2].kind != TokenKind.Dot && !is_named_at(element, element.len - 2, as_words()) {
+        return none
+    }
+    if last.len > 0 && last[0] >= '0' && last[0] <= '9' {
+        return none
+    }
+    last
+}
+
+fn select_columns(list: Token[]) -> Column[] {
+    var rest = list
+    for is_named_at(rest, 0, distinct_words()) {
+        rest = rest[1..]
+    }
+    if is_named_at(rest, 0, top_words()) {
+        let after = if kind_at(rest, 1, TokenKind.Open) { closing(rest, 1) + 1 } else { 2 }
+        rest = if after < rest.len { rest[after..] } else { [] }
+        for is_named_at(rest, 0, top_tail_words()) {
+            rest = rest[1..]
+        }
+    }
+    var found: Column[] = []
+    for element in elements(rest) {
+        let name = select_name(element) ?? continue
+        found.push(Column { name })
+    }
+    found
+}
+
+fn select_list(tokens: Token[]) -> Token[] {
+    var depth = 0
+    for index, token in tokens {
+        if token.kind == TokenKind.Open {
+            depth += 1
+        } else if token.kind == TokenKind.Close {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if token.kind == TokenKind.Name && depth == 0 {
+            for ending in select_end_words() {
+                if text.equal_fold(ending, token.text) {
+                    return tokens[..index]
+                }
+            }
+        }
+    }
+    tokens
+}
+
+fn declared_variable(tokens: Token[], index: i64) -> str? {
+    if kind_at(tokens, index - 1, TokenKind.Name) && is_session_scoped(tokens[index - 1].text) && tokens[index - 1].text[0] == '@' {
+        if is_named_at(tokens, index - 2, declaring_words()) || kind_at(tokens, index - 2, TokenKind.Comma) {
+            return tokens[index - 1].text
+        }
+    }
+    if is_named_at(tokens, index - 1, as_words()) && kind_at(tokens, index - 2, TokenKind.Name) && is_session_scoped(tokens[index - 2].text) && tokens[index - 2].text[0] == '@' {
+        return tokens[index - 2].text
+    }
+    none
+}
+
+fn created(tokens: Token[], index: i64) -> Defined? {
+    let temporary = is_named_at(tokens, index - 1, temporary_words())
+    let create = is_named_at(tokens, index - 1, creating_words()) || (temporary && (is_named_at(tokens, index - 2, creating_words()) || is_named_at(tokens, index - 3, creating_words())))
+    var cursor = index + 1
+    var table = ""
+    let variable = declared_variable(tokens, index)
+    match variable {
+        some(name) => {
+            table = name
+        }
+        none => {
+            if !create {
+                return none
+            }
+            if is_named_at(tokens, cursor, if_words()) {
+                cursor += 3
+            }
+            let dotted = dotted_name(tokens, cursor)
+            cursor = dotted.cursor
+            let last = part_back(dotted.parts, 1) ?? return none
+            if !temporary && !is_session_scoped(last) {
+                return none
+            }
+            table = last
+        }
+    }
+    if kind_at(tokens, cursor, TokenKind.Open) {
+        var columns: Column[] = []
+        for element in elements(tokens[cursor + 1..closing(tokens, cursor)]) {
+            let column = column_definition(element) ?? continue
+            columns.push(column)
+        }
+        return some(Defined { table, columns })
+    }
+    if is_named_at(tokens, cursor, as_words()) && is_named_at(tokens, cursor + 1, select_words()) {
+        return some(Defined { table, columns: select_columns(select_list(tokens[cursor + 2..])) })
+    }
+    none
+}
+
+fn selected_into(tokens: Token[], chosen_select: i64, index: i64) -> Defined? {
+    var cursor = index + 1
+    let temporary = is_named_at(tokens, cursor, temporary_words())
+    if temporary {
+        cursor += 1
+    }
+    if is_named_at(tokens, cursor, table_words()) {
+        cursor += 1
+    }
+    let dotted = dotted_name(tokens, cursor)
+    let table = part_back(dotted.parts, 1) ?? return none
+    if !temporary && !is_session_scoped(table) {
+        return none
+    }
+    some(Defined { table, columns: select_columns(tokens[chosen_select + 1..index]) })
+}
+
+fn resets_select(word: str) -> bool {
+    for reset in select_reset_words() {
+        if text.equal_fold(reset, word) {
+            return true
+        }
+    }
+    false
+}
+
+/// The temporary tables and table variables a script creates, with the columns it names for them: CREATE TABLE and DECLARE ... TABLE with their column lists, CREATE ... AS SELECT, and SELECT ... INTO.
+pub fn defined_tables(body: str) -> Defined[] {
+    let tokens = tokens_of(body)
+    var found: Defined[] = []
+    var selects: i64[] = [-1]
+    for index, token in tokens {
+        if token.kind == TokenKind.Open {
+            selects.push(-1)
+        } else if token.kind == TokenKind.Close {
+            if selects.len > 1 {
+                selects = selects[..selects.len - 1]
+            }
+        } else if token.kind == TokenKind.Name {
+            if text.equal_fold(token.text, "SELECT") {
+                selects[selects.len - 1] = index
+            } else if resets_select(token.text) {
+                selects[selects.len - 1] = -1
+            } else if text.equal_fold(token.text, "TABLE") {
+                let made = created(tokens, index)
+                match made {
+                    some(defined) => found.push(defined)
+                    none => {}
+                }
+            } else if is_named_at(tokens, index, into_words()) {
+                let chosen_select = selects[selects.len - 1]
+                selects[selects.len - 1] = -1
+                if chosen_select >= 0 {
+                    let made = selected_into(tokens, chosen_select, index)
+                    match made {
+                        some(defined) => found.push(defined)
+                        none => {}
+                    }
+                }
+            }
+        }
+    }
+    found
+}

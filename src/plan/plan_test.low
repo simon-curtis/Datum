@@ -1,0 +1,69 @@
+import std/testing
+import std/text
+
+const analyzed_json: str = "[{{\"Plan\": {{\"Node Type\": \"Hash Join\", \"Join Type\": \"Inner\", \"Total Cost\": 30.0, \"Plan Rows\": 10, \"Actual Total Time\": 5.0, \"Actual Rows\": 1000, \"Actual Loops\": 1, \"Plans\": [{{\"Node Type\": \"Seq Scan\", \"Relation Name\": \"orders\", \"Alias\": \"o\", \"Total Cost\": 12.0, \"Plan Rows\": 100, \"Actual Total Time\": 3.0, \"Actual Rows\": 1000, \"Actual Loops\": 1, \"Filter\": \"(id > 1)\"}}, {{\"Node Type\": \"Hash\", \"Total Cost\": 8.0, \"Plan Rows\": 5, \"Actual Total Time\": 0.5, \"Actual Rows\": 5, \"Actual Loops\": 2, \"Plans\": [{{\"Node Type\": \"Index Scan\", \"Index Name\": \"people_pkey\", \"Relation Name\": \"people\", \"Total Cost\": 8.0, \"Plan Rows\": 5, \"Actual Total Time\": 0.2, \"Actual Rows\": 5, \"Actual Loops\": 2}}]}}]}}, \"Planning Time\": 0.3, \"Execution Time\": 5.2}}]"
+
+const estimated_json: str = "[{{\"Plan\": {{\"Node Type\": \"Limit\", \"Total Cost\": 10.0, \"Plan Rows\": 1, \"Plans\": [{{\"Node Type\": \"Seq Scan\", \"Relation Name\": \"t\", \"Total Cost\": 8.0, \"Plan Rows\": 50}}]}}}}]"
+
+fn parsed_json(t: *testing.T, document: str) -> Plan {
+    parse_json(document) catch { e => t.unexpected(describe_plan_error(e), Plan { root: Node { kind: "", detail: "", total_cost: 0.0, plan_rows: 0.0, actual_rows: none, loops: 1.0, inclusive: none, exclusive: none, exclusive_cost: 0.0, relation: none, children: [] }, planning: none, execution: none, analyzed: false }) }
+}
+
+fn json_refusal(document: str) -> str {
+    let plan = parse_json(document) catch { e => return describe_plan_error(e) }
+    "parsed {plan.root.kind}"
+}
+
+fn test_analysed_plans_split_inclusive_time_into_exclusive_time(t: *testing.T) {
+    let plan = parsed_json(t, analyzed_json)
+    t.is_true(plan.analyzed)
+    t.equal(plan.root.detail, "Inner join")
+    t.equal(plan.root.inclusive, some(5.0))
+    t.equal(plan.root.exclusive, some(1.0))
+    let scan = plan.root.children[0]
+    t.equal(scan.detail, "on orders o")
+    t.equal(scan.exclusive, some(3.0))
+    let hash = plan.root.children[1]
+    t.equal(hash.inclusive, some(1.0))
+    t.equal(hash.exclusive, some(0.6))
+    t.equal(hash.actual_rows, some(10.0))
+    t.equal(hash.children[0].detail, "using people_pkey on people")
+    t.equal(plan_nodes(plan).len, 4)
+    let factor = misestimate(plan.root) ?? 0.0
+    t.close_to(factor, 100.0, 0.000001)
+    t.equal(plan.planning, some(0.3))
+    t.equal(plan.execution, some(5.2))
+}
+
+fn test_estimated_plans_share_by_cost(t: *testing.T) {
+    let plan = parsed_json(t, estimated_json)
+    t.is_false(plan.analyzed)
+    t.close_to(node_share(plan, plan.root), 0.2, 0.000000001)
+    t.equal(json_refusal("[]"), "the plan is empty")
+    t.is_true(text.starts_with(json_refusal("not json"), "the plan is not JSON"))
+}
+
+fn test_options_become_an_explain_prefix(t: *testing.T) {
+    let estimated = options_statement(Options {}, false, "SELECT 1;\n")
+    t.equal(estimated, "EXPLAIN (FORMAT JSON, ANALYZE false, VERBOSE false, COSTS true, BUFFERS false, SETTINGS false, SUMMARY true) SELECT 1")
+    let analyzed = options_statement(Options { wal: true }, true, "SELECT 1")
+    t.is_true(text.contains(analyzed, "TIMING true, WAL true) SELECT 1"))
+}
+
+fn test_misestimates_compare_actual_rows_with_the_planned_rows_over_every_loop(t: *testing.T) {
+    let plan = parsed_json(t, analyzed_json)
+    let under = misestimate(plan.root.children[0]) ?? 0.0
+    t.close_to(under, 10.0, 0.000001)
+    let looped = misestimate(plan.root.children[1]) ?? 0.0
+    t.close_to(looped, 1.0, 0.000001)
+    let planned = parsed_json(t, estimated_json)
+    t.is_none(misestimate(planned.root))
+}
+
+fn test_milliseconds_and_counts_read_as_the_report_shows_them(t: *testing.T) {
+    t.equal(milliseconds(0.3), "0.300 ms")
+    t.equal(milliseconds(1500.0), "1.50 s")
+    t.equal(count(1234567.0), "1,234,567")
+    t.equal(count(999.0), "999")
+    t.equal(count(0.4), "0")
+}

@@ -1,0 +1,444 @@
+import core
+import sql
+import std/maps
+import std/text
+
+/// The value a cell was edited to, which is NULL when `value` is none.
+pub struct EditedValue {
+    pub value: str?
+}
+
+/// The changes made to a result in the grid and not yet saved: edited cells by row and then column, rows marked for deletion, and rows added after the stored ones.
+pub struct Edits {
+    pub updates: [i64: [i64: EditedValue]] = [:]
+    pub deleted: [i64: bool] = [:]
+    pub added: str?[][] = []
+}
+
+/// Whether the rows can be edited: still being checked, editable through a table, or read only for a reason.
+pub enum Editing {
+    Checking
+    Editable(editable: core.Editable)
+    ReadOnly(reason: str)
+}
+
+pub fn edits_is_empty(edits: Edits) -> bool {
+    edits.updates.len == 0 && edits.deleted.len == 0 && edits.added.len == 0
+}
+
+/// How many rows the edits touch: the edited rows that are not deleted, the deleted rows and the added rows.
+pub fn edits_count(edits: Edits) -> i64 {
+    var updated: i64 = 0
+    for row in maps.keys(edits.updates) {
+        if !maps.has(edits.deleted, row) {
+            updated += 1
+        }
+    }
+    updated + edits.deleted.len + edits.added.len
+}
+
+/// What a cell was edited to, or none for a cell that was not edited. Rows from `stored` on are the added rows.
+pub fn edits_value(edits: Edits, row: i64, column: i64, stored: i64) -> EditedValue? {
+    if row >= stored {
+        let at = row - stored
+        if at >= edits.added.len {
+            return none
+        }
+        let cells = edits.added[at]
+        if column >= cells.len {
+            return EditedValue { value: none }
+        }
+        return EditedValue { value: cells[column] }
+    }
+    let columns = edits.updates[row] ?? return none
+    columns[column]
+}
+
+pub fn edits_deletes(edits: Edits, row: i64) -> bool {
+    maps.has(edits.deleted, row)
+}
+
+fn edits_row_updates(edits: Edits, row: i64) -> [i64: EditedValue] {
+    edits.updates[row] ?? [:]
+}
+
+/// The edits with a stored cell set to `value`.
+pub fn edits_updated(edits: Edits, row: i64, column: i64, value: str?) -> Edits {
+    var next = edits
+    let columns = maps.clone(edits_row_updates(edits, row))
+    columns[column] = EditedValue { value }
+    let updates = maps.clone(edits.updates)
+    updates[row] = columns
+    next.updates = updates
+    next
+}
+
+/// The edits with a stored cell back as it was read.
+pub fn edits_reverted(edits: Edits, row: i64, column: i64) -> Edits {
+    var next = edits
+    var columns = maps.clone(edits_row_updates(edits, row))
+    columns.delete(column)
+    var updates = maps.clone(edits.updates)
+    if columns.len == 0 {
+        updates.delete(row)
+    } else {
+        updates[row] = columns
+    }
+    next.updates = updates
+    next
+}
+
+/// The edits with the rows of `values` added after the others.
+pub fn edits_added_with(edits: Edits, values: str?[][]) -> Edits {
+    var next = edits
+    var added: str?[][] = []
+    for row in edits.added {
+        added.push(row)
+    }
+    for row in values {
+        added.push(row)
+    }
+    next.added = added
+    next
+}
+
+/// The edits with an empty row of `width` cells added.
+pub fn edits_added_blank(edits: Edits, width: i64) -> Edits {
+    var cells: str?[] = []
+    for _ in 0..width {
+        cells.push(none)
+    }
+    edits_added_with(edits, [cells])
+}
+
+fn edits_cells_set(cells: str?[], column: i64, value: str?) -> str?[] {
+    var next: str?[] = []
+    for at, cell in cells {
+        if at == column {
+            next.push(value)
+        } else {
+            next.push(cell)
+        }
+    }
+    next
+}
+
+fn edits_cells_nulled(cells: str?[], columns: i64[]) -> str?[] {
+    var next: str?[] = []
+    for at, cell in cells {
+        var nulled = false
+        for column in columns {
+            if column == at {
+                nulled = true
+            }
+        }
+        if nulled {
+            next.push(none)
+        } else {
+            next.push(cell)
+        }
+    }
+    next
+}
+
+/// The edits with a cell of an added row set to `value`.
+pub fn edits_added_set(edits: Edits, index: i64, column: i64, value: str?) -> Edits {
+    if index < 0 || index >= edits.added.len || column < 0 || column >= edits.added[index].len {
+        return edits
+    }
+    var next = edits
+    var added: str?[][] = []
+    for at, cells in edits.added {
+        if at == index {
+            added.push(edits_cells_set(cells, column, value))
+        } else {
+            added.push(cells)
+        }
+    }
+    next.added = added
+    next
+}
+
+/// The edits with a cell set to what was typed: an added row's cell is NULL when nothing was typed, and a stored row's cell goes back to unedited when the text is what it was read as, `original`. Nothing typed into a stored cell is an empty string, not a NULL.
+pub fn edits_committed(edits: Edits, stored: i64, row: i64, column: i64, typed: str, original: str?) -> Edits {
+    if row >= stored {
+        let value: str? = if typed == "" { none } else { some(typed) }
+        return edits_added_set(edits, row - stored, column, value)
+    }
+    if original == some(typed) {
+        return edits_reverted(edits, row, column)
+    }
+    edits_updated(edits, row, column, some(typed))
+}
+
+/// The edits with the cells of `columns` in rows `first` to `end` set to NULL, an added row's cells included.
+pub fn edits_nulled(edits: Edits, stored: i64, first: i64, end: i64, columns: i64[]) -> Edits {
+    if columns.len == 0 {
+        return edits
+    }
+    var next = edits
+    let updates = maps.clone(edits.updates)
+    for row in first..end {
+        if row >= stored {
+            continue
+        }
+        let cells = maps.clone(edits_row_updates(edits, row))
+        for column in columns {
+            cells[column] = EditedValue { value: none }
+        }
+        updates[row] = cells
+    }
+    var added: str?[][] = []
+    for at, cells in edits.added {
+        let row = stored + at
+        if row >= first && row < end {
+            added.push(edits_cells_nulled(cells, columns))
+        } else {
+            added.push(cells)
+        }
+    }
+    next.updates = updates
+    next.added = added
+    next
+}
+
+/// The edits with rows `first` to `end` deleted: a stored row's deletion is switched, and an added row is taken out.
+pub fn edits_rows_deleted(edits: Edits, stored: i64, first: i64, end: i64) -> Edits {
+    var next = edits
+    var deleted = maps.clone(edits.deleted)
+    let removed: [i64: bool] = [:]
+    for row in first..end {
+        if row >= stored {
+            removed[row - stored] = true
+        } else if maps.has(deleted, row) {
+            deleted.delete(row)
+        } else {
+            deleted[row] = true
+        }
+    }
+    var kept: str?[][] = []
+    for at, cells in edits.added {
+        if !maps.has(removed, at) {
+            kept.push(cells)
+        }
+    }
+    next.deleted = deleted
+    next.added = kept
+    next
+}
+
+fn edit_name(editable: core.Editable, column: i64) -> str? {
+    if column < 0 || column >= editable.columns.len || editable.columns[column] == "" {
+        return none
+    }
+    editable.columns[column]
+}
+
+/// Whether a column of the result is a column of the table, which is what can be changed.
+pub fn editable_column(editable: core.Editable, column: i64) -> bool {
+    edit_name(editable, column) != none
+}
+
+fn edit_literal(value: str?, sql_server: bool) -> str {
+    let shown = value ?? return "NULL"
+    let prefix = if sql_server { "N" } else { "" }
+    "{prefix}'{text.replace(shown, "'", "''")}'"
+}
+
+fn edit_quoted(name: str, sql_server: bool) -> str {
+    if sql_server {
+        return "[{text.replace(name, "]", "]]")}]"
+    }
+    "\"{text.replace(name, "\"", "\"\"")}\""
+}
+
+fn edit_condition(editable: core.Editable, row: str?[], sql_server: bool) -> str? {
+    var parts: str[] = []
+    for key in editable.keys {
+        let name = edit_name(editable, key) ?? return none
+        var stored: str? = none
+        if key < row.len {
+            stored = row[key]
+        }
+        parts.push("{edit_quoted(name, sql_server)} = {edit_literal(stored, sql_server)}")
+    }
+    if parts.len == 0 {
+        return none
+    }
+    text.join(parts, " AND ")
+}
+
+fn edit_update(editable: core.Editable, columns: [i64: EditedValue], row: str?[], sql_server: bool) -> str? {
+    var assignments: str[] = []
+    for column in maps.sorted_keys(columns) {
+        let name = edit_name(editable, column) ?? continue
+        let edited = columns[column] ?? continue
+        assignments.push("{edit_quoted(name, sql_server)} = {edit_literal(edited.value, sql_server)}")
+    }
+    if assignments.len == 0 {
+        return none
+    }
+    let condition = edit_condition(editable, row, sql_server) ?? return none
+    "UPDATE {editable.table} SET {text.join(assignments, ", ")} WHERE {condition};"
+}
+
+fn edit_insert(editable: core.Editable, cells: str?[], sql_server: bool) -> str {
+    var names: str[] = []
+    var values: str[] = []
+    for column, cell in cells {
+        let name = edit_name(editable, column) ?? continue
+        let given = cell ?? continue
+        names.push(edit_quoted(name, sql_server))
+        values.push(edit_literal(given, sql_server))
+    }
+    if names.len == 0 {
+        return "INSERT INTO {editable.table} DEFAULT VALUES;"
+    }
+    "INSERT INTO {editable.table} ({text.join(names, ", ")}) VALUES ({text.join(values, ", ")});"
+}
+
+/// The statements that write the edits: an UPDATE for each edited row that is not deleted, a DELETE for each deleted row and an INSERT for each added row, in that order and by row. Rows are found by the key columns' stored values, which `original` reads for a row, and only columns of the table are written. A row whose key is not fully named by the table's columns gets no statement. Values go in as quoted literals, `N'…'` on SQL Server.
+pub fn edits_statements(editable: core.Editable, edits: Edits, sql_server: bool, original: fn(i64) -> str?[]?) -> str[] {
+    var statements: str[] = []
+    for row in maps.sorted_keys(edits.updates) {
+        if maps.has(edits.deleted, row) {
+            continue
+        }
+        let stored = original(row) ?? continue
+        let columns = edits.updates[row] ?? continue
+        match edit_update(editable, columns, stored, sql_server) {
+            some(statement) => statements.push(statement)
+            none => {}
+        }
+    }
+    for row in maps.sorted_keys(edits.deleted) {
+        let stored = original(row) ?? continue
+        let condition = edit_condition(editable, stored, sql_server) ?? continue
+        statements.push("DELETE FROM {editable.table} WHERE {condition};")
+    }
+    for cells in edits.added {
+        statements.push(edit_insert(editable, cells, sql_server))
+    }
+    statements
+}
+
+fn pasted_cells(line: str, columns: str[]) -> str?[] {
+    let parts = text.split(line, '\t')
+    var cells: str?[] = []
+    for index, name in columns {
+        if index >= parts.len || name == "" || parts[index] == "NULL" {
+            cells.push(none)
+        } else {
+            cells.push(parts[index])
+        }
+    }
+    cells
+}
+
+/// The rows to add for lines copied from a grid: tab separated, `NULL` for a null, the first line left out when it is `header`, and columns that are not the table's left empty.
+pub fn pasted_rows(clipboard: str, header: str?, columns: str[]) -> str?[][] {
+    var rows: str?[][] = []
+    var seen: i64 = 0
+    for line in text.lines(clipboard) {
+        if line == "" {
+            continue
+        }
+        let first = seen == 0
+        seen += 1
+        if first && header == some(line) {
+            continue
+        }
+        rows.push(pasted_cells(line, columns))
+    }
+    rows
+}
+
+/// Whether `script` is one statement, as a query must be to be described and edited.
+pub fn single_statement(script: str, dialect: sql.Dialect) -> bool {
+    var body = text.trim(script)
+    for text.ends_with(body, ";") {
+        body = text.trim_suffix(body, ";")
+    }
+    sql.statements(sql.source_of(body), dialect).len <= 1
+}
+
+/// The script that saves the edits and then runs `query` again for the rows to show: the statements, kept in one transaction on SQL Server that rolls back on a failure, or that only rolls back to a savepoint when the session already has a transaction open, then the query. On Postgres the statements and the query go to the server as one simple query, which is one transaction.
+pub fn edits_script(statements: str[], sql_server: bool, query: str) -> str {
+    let changes = text.join(statements, "\n")
+    var written = changes
+    if sql_server {
+        written = "DECLARE @datum_outer int = @@TRANCOUNT;\nBEGIN TRY\nIF @datum_outer = 0 BEGIN TRANSACTION; ELSE SAVE TRANSACTION datum_edits;\n{changes}\nIF @datum_outer = 0 COMMIT TRANSACTION;\nEND TRY\nBEGIN CATCH\nIF @datum_outer = 0 AND @@TRANCOUNT > 0 ROLLBACK TRANSACTION;\nELSE IF XACT_STATE() = 1 ROLLBACK TRANSACTION datum_edits;\nTHROW;\nEND CATCH;"
+    }
+    "{written}\n{text.trim(query)}"
+}
+
+/// What a run's text is for editing: the one batch to describe and to run again after a save, or why the rows cannot be edited.
+pub enum EditableQuery {
+    Single(batch: str)
+    Refused(reason: str)
+}
+
+const edit_not_single_reason: str = "only a single statement can be edited"
+const edit_not_select_reason: str = "only a SELECT query can be edited"
+
+fn edit_batches(script: str, dialect: sql.Dialect) -> str[] {
+    if dialect == sql.Dialect.Postgres {
+        return [script]
+    }
+    var found: str[] = []
+    for batch in sql.batches(sql.source_of(script), 1) {
+        found.push(batch.body)
+    }
+    found
+}
+
+fn edit_keywords(batch: str, dialect: sql.Dialect) -> str[] {
+    let source = sql.source_of(batch)
+    var state = sql.State.Code
+    var words: str[] = []
+    for line in 0..sql.line_count(source) {
+        let content = sql.line_text(source, line)
+        let lexed = sql.spans(content, state, dialect)
+        for span in lexed.spans {
+            if span.token == sql.Token.Keyword {
+                words.push(text.upper(content[span.start..span.end]))
+            }
+        }
+        state = lexed.end
+    }
+    words
+}
+
+fn edit_writes(word: str) -> bool {
+    let writing = ["INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "EXEC", "EXECUTE", "CALL", "INTO", "DROP", "ALTER", "CREATE"]
+    for known in writing {
+        if known == word {
+            return true
+        }
+    }
+    false
+}
+
+fn edit_reads(words: str[]) -> bool {
+    if words.len == 0 || words[0] != "SELECT" && words[0] != "WITH" {
+        return false
+    }
+    for word in words {
+        if edit_writes(word) {
+            return false
+        }
+    }
+    true
+}
+
+/// The batch of `script` that can be edited, which is the only batch of a SQL Server script, when it is a SELECT or a WITH query that has no keyword that writes, or why not. The words are the lexer's keywords, so a word in a string, a quoted name or a comment does not count.
+pub fn editable_query(script: str, dialect: sql.Dialect) -> EditableQuery {
+    let batches = edit_batches(script, dialect)
+    if batches.len > 1 {
+        return EditableQuery.Refused(edit_not_single_reason)
+    }
+    if batches.len == 0 || !edit_reads(edit_keywords(batches[0], dialect)) {
+        return EditableQuery.Refused(edit_not_select_reason)
+    }
+    EditableQuery.Single(batches[0])
+}

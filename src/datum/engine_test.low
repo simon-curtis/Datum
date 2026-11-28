@@ -1,0 +1,666 @@
+import core
+import islands = std/ui/islands
+import profiles
+import sql
+import std/file
+import std/os
+import std/testing
+import std/text
+import std/time
+import std/time/duration
+import std/ui
+
+fn engine_test_service() -> str {
+    "datum-engine-test-{os.pid()}"
+}
+
+const engine_no_password: str = "has no saved password"
+
+fn engine_profile_of(id: str, kind: profiles.Kind) -> profiles.Profile {
+    profiles.Profile { id, name: "Profile {id}", kind, server: "db01", port: none, database: "d", user: "u" }
+}
+
+fn engine_store_of(items: profiles.Profile[]) -> profiles.Profiles {
+    profiles.Profiles { directory: "", service: engine_test_service(), items, groups: [], writable: false }
+}
+
+fn engine_list_of(items: profiles.Profile[]) -> ServerList {
+    var list = list_initial()
+    list.loaded = true
+    list.items = items
+    list.store = engine_store_of(items)
+    list
+}
+
+fn engine_answer(job: EngineJob) {
+    core.record(job.output, core.Entry.Batch(1, 1)) or {}
+    let results = core.begin(job.output, ["id"])
+    var rows = [cells_of(["1"]), cells_of(["2"])]
+    core.store_rows(job.output, results, mut rows) or {}
+    core.finish(results)
+    core.record(job.output, core.Entry.Rows(2)) or {}
+    core.record(job.output, core.Entry.Finished(core.Outcome.Completed)) or {}
+    engine_job_ended(job, 0)
+}
+
+fn engine_answering_serve(opened: chan[bool], closed: chan[bool]) -> fn(profiles.Endpoint, *EngineLink) {
+    fn(endpoint: profiles.Endpoint, link: *EngineLink) {
+        opened <- true
+        engine_link_opened(link)
+        for job in engine_link_jobs(link) {
+            engine_answer(job)
+        }
+        closed <- true
+    }
+}
+
+fn engine_refusing_serve() -> fn(profiles.Endpoint, *EngineLink) {
+    fn(endpoint: profiles.Endpoint, link: *EngineLink) {
+        engine_link_failed(link, "the server refused the connection")
+    }
+}
+
+fn engine_held_serve(release: chan[bool]) -> fn(profiles.Endpoint, *EngineLink) {
+    fn(endpoint: profiles.Endpoint, link: *EngineLink) {
+        <-release
+        engine_link_opened(link)
+        for job in engine_link_jobs(link) {
+            engine_answer(job)
+        }
+    }
+}
+
+fn engine_cancellable_serve(proceed: chan[bool]) -> fn(profiles.Endpoint, *EngineLink) {
+    fn(endpoint: profiles.Endpoint, link: *EngineLink) {
+        engine_link_opened(link)
+        for job in engine_link_jobs(link) {
+            engine_link_begin(link, job.cancel)
+            core.record(job.output, core.Entry.Batch(1, 1)) or {}
+            for !core.cancel_requested(job.cancel) {
+                time.sleep_for(duration.milliseconds(2))
+            }
+            <-proceed
+            core.record(job.output, core.Entry.Finished(core.Outcome.Cancelled(1))) or {}
+            engine_link_end(link)
+            engine_job_ended(job, 0)
+        }
+    }
+}
+
+fn engine_recording_serve(seen: chan[EngineWork]) -> fn(profiles.Endpoint, *EngineLink) {
+    fn(endpoint: profiles.Endpoint, link: *EngineLink) {
+        engine_link_opened(link)
+        for job in engine_link_jobs(link) {
+            seen <- job.work
+            engine_answer(job)
+        }
+    }
+}
+
+fn engine_rig(shell: Shell, serve: fn(profiles.Endpoint, *EngineLink)) -> Rig {
+    tree_rig_serving(shell, serve)
+}
+
+fn engine_seeded(r: Rig, id: str) {
+    ui.update(r.state, fn(s: Shell) -> Shell { tree_seeded(s, id, tree_test_seeds()) })
+}
+
+fn engine_running_shell(body: str, profile: profiles.Profile) -> Shell {
+    var s = editing(body)
+    s.servers = engine_list_of([profile])
+    s.tabs = tabs_targeted(s.tabs, target_of(profile))
+    s
+}
+
+fn engine_listing_shell(items: profiles.Profile[]) -> Shell {
+    with_servers(initial(), engine_list_of(items))
+}
+
+fn engine_eventually(r: Rig, check: fn() -> bool) -> bool {
+    for _ in 0..600 {
+        shot(r)
+        if check() {
+            return true
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    false
+}
+
+fn engine_menu(r: Rig, key: str) -> islands.MenuItem[] {
+    shot(r)
+    ui.update(r.state, fn(s: Shell) -> Shell { with_servers(s, list_menu_for(s.servers, key)) })
+    server_menu_items(r.state, chrome_of(r), ui.get(r.state).servers)
+}
+
+fn engine_labels(items: islands.MenuItem[]) -> str[] {
+    var labels: str[] = []
+    for item in items {
+        labels.push(item.label)
+    }
+    labels
+}
+
+fn engine_chosen(r: Rig, key: str, label: str) {
+    let items = engine_menu(r, key)
+    for item in items {
+        if item.label == label {
+            let act = item.action
+            act()
+            return
+        }
+    }
+}
+
+fn engine_notes(r: Rig) -> ServerRow[] {
+    let s = ui.get(r.state)
+    var notes: ServerRow[] = []
+    for row in engine_rows(s, list_rows(s.servers)) {
+        if row.kind == RowKind.Note {
+            notes.push(row)
+        }
+    }
+    notes
+}
+
+fn engine_failure_shown(r: Rig) -> bool {
+    let notes = engine_notes(r)
+    notes.len == 1 && notes[0].failed
+}
+
+fn engine_connected_count(r: Rig) -> i64 {
+    ui.get(r.state).connected
+}
+
+fn engine_summary(tab: Tab) -> core.Summary {
+    engine_summary_of(tab.output)
+}
+
+fn engine_finished(r: Rig) -> bool {
+    let tab = tabs_active(ui.get(r.state).tabs) ?? return false
+    let run = tab.run ?? return false
+    run.elapsed != none
+}
+
+fn engine_status_line(r: Rig) -> str {
+    let tab = tabs_active(ui.get(r.state).tabs) ?? return ""
+    let run = tab.run ?? return ""
+    run_summary(run, engine_summary(tab), time.monotonic())
+}
+
+fn engine_pulled(seen: chan[EngineWork]) -> EngineWork? {
+    select {
+        v = <-seen => v
+        after(5000) => none
+    }
+}
+
+fn engine_opened_count(opened: chan[bool]) -> i64 {
+    var count = 0
+    for {
+        select {
+            <-opened => {
+                count += 1
+            }
+            else => return count
+        }
+    }
+}
+
+fn test_connecting_from_the_menu_shows_the_server_connected_until_it_is_disconnected(t: *testing.T) {
+    let opened = chan[bool](4)
+    let closed = chan[bool](4)
+    let r = engine_rig(engine_listing_shell([engine_profile_of("1", profiles.Kind.Postgres)]), engine_answering_serve(opened, closed))
+    t.equal_slice(engine_labels(engine_menu(r, "connection:1")), ["Connect", "Edit", "Remove"])
+    engine_chosen(r, "connection:1", "Connect")
+    engine_seeded(r, "1")
+    <-opened
+    t.is_true(engine_eventually(r, fn() -> bool { engine_connected_count(r) == 1 }))
+    t.equal_slice(engine_labels(engine_menu(r, "connection:1")), ["Disconnect", "Edit", "Remove", "Dashboard", "pgAgent jobs", "Reload configuration", "Add named restore point…", "Pause WAL replay", "Resume WAL replay", "Backup server…", "Backup globals…", "Restore…"])
+    engine_chosen(r, "connection:1", "Disconnect")
+    <-closed
+    t.is_true(engine_eventually(r, fn() -> bool { engine_connected_count(r) == 0 }))
+    t.equal_slice(engine_labels(engine_menu(r, "connection:1")), ["Connect", "Edit", "Remove"])
+}
+
+fn test_removing_a_connected_server_closes_its_session(t: *testing.T) {
+    let opened = chan[bool](4)
+    let closed = chan[bool](4)
+    let r = engine_rig(engine_listing_shell([engine_profile_of("1", profiles.Kind.Postgres)]), engine_answering_serve(opened, closed))
+    engine_chosen(r, "connection:1", "Connect")
+    engine_seeded(r, "1")
+    <-opened
+    t.is_true(engine_eventually(r, fn() -> bool { engine_connected_count(r) == 1 }))
+    right_click_row(r, 0)
+    click_centre(r, "server-menu-2")
+    click_centre(r, "dialog-confirm")
+    <-closed
+    t.is_true(engine_eventually(r, fn() -> bool { engine_connected_count(r) == 0 }))
+    t.equal(ui.get(r.state).servers.items.len, 0)
+}
+
+fn test_saving_an_edited_server_closes_its_session_so_the_new_settings_apply(t: *testing.T) {
+    let opened = chan[bool](4)
+    let closed = chan[bool](4)
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    defer profile_form_forget(directory)
+    let r = engine_rig(shell_with(profile_form_stored(t, directory, [engine_profile_of("1", profiles.Kind.Postgres)])), engine_answering_serve(opened, closed))
+    engine_chosen(r, "connection:1", "Connect")
+    engine_seeded(r, "1")
+    <-opened
+    t.is_true(engine_eventually(r, fn() -> bool { engine_connected_count(r) == 1 }))
+    engine_chosen(r, "connection:1", "Edit")
+    shot(r)
+    click_centre(r, "dialog-save")
+    t.equal(ui.get(r.state).servers.failure, none)
+    t.is_true(engine_eventually(r, fn() -> bool { engine_connected_count(r) == 0 }))
+}
+
+fn test_a_connection_that_cannot_open_shows_why_under_its_row_and_offers_connect_again(t: *testing.T) {
+    let r = engine_rig(engine_listing_shell([engine_profile_of("1", profiles.Kind.Postgres)]), engine_refusing_serve())
+    engine_chosen(r, "connection:1", "Connect")
+    t.is_true(engine_eventually(r, fn() -> bool { engine_failure_shown(r) }))
+    let note = engine_notes(r)[0]
+    t.equal(note.label, "the server refused the connection")
+    t.is_true(note.failed)
+    t.equal(engine_connected_count(r), 0)
+    t.equal_slice(engine_labels(engine_menu(r, "connection:1")), ["Connect", "Edit", "Remove"])
+}
+
+fn test_a_sql_server_connection_without_a_saved_password_says_so_when_connecting(t: *testing.T) {
+    let r = engine_rig(engine_listing_shell([engine_profile_of("1", profiles.Kind.SqlServer)]), engine_refusing_serve())
+    engine_chosen(r, "connection:1", "Connect")
+    t.is_true(engine_eventually(r, fn() -> bool { engine_failure_shown(r) }))
+    let note = engine_notes(r)[0]
+    t.is_true(note.failed)
+    t.is_true(text.contains(note.label, engine_no_password))
+}
+
+fn test_a_connection_that_is_opening_shows_connecting_under_its_row(t: *testing.T) {
+    let release = chan[bool](1)
+    let r = engine_rig(engine_listing_shell([engine_profile_of("1", profiles.Kind.Postgres)]), engine_held_serve(release))
+    engine_chosen(r, "connection:1", "Connect")
+    engine_seeded(r, "1")
+    t.is_true(engine_eventually(r, fn() -> bool { engine_notes(r).len == 1 }))
+    let note = engine_notes(r)[0]
+    t.equal(note.label, "Connecting…")
+    t.is_false(note.failed)
+    release <- true
+    t.is_true(engine_eventually(r, fn() -> bool { engine_connected_count(r) == 1 }))
+    t.is_true(engine_eventually(r, fn() -> bool { engine_notes(r).len == 0 }))
+}
+
+fn test_run_streams_the_results_of_the_script_into_the_tab_and_reuses_the_session(t: *testing.T) {
+    let opened = chan[bool](4)
+    let closed = chan[bool](4)
+    let profile = engine_profile_of("1", profiles.Kind.Postgres)
+    let r = engine_rig(engine_running_shell("select 1", profile), engine_answering_serve(opened, closed))
+    press(r, "run")
+    t.is_true(engine_eventually(r, fn() -> bool { engine_finished(r) }))
+    let first = active_tab(r)
+    t.equal(core.results_of(first.output).len, 1)
+    t.equal(engine_summary(first).rows, 2)
+    t.is_true(text.starts_with(engine_status_line(r), "Completed"))
+    press(r, "run")
+    t.is_true(engine_eventually(r, fn() -> bool { engine_finished(r) }))
+    t.equal(engine_opened_count(opened), 1)
+    core.release_output(active_tab(r).output)
+}
+
+fn test_a_run_on_a_connection_that_cannot_open_stops_with_the_reason(t: *testing.T) {
+    let profile = engine_profile_of("1", profiles.Kind.SqlServer)
+    let r = engine_rig(engine_running_shell("select 1", profile), engine_refusing_serve())
+    press(r, "run")
+    t.is_true(engine_eventually(r, fn() -> bool { engine_finished(r) }))
+    let tab = active_tab(r)
+    t.is_true(text.starts_with(engine_status_line(r), "Stopped"))
+    let slice = log_slice(tab.output, 0, 10)
+    let last = slice.entries[slice.entries.len - 1]
+    t.is_true(text.contains(entry_text(last, false, 0), engine_no_password))
+    core.release_output(tab.output)
+}
+
+fn test_a_run_on_a_failed_session_opens_a_new_one_when_run_again(t: *testing.T) {
+    let opened = chan[bool](4)
+    let closed = chan[bool](4)
+    let profile = engine_profile_of("1", profiles.Kind.Postgres)
+    let r = engine_rig(engine_running_shell("select 1", profile), engine_answering_serve(opened, closed))
+    press(r, "run")
+    t.is_true(engine_eventually(r, fn() -> bool { engine_finished(r) }))
+    let tab = active_tab(r)
+    let engine = ui.get(r.state).host.engine ?? panic("no engine")
+    engine_link_release(engine, "{engine_tab_prefix}{tab.id}")
+    <-closed
+    press(r, "run")
+    t.is_true(engine_eventually(r, fn() -> bool { engine_finished(r) }))
+    t.equal(engine_opened_count(opened), 2)
+    core.release_output(active_tab(r).output)
+}
+
+fn test_the_toolbar_cancel_stops_the_run_and_the_status_says_cancelling_until_it_ends(t: *testing.T) {
+    let proceed = chan[bool](1)
+    let profile = engine_profile_of("1", profiles.Kind.Postgres)
+    let r = engine_rig(engine_running_shell("select pg_sleep(60)", profile), engine_cancellable_serve(proceed))
+    press(r, "run")
+    t.is_true(engine_eventually(r, fn() -> bool { tab_running(active_tab(r)) && ui.bounds_of(r.cx, "toolbar-cancel") != none }))
+    t.is_none(ui.bounds_of(r.cx, "run"))
+    press(r, "toolbar-cancel")
+    shot(r)
+    t.is_true(text.starts_with(engine_status_line(r), "Cancelling"))
+    t.is_none(ui.bounds_of(r.cx, "cancel-run"))
+    proceed <- true
+    t.is_true(engine_eventually(r, fn() -> bool { engine_finished(r) }))
+    t.is_true(text.starts_with(engine_status_line(r), "Cancelled"))
+    t.is_true(ui.bounds_of(r.cx, "run") != none)
+    t.is_none(ui.bounds_of(r.cx, "toolbar-cancel"))
+    core.release_output(active_tab(r).output)
+}
+
+fn engine_running_rig(proceed: chan[bool]) -> Rig {
+    let profile = engine_profile_of("1", profiles.Kind.Postgres)
+    let r = engine_rig(engine_running_shell("select pg_sleep(60)", profile), engine_cancellable_serve(proceed))
+    press(r, "run")
+    r
+}
+
+fn engine_batch_started(r: Rig) -> bool {
+    run_phase(engine_summary_of(active_tab(r).output)) == RunPhase.Running
+}
+
+fn test_closing_a_tab_while_its_query_runs_asks_first_and_confirming_cancels_the_run(t: *testing.T) {
+    let proceed = chan[bool](1)
+    let r = engine_running_rig(proceed)
+    t.is_true(engine_eventually(r, fn() -> bool { engine_batch_started(r) }))
+    let id = active_tab(r).id
+    let run = active_tab(r).run ?? panic("the tab has no run")
+    let cancel = run.cancel ?? panic("the run has no cancel")
+    let ask = tab_close_asked(r.state, chrome_of(r), id)
+    ask()
+    shot(r)
+    t.is_true(ui.overlay_open(r.cx, tab_close_dialog_id))
+    t.is_false(core.cancel_requested(cancel))
+    proceed <- true
+    let confirm = chrome_centre(r, "dialog-confirm")
+    click(r, confirm.x, confirm.y)
+    shot(r)
+    t.is_false(ui.overlay_open(r.cx, tab_close_dialog_id))
+    t.is_none(tabs_index_of(ui.get(r.state).tabs, id))
+    t.is_true(engine_eventually(r, fn() -> bool { core.cancel_requested(cancel) }))
+}
+
+fn test_dismissing_close_all_while_a_query_runs_keeps_the_tab_running(t: *testing.T) {
+    let proceed = chan[bool](1)
+    let r = engine_running_rig(proceed)
+    t.is_true(engine_eventually(r, fn() -> bool { engine_batch_started(r) }))
+    tab_all_closed(r.state)
+    shot(r)
+    t.is_true(ui.overlay_open(r.cx, tab_close_dialog_id))
+    let cancel = chrome_centre(r, "dialog-cancel")
+    click(r, cancel.x, cancel.y)
+    shot(r)
+    t.is_false(ui.overlay_open(r.cx, tab_close_dialog_id))
+    t.is_true(tab_running(active_tab(r)))
+    press(r, "toolbar-cancel")
+    proceed <- true
+    t.is_true(engine_eventually(r, fn() -> bool { engine_finished(r) }))
+    core.release_output(active_tab(r).output)
+}
+
+fn test_the_cancel_button_in_the_output_header_stops_the_run(t: *testing.T) {
+    let proceed = chan[bool](1)
+    let profile = engine_profile_of("1", profiles.Kind.Postgres)
+    let r = engine_rig(engine_running_shell("select pg_sleep(60)", profile), engine_cancellable_serve(proceed))
+    press(r, "run")
+    t.is_true(engine_eventually(r, fn() -> bool { ui.bounds_of(r.cx, "cancel-run") != none }))
+    t.is_none(ui.bounds_of(r.cx, "close-output"))
+    press(r, "cancel-run")
+    proceed <- true
+    t.is_true(engine_eventually(r, fn() -> bool { engine_finished(r) }))
+    t.is_true(text.starts_with(engine_status_line(r), "Cancelled"))
+    t.is_true(ui.bounds_of(r.cx, "close-output") != none)
+    core.release_output(active_tab(r).output)
+}
+
+fn test_cancel_does_nothing_when_nothing_is_running(t: *testing.T) {
+    let r = engine_rig(engine_running_shell("select 1", engine_profile_of("1", profiles.Kind.Postgres)), engine_refusing_serve())
+    engine_cancel_active(r.state)
+    t.is_none(active_tab(r).run)
+}
+
+fn engine_selected_run(t: *testing.T, from: ui.TextPosition, to: ui.TextPosition) -> EngineWork {
+    let seen = chan[EngineWork](4)
+    let profile = engine_profile_of("1", profiles.Kind.Postgres)
+    let r = engine_rig(engine_running_shell("select 1\nselect 2\nselect 3", profile), engine_recording_serve(seen))
+    shot(r)
+    ui.set_text_area_selection(r.cx, editor_key(1), from, to)
+    run_active(r.state)
+    let work = engine_pulled(seen) ?? EngineWork.Script("nothing was run", 0)
+    t.is_true(engine_eventually(r, fn() -> bool { engine_finished(r) }))
+    core.release_output(active_tab(r).output)
+    work
+}
+
+fn engine_script_of(work: EngineWork) -> str {
+    match work {
+        Script(text, _) => text
+        Batches(_) => "batches"
+        Ending(_) => "ending"
+    }
+}
+
+fn engine_line_of(work: EngineWork) -> i64 {
+    match work {
+        Script(_, line) => line
+        Batches(_) => -1
+        Ending(_) => -1
+    }
+}
+
+fn test_run_sends_only_the_selection_with_its_first_line(t: *testing.T) {
+    let work = engine_selected_run(t, ui.TextPosition { line: 1, column: 0 }, ui.TextPosition { line: 1, column: 8 })
+    t.equal(engine_script_of(work), "select 2")
+    t.equal(engine_line_of(work), 2)
+}
+
+fn test_run_sends_a_backwards_selection_across_lines_as_written(t: *testing.T) {
+    let work = engine_selected_run(t, ui.TextPosition { line: 2, column: 6 }, ui.TextPosition { line: 0, column: 7 })
+    t.equal(engine_script_of(work), "1\nselect 2\nselect")
+    t.equal(engine_line_of(work), 1)
+}
+
+fn test_run_sends_the_whole_script_when_nothing_is_selected(t: *testing.T) {
+    let work = engine_selected_run(t, ui.TextPosition { line: 1, column: 3 }, ui.TextPosition { line: 1, column: 3 })
+    t.equal(engine_script_of(work), "select 1\nselect 2\nselect 3")
+    t.equal(engine_line_of(work), 1)
+}
+
+fn test_sql_server_scripts_split_on_go_with_the_line_each_batch_starts_on(t: *testing.T) {
+    let work = engine_work(sql.Dialect.TSql, "select 1\nGO\n\nselect 2\nGO 3\n", 1)
+    match work {
+        Batches(batches) => {
+            t.equal(batches.len, 2)
+            t.equal(batches[0].text, "select 1")
+            t.equal(batches[0].line, 1)
+            t.equal(batches[1].line, 3)
+            t.equal(batches[1].repeat, u32(3))
+        }
+        Script(_, _) => t.fatal("a SQL Server script was not split into batches")
+        Ending(_) => t.fatal("a SQL Server script was not split into batches")
+    }
+    t.equal(engine_work_batches(work), 2)
+}
+
+fn test_a_postgres_script_goes_whole_and_counts_as_one_batch(t: *testing.T) {
+    let work = engine_work(sql.Dialect.Postgres, "select 1\nGO\nselect 2", 5)
+    t.equal(engine_script_of(work), "select 1\nGO\nselect 2")
+    t.equal(engine_line_of(work), 5)
+    t.equal(engine_work_batches(work), 1)
+}
+
+fn test_an_empty_sql_server_script_still_counts_as_one_batch(t: *testing.T) {
+    t.equal(engine_work_batches(engine_work(sql.Dialect.TSql, "\nGO\n", 1)), 1)
+}
+
+fn test_the_run_summary_counts_the_batches_of_the_script_that_was_run(t: *testing.T) {
+    let profile = engine_profile_of("1", profiles.Kind.SqlServer)
+    let r = engine_rig(engine_running_shell("select 1\nGO\nselect 2\nGO\nselect 3", profile), engine_refusing_serve())
+    shot(r)
+    let s = ui.get(r.state)
+    let tab = tabs_active(s.tabs) ?? panic("no tab")
+    let target = tab.target ?? panic("no target")
+    let request = engine_request(s, tab, target, engine_selected(s, tab))
+    t.equal(engine_work_batches(request.work), 3)
+    t.equal(engine_work_lines(request.work).len, 3)
+    t.equal(request.tab, tab.id)
+    t.is_true(request.profile != none)
+}
+
+fn test_a_run_on_a_chosen_database_carries_that_database_in_its_profile(t: *testing.T) {
+    let profile = engine_profile_of("1", profiles.Kind.SqlServer)
+    let r = engine_rig(engine_running_shell("select 1", profile), engine_refusing_serve())
+    shot(r)
+    let s = ui.get(r.state)
+    let tab = tabs_active(s.tabs) ?? panic("no tab")
+    var target = tab.target ?? panic("no target")
+    target.database = some("Sales")
+    let request = engine_request(s, tab, target, none)
+    t.equal((request.profile ?? panic("no profile")).database, "Sales")
+    t.equal(profile.database, "d")
+}
+
+fn test_a_sql_server_tab_that_changes_database_keeps_its_session(t: *testing.T) {
+    let engine = engine_new(engine_answering_serve(chan[bool](4), chan[bool](4)), fn(e: *Engine) {})
+    let profile = engine_profile_of("1", profiles.Kind.SqlServer)
+    var other = profile
+    other.database = "Sales"
+    let store = engine_store_of([profile])
+    let first = engine_link_for(engine, "tab:1", store, profile)
+    let moved = engine_link_for(engine, "tab:1", store, other)
+    t.is_true(first == moved)
+    t.is_true(engine_link_find(engine, "tab:1") == some(first))
+    engine_link_release(engine, "tab:1")
+}
+
+fn test_a_postgres_tab_that_changes_database_gets_a_link_of_its_own_and_the_old_one_closes(t: *testing.T) {
+    let engine = engine_new(engine_answering_serve(chan[bool](4), chan[bool](4)), fn(e: *Engine) {})
+    let profile = engine_profile_of("1", profiles.Kind.Postgres)
+    var other = profile
+    other.database = "sales"
+    let store = engine_store_of([profile])
+    let first = engine_link_for(engine, "tab:1", store, profile)
+    let again = engine_link_for(engine, "tab:1", store, profile)
+    t.is_true(first == again)
+    t.is_false(engine_link_closed(first))
+    let moved = engine_link_for(engine, "tab:1", store, other)
+    t.is_false(first == moved)
+    t.is_true(engine_link_closed(first))
+    t.is_false(engine_link_closed(moved))
+    t.is_true(engine_link_find(engine, "tab:1") == some(moved))
+    engine_link_release(engine, "tab:1")
+}
+
+fn test_a_link_that_is_broken_from_outside_fails_closes_and_refuses_what_is_queued(t: *testing.T) {
+    let opened = chan[bool](4)
+    let closed = chan[bool](4)
+    let engine = engine_new(engine_answering_serve(opened, closed), fn(e: *Engine) {})
+    let profile = engine_profile_of("1", profiles.Kind.Postgres)
+    let link = engine_link_for(engine, "server:1", engine_store_of([profile]), profile)
+    <-opened
+    t.is_none(engine_awaited(link))
+    engine_link_broken(link, "the list could not be read")
+    t.is_true(engine_link_closed(link))
+    let status = engine_link_status(link)
+    t.equal(status.phase, EnginePhase.Failed)
+    t.equal(status.failure, "the list could not be read")
+    let job = EngineJob { work: EngineWork.Script("select 1", 1), output: core.new_output(), cancel: core.new_cancel() }
+    t.equal(engine_submit(link, job), some("the list could not be read"))
+    <-closed
+}
+
+fn test_closing_a_link_cancels_the_run_in_flight(t: *testing.T) {
+    let started = chan[bool](1)
+    let serve = fn(endpoint: profiles.Endpoint, link: *EngineLink) {
+        engine_link_opened(link)
+        for job in engine_link_jobs(link) {
+            engine_link_begin(link, job.cancel)
+            started <- true
+            for !core.cancel_requested(job.cancel) {
+                time.sleep_for(duration.milliseconds(2))
+            }
+            core.record(job.output, core.Entry.Finished(core.Outcome.Cancelled(1))) or {}
+            engine_link_end(link)
+        }
+    }
+    let engine = engine_new(serve, fn(e: *Engine) {})
+    let profile = engine_profile_of("1", profiles.Kind.Postgres)
+    let link = engine_link_for(engine, "server:1", engine_store_of([profile]), profile)
+    let output = core.new_output()
+    let job = EngineJob { work: EngineWork.Script("select 1", 1), output, cancel: core.new_cancel() }
+    t.is_none(engine_submit(link, job))
+    <-started
+    engine_link_release(engine, "server:1")
+    for _ in 0..600 {
+        if engine_summary_of(output).outcome != none {
+            break
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    t.equal(engine_summary_of(output).outcome, some(core.Outcome.Cancelled(1)))
+    t.is_none(engine_link_find(engine, "server:1"))
+    core.release_output(output)
+}
+
+fn engine_summary_of(output: *core.Output) -> core.Summary {
+    core.with_log(output, core.log_summary)
+}
+
+fn test_submitting_to_a_closed_link_refuses_with_the_reason(t: *testing.T) {
+    let serve = fn(endpoint: profiles.Endpoint, link: *EngineLink) {
+        engine_link_failed(link, "the server refused the connection")
+    }
+    let engine = engine_new(serve, fn(e: *Engine) {})
+    let profile = engine_profile_of("1", profiles.Kind.Postgres)
+    let link = engine_link_for(engine, "tab:1", engine_store_of([profile]), profile)
+    for _ in 0..600 {
+        if engine_link_closed(link) {
+            break
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    let output = core.new_output()
+    let job = EngineJob { work: EngineWork.Script("select 1", 1), output, cancel: core.new_cancel() }
+    t.equal(engine_submit(link, job) ?? "", "the server refused the connection")
+    core.release_output(output)
+}
+
+fn test_links_whose_tabs_are_gone_are_closed_and_the_others_kept(t: *testing.T) {
+    let serve = fn(endpoint: profiles.Endpoint, link: *EngineLink) {
+        engine_link_opened(link)
+        for job in engine_link_jobs(link) {
+            engine_answer(job)
+        }
+    }
+    let engine = engine_new(serve, fn(e: *Engine) {})
+    let profile = engine_profile_of("1", profiles.Kind.Postgres)
+    let store = engine_store_of([profile])
+    let kept = engine_link_for(engine, "tab:1", store, profile)
+    let gone = engine_link_for(engine, "tab:2", store, profile)
+    let server = engine_link_for(engine, "server:1", store, profile)
+    engine_links_keeping(engine, engine_tab_prefix, fn(key: str) -> bool { key == "tab:1" })
+    t.is_false(engine_link_closed(kept))
+    t.is_true(engine_link_closed(gone))
+    t.is_false(engine_link_closed(server))
+    t.is_none(engine_link_find(engine, "tab:2"))
+    engine_link_release(engine, "tab:1")
+    engine_link_release(engine, "server:1")
+}
+
+fn test_each_batch_counts_the_lines_it_spans(t: *testing.T) {
+    let script = "select 1\r\nfrom dual\r\nGO\r\nselect 2\r\n"
+    let batches = engine_work_lines(engine_work(sql.Dialect.TSql, script, 1))
+    t.equal(batches.len, 2)
+    t.equal(batches[0], 2)
+    t.equal(batches[1], 1)
+    t.equal(engine_work_lines(engine_work(sql.Dialect.Postgres, script, 1))[0], 4)
+}

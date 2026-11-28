@@ -1,0 +1,273 @@
+import app
+import core
+import islands = std/ui/islands
+import profiles
+import std/file
+import std/testing
+import std/text
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+fn macros_directory(t: *testing.T, named: app.Macro[]) -> str {
+    let directory = file.temp_dir("datum-macros-") catch { e => t.unexpected(e, "") }
+    var all = named
+    for all.len < app.macro_slots {
+        all.push(app.Macro { name: "", sql: "" })
+    }
+    app.save_macros(directory, all) catch { e => t.fatal(failure_message(e)) }
+    directory
+}
+
+fn macros_rig(directory: str, body: str, seen: chan[EngineWork]) -> Rig {
+    let r = commands_rig(body, profiles.Kind.Postgres, seen)
+    ui.update(r.state, fn(s: Shell) -> Shell {
+        var host = s.host
+        host.directory = directory
+        with_host(s, host)
+    })
+    shot(r)
+    r
+}
+
+fn macros_chord(r: Rig, digit: str) {
+    let modifiers = platform.Modifiers { control: true, alt: true }
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Character(digit), modifiers: modifiers }))
+    shot(r)
+}
+
+fn macros_menu_open(r: Rig) -> bool {
+    let held = ui.get(r.state).macros_menu ?? return false
+    islands.menu_is_open(held.menu.menu)
+}
+
+fn macros_click_button(r: Rig) {
+    let button = ui.bounds_of(r.cx, "toolbar-macros") ?? geometry.Rect {}
+    click(r, button.x + button.width / 2.0, button.y + button.height / 2.0)
+    shot(r)
+}
+
+fn macros_menu_labels(r: Rig) -> str[] {
+    let held = ui.get(r.state).macros_menu ?? panic("no macro menu")
+    var labels: str[] = []
+    for item in macros_menu_items(r.state, held.choices) {
+        labels.push(item.label)
+    }
+    labels
+}
+
+fn macros_menu_hints(r: Rig) -> str[] {
+    let held = ui.get(r.state).macros_menu ?? panic("no macro menu")
+    var hints: str[] = []
+    for item in macros_menu_items(r.state, held.choices) {
+        hints.push(item.hint ?? "")
+    }
+    hints
+}
+
+fn macros_idle(r: Rig) -> bool {
+    ed_tab(r).run == none
+}
+
+fn test_ctrl_alt_and_a_number_runs_that_macro_on_the_tabs_connection(t: *testing.T) {
+    let directory = macros_directory(t, [app.Macro { name: "One", sql: "select 1" }, app.Macro { name: "", sql: "" }, app.Macro { name: "Two", sql: "select 2;\nselect 3;" }])
+    defer file.remove_all(directory) or {}
+    let seen = chan[EngineWork](2)
+    let r = macros_rig(directory, "select 99", seen)
+    macros_chord(r, "3")
+    let work = engine_pulled(seen) ?? panic("nothing was run")
+    t.equal(commands_text_of(work), "select 2;\nselect 3;")
+    t.equal(commands_line_of(work), 1)
+    t.equal(ed_body(r), "select 99")
+    core.release_output(ed_tab(r).output)
+}
+
+fn macros_altgr_on_three(digit: i64) -> bool {
+    digit == 3
+}
+
+fn test_ctrl_alt_and_a_digit_the_layout_types_a_character_on_leaves_the_macro_unrun_and_types_the_character(t: *testing.T) {
+    let directory = macros_directory(t, [app.Macro { name: "One", sql: "select 1" }, app.Macro { name: "", sql: "" }, app.Macro { name: "Two", sql: "select 2" }])
+    defer file.remove_all(directory) or {}
+    let seen = chan[EngineWork](2)
+    let r = macros_rig(directory, "", seen)
+    ui.update(r.state, fn(s: Shell) -> Shell {
+        var host = s.host
+        host.altgr = macros_altgr_on_three
+        with_host(s, host)
+    })
+    let modifiers = platform.Modifiers { control: true, alt: true }
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Character("3"), text: "}}", modifiers }))
+    shot(r)
+    t.is_true(engine_pulled(seen) == none)
+    t.equal(ed_body(r), "}}")
+    macros_chord(r, "1")
+    t.is_true(engine_pulled(seen) != none)
+    core.release_output(ed_tab(r).output)
+}
+
+fn test_a_macro_takes_the_selected_text_where_it_says_selection(t: *testing.T) {
+    let directory = macros_directory(t, [app.Macro { name: "Count", sql: "select count(*) from $SELECTION$;" }])
+    defer file.remove_all(directory) or {}
+    let seen = chan[EngineWork](1)
+    let r = macros_rig(directory, "shop.orders", seen)
+    commands_select(r, ui.TextPosition { line: 0, column: 0 }, ui.TextPosition { line: 0, column: 11 })
+    macros_chord(r, "1")
+    let work = engine_pulled(seen) ?? panic("nothing was run")
+    t.equal(commands_text_of(work), "select count(*) from shop.orders;")
+    core.release_output(ed_tab(r).output)
+}
+
+fn test_a_macro_that_needs_a_selection_says_so_when_nothing_is_selected(t: *testing.T) {
+    let directory = macros_directory(t, [app.Macro { name: "Count", sql: "select count(*) from $SELECTION$;" }])
+    defer file.remove_all(directory) or {}
+    let seen = chan[EngineWork](1)
+    let r = macros_rig(directory, "shop.orders", seen)
+    macros_chord(r, "1")
+    t.equal(commands_notice(r), "Count uses the selection; select some text first")
+    t.is_true(macros_idle(r))
+}
+
+fn test_an_unnamed_macro_that_needs_a_selection_is_called_by_its_number(t: *testing.T) {
+    let directory = macros_directory(t, [app.Macro { name: "", sql: "select 1" }, app.Macro { name: " ", sql: "select * from $SELECTION$" }])
+    defer file.remove_all(directory) or {}
+    let seen = chan[EngineWork](1)
+    let r = macros_rig(directory, "x", seen)
+    macros_chord(r, "2")
+    t.equal(commands_notice(r), "Macro 2 uses the selection; select some text first")
+}
+
+fn test_an_empty_slot_says_to_set_it_in_settings(t: *testing.T) {
+    let directory = macros_directory(t, [app.Macro { name: "One", sql: "select 1" }, app.Macro { name: "Blank", sql: "  \n " }])
+    defer file.remove_all(directory) or {}
+    let seen = chan[EngineWork](1)
+    let r = macros_rig(directory, "x", seen)
+    macros_chord(r, "2")
+    t.equal(commands_notice(r), "Macro 2 is empty; set it in Settings, Macros")
+    macros_chord(r, "9")
+    t.equal(commands_notice(r), "Macro 9 is empty; set it in Settings, Macros")
+    t.is_true(macros_idle(r))
+}
+
+fn test_a_macro_file_that_cannot_be_read_is_reported_in_the_notice(t: *testing.T) {
+    let directory = macros_directory(t, [])
+    defer file.remove_all(directory) or {}
+    file.write_text("{directory}/macros.json", "{{ nope") catch { e => t.fatal("macros.json was not written") }
+    let seen = chan[EngineWork](1)
+    let r = macros_rig(directory, "x", seen)
+    macros_chord(r, "1")
+    t.is_true(text.contains(commands_notice(r), "macros.json is not a valid macro list"))
+    t.is_true(macros_idle(r))
+}
+
+fn macros_commands() -> Command[] {
+    var found: Command[] = []
+    for command in commands() {
+        for slot in 0..app.macro_slots {
+            if command.action == macro_action(slot) {
+                found.push(command)
+            }
+        }
+    }
+    found
+}
+
+fn test_the_nine_macro_chords_are_bound_in_the_pane_and_only_by_their_keys(t: *testing.T) {
+    let found = macros_commands()
+    t.equal(found.len, 9)
+    for slot, command in found {
+        t.is_true(command.placement == Placement.Keys)
+        t.equal_slice(command.chords, ["ctrl-alt-{slot + 1}"])
+        t.equal(command.context, pane_context)
+    }
+    var bound = 0
+    for chord in command_chords() {
+        for slot in 0..app.macro_slots {
+            if chord.action == macro_action(slot) {
+                bound += 1
+            }
+        }
+    }
+    t.equal(bound, 9)
+}
+
+fn test_a_macro_chord_from_the_scratch_pad_still_runs_the_macro(t: *testing.T) {
+    let directory = macros_directory(t, [app.Macro { name: "One", sql: "select 1" }])
+    defer file.remove_all(directory) or {}
+    let seen = chan[EngineWork](1)
+    let r = macros_rig(directory, "select 99", seen)
+    scratch_toggled(r.state)
+    shot(r)
+    shot(r)
+    t.equal(ui.focused(r.cx), scratch_key(1))
+    macros_chord(r, "1")
+    let work = engine_pulled(seen) ?? panic("nothing was run")
+    t.equal(commands_text_of(work), "select 1")
+    core.release_output(ed_tab(r).output)
+}
+
+fn test_the_lightning_button_lists_the_macros_with_sql_and_their_chords(t: *testing.T) {
+    let directory = macros_directory(t, [app.Macro { name: "Count", sql: "select count(*) from $SELECTION$" }, app.Macro { name: "Gone", sql: "" }, app.Macro { name: "", sql: "select 3" }])
+    defer file.remove_all(directory) or {}
+    let seen = chan[EngineWork](1)
+    let r = macros_rig(directory, "x", seen)
+    t.is_false(macros_menu_open(r))
+    macros_click_button(r)
+    t.is_true(macros_menu_open(r))
+    t.equal_slice(macros_menu_labels(r), ["Count", "Macro 3"])
+    t.equal_slice(macros_menu_hints(r), ["Ctrl+Alt+1", "Ctrl+Alt+3"])
+    t.is_true(ui.bounds_of(r.cx, "{macros_menu_id}-1") != none)
+}
+
+fn test_the_macro_menu_opens_at_the_point_that_was_clicked(t: *testing.T) {
+    let directory = macros_directory(t, [app.Macro { name: "One", sql: "select 1" }])
+    defer file.remove_all(directory) or {}
+    let seen = chan[EngineWork](1)
+    let r = macros_rig(directory, "x", seen)
+    let button = ui.bounds_of(r.cx, "toolbar-macros") ?? geometry.Rect {}
+    let at = geometry.point(button.x + button.width / 2.0, button.y + button.height / 2.0)
+    click(r, at.x, at.y)
+    shot(r)
+    let menu = ui.bounds_of(r.cx, macros_menu_id) ?? panic("the menu is not shown")
+    t.is_true(ed_within(menu.x, at.x))
+    t.is_true(ed_within(menu.y, at.y))
+}
+
+fn test_the_macro_menu_closes_when_the_active_tab_changes(t: *testing.T) {
+    let directory = macros_directory(t, [app.Macro { name: "One", sql: "select 1" }])
+    defer file.remove_all(directory) or {}
+    let seen = chan[EngineWork](1)
+    let r = macros_rig(directory, "x", seen)
+    macros_click_button(r)
+    t.is_true(macros_menu_open(r))
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, tabs_new_query(s.tabs)) })
+    shot(r)
+    shot(r)
+    t.is_false(macros_menu_open(r))
+    t.is_none(ui.bounds_of(r.cx, macros_menu_id))
+}
+
+fn test_choosing_a_macro_from_the_menu_runs_it(t: *testing.T) {
+    let directory = macros_directory(t, [app.Macro { name: "Count", sql: "select count(*) from $SELECTION$" }, app.Macro { name: "Other", sql: "select 2" }])
+    defer file.remove_all(directory) or {}
+    let seen = chan[EngineWork](1)
+    let r = macros_rig(directory, "x", seen)
+    macros_click_button(r)
+    let row = ui.bounds_of(r.cx, "{macros_menu_id}-1") ?? panic("the menu shows no second row")
+    click(r, row.x + row.width / 2.0, row.y + row.height / 2.0)
+    shot(r)
+    let work = engine_pulled(seen) ?? panic("nothing was run")
+    t.equal(commands_text_of(work), "select 2")
+    t.is_false(macros_menu_open(r))
+    core.release_output(ed_tab(r).output)
+}
+
+fn test_the_lightning_button_with_no_macros_says_to_add_them_in_settings(t: *testing.T) {
+    let directory = macros_directory(t, [])
+    defer file.remove_all(directory) or {}
+    let seen = chan[EngineWork](1)
+    let r = macros_rig(directory, "x", seen)
+    macros_click_button(r)
+    t.is_false(macros_menu_open(r))
+    t.equal(commands_notice(r), "No macros yet; add them in Settings, Macros")
+}

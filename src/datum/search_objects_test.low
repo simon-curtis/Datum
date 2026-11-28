@@ -1,0 +1,262 @@
+import core
+import islands = std/ui/islands
+import std/testing
+import std/ui
+import std/ui/platform
+
+fn search_pane_in(r: Rig, id: str, found: SearchFound) -> SearchPane {
+    let cx = r.cx
+    SearchPane {
+        server: id
+        database: pg_db
+        words: ui.signal(cx, "")
+        kind: ui.signal(cx, -1)
+        found: ui.signal(cx, found)
+        searching: ui.signal(cx, false)
+        ticket: ui.signal(cx, 0)
+        menu: islands.open_menu_below(cx, "{search_objects_window_id}-kind-menu", search_objects_kind_id)
+    }
+}
+
+fn search_window_opened(r: Rig, pane: SearchPane) {
+    let state = r.state
+    let cx = r.cx
+    ui.open_dialog(cx, search_objects_window_id, fn() -> ui.Element { search_objects_window(cx, state, pane) })
+    shot(r)
+}
+
+fn search_escape(r: Rig) {
+    shot(r)
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(platform.NamedKey.Escape) }))
+    shot(r)
+}
+
+fn search_hit(path: core.Path, detail: str?) -> core.Node {
+    core.new_node(path, detail)
+}
+
+fn test_the_type_menu_lists_every_type_then_one_item_for_each_kind_the_search_can_limit_to(t: *testing.T) {
+    t.equal(search_objects_kinds().len, 19)
+    let r = rig(engine_listing_shell([]))
+    let pane = search_pane_in(r, "x", SearchFound.Idle)
+    let labels = engine_labels(search_objects_kind_items(r.state, pane))
+    t.equal(labels.len, 20)
+    t.equal(labels[0], "All types")
+    t.equal(labels[1], "Schemas")
+    t.equal(labels[3], "Partitioned Tables")
+    t.equal(labels[18], "RLS Policies")
+    t.equal(labels[19], "Rules")
+}
+
+fn test_the_kind_label_follows_the_choice_and_falls_back_to_every_type(t: *testing.T) {
+    t.equal(search_objects_kind_label(-1), "All types")
+    t.equal(search_objects_kind_label(0), "Schemas")
+    t.equal(search_objects_kind_label(99), "All types")
+    t.is_true(search_objects_kind_at(-1) == none)
+    t.is_true(search_objects_kind_at(1) == some(core.Kind.Table))
+    t.is_true(search_objects_kind_at(19) == none)
+}
+
+fn test_the_summary_says_when_the_cap_cut_the_list_short(t: *testing.T) {
+    t.equal(core.search_limit, 500)
+    t.equal(search_objects_summary(3), "3 matches")
+    t.equal(search_objects_summary(core.search_limit), "Showing the first {core.search_limit} matches")
+    t.equal(search_objects_summary(core.search_limit - 1), "{core.search_limit - 1} matches")
+}
+
+fn test_a_hit_names_its_detail_its_kind_and_the_schema_or_table_it_sits_in(t: *testing.T) {
+    let orders = search_hit(pg_orders(), none)
+    t.equal(search_objects_name(orders), "orders")
+    t.equal(search_objects_name(search_hit(pg_orders(), some("bigint"))), "orders(bigint)")
+    t.equal(search_objects_kind_name(orders), "Table")
+    t.equal(search_objects_location(pg_orders()), "public")
+    let policy = search_hit(pg_policy(), none)
+    t.equal(search_objects_location(pg_policy()), "public.orders")
+    t.equal(search_objects_kind_name(policy), "RLS policy")
+    t.equal(search_objects_kind_name(search_hit(core.Path.Database(pg_db), none)), "")
+}
+
+fn test_the_window_title_names_the_database(t: *testing.T) {
+    t.equal(search_objects_title("sales"), "Search objects · sales")
+}
+
+fn test_an_answer_becomes_hits_or_a_failure(t: *testing.T) {
+    let hit = search_hit(pg_orders(), none)
+    match search_found_of(core.answered([hit])) {
+        Hits(nodes) => t.equal(nodes.len, 1)
+        _ => t.error("an answer is not hits")
+    }
+    match search_found_of(core.unanswered_by[core.Node[]]("no route")) {
+        Failed(reason) => t.equal(reason, "no route")
+        _ => t.error("a failure is not failed")
+    }
+}
+
+fn test_only_the_answer_to_the_search_last_made_is_kept(t: *testing.T) {
+    let r = rig(engine_listing_shell([]))
+    let pane = search_pane_in(r, "x", SearchFound.Idle)
+    ui.set(pane.ticket, 2)
+    ui.set(pane.searching, true)
+    search_objects_settled(pane, 1, core.answered([search_hit(pg_orders(), none)]))
+    t.is_true(ui.get(pane.searching))
+    match ui.get(pane.found) {
+        Idle => {}
+        _ => t.error("a stale answer was kept")
+    }
+    search_objects_settled(pane, 2, core.answered([search_hit(pg_orders(), none)]))
+    t.is_false(ui.get(pane.searching))
+    match ui.get(pane.found) {
+        Hits(nodes) => t.equal(nodes.len, 1)
+        _ => t.error("the current answer was dropped")
+    }
+}
+
+fn test_blank_words_search_nothing(t: *testing.T) {
+    let id = "pg20"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    let pane = search_pane_in(tr.r, id, SearchFound.Idle)
+    ui.set(pane.words, "   ")
+    search_objects_run(tr.r.state, pane)
+    t.equal(ui.get(pane.ticket), 0)
+    t.is_false(ui.get(pane.searching))
+}
+
+fn test_choosing_a_type_limits_the_search_and_runs_it_again(t: *testing.T) {
+    let id = "pg21"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    let pane = search_pane_in(tr.r, id, SearchFound.Idle)
+    ui.set(pane.words, "ord")
+    let items = search_objects_kind_items(tr.r.state, pane)
+    pg_choose(items, "Tables")
+    t.equal(ui.get(pane.kind), 1)
+    t.equal(ui.get(pane.ticket), 1)
+    t.is_true(engine_eventually(tr.r, fn() -> bool { !ui.get(pane.searching) }))
+    pg_choose(items, "All types")
+    t.equal(ui.get(pane.kind), -1)
+    t.equal(ui.get(pane.ticket), 2)
+}
+
+fn test_the_search_window_opens_with_the_words_field_focused(t: *testing.T) {
+    let id = "pg22"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    search_objects_opened(tr.r.state, id, pg_db)
+    shot(tr.r)
+    t.is_true(ui.overlay_open(tr.r.cx, search_objects_window_id))
+    t.equal(ui.focused(tr.r.cx), "{search_objects_words_id}-entry")
+}
+
+fn test_escape_closes_the_search_window(t: *testing.T) {
+    let id = "pg23"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    search_objects_opened(tr.r.state, id, pg_db)
+    shot(tr.r)
+    search_escape(tr.r)
+    t.is_false(ui.overlay_open(tr.r.cx, search_objects_window_id))
+}
+
+fn test_choosing_a_hit_closes_the_window_and_selects_the_object_in_the_servers_tree(t: *testing.T) {
+    let id = "pg25"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    let pane = search_pane_in(tr.r, id, SearchFound.Hits([search_hit(pg_orders(), none), search_hit(pg_policy(), none)]))
+    search_window_opened(tr.r, pane)
+    click_centre(tr.r, "search-object-0")
+    t.is_false(ui.overlay_open(tr.r.cx, search_objects_window_id))
+    shot(tr.r)
+    t.is_true(core.paths_equal(pg_selected_path(tr.r), pg_orders()))
+    t.is_true(tree_has(tr.r, "orders"))
+}
+
+fn test_the_chosen_type_and_trimmed_words_make_the_request_for_the_pane_database(t: *testing.T) {
+    let r = rig(engine_listing_shell([]))
+    let pane = search_pane_in(r, "x", SearchFound.Idle)
+    ui.set(pane.words, "  ord  ")
+    let all = search_objects_asked(pane) ?? panic("words were typed")
+    t.equal(all.database, pg_db)
+    t.equal(all.words, "ord")
+    t.is_true(all.kind == none)
+    pg_choose(search_objects_kind_items(r.state, pane), "Tables")
+    let tables = search_objects_asked(pane) ?? panic("words were typed")
+    t.is_true(tables.kind == some(core.Kind.Table))
+    pg_choose(search_objects_kind_items(r.state, pane), "Rules")
+    let rules = search_objects_asked(pane) ?? panic("words were typed")
+    t.is_true(rules.kind == some(core.Kind.Rule))
+    pg_choose(search_objects_kind_items(r.state, pane), "All types")
+    let again = search_objects_asked(pane) ?? panic("words were typed")
+    t.is_true(again.kind == none)
+}
+
+fn test_blank_words_make_no_request(t: *testing.T) {
+    let r = rig(engine_listing_shell([]))
+    let pane = search_pane_in(r, "x", SearchFound.Idle)
+    ui.set(pane.words, " \t ")
+    t.is_true(search_objects_asked(pane) == none)
+}
+
+fn test_a_search_with_no_connection_says_the_connection_was_closed(t: *testing.T) {
+    let r = rig(engine_listing_shell([]))
+    let pane = search_pane_in(r, "gone", SearchFound.Idle)
+    ui.set(pane.words, "ord")
+    search_objects_run(r.state, pane)
+    t.equal(ui.get(pane.ticket), 0)
+    t.is_false(ui.get(pane.searching))
+    match ui.get(pane.found) {
+        Failed(reason) => t.equal(reason, engine_closed_reason)
+        _ => t.error("the lost connection was not reported")
+    }
+}
+
+fn test_reopening_the_window_of_a_database_shows_its_words_and_results_and_another_database_starts_empty(t: *testing.T) {
+    let r = rig(engine_listing_shell([]))
+    let first = search_objects_pane(r.state, r.cx, "x", pg_db)
+    ui.set(first.words, "ord")
+    ui.set(first.found, SearchFound.Hits([search_hit(pg_orders(), none)]))
+    let again = search_objects_pane(r.state, r.cx, "x", pg_db)
+    t.equal(ui.get(again.words), "ord")
+    match ui.get(again.found) {
+        Hits(nodes) => t.equal(nodes.len, 1)
+        _ => t.error("the results were not kept")
+    }
+    let other = search_objects_pane(r.state, r.cx, "x", "other")
+    t.equal(ui.get(other.words), "")
+    let elsewhere = search_objects_pane(r.state, r.cx, "y", pg_db)
+    t.equal(ui.get(elsewhere.words), "")
+    t.equal(ui.get(r.state).object_searches.len, 3)
+}
+
+fn test_servers_whose_names_run_into_a_database_name_keep_separate_panes(t: *testing.T) {
+    let r = rig(engine_listing_shell([]))
+    let a = search_objects_pane(r.state, r.cx, "a/b", "c")
+    ui.set(a.words, "one")
+    let b = search_objects_pane(r.state, r.cx, "a", "b/c")
+    t.equal(ui.get(b.words), "")
+}
+
+fn test_choosing_a_hit_keeps_the_words_and_results_for_the_next_opening(t: *testing.T) {
+    let id = "pg38"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    let pane = search_objects_pane(tr.r.state, tr.r.cx, id, pg_db)
+    ui.set(pane.words, "ord")
+    ui.set(pane.found, SearchFound.Hits([search_hit(pg_orders(), none)]))
+    search_objects_opened(tr.r.state, id, pg_db)
+    shot(tr.r)
+    click_centre(tr.r, "search-object-0")
+    t.is_false(ui.overlay_open(tr.r.cx, search_objects_window_id))
+    let reopened = search_objects_pane(tr.r.state, tr.r.cx, id, pg_db)
+    t.equal(ui.get(reopened.words), "ord")
+    match ui.get(reopened.found) {
+        Hits(nodes) => t.equal(nodes.len, 1)
+        _ => t.error("choosing a hit dropped the results")
+    }
+}

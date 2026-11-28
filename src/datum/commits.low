@@ -1,0 +1,896 @@
+import git
+import std/file
+import std/text
+import std/ui
+
+pub const commits_page: i64 = 100
+pub const commits_reading_text: str = "Reading the history…"
+pub const commits_empty_text: str = "No commits"
+pub const commits_more_text: str = "Load more commits"
+pub const commits_commit_reading_text: str = "Reading the commit…"
+pub const commits_revert_dialog_id: str = "git-revert-file"
+pub const commits_restore_dialog_id: str = "git-restore-file"
+const commits_new_note: str = "New"
+const commits_deleted_note: str = "Deleted"
+
+/// Which branches the graph follows: the current branch with its upstream, every branch and remote branch, or the branches picked by name.
+pub enum CommitsScope {
+    Current
+    All
+    Picked
+}
+
+pub enum CommitsLoad {
+    Idle
+    Loading
+    Ready
+    Failed(message: str)
+}
+
+pub enum CommitsFilesLoad {
+    Loading
+    Ready(files: git.CommitFile[])
+    Failed(message: str)
+}
+
+pub struct CommitsFiles {
+    pub commit: str
+    pub load: CommitsFilesLoad
+}
+
+pub struct CommitsPick {
+    pub commit: str
+    pub path: str
+}
+
+pub enum CommitsMenu {
+    Branches
+    Commit(id: str)
+    File(pick: CommitsPick, present: bool)
+}
+
+/// Where a commit's file sits in the Graph: the commit's position and the file's among the commit's files.
+pub struct CommitsSpot {
+    pub at: i64
+    pub entry: i64
+}
+
+/// A change the Graph makes to a working-tree file: undoing what a commit did to it, or putting back its content at a revision.
+pub enum CommitsRewrite {
+    Revert(commit: git.Commit, file: git.CommitFile)
+    Restore(revision: str, path: str)
+}
+
+pub struct CommitsState {
+    pub open: bool = true
+    pub root: str? = none
+    pub head: str? = none
+    pub refs: git.Ref[] = []
+    pub commits: git.Commit[] = []
+    pub graph: GraphRow[] = []
+    pub load: CommitsLoad = CommitsLoad.Idle
+    pub more: bool = false
+    pub scope: CommitsScope = CommitsScope.Current
+    pub picked: str[] = []
+    pub expanded: str[] = []
+    pub files: CommitsFiles[] = []
+    pub selected: CommitsPick? = none
+    pub menu: CommitsMenu? = none
+    pub serial: i64 = 0
+    pub reading: bool = false
+    pub again: bool = false
+    /// The commit the Graph is reading its way to, to open it and scroll to it.
+    pub reveal: str? = none
+    /// The root of the repository `reveal` is a commit of.
+    pub reveal_root: str? = none
+    /// How many commits the Graph holds once it reaches `reveal`; `0` while that is not counted.
+    pub depth: i64 = 0
+}
+
+pub enum CommitsLine {
+    Commit(at: i64)
+    File(at: i64, file: i64)
+    Note(at: i64, message: str, failed: bool)
+    More
+}
+
+enum CommitsRead {
+    Unchanged
+    Read(refs: git.Ref[], commits: git.Commit[], more: bool)
+    Failed(message: str)
+}
+
+fn commits_listed(values: str[], value: str) -> bool {
+    for each in values {
+        if each == value {
+            return true
+        }
+    }
+    false
+}
+
+fn commits_named(refs: git.Ref[], name: str) -> bool {
+    for ref in refs {
+        if ref.name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// The revisions the log starts from: HEAD with its branch's upstream, HEAD with every branch and remote branch, or the picked branches that still exist, falling back to the current branch when none do.
+pub fn commits_revisions(scope: CommitsScope, picked: str[], refs: git.Ref[]) -> str[] {
+    match scope {
+        All => return ["HEAD", "--branches", "--remotes"]
+        Picked => {
+            var found: str[] = []
+            for name in picked {
+                if commits_named(refs, name) {
+                    found.push(name)
+                }
+            }
+            if found.len > 0 {
+                return found
+            }
+        }
+        Current => {}
+    }
+    var found = ["HEAD"]
+    for ref in refs {
+        if ref.current {
+            match ref.upstream {
+                some(upstream) => {
+                    if commits_named(refs, upstream) {
+                        found.push(upstream)
+                    }
+                }
+                none => {}
+            }
+        }
+    }
+    found
+}
+
+fn commits_same_refs(left: git.Ref[], ref: git.Ref[]) -> bool {
+    if left.len != ref.len {
+        return false
+    }
+    for at in 0..left.len {
+        if left[at] != ref[at] {
+            return false
+        }
+    }
+    true
+}
+
+fn commits_upstream_of_any(refs: git.Ref[], name: str) -> bool {
+    for ref in refs {
+        if ref.upstream == some(name) {
+            return true
+        }
+    }
+    false
+}
+
+/// The branches the picker lists: every local branch, then the remote branches that a local branch follows or that are picked, so a repository with hundreds of remote branches keeps a short menu; All branches still covers them.
+pub fn commits_offered(commits: CommitsState) -> git.Ref[] {
+    var offered: git.Ref[] = []
+    for ref in commits.refs {
+        if ref.kind == git.RefKind.Branch {
+            offered.push(ref)
+        }
+    }
+    for ref in commits.refs {
+        if ref.kind == git.RefKind.Remote && (commits_upstream_of_any(commits.refs, ref.name) || commits_listed(commits.picked, ref.name)) {
+            offered.push(ref)
+        }
+    }
+    offered
+}
+
+pub fn commits_lines(commits: CommitsState) -> CommitsLine[] {
+    match commits.load {
+        Loading => {
+            if commits.commits.len == 0 {
+                return [CommitsLine.Note(-1, commits_reading_text, false)]
+            }
+        }
+        Failed(message) => return [CommitsLine.Note(-1, message, true)]
+        _ => {}
+    }
+    if commits.commits.len == 0 {
+        return [CommitsLine.Note(-1, commits_empty_text, false)]
+    }
+    var lines: CommitsLine[] = []
+    for at, commit in commits.commits {
+        lines.push(CommitsLine.Commit(at))
+        if !commits_listed(commits.expanded, commit.id) {
+            continue
+        }
+        let load = commits_files_of(commits, commit.id) ?? CommitsFilesLoad.Loading
+        match load {
+            Ready(files) => {
+                for file in 0..files.len {
+                    lines.push(CommitsLine.File(at, file))
+                }
+            }
+            Failed(message) => lines.push(CommitsLine.Note(at, message, true))
+            Loading => lines.push(CommitsLine.Note(at, commits_commit_reading_text, false))
+        }
+    }
+    if commits.more {
+        lines.push(CommitsLine.More)
+    }
+    lines
+}
+
+pub fn commits_files_of(commits: CommitsState, id: str) -> CommitsFilesLoad? {
+    for entry in commits.files {
+        if entry.commit == id {
+            return entry.load
+        }
+    }
+    none
+}
+
+pub fn commits_file_at(commits: CommitsState, at: i64, file: i64) -> git.CommitFile? {
+    if at < 0 || at >= commits.commits.len {
+        return none
+    }
+    let load = commits_files_of(commits, commits.commits[at].id) ?? return none
+    match load {
+        Ready(files) => {
+            if file >= 0 && file < files.len {
+                return files[file]
+            }
+        }
+        _ => {}
+    }
+    none
+}
+
+/// The branches and tags that point at `id`, the current branch first.
+pub fn commits_refs_at(commits: CommitsState, id: str) -> git.Ref[] {
+    var current: git.Ref[] = []
+    var rest: git.Ref[] = []
+    for ref in commits.refs {
+        if ref.commit != id {
+            continue
+        }
+        if ref.current {
+            current.push(ref)
+        } else {
+            rest.push(ref)
+        }
+    }
+    for ref in rest {
+        current.push(ref)
+    }
+    current
+}
+
+pub fn commits_scope_label(commits: CommitsState) -> str {
+    match commits.scope {
+        Current => "Current branch"
+        All => "All branches"
+        Picked => {
+            var names: str[] = []
+            for ref in commits.refs {
+                if commits_listed(commits.picked, ref.name) {
+                    names.push(ref.short)
+                }
+            }
+            if names.len == 0 {
+                return "Current branch"
+            }
+            text.join(names, ", ")
+        }
+    }
+}
+
+pub fn commits_scoped(commits: CommitsState, scope: CommitsScope) -> CommitsState {
+    var next = commits
+    next.scope = scope
+    next.picked = []
+    next
+}
+
+/// Adds the branch to the picked ones, or takes it away; with none left the graph follows the current branch.
+pub fn commits_toggled_branch(commits: CommitsState, name: str) -> CommitsState {
+    var picked: str[] = []
+    var removed = false
+    if commits.scope == CommitsScope.Picked {
+        for each in commits.picked {
+            if each == name {
+                removed = true
+            } else {
+                picked.push(each)
+            }
+        }
+    }
+    if !removed {
+        picked.push(name)
+    }
+    var next = commits
+    next.picked = picked
+    next.scope = if picked.len == 0 { CommitsScope.Current } else { CommitsScope.Picked }
+    next
+}
+
+pub fn commits_toggled_commit(commits: CommitsState, id: str) -> CommitsState {
+    var next = commits
+    var kept: str[] = []
+    for each in commits.expanded {
+        if each != id {
+            kept.push(each)
+        }
+    }
+    if kept.len == commits.expanded.len {
+        kept.push(id)
+    }
+    next.expanded = kept
+    next
+}
+
+fn commits_read(repository: git.Repository, held: git.Ref[], head: str?, known: str?, scope: CommitsScope, picked: str[], count: i64) -> CommitsRead {
+    let refs = git.refs(repository) catch { error => return CommitsRead.Failed(git.describe(error)) }
+    if known == head && commits_same_refs(refs, held) {
+        return CommitsRead.Unchanged
+    }
+    let wanted = if count > commits_page { count } else { commits_page }
+    let commits = git.log(repository, commits_revisions(scope, picked, refs), 0, wanted + 1) catch {
+        error => {
+            if refs.len == 0 {
+                return CommitsRead.Read(refs, [], false)
+            }
+            return CommitsRead.Failed(git.describe(error))
+        }
+    }
+    let more = commits.len > wanted
+    CommitsRead.Read(refs, if more { commits[..wanted] } else { commits }, more)
+}
+
+fn commits_holds(commits: git.Commit[], id: str) -> bool {
+    for commit in commits {
+        if commit.id == id {
+            return true
+        }
+    }
+    false
+}
+
+fn commits_settled(commits_state: CommitsState, serial: i64, root: str, head: str?, read: CommitsRead) -> CommitsState {
+    if commits_state.serial != serial {
+        return commits_state
+    }
+    var next = commits_state
+    next.reading = false
+    next.root = some(root)
+    match read {
+        Unchanged => {
+            next.load = CommitsLoad.Ready
+        }
+        Read(refs, commits, more) => {
+            next.head = head
+            next.refs = refs
+            next.commits = commits
+            next.graph = graph_rows(commits)
+            next.more = more
+            next.load = CommitsLoad.Ready
+            var kept: str[] = []
+            for id in commits_state.expanded {
+                if commits_holds(commits, id) {
+                    kept.push(id)
+                }
+            }
+            next.expanded = kept
+            var known: CommitsFiles[] = []
+            for entry in commits_state.files {
+                if commits_holds(commits, entry.commit) {
+                    known.push(entry)
+                }
+            }
+            next.files = known
+        }
+        Failed(message) => {
+            next.load = CommitsLoad.Failed(message)
+            next.commits = []
+            next.graph = []
+            next.more = false
+        }
+    }
+    next
+}
+
+fn commits_update(state: ui.Signal[Shell], change: fn(CommitsState) -> CommitsState) {
+    scm_update(state, fn(scm: ScmState) -> ScmState {
+        var next = scm
+        next.log = change(scm.log)
+        next
+    })
+}
+
+fn commits_job(post: ui.Handle, state: ui.Signal[Shell], serial: i64, repository: git.Repository, held: git.Ref[], head: str?, known: str?, scope: CommitsScope, picked: str[], count: i64) {
+    let read = commits_read(repository, held, head, known, scope, picked, count)
+    ui.post(post, fn() {
+        commits_update(state, fn(commits: CommitsState) -> CommitsState { commits_settled(commits, serial, repository.root, head, read) })
+        commits_caught_up(state)
+        commits_reveal_checked(state)
+    })
+}
+
+fn commits_caught_up(state: ui.Signal[Shell]) {
+    if !ui.get(state).source_control.log.again {
+        return
+    }
+    commits_update(state, fn(commits: CommitsState) -> CommitsState {
+        var next = commits
+        next.again = false
+        next
+    })
+    commits_refresh(state)
+}
+
+fn commits_target(scm: ScmState) -> ScmTracked? {
+    let index = scm_target(scm) ?? return none
+    scm_tracked_at(scm, index)
+}
+
+fn commits_head(tracked: ScmTracked) -> str? {
+    match tracked.load {
+        Ready(snapshot) => snapshot.branch.commit
+        _ => none
+    }
+}
+
+fn commits_start(state: ui.Signal[Shell], forced: bool) {
+    let shell = ui.get(state)
+    let scm = shell.source_control
+    let log = scm.log
+    if !log.open {
+        return
+    }
+    let tracked = commits_target(scm) ?? return
+    let post = shell.host.post ?? return
+    if log.reading {
+        commits_update(state, fn(commits: CommitsState) -> CommitsState {
+            var next = commits
+            next.again = true
+            next
+        })
+        return
+    }
+    let root = tracked.repository.root
+    let fresh = forced || log.root != some(root)
+    let head = commits_head(tracked)
+    let held: git.Ref[] = if fresh { [] } else { log.refs }
+    let known: str? = if fresh { some("") } else { log.head }
+    let count = if fresh { commits_page } else { log.commits.len }
+    let serial = log.serial + 1
+    commits_update(state, fn(commits: CommitsState) -> CommitsState {
+        var next = commits
+        next.serial = serial
+        next.reading = true
+        if fresh {
+            next.load = CommitsLoad.Loading
+            if commits.root != some(root) {
+                next.commits = []
+                next.graph = []
+                next.expanded = []
+                next.files = []
+                next.selected = none
+            }
+        }
+        next
+    })
+    spawn commits_job(post, state, serial, tracked.repository, held, head, known, log.scope, log.picked, count)
+}
+
+/// Rereads the graph when a branch, tag or HEAD has moved since it was read; status refreshes call it, so it costs one `for-each-ref` while nothing moved.
+pub fn commits_refresh(state: ui.Signal[Shell]) {
+    commits_start(state, false)
+}
+
+/// Reads the graph again from the first commit, as after the branches it follows change.
+pub fn commits_reload(state: ui.Signal[Shell]) {
+    commits_start(state, true)
+}
+
+/// Reads the graph for the repository Source control acts on when it differs from the one shown.
+pub fn commits_sync(state: ui.Signal[Shell], shell: Shell) {
+    let log = shell.source_control.log
+    if !log.open || log.reading {
+        return
+    }
+    let tracked = commits_target(shell.source_control) ?? return
+    match tracked.load {
+        Loading => return
+        _ => {}
+    }
+    if log.root != some(tracked.repository.root) {
+        commits_reload(state)
+    }
+}
+
+pub fn commits_scope_chosen(state: ui.Signal[Shell], change: fn(CommitsState) -> CommitsState) {
+    commits_update(state, change)
+    commits_reload(state)
+}
+
+fn commits_appended(commits: CommitsState, serial: i64, skip: i64, asked: i64, found: git.Commit[], failure: str?) -> CommitsState {
+    var next = commits
+    next.reading = false
+    if commits.serial != serial || commits.commits.len != skip {
+        return next
+    }
+    match failure {
+        some(message) => {
+            next.load = CommitsLoad.Failed(message)
+            return next
+        }
+        none => {}
+    }
+    let more = found.len > asked
+    let added = if more { found[..asked] } else { found }
+    for commit in added {
+        next.commits.push(commit)
+    }
+    next.graph = graph_rows(next.commits)
+    next.more = more
+    next
+}
+
+fn commits_more_job(post: ui.Handle, state: ui.Signal[Shell], serial: i64, repository: git.Repository, revisions: str[], skip: i64, asked: i64) {
+    var failure: str? = none
+    let nothing: git.Commit[] = []
+    let found = git.log(repository, revisions, skip, asked + 1) catch {
+        error => {
+            failure = some(git.describe(error))
+            nothing
+        }
+    }
+    ui.post(post, fn() {
+        commits_update(state, fn(commits: CommitsState) -> CommitsState { commits_appended(commits, serial, skip, asked, found, failure) })
+        commits_caught_up(state)
+        commits_reveal_checked(state)
+    })
+}
+
+pub fn commits_more(state: ui.Signal[Shell]) {
+    commits_more_read(state, commits_page)
+}
+
+fn commits_more_read(state: ui.Signal[Shell], asked: i64) {
+    let shell = ui.get(state)
+    let log = shell.source_control.log
+    if log.reading || !log.more {
+        return
+    }
+    let tracked = commits_target(shell.source_control) ?? return
+    let post = shell.host.post ?? return
+    commits_update(state, fn(commits: CommitsState) -> CommitsState {
+        var next = commits
+        next.reading = true
+        next
+    })
+    spawn commits_more_job(post, state, log.serial, tracked.repository, commits_revisions(log.scope, log.picked, log.refs), log.commits.len, asked)
+}
+
+pub fn commits_reveal_missing_note(id: str) -> str {
+    "Could not find commit {git.short_id(id)} in the Graph"
+}
+
+/// Returns the Graph open and set to read its way to commit `id` of the repository at `root`, following the current branch when it follows picked ones.
+pub fn commits_reveal_begun(commits: CommitsState, root: str, id: str) -> CommitsState {
+    var next = commits
+    next.open = true
+    next.reveal = some(id)
+    next.reveal_root = some(root)
+    next.depth = 0
+    if commits.scope == CommitsScope.Picked {
+        next.scope = CommitsScope.Current
+        next.picked = []
+    }
+    next
+}
+
+fn commits_index_of(commits: git.Commit[], id: str) -> i64? {
+    for at, commit in commits {
+        if commit.id == id {
+            return some(at)
+        }
+    }
+    none
+}
+
+/// Returns the row of the Graph that commit `at` is on.
+pub fn commits_line_of(commits: CommitsState, at: i64) -> i64 {
+    for index, line in commits_lines(commits) {
+        match line {
+            Commit(found) => {
+                if found == at {
+                    return index
+                }
+            }
+            _ => {}
+        }
+    }
+    0
+}
+
+fn commits_reveal_ended(state: ui.Signal[Shell]) {
+    commits_update(state, fn(commits: CommitsState) -> CommitsState {
+        var next = commits
+        next.reveal = none
+        next
+    })
+}
+
+fn commits_reveal_landed(state: ui.Signal[Shell], at: i64) {
+    commits_reveal_ended(state)
+    let log = ui.get(state).source_control.log
+    if !commits_listed(log.expanded, log.commits[at].id) {
+        commits_commit_toggled(state, at)
+    }
+    let shell = ui.get(state)
+    let chrome = shell.chrome ?? return
+    ui.scroll_to_item(chrome.graph_scroll, commits_line_of(shell.source_control.log, at), ui.ScrollStrategy.Center)
+}
+
+fn commits_reveal_missed(state: ui.Signal[Shell], id: str) {
+    commits_reveal_ended(state)
+    ui.update(state, fn(shell: Shell) -> Shell { with_notice(shell, some(commits_reveal_missing_note(id))) })
+}
+
+fn commits_reveal_checked(state: ui.Signal[Shell]) {
+    let log = ui.get(state).source_control.log
+    let id = log.reveal ?? return
+    if log.reading || log.root != log.reveal_root {
+        return
+    }
+    match log.load {
+        Ready => {}
+        Failed(_) => {
+            commits_reveal_ended(state)
+            return
+        }
+        _ => return
+    }
+    match commits_index_of(log.commits, id) {
+        some(at) => {
+            commits_reveal_landed(state, at)
+            return
+        }
+        none => {}
+    }
+    if !log.more {
+        commits_reveal_missed(state, id)
+        return
+    }
+    let left = log.depth - log.commits.len
+    commits_more_read(state, if left > commits_page { left } else { commits_page })
+}
+
+fn commits_depth_job(post: ui.Handle, state: ui.Signal[Shell], repository: git.Repository, revisions: str[], id: str) {
+    var reached = revisions
+    reached.push("^{id}")
+    let ahead = git.count(repository, reached) catch { error => 0 }
+    ui.post(post, fn() {
+        commits_update(state, fn(commits: CommitsState) -> CommitsState {
+            var next = commits
+            if commits.reveal == some(id) {
+                next.depth = ahead + 1
+            }
+            next
+        })
+        commits_reveal_checked(state)
+    })
+}
+
+/// Shows commit `id` of `repository` in the Graph: opens Source control on that repository with the Graph open, reads the Graph as far as the commit in one read once the commits above it are counted, opens the commit and scrolls to it. A repository Source control has not found yet is read once the panel finds it. A commit the Graph does not reach leaves a notice.
+pub fn commits_revealed(state: ui.Signal[Shell], repository: git.Repository, id: str) {
+    let rescoped = ui.get(state).source_control.log.scope == CommitsScope.Picked
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var next = panel_opened(shell, Panel.SourceControl)
+        var scm = scm_aimed(shell.source_control, repository.root)
+        scm.log = commits_reveal_begun(scm.log, repository.root, id)
+        next.source_control = scm
+        next
+    })
+    commits_start(state, rescoped)
+    let shell = ui.get(state)
+    let post = shell.host.post ?? return
+    let log = shell.source_control.log
+    let revisions = if log.root == some(repository.root) { commits_revisions(log.scope, log.picked, log.refs) } else { ["HEAD"] }
+    spawn commits_depth_job(post, state, repository, revisions, id)
+}
+
+fn commits_files_read(repository: git.Repository, commit: git.Commit) -> CommitsFilesLoad {
+    let files = git.commit_files(repository, commit) catch { error => return CommitsFilesLoad.Failed(git.describe(error)) }
+    CommitsFilesLoad.Ready(files)
+}
+
+fn commits_files_job(post: ui.Handle, state: ui.Signal[Shell], repository: git.Repository, commit: git.Commit) {
+    let load = commits_files_read(repository, commit)
+    ui.post(post, fn() {
+        commits_update(state, fn(commits: CommitsState) -> CommitsState {
+            var next = commits
+            var files: CommitsFiles[] = []
+            for entry in commits.files {
+                if entry.commit != commit.id {
+                    files.push(entry)
+                }
+            }
+            files.push(CommitsFiles { commit: commit.id, load })
+            next.files = files
+            next
+        })
+    })
+}
+
+/// Shows or hides the files of the commit at `at`, reading them the first time.
+pub fn commits_commit_toggled(state: ui.Signal[Shell], at: i64) {
+    let shell = ui.get(state)
+    let log = shell.source_control.log
+    if at < 0 || at >= log.commits.len {
+        return
+    }
+    let commit = log.commits[at]
+    commits_update(state, fn(commits: CommitsState) -> CommitsState { commits_toggled_commit(commits, commit.id) })
+    match commits_files_of(log, commit.id) {
+        some(_) => return
+        none => {}
+    }
+    let tracked = commits_target(shell.source_control) ?? return
+    let post = shell.host.post ?? return
+    commits_update(state, fn(commits: CommitsState) -> CommitsState {
+        var next = commits
+        next.files.push(CommitsFiles { commit: commit.id, load: CommitsFilesLoad.Loading })
+        next
+    })
+    spawn commits_files_job(post, state, tracked.repository, commit)
+}
+
+/// The two versions a commit's file is shown between: its first parent's and its own, with `New` and `Deleted` standing in for a side that has no file.
+pub fn commits_pair(repository: git.Repository, commit: git.Commit, file: git.CommitFile) -> ChangePair {
+    let path = git.file_path(repository, file.path)
+    let base = file.original ?? file.path
+    let left = if commit.parents.len == 0 || file.status == git.Status.Added {
+        changes_absent(path, commits_new_note)
+    } else {
+        changes_revision(repository, "{commit.parents[0]}:{base}", git.file_path(repository, base), git.short_id(commit.parents[0]))
+    }
+    let right = if file.status == git.Status.Deleted {
+        changes_absent(path, commits_deleted_note)
+    } else {
+        changes_revision(repository, "{commit.id}:{file.path}", path, git.short_id(commit.id))
+    }
+    ChangePair { left, right }
+}
+
+/// Shows the change the commit at `at` made to its file `entry` in the Changes tab; a double click opens the file as it is now, while it still exists.
+pub fn commits_file_chosen(state: ui.Signal[Shell], at: i64, entry: i64, open: bool) {
+    let shell = ui.get(state)
+    let log = shell.source_control.log
+    let found = commits_file_at(log, at, entry) ?? return
+    let tracked = commits_target(shell.source_control) ?? return
+    let commit = log.commits[at]
+    commits_update(state, fn(commits: CommitsState) -> CommitsState {
+        var next = commits
+        next.selected = some(CommitsPick { commit: commit.id, path: found.path })
+        next
+    })
+    let place = git.file_path(tracked.repository, found.path)
+    if open && file.exists(place) {
+        changes_opened_instead(state, place)
+        return
+    }
+    let pair = commits_pair(tracked.repository, commit, found)
+    changes_show(state, pair.left, pair.right)
+}
+
+/// Where `pick` is listed, while its commit's files are read.
+pub fn commits_spot(commits: CommitsState, pick: CommitsPick) -> CommitsSpot? {
+    for at, commit in commits.commits {
+        if commit.id != pick.commit {
+            continue
+        }
+        let load = commits_files_of(commits, commit.id) ?? return none
+        match load {
+            Ready(files) => {
+                for entry, found in files {
+                    if found.path == pick.path {
+                        return some(CommitsSpot { at, entry })
+                    }
+                }
+            }
+            _ => {}
+        }
+        return none
+    }
+    none
+}
+
+/// Shows the file at `spot` as its commit left it against the working tree.
+pub fn commits_compared_with_working(state: ui.Signal[Shell], spot: CommitsSpot) {
+    let shell = ui.get(state)
+    let log = shell.source_control.log
+    let found = commits_file_at(log, spot.at, spot.entry) ?? return
+    let tracked = commits_target(shell.source_control) ?? return
+    let left = changes_at(tracked.repository, log.commits[spot.at].id, found.path)
+    changes_show(state, left, changes_working_side(shell.tabs, git.file_path(tracked.repository, found.path)))
+}
+
+pub fn commits_reverting(commit: git.Commit, found: git.CommitFile) -> ScmConfirmation {
+    let name = scm_file_name(found.path)
+    let short = git.short_id(commit.id)
+    let detail = "{found.path}\n\nEdits made to the file since {short} are kept; where they touch the same lines, conflict markers are left to resolve."
+    ScmConfirmation { title: "Revert the changes {short} made to {name}?", detail, verb: "Revert" }
+}
+
+pub fn commits_restoring(commit: git.Commit, found: git.CommitFile) -> ScmConfirmation {
+    let name = scm_file_name(found.path)
+    let short = git.short_id(commit.id)
+    let detail = "{found.path}\n\nThe file is overwritten with its content at {short}; edits made to it since, committed or not, are lost from the working tree."
+    ScmConfirmation { title: "Restore {name} as it was at {short}?", detail, verb: "Restore" }
+}
+
+pub fn commits_conflicts_text(path: str, conflicts: i64) -> str {
+    let noun = if conflicts == 1 { "conflict" } else { "conflicts" }
+    "{scm_file_name(path)}: {conflicts} {noun} to resolve between the markers"
+}
+
+fn commits_rewritten(repository: git.Repository, rewrite: CommitsRewrite) -> str? {
+    match rewrite {
+        Revert(commit, found) => {
+            let outcome = git.revert_file(repository, commit, found) catch { error => return some(git.describe(error)) }
+            if outcome.conflicts > 0 {
+                return some(commits_conflicts_text(found.original ?? found.path, outcome.conflicts))
+            }
+        }
+        Restore(revision, path) => git.restore_file(repository, revision, path) catch { error => return some(git.describe(error)) }
+    }
+    none
+}
+
+fn commits_rewrite_job(handle: ui.Handle, state: ui.Signal[Shell], repository: git.Repository, rewrite: CommitsRewrite) {
+    let failure = commits_rewritten(repository, rewrite)
+    ui.post(handle, fn() {
+        scm_update(state, fn(scm: ScmState) -> ScmState { scm_ran(scm, failure) })
+        scm_refresh(state)
+    })
+}
+
+fn commits_rewrite_started(state: ui.Signal[Shell], repository: git.Repository, rewrite: CommitsRewrite) {
+    let current = ui.get(state).source_control
+    let handle = current.handle ?? return
+    if current.busy {
+        return
+    }
+    let index = scm_index_of(current, repository) ?? {
+        scm_update(state, fn(scm: ScmState) -> ScmState { scm_ran(scm, some(scm_repository_gone_text)) })
+        return
+    }
+    scm_update(state, fn(scm: ScmState) -> ScmState { scm_running(scm, index) })
+    spawn commits_rewrite_job(handle, state, repository, rewrite)
+}
+
+/// Asks before undoing, in the working tree, what the commit at `spot` did to its file, or before putting back the file's content at that commit when `restore` is set.
+pub fn commits_rewrite(state: ui.Signal[Shell], spot: CommitsSpot, restore: bool) {
+    let shell = ui.get(state)
+    let log = shell.source_control.log
+    let found = commits_file_at(log, spot.at, spot.entry) ?? return
+    let tracked = commits_target(shell.source_control) ?? return
+    if shell.source_control.busy {
+        return
+    }
+    let commit = log.commits[spot.at]
+    let repository = tracked.repository
+    if restore {
+        let confirmed = fn() { commits_rewrite_started(state, repository, CommitsRewrite.Restore(commit.id, found.path)) }
+        scm_ask(state, repository, commits_restore_dialog_id, commits_restoring(commit, found), confirmed)
+        return
+    }
+    let confirmed = fn() { commits_rewrite_started(state, repository, CommitsRewrite.Revert(commit, found)) }
+    scm_ask(state, repository, commits_revert_dialog_id, commits_reverting(commit, found), confirmed)
+}

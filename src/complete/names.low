@@ -1,0 +1,172 @@
+import core
+import std/text
+
+/// A column a star expands to, with the table or alias written in front of it when there is one.
+pub struct StarColumn {
+    pub prefix: str? = none
+    pub column: str
+}
+
+/// The suggestions of a statement's tables: each column of each, with the table and its type beside it.
+pub fn columns_of(table: str, listed: Column[]) -> Item[] {
+    var items: Item[] = []
+    for column in listed {
+        let detail = match column.detail {
+            some(known) => "{table} · {known}"
+            none => table
+        }
+        items.push(named_item(column.name, Kind.Column, detail))
+    }
+    items
+}
+
+/// The columns of one table as suggestions.
+pub fn columns(listed: Column[]) -> Item[] {
+    var items: Item[] = []
+    for column in listed {
+        items.push(named_item(column.name, Kind.Column, column.detail))
+    }
+    items
+}
+
+pub fn defined_item(defined: Defined) -> Item {
+    named_item(defined.table, Kind.Table, none)
+}
+
+fn object_schema(node: core.Node) -> str? {
+    match node.path {
+        Object(_, _, schema, _) => schema
+        _ => none
+    }
+}
+
+/// The schemas the listed objects sit in, once each, in the order they first appear.
+pub fn schemas(names: core.Node[]) -> Item[] {
+    let seen: [str: bool] = [:]
+    var items: Item[] = []
+    for node in names {
+        let schema = object_schema(node) ?? continue
+        if seen[schema] ?? false {
+            continue
+        }
+        seen[schema] = true
+        items.push(named_item(schema, Kind.Schema, none))
+    }
+    items
+}
+
+/// Every object with its schema, every schema and every keyword: what an unqualified word may be.
+pub fn unqualified(names: core.Node[], keywords: str[]) -> Item[] {
+    var items: Item[] = []
+    for node in names {
+        let item = path_item(node, true) ?? continue
+        items.push(item)
+    }
+    for schema in schemas(names) {
+        items.push(schema)
+    }
+    for keyword in keywords {
+        items.push(named_item(keyword, Kind.Keyword, none))
+    }
+    items
+}
+
+/// The objects of one schema, written without it.
+pub fn in_schema(names: core.Node[], schema: str) -> Item[] {
+    var items: Item[] = []
+    for node in names {
+        let owner = object_schema(node) ?? continue
+        if !text.equal_fold(owner, schema) {
+            continue
+        }
+        let item = path_item(node, false) ?? continue
+        items.push(item)
+    }
+    items
+}
+
+/// The schema of the listed objects that `qualifier` names, written as the catalog writes it.
+pub fn schema_named(names: core.Node[], qualifier: str) -> str? {
+    for node in names {
+        let owner = object_schema(node) ?? continue
+        if text.equal_fold(owner, qualifier) {
+            return owner
+        }
+    }
+    none
+}
+
+/// The table or view a reference names: the first listed one with that name in the schema when it has one, otherwise the table the full name spells.
+pub fn find_object(names: core.Node[], database: str, schema: str?, table: str) -> core.Path? {
+    for node in names {
+        match node.path {
+            Object(_, folder, owner, name) => {
+                let readable = folder == core.Folder.Tables || folder == core.Folder.Views
+                let in_owner = match schema {
+                    some(wanted) => text.equal_fold(wanted, owner)
+                    none => true
+                }
+                if readable && text.equal_fold(name, table) && in_owner {
+                    return node.path
+                }
+            }
+            _ => {}
+        }
+    }
+    let owner = schema ?? return none
+    core.Path.Object(database, core.Folder.Tables, owner, table)
+}
+
+/// Writes the columns of a star expansion one to a line, the first where the star stood: `first_bare` leaves the first without its prefix, `indent` is the blanks the select list starts at and `ending` the line break.
+pub fn star_list(listed: StarColumn[], first_bare: bool, indent: str, ending: str) -> str {
+    let comma = text.strip_suffix(indent, "  ") ?? indent
+    var out: str[] = []
+    for index, entry in listed {
+        var written = entry.column
+        match entry.prefix {
+            some(prefix) => {
+                if index > 0 || !first_bare {
+                    written = "{prefix}.{entry.column}"
+                }
+            }
+            none => {}
+        }
+        if index > 0 {
+            out.push("{ending}{comma}, {written}")
+        } else {
+            out.push(written)
+        }
+    }
+    text.join(out, "")
+}
+
+/// Whether the text before a star ends where a select list takes columns: after SELECT or DISTINCT, a comma or a closing bracket.
+pub fn lists_columns(before: str) -> bool {
+    let trimmed = text.trim_end(before)
+    if trimmed.len == 0 {
+        return false
+    }
+    let last = trimmed[trimmed.len - 1]
+    if last == ',' || last == ')' {
+        return true
+    }
+    let start = word_start(trimmed, trimmed.len, 0)
+    let word = trimmed[start..]
+    text.equal_fold(word, "SELECT") || text.equal_fold(word, "DISTINCT")
+}
+
+/// Where the last SELECT keyword of `body` starts, as a byte offset.
+pub fn last_select(body: str) -> i64? {
+    if body.len < 6 {
+        return none
+    }
+    var start = body.len - 6
+    for start >= 0 {
+        let end = start + 6
+        if text.equal_fold(body[start..end], "SELECT") && !is_word_before(body, start) && !is_word_at(body, end) {
+            return start
+        }
+        start -= 1
+    }
+    none
+}

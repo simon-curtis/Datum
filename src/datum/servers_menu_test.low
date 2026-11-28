@@ -1,0 +1,212 @@
+import islands = std/ui/islands
+import std/file
+import std/slices
+import std/testing
+import std/ui
+import std/ui/platform
+
+const empty_body_y: f32 = 640.0
+
+fn right_click_at(r: Rig, x: f32, y: f32) {
+    shot(r)
+    click_with(r, platform.Button.Right, x, y, 1)
+    shot(r)
+}
+
+fn right_click_row(r: Rig, index: i64) {
+    right_click_at(r, panel_x + 150.0, row_centre(index))
+}
+
+fn menu_open(r: Rig) -> bool {
+    islands.menu_is_open(chrome_of(r).server_menu)
+}
+
+fn click_centre(r: Rig, id: str) {
+    let at = chrome_centre(r, id)
+    click(r, at.x, at.y)
+    shot(r)
+}
+
+fn typed(r: Rig, entry: str) {
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Character(entry), text: entry }))
+    shot(r)
+}
+
+fn menu_for(r: Rig, key: str) -> islands.MenuItem[] {
+    ui.update(r.state, fn(s: Shell) -> Shell { with_servers(s, list_menu_for(s.servers, key)) })
+    server_menu_items(r.state, chrome_of(r), current(r))
+}
+
+fn stored_trio(t: *testing.T, directory: str) -> ServerList {
+    stored_list(t, directory, [connection_of("1", "Reports", "db01", "Team"), connection_of("2", "Loose", "db02", ""), connection_of("3", "Staging", "db03", "Team")])
+}
+
+fn test_a_connection_menu_has_edit_then_remove_with_no_hint_or_danger(t: *testing.T) {
+    let r = rig(shell_with(sample_list()))
+    shot(r)
+    let items = menu_for(r, "connection:1")
+    t.equal(items.len, 2)
+    t.equal(items[0].label, "Edit")
+    t.equal(items[0].icon, "pencil")
+    t.equal(items[1].label, "Remove")
+    t.equal(items[1].icon, "trash")
+    for item in items {
+        t.is_none(item.hint)
+        t.is_false(item.danger)
+        t.is_false(item.separated)
+    }
+}
+
+fn test_the_panel_menu_has_add_server_then_add_group(t: *testing.T) {
+    let r = rig(shell_with(sample_list()))
+    shot(r)
+    let items = menu_for(r, "")
+    t.equal(items.len, 2)
+    t.equal(items[0].label, "Add server")
+    t.equal(items[0].icon, "server")
+    t.equal(items[1].label, "Add group")
+    t.equal(items[1].icon, "folder-plus")
+    for item in items {
+        t.is_none(item.hint)
+        t.is_false(item.danger)
+    }
+}
+
+fn test_a_connection_that_is_gone_has_no_menu_items(t: *testing.T) {
+    let r = rig(shell_with(sample_list()))
+    shot(r)
+    t.equal(menu_for(r, "connection:99").len, 0)
+    t.equal(menu_for(r, "group:Gone").len, 0)
+}
+
+fn test_right_clicking_a_connection_selects_it_and_opens_its_menu(t: *testing.T) {
+    let r = rig(shell_with(sample_list()))
+    right_click_row(r, 0)
+    t.is_true(menu_open(r))
+    t.equal(current(r).menu_key, "connection:2")
+    t.equal(current(r).selected, "connection:2")
+    same_texts(t, server_labels(r), ["Edit", "Remove"])
+    t.is_some(ui.bounds_of(r.cx, "server-menu-1"))
+}
+
+fn test_right_clicking_a_group_selects_it_and_opens_its_rename_menu(t: *testing.T) {
+    let r = rig(shell_with(sample_list()))
+    right_click_row(r, 1)
+    t.is_true(menu_open(r))
+    same_texts(t, server_labels(r), ["Rename"])
+    t.equal(current(r).selected, "group:Archive")
+    t.is_true(group_expanded(current(r), "Archive"))
+}
+
+fn test_right_clicking_a_note_or_the_empty_body_opens_the_panel_menu(t: *testing.T) {
+    let r = rig(shell_with(sample_list()))
+    right_click_row(r, 2)
+    t.is_true(menu_open(r))
+    t.equal(current(r).menu_key, "")
+    same_texts(t, server_labels(r), ["Add server", "Add group"])
+    islands.dismiss_menu(chrome_of(r).server_menu)
+    shot(r)
+    t.is_false(menu_open(r))
+    right_click_at(r, panel_x + 150.0, empty_body_y)
+    t.is_true(menu_open(r))
+    same_texts(t, server_labels(r), ["Add server", "Add group"])
+}
+
+fn test_the_menu_closes_on_a_click_elsewhere(t: *testing.T) {
+    let r = rig(shell_with(sample_list()))
+    right_click_row(r, 0)
+    t.is_true(menu_open(r))
+    shot(r)
+    click(r, 900.0, 400.0)
+    t.is_false(menu_open(r))
+}
+
+fn test_removing_a_connection_asks_first_and_then_deletes_it_from_the_store(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    let r = rig(shell_with(stored_trio(t, directory)))
+    right_click_row(r, 0)
+    click_centre(r, "server-menu-1")
+    t.is_true(ui.overlay_open(r.cx, remove_dialog_id))
+    t.equal(ids_on_disk(directory).len, 3)
+    click_centre(r, "dialog-cancel")
+    t.is_false(ui.overlay_open(r.cx, remove_dialog_id))
+    t.equal(ids_on_disk(directory).len, 3)
+    t.equal(current(r).items.len, 3)
+    right_click_row(r, 0)
+    click_centre(r, "server-menu-1")
+    click_centre(r, "dialog-confirm")
+    t.is_false(ui.overlay_open(r.cx, remove_dialog_id))
+    same_texts(t, ids_on_disk(directory), ["1", "3"])
+    t.equal(current(r).items.len, 2)
+    t.equal(current(r).selected, "")
+    t.is_none(current(r).failure)
+    same_texts(t, labels_of(list_rows(current(r))), ["Team", "Reports", "Staging"])
+}
+
+fn test_the_remove_button_shows_only_on_a_hovered_or_selected_connection_row(t: *testing.T) {
+    let r = rig(shell_with(sample_list()))
+    shot(r)
+    move_to(r, 900.0, 700.0)
+    let resting = shot(r).sprites.len
+    move_to(r, panel_x + 150.0, row_centre(0))
+    t.is_true(shot(r).sprites.len > resting)
+    move_to(r, 900.0, 700.0)
+    t.equal(shot(r).sprites.len, resting)
+    press_row(r, 0)
+    move_to(r, 900.0, 700.0)
+    t.is_true(shot(r).sprites.len > resting)
+}
+
+fn test_the_hover_remove_button_asks_before_removing(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    let r = rig(shell_with(stored_trio(t, directory)))
+    press_row(r, 0)
+    shot(r)
+    click_centre(r, "remove-2")
+    t.is_true(ui.overlay_open(r.cx, remove_dialog_id))
+    click_centre(r, "dialog-confirm")
+    same_texts(t, ids_on_disk(directory), ["1", "3"])
+}
+
+fn test_add_group_opens_a_dialog_that_adds_a_trimmed_new_group(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    let r = rig(shell_with(stored_trio(t, directory)))
+    right_click_at(r, panel_x + 150.0, empty_body_y)
+    click_centre(r, "server-menu-1")
+    t.is_true(ui.overlay_open(r.cx, group_dialog_id))
+    ui.set_focus(r.cx, "{group_name_id}-entry")
+    typed(r, "  Production  ")
+    click_centre(r, "dialog-save")
+    t.is_false(ui.overlay_open(r.cx, group_dialog_id))
+    t.is_true(slices.contains(current(r).groups, "Production"))
+    t.is_true(slices.contains(reloaded(directory).groups, "Production"))
+}
+
+fn test_the_group_dialog_refuses_an_empty_name_and_a_duplicate_and_stays_open(t: *testing.T) {
+    let directory = scratch_folder(t)
+    defer file.remove_all(directory) or {}
+    let r = rig(shell_with(stored_trio(t, directory)))
+    right_click_at(r, panel_x + 150.0, empty_body_y)
+    click_centre(r, "server-menu-1")
+    click_centre(r, "dialog-save")
+    t.is_true(ui.overlay_open(r.cx, group_dialog_id))
+    ui.set_focus(r.cx, "{group_name_id}-entry")
+    typed(r, "team")
+    click_centre(r, "dialog-save")
+    t.is_true(ui.overlay_open(r.cx, group_dialog_id))
+    t.equal(current(r).groups.len, 1)
+    t.equal(reloaded(directory).groups.len, 1)
+}
+
+fn test_cancelling_the_group_dialog_adds_nothing(t: *testing.T) {
+    let r = rig(shell_with(sample_list()))
+    right_click_at(r, panel_x + 150.0, empty_body_y)
+    click_centre(r, "server-menu-1")
+    t.is_true(ui.overlay_open(r.cx, group_dialog_id))
+    click_centre(r, "dialog-cancel")
+    t.is_false(ui.overlay_open(r.cx, group_dialog_id))
+    t.equal(current(r).groups.len, 2)
+}

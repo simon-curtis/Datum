@@ -1,0 +1,97 @@
+import core
+import std/text
+
+const search_columns = "o (kind, oid, name, grp, holder, holder_oid, holder_name, schema_oid, schema, detail)"
+
+fn search_holder(relation: str) -> str {
+    "JOIN pg_class c ON c.oid = {relation} JOIN s ON s.oid = c.relnamespace WHERE NOT c.relispartition AND c.relkind IN ('r', 'p', 'v', 'm', 'f')"
+}
+
+fn search_held(kind: str, oid: str, name: str, from: str, relation: str, extra: str) -> str {
+    "SELECT '{kind}', {oid}::text, {name}::text, '{kind}', {relkind_name}, c.oid::text, c.relname::text, s.oid::text, s.nspname::text, '' FROM {from} {search_holder(relation)} {extra}"
+}
+
+fn search_parts() -> str[] {
+    [
+        "SELECT 'schema', s.oid::text, s.nspname::text, 'schema', '', '', '', s.oid::text, s.nspname::text, '' FROM s",
+        "SELECT {relkind_name}, c.oid::text, c.relname::text, CASE WHEN c.relkind IN ('r', 'p') THEN 'table' ELSE {relkind_name} END, '', '', '', s.oid::text, s.nspname::text, '' FROM pg_class c JOIN s ON s.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') AND NOT c.relispartition",
+        "SELECT {relkind_name}, c.oid::text, c.relname::text, 'partition', CASE p.relkind WHEN 'p' THEN 'partitioned-table' ELSE 'table' END, p.oid::text, p.relname::text, s.oid::text, s.nspname::text, pg_get_expr(c.relpartbound, c.oid) FROM pg_class c JOIN pg_inherits i ON i.inhrelid = c.oid JOIN pg_class p ON p.oid = i.inhparent JOIN s ON s.oid = p.relnamespace WHERE c.relispartition AND NOT p.relispartition",
+        "SELECT kind, p.oid::text, p.proname::text, kind, '', '', '', s.oid::text, s.nspname::text, pg_get_function_identity_arguments(p.oid) FROM pg_proc p JOIN s ON s.oid = p.pronamespace, LATERAL (SELECT CASE WHEN p.prokind = 'a' THEN 'aggregate' WHEN p.prokind = 'p' THEN 'procedure' WHEN p.prorettype IN ('trigger'::regtype, 'event_trigger'::regtype) THEN 'trigger-function' ELSE 'function' END AS kind) k",
+        "SELECT CASE t.typtype WHEN 'd' THEN 'domain' ELSE 'type' END, t.oid::text, t.typname::text, CASE t.typtype WHEN 'd' THEN 'domain' ELSE 'type' END, '', '', '', s.oid::text, s.nspname::text, '' FROM pg_type t JOIN s ON s.oid = t.typnamespace WHERE t.typtype IN ('b', 'c', 'e', 'r', 'm', 'd') AND t.typcategory <> 'A' AND (t.typrelid = 0 OR (SELECT relkind FROM pg_class WHERE oid = t.typrelid) = 'c')",
+        search_held("column", "a.attnum", "a.attname", "pg_attribute a", "a.attrelid", "AND a.attnum > 0 AND NOT a.attisdropped"),
+        search_held("constraint", "k.oid", "k.conname", "pg_constraint k", "k.conrelid", "AND k.contype <> 'n'"),
+        search_held("index", "i.indexrelid", "x.relname", "pg_index i JOIN pg_class x ON x.oid = i.indexrelid", "i.indrelid", ""),
+        search_held("trigger", "g.oid", "g.tgname", "pg_trigger g", "g.tgrelid", "AND NOT g.tgisinternal"),
+        search_held("policy", "y.oid", "y.polname", "pg_policy y", "y.polrelid", ""),
+        search_held("rule", "r.oid", "r.rulename", "pg_rewrite r", "r.ev_class", "AND r.rulename <> '_RETURN'")
+    ]
+}
+
+fn search_statement(system: bool) -> str {
+    let schemas = schema_filter(system)
+    let union = text.join(search_parts(), " UNION ALL ")
+    "WITH s AS (SELECT oid, nspname FROM pg_namespace WHERE {schemas}) SELECT * FROM ({union}) {search_columns} WHERE o.name ILIKE $1 AND ($2 = '' OR o.kind = $2) ORDER BY o.name, o.schema, o.kind LIMIT {core.search_limit}"
+}
+
+fn search_pattern(words: str) -> str {
+    let slashes = text.replace(words, "\\", "\\\\")
+    let percents = text.replace(slashes, "%", "\\%")
+    let underscores = text.replace(percents, "_", "\\_")
+    "%{underscores}%"
+}
+
+fn search_cell(row: core.Cell[], index: i64) -> str {
+    if index >= row.len {
+        return ""
+    }
+    row[index].value ?? ""
+}
+
+fn search_oid(row: core.Cell[], index: i64) -> u32? {
+    core.parse_oid(search_cell(row, index))
+}
+
+fn search_entry(parent: core.Path, kind: core.Kind, oid: u32, name: str) -> core.Path {
+    core.Path.Entry(new(parent), kind, oid, name, "")
+}
+
+fn search_partition(parent: core.Path, kind: core.Kind, oid: u32, name: str, schema: core.Path) -> core.Path {
+    core.Path.Entry(new(parent), kind, oid, name, core.path_name(schema))
+}
+
+fn search_held_path(schema: core.Path, found: core.Kind, row: core.Cell[]) -> core.Path? {
+    let group = core.kind_from_code(search_cell(row, 3)) ?? return none
+    let oid = search_oid(row, 1) ?? return none
+    let holder = search_cell(row, 4)
+    if holder == "" {
+        return search_entry(core.path_group(schema, group), found, oid, search_cell(row, 2))
+    }
+    let holder_kind = core.kind_from_code(holder) ?? return none
+    let holder_oid = search_oid(row, 5) ?? return none
+    var holder_group = holder_kind
+    if holder_kind == core.Kind.PartitionedTable {
+        holder_group = core.Kind.Table
+    }
+    let table = search_entry(core.path_group(schema, holder_group), holder_kind, holder_oid, search_cell(row, 6))
+    let held = core.path_group(table, group)
+    if group == core.Kind.Partition {
+        return search_partition(held, found, oid, search_cell(row, 2), schema)
+    }
+    search_entry(held, found, oid, search_cell(row, 2))
+}
+
+fn searched(database: str, row: core.Cell[]) -> core.Node? {
+    let schema_oid = search_oid(row, 7) ?? return none
+    let schemas = core.path_group(core.Path.Database(database), core.Kind.Schema)
+    let schema = search_entry(schemas, core.Kind.Schema, schema_oid, search_cell(row, 8))
+    let found = core.kind_from_code(search_cell(row, 0)) ?? return none
+    var path = schema
+    if found != core.Kind.Schema {
+        path = search_held_path(schema, found, row) ?? return none
+    }
+    let detail = search_cell(row, 9)
+    if detail == "" {
+        return core.new_node(path, none)
+    }
+    core.new_node(path, some(detail))
+}

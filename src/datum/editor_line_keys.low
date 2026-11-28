@@ -1,0 +1,225 @@
+import editor
+import rope
+import std/text
+import std/ui
+
+fn site_planned(state: ui.Signal[Shell], site: EditorSite, planned: Splice[], after: fn(Tab) -> editor.Selection[]) {
+    let before = site_selections(site)
+    let edits = edits_of(site.tab, planned)
+    let applied = tab_applied(site.tab, edits)
+    let chosen = after(applied)
+    editor.record_replacement(mut *site.tab.history, edits, before, chosen)
+    tab_swapped(state, site.tab.id, fn(current: Tab) -> Tab { tab_marked(tab_transplanted(current, applied)) })
+    site_selected_all(state, site, chosen)
+}
+
+fn selections_joined(all: editor.Selection[]) -> editor.Selection[] {
+    var joined: editor.Selection[] = []
+    for chosen in editor.selections_sorted(all) {
+        let last = joined.len - 1
+        if last < 0 {
+            joined.push(chosen)
+            continue
+        }
+        let held = joined[last]
+        let touching = selection_start(chosen) == selection_end(held) && (chosen.anchor == chosen.head || held.anchor == held.head)
+        if selection_start(chosen) < selection_end(held) || touching {
+            let low = if selection_start(held) < selection_start(chosen) { selection_start(held) } else { selection_start(chosen) }
+            let high = if selection_end(held) > selection_end(chosen) { selection_end(held) } else { selection_end(chosen) }
+            let reaching = if chosen.anchor != chosen.head { chosen } else { held }
+            if reaching.head < reaching.anchor {
+                joined[last] = editor.Selection { anchor: high, head: low }
+            } else {
+                joined[last] = editor.Selection { anchor: low, head: high }
+            }
+            continue
+        }
+        joined.push(chosen)
+    }
+    joined
+}
+
+fn carets_bare(all: editor.Selection[]) -> bool {
+    for chosen in all {
+        if chosen.anchor != chosen.head {
+            return false
+        }
+    }
+    true
+}
+
+fn line_start_of(document: rope.Rope, at: i64) -> i64 {
+    rope.line_to_char(document, rope.char_to_line(document, at))
+}
+
+fn lines_whole_selected(document: rope.Rope, chosen: editor.Selection) -> editor.Selection {
+    let first = rope.char_to_line(document, selection_start(chosen))
+    let last = rope.char_to_line(document, selection_end(chosen))
+    let end = if last + 1 < rope.len_lines(document) { rope.line_to_char(document, last + 1) } else { rope.len_chars(document) }
+    editor.Selection { anchor: rope.line_to_char(document, first), head: end }
+}
+
+/// Ctrl+L. Selects the whole of the line each caret or selection is on, with its line break; pressed again, each selection takes in the next line.
+pub fn line_selected_whole(state: ui.Signal[Shell]) {
+    let site = editor_site(state) ?? return
+    var chosen: editor.Selection[] = []
+    for one in site_selections(site) {
+        chosen.push(lines_whole_selected(site.tab.text, one))
+    }
+    site_selected_all(state, site, selections_joined(chosen))
+}
+
+fn lines_removal(document: rope.Rope, span: LineSpan) -> Splice {
+    if span.end < rope.len_lines(document) {
+        return Splice { start: rope.line_to_char(document, span.first), end: rope.line_to_char(document, span.end), text: "" }
+    }
+    if span.first > 0 {
+        return Splice { start: content_end(document, span.first - 1), end: content_end(document, span.end - 1), text: "" }
+    }
+    Splice { start: 0, end: rope.len_chars(document), text: "" }
+}
+
+fn span_column(document: rope.Rope, all: editor.Selection[], span: LineSpan) -> i64 {
+    for chosen in all {
+        let line = rope.char_to_line(document, chosen.head)
+        if line >= span.first && line < span.end {
+            return chosen.head - rope.line_to_char(document, line)
+        }
+    }
+    0
+}
+
+fn lines_removed(state: ui.Signal[Shell], site: EditorSite, all: editor.Selection[]) {
+    let document = site.tab.text
+    var planned: Splice[] = []
+    var columns: i64[] = []
+    for span in lines_touched_by(document, all) {
+        planned.push(lines_removal(document, span))
+        columns.push(span_column(document, all, span))
+    }
+    site_planned(state, site, planned, fn(applied: Tab) -> editor.Selection[] {
+        var carets: editor.Selection[] = []
+        for index, splice in planned {
+            let moved = splices_moved(planned, splice.start)
+            let start = line_start_of(applied.text, moved)
+            let room = content_end(applied.text, rope.char_to_line(applied.text, moved)) - start
+            let column = if columns[index] < room { columns[index] } else { room }
+            carets.push(editor.Selection { anchor: start + column, head: start + column })
+        }
+        selections_joined(carets)
+    })
+}
+
+/// Ctrl+Shift+K. Deletes every line a selection touches, line break included, and leaves a caret in the same column of the line that takes its place.
+pub fn lines_deleted(state: ui.Signal[Shell]) {
+    let site = editor_site(state) ?? return
+    lines_removed(state, site, site_selections(site))
+}
+
+/// Ctrl+Shift+Enter. Opens an empty line above the line of each caret, with that line's indent, and moves the caret onto it.
+pub fn line_inserted_above(state: ui.Signal[Shell]) {
+    let site = editor_site(state) ?? return
+    let document = site.tab.text
+    let ending = site.tab.document.line_ending
+    var planned: Splice[] = []
+    var indents: i64[] = []
+    var last = -1
+    for chosen in editor.selections_sorted(site_selections(site)) {
+        let line = rope.char_to_line(document, chosen.head)
+        if line == last {
+            continue
+        }
+        last = line
+        let indent = leading_blanks(document, content_end(document, line))
+        let start = rope.line_to_char(document, line)
+        planned.push(Splice { start, end: start, text: "{indent}{ending}" })
+        indents.push(text.char_count(indent))
+    }
+    site_planned(state, site, planned, fn(applied: Tab) -> editor.Selection[] {
+        var carets: editor.Selection[] = []
+        for index, splice in planned {
+            let at = splices_moved(planned, splice.start) + indents[index]
+            carets.push(editor.Selection { anchor: at, head: at })
+        }
+        carets
+    })
+}
+
+fn bare_lines_text(site: EditorSite, all: editor.Selection[]) -> str {
+    let ending = site.tab.document.line_ending
+    var parts: str[] = []
+    for span in lines_touched_by(site.tab.text, all) {
+        parts.push("{rope_line(site.tab.text, span.first)}{ending}")
+    }
+    text.join(parts, "")
+}
+
+fn line_copy_kept(state: ui.Signal[Shell], site: EditorSite, all: editor.Selection[]) {
+    let copied = bare_lines_text(site, all)
+    ui.set_clipboard(site.cx, copied)
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var next = shell
+        next.line_clip = some(copied)
+        next
+    })
+}
+
+/// Ctrl+C with nothing selected. Copies the whole line of each caret, with its line break, and remembers that the clipboard holds lines. Returns whether it did; a selection is left to the text area.
+pub fn line_copied_bare(state: ui.Signal[Shell]) -> bool {
+    let site = editor_site(state) ?? return false
+    let all = site_selections(site)
+    if !carets_bare(all) {
+        return false
+    }
+    line_copy_kept(state, site, all)
+    true
+}
+
+/// Ctrl+X with nothing selected. Cuts the whole line of each caret, as Ctrl+C copies it. Returns whether it did.
+pub fn line_cut_bare(state: ui.Signal[Shell]) -> bool {
+    let site = editor_site(state) ?? return false
+    let all = site_selections(site)
+    if !carets_bare(all) {
+        return false
+    }
+    line_copy_kept(state, site, all)
+    lines_removed(state, site, all)
+    true
+}
+
+/// Ctrl+V of text that Ctrl+C or Ctrl+X took as whole lines, with nothing selected. Inserts it as lines above the line of each caret, and keeps each caret on its own line. Returns whether it did; any other paste is left to the text area.
+pub fn line_pasted_bare(state: ui.Signal[Shell]) -> bool {
+    let site = editor_site(state) ?? return false
+    let held = ui.get(state).line_clip ?? return false
+    let board = ui.clipboard(site.cx) ?? return false
+    if board != held {
+        return false
+    }
+    let all = site_selections(site)
+    if !carets_bare(all) {
+        return false
+    }
+    let document = site.tab.text
+    var planned: Splice[] = []
+    var last = -1
+    for chosen in editor.selections_sorted(all) {
+        let line = rope.char_to_line(document, chosen.head)
+        if line == last {
+            continue
+        }
+        last = line
+        let start = rope.line_to_char(document, line)
+        planned.push(Splice { start, end: start, text: held })
+    }
+    let width = text.char_count(held)
+    site_planned(state, site, planned, fn(applied: Tab) -> editor.Selection[] {
+        var carets: editor.Selection[] = []
+        for chosen in editor.selections_sorted(all) {
+            let start = line_start_of(document, chosen.head)
+            let at = splices_moved(planned, start) + width + chosen.head - start
+            carets.push(editor.Selection { anchor: at, head: at })
+        }
+        carets
+    })
+    true
+}

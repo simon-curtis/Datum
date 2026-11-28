@@ -1,0 +1,241 @@
+import core
+import mssql
+import pg
+import profiles
+import sql
+import std/os
+import std/testing
+import std/text
+import std/time
+import std/time/duration
+
+const engine_live_postgres: str = "DATUM_TEST_POSTGRES"
+const engine_live_mssql: str = "DATUM_TEST_MSSQL"
+
+fn engine_live_value(t: *testing.T, name: str, example: str) -> str {
+    let value = os.env(name) ?? ""
+    if value == "" {
+        t.skip("needs {name}, {example}")
+    }
+    value
+}
+
+fn engine_live_mssql_target(connection: str) -> mssql.Target {
+    var target = mssql.Target { server: "", database: "master", user: "", password: "", read_only: false }
+    for pair in text.split(connection, ';') {
+        let cut = text.cut(pair, "=")
+        if !cut.found {
+            continue
+        }
+        let key = text.lower(text.trim(cut.before))
+        if key == "server" || key == "data source" {
+            target.server = cut.after
+        } else if key == "database" || key == "initial catalog" {
+            target.database = cut.after
+        } else if key == "user" || key == "user id" || key == "uid" {
+            target.user = cut.after
+        } else if key == "password" || key == "pwd" {
+            target.password = cut.after
+        }
+    }
+    target
+}
+
+fn engine_live_engine(endpoint: profiles.Endpoint) -> *Engine {
+    let serve = fn(unused: profiles.Endpoint, link: *EngineLink) { engine_serve_endpoint(endpoint, link) }
+    engine_new(serve, fn(e: *Engine) {})
+}
+
+fn engine_live_link(engine: *Engine) -> *EngineLink {
+    let profile = engine_profile_of("live", profiles.Kind.Postgres)
+    engine_link_for(engine, "server:live", engine_store_of([profile]), profile)
+}
+
+fn engine_live_wait(output: *core.Output) -> core.Summary {
+    for _ in 0..2000 {
+        let summary = core.with_log(output, core.log_summary)
+        if summary.outcome != none {
+            return summary
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    core.with_log(output, core.log_summary)
+}
+
+fn engine_live_cancel_after(cancel: *core.Cancel, milliseconds: i64) {
+    time.sleep_for(duration.milliseconds(milliseconds))
+    core.cancel_request(cancel)
+}
+
+fn test_a_live_postgres_connection_runs_a_script_through_the_engine(t: *testing.T) {
+    let conninfo = engine_live_value(t, engine_live_postgres, "a connection string such as postgres://user:secret@host/postgres")
+    let engine = engine_live_engine(profiles.Endpoint.Postgres(pg.target_new(conninfo), "live"))
+    let link = engine_live_link(engine)
+    let output = core.new_output()
+    let job = EngineJob { work: EngineWork.Script("SELECT 1 AS a UNION ALL SELECT 2", 1), output, cancel: core.new_cancel() }
+    t.is_none(engine_submit(link, job))
+    let summary = engine_live_wait(output)
+    t.equal(summary.outcome, some(core.Outcome.Completed))
+    t.equal(summary.rows, 2)
+    t.equal(core.results_of(output).len, 1)
+    engine_link_release(engine, "server:live")
+    core.release_output(output)
+}
+
+fn test_a_live_postgres_run_is_cancelled_within_a_second(t: *testing.T) {
+    let conninfo = engine_live_value(t, engine_live_postgres, "a connection string such as postgres://user:secret@host/postgres")
+    let engine = engine_live_engine(profiles.Endpoint.Postgres(pg.target_new(conninfo), "live"))
+    let link = engine_live_link(engine)
+    let output = core.new_output()
+    let cancel = core.new_cancel()
+    let job = EngineJob { work: EngineWork.Script("SELECT pg_sleep(30)", 1), output, cancel }
+    t.is_none(engine_submit(link, job))
+    spawn engine_live_cancel_after(cancel, 500)
+    let summary = engine_live_wait(output)
+    t.equal(summary.outcome, some(core.Outcome.Cancelled(1)))
+    engine_link_release(engine, "server:live")
+    core.release_output(output)
+}
+
+fn test_a_live_sql_server_connection_runs_batches_split_on_go(t: *testing.T) {
+    let connection = engine_live_value(t, engine_live_mssql, "a connection string such as Server=host\\instance or Server=host;User=name;Password=secret")
+    let target = engine_live_mssql_target(connection)
+    let engine = engine_live_engine(profiles.Endpoint.SqlServer(target))
+    let link = engine_live_link(engine)
+    let output = core.new_output()
+    let work = engine_work(sql.Dialect.TSql, "SELECT 1 AS a\nGO\nSELECT 2 AS a UNION ALL SELECT 3", 1)
+    let job = EngineJob { work, output, cancel: core.new_cancel() }
+    t.is_none(engine_submit(link, job))
+    let summary = engine_live_wait(output)
+    t.equal(summary.outcome, some(core.Outcome.Completed))
+    t.equal(summary.rows, 3)
+    t.equal(core.results_of(output).len, 2)
+    engine_link_release(engine, "server:live")
+    core.release_output(output)
+}
+
+fn test_a_live_sql_server_run_is_cancelled_within_a_second(t: *testing.T) {
+    let connection = engine_live_value(t, engine_live_mssql, "a connection string such as Server=host\\instance or Server=host;User=name;Password=secret")
+    let target = engine_live_mssql_target(connection)
+    let engine = engine_live_engine(profiles.Endpoint.SqlServer(target))
+    let link = engine_live_link(engine)
+    let output = core.new_output()
+    let cancel = core.new_cancel()
+    let work = engine_work(sql.Dialect.TSql, "WAITFOR DELAY '00:00:30'", 1)
+    let job = EngineJob { work, output, cancel }
+    t.is_none(engine_submit(link, job))
+    spawn engine_live_cancel_after(cancel, 500)
+    let summary = engine_live_wait(output)
+    t.equal(summary.outcome, some(core.Outcome.Cancelled(1)))
+    engine_link_release(engine, "server:live")
+    core.release_output(output)
+}
+
+fn engine_live_ready(link: *EngineLink) -> bool {
+    for _ in 0..2000 {
+        let status = engine_link_status(link)
+        if status.phase == EnginePhase.Open {
+            return true
+        }
+        if status.phase == EnginePhase.Failed {
+            return false
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    false
+}
+
+fn engine_live_run(link: *EngineLink, work: EngineWork) -> core.Summary {
+    let output = core.new_output()
+    let job = EngineJob { work, output, cancel: core.new_cancel() }
+    engine_submit(link, job)
+    let summary = engine_live_wait(output)
+    core.release_output(output)
+    summary
+}
+
+fn engine_live_shown(table: core.Table, row: i64, column: i64) -> str {
+    table.rows[row][column].value ?? "NULL"
+}
+
+fn test_live_postgres_requests_run_on_lanes_beside_the_session(t: *testing.T) {
+    let conninfo = engine_live_value(t, engine_live_postgres, "a connection string such as postgres://user:secret@host/postgres")
+    let engine = engine_live_engine(profiles.Endpoint.Postgres(pg.target_new(conninfo), "live"))
+    let link = engine_live_link(engine)
+    t.is_true(engine_live_ready(link))
+    let table = engine_table(link, "", "SELECT g FROM generate_series(1, 3) g").value ?? core.Table { columns: [], rows: [], truncated: false }
+    t.equal(table.rows.len, 3)
+    let polled = engine_poll(link, "template1", "SELECT current_database()").value ?? core.Table { columns: [], rows: [], truncated: false }
+    t.equal(engine_live_shown(polled, 0, 0), "template1")
+    let scalar = engine_execute(link, "", "SELECT 'done'")
+    t.equal(scalar.value ?? EngineScalar { value: none }, EngineScalar { value: some("done") })
+    let capped = engine_read(link, "SELECT g FROM generate_series(1, 10) g", 4).value ?? core.Table { columns: [], rows: [], truncated: false }
+    t.equal(capped.rows.len, 4)
+    t.is_true(capped.truncated)
+    let plan = engine_explain(link, "SELECT 1").value ?? ""
+    t.is_true(plan.len > 0)
+    engine_link_release(engine, "server:live")
+    t.equal(engine_table(link, "", "SELECT 1").failure, some(engine_closed_reason))
+}
+
+fn test_live_postgres_session_columns_see_the_temporary_tables_of_the_script_session(t: *testing.T) {
+    let conninfo = engine_live_value(t, engine_live_postgres, "a connection string such as postgres://user:secret@host/postgres")
+    let engine = engine_live_engine(profiles.Endpoint.Postgres(pg.target_new(conninfo), "live"))
+    let link = engine_live_link(engine)
+    t.is_true(engine_live_ready(link))
+    let created = engine_live_run(link, EngineWork.Script("CREATE TEMP TABLE staged (id int NOT NULL, label text)", 1))
+    t.equal(created.outcome, some(core.Outcome.Completed))
+    let answer = engine_session_columns(link, "staged")
+    let columns = answer.value ?? []
+    t.equal(columns.len, 2)
+    t.equal(columns[0].kind, "integer, not null")
+    engine_link_release(engine, "server:live")
+}
+
+fn test_live_postgres_session_columns_wait_for_nothing_while_a_script_runs(t: *testing.T) {
+    let conninfo = engine_live_value(t, engine_live_postgres, "a connection string such as postgres://user:secret@host/postgres")
+    let engine = engine_live_engine(profiles.Endpoint.Postgres(pg.target_new(conninfo), "live"))
+    let link = engine_live_link(engine)
+    t.is_true(engine_live_ready(link))
+    let output = core.new_output()
+    let cancel = core.new_cancel()
+    let job = EngineJob { work: EngineWork.Script("SELECT pg_sleep(30)", 1), output, cancel }
+    t.is_none(engine_submit(link, job))
+    time.sleep_for(duration.milliseconds(500))
+    t.equal(engine_session_columns(link, "staged").failure, some(engine_session_busy_reason))
+    core.cancel_request(cancel)
+    engine_live_wait(output)
+    engine_link_release(engine, "server:live")
+    core.release_output(output)
+}
+
+fn test_live_sql_server_requests_run_on_lanes_beside_the_session(t: *testing.T) {
+    let connection = engine_live_value(t, engine_live_mssql, "a connection string such as Server=host\\instance or Server=host;User=name;Password=secret")
+    let target = engine_live_mssql_target(connection)
+    let engine = engine_live_engine(profiles.Endpoint.SqlServer(target))
+    let link = engine_live_link(engine)
+    t.is_true(engine_live_ready(link))
+    let table = engine_table(link, "", "SELECT 1 AS a UNION ALL SELECT 2").value ?? core.Table { columns: [], rows: [], truncated: false }
+    t.equal(table.rows.len, 2)
+    let scalar = engine_execute(link, "", "SELECT N'done'")
+    t.equal(scalar.value ?? EngineScalar { value: none }, EngineScalar { value: some("done") })
+    let capped = engine_read(link, "SELECT TOP (10) object_id FROM sys.all_objects", 4).value ?? core.Table { columns: [], rows: [], truncated: false }
+    t.equal(capped.rows.len, 4)
+    t.is_true(capped.truncated)
+    engine_link_release(engine, "server:live")
+}
+
+fn test_live_sql_server_session_columns_see_the_temporary_tables_of_the_script_session(t: *testing.T) {
+    let connection = engine_live_value(t, engine_live_mssql, "a connection string such as Server=host\\instance or Server=host;User=name;Password=secret")
+    let target = engine_live_mssql_target(connection)
+    let engine = engine_live_engine(profiles.Endpoint.SqlServer(target))
+    let link = engine_live_link(engine)
+    t.is_true(engine_live_ready(link))
+    let work = engine_work(sql.Dialect.TSql, "CREATE TABLE #Staged ([Id] int NOT NULL, [Label] nvarchar(40) NULL)", 1)
+    let created = engine_live_run(link, work)
+    t.equal(created.outcome, some(core.Outcome.Completed))
+    let columns = engine_session_columns(link, "#Staged").value ?? []
+    t.equal(columns.len, 2)
+    t.equal(columns[1].kind, "nvarchar(40), null")
+    engine_link_release(engine, "server:live")
+}

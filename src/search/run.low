@@ -1,0 +1,198 @@
+import ignore
+import std/atomic
+import std/file
+import std/filepath
+import std/os
+import std/slices
+import std/sync
+import std/text
+
+const queue_depth: i64 = 256
+const most_workers: i64 = 16
+
+/// The hits in one file.
+pub struct Found {
+    pub path: str
+    pub hits: Hit[]
+}
+
+/// What a search reports as it goes: the hits of a file, `Walking` each time it moves on to a folder entry, then either its end or its failure.
+pub enum Progress {
+    File(found: Found)
+    Walking
+    Done(truncated: bool)
+    Failed(message: str)
+}
+
+struct Scanner {
+    matcher: Matcher
+    cancel: atomic.Int
+    total: atomic.Int
+    full: atomic.Int
+    out: chan[Progress]
+}
+
+struct Walk {
+    scanner: Scanner
+    overrides: ignore.Overrides
+    globals: ignore.Globals
+    paths: chan[str]
+}
+
+fn halted(scanner: Scanner) -> bool {
+    atomic.load_int(scanner.cancel) != 0 || atomic.load_int(scanner.full) != 0
+}
+
+fn skipped(walk: Walk, layers: ignore.Layer[], below_root: str[], entry: file.Entry) -> bool {
+    let chosen = ignore.overrides_verdict(walk.overrides, below_root, entry.dir)
+    if chosen != ignore.Verdict.Undecided {
+        return chosen == ignore.Verdict.Ignored
+    }
+    let found = ignore.entry_verdict(walk.globals, layers, below_root, entry.dir)
+    if found == ignore.Verdict.Undecided {
+        return text.starts_with(entry.name, ".")
+    }
+    found == ignore.Verdict.Ignored
+}
+
+fn sorted(entries: file.Entry[]) -> file.Entry[] {
+    var ordered = entries
+    slices.sort_by(mut ordered, fn(left: file.Entry, right: file.Entry) -> bool { left.name < right.name })
+    ordered
+}
+
+fn reported(scanner: Scanner, path: str, hits: Hit[]) {
+    let before = atomic.add_int(scanner.total, hits.len) - hits.len
+    var room = result_limit - before
+    if room < 0 {
+        room = 0
+    }
+    let kept = if hits.len > room { hits[..room] } else { hits }
+    if before + kept.len >= result_limit {
+        atomic.store_int(scanner.full, 1)
+    }
+    if kept.len > 0 {
+        scanner.out <- Progress.File(Found { path, hits: kept })
+    }
+}
+
+fn searched(scanner: Scanner, path: str) {
+    let hits = file_hits(path, scanner.matcher, scanner.cancel) catch {
+        error => return
+    }
+    if hits.len > 0 {
+        reported(scanner, path, hits)
+    }
+}
+
+fn scanned(scanner: Scanner, paths: chan[str], workers: sync.WaitGroup) {
+    for path in paths {
+        if !halted(scanner) {
+            searched(scanner, path)
+        }
+    }
+    sync.done(workers)
+}
+
+fn visit(walk: Walk, folder: str, in_repo: bool, mut below_root: str[], mut layers: ignore.Layer[], entry: file.Entry) {
+    if !entry.dir && !entry.regular {
+        return
+    }
+    below_root.push(entry.name)
+    if !skipped(walk, layers, below_root, entry) {
+        let path = file.child_path(folder, entry.name)
+        if entry.dir {
+            descend(walk, path, in_repo, mut below_root, mut layers)
+        } else {
+            walk.paths <- filepath.clean(path)
+        }
+    }
+    below_root.pop()
+}
+
+fn descend(walk: Walk, folder: str, above_repo: bool, mut below_root: str[], mut layers: ignore.Layer[]) {
+    if halted(walk.scanner) {
+        return
+    }
+    let entries = file.read_dir_info(folder) catch {
+        error => return
+    }
+    let no_lead: str[] = []
+    let layer = ignore.layer_of(folder, below_root.len, no_lead, above_repo, ignore.present_in(entries))
+    let consulted = !ignore.layer_silent(layer)
+    if consulted {
+        layers.push(layer)
+    }
+    for entry in sorted(entries) {
+        if halted(walk.scanner) {
+            break
+        }
+        walk.scanner.out <- Progress.Walking
+        visit(walk, folder, layer.in_repo, mut below_root, mut layers, entry)
+    }
+    if consulted {
+        layers.pop()
+    }
+}
+
+fn walked(roots: str[], scanner: Scanner, overrides: ignore.Overrides, paths: chan[str], workers: sync.WaitGroup) {
+    let host = ignore.host_now()
+    for root in roots {
+        var layers = ignore.ancestor_layers(root)
+        var below_root: str[] = []
+        let walk = Walk { scanner, overrides, globals: ignore.globals_for(root, host), paths }
+        descend(walk, root, ignore.layers_in_repo(layers), mut below_root, mut layers)
+    }
+    close(paths)
+    sync.wait(workers)
+    close(scanner.out)
+}
+
+fn worker_count() -> i64 {
+    let count = os.cpu_count()
+    if count < 1 {
+        return 1
+    }
+    if count > most_workers { most_workers } else { count }
+}
+
+fn include_failure(failure: ignore.OverrideError) -> str {
+    match failure {
+        Unusable(pattern, message) => "{pattern} is not a usable pattern: {message}"
+    }
+}
+
+/// Searches the folders in `roots` for `query`, walking them in name order and reading the files on a worker per processor, honouring the ignore files as the `ignore` crate does, skipping hidden entries and binary content. Sends the hits of each file to `send` as they are found, in the order the workers finish them, then `Done` or `Failed`, all from the calling thread. Stops at 10,000 hits, and quietly once `cancel` is set, sending nothing more but `Done`.
+pub fn run(roots: str[], query: Query, cancel: atomic.Int, send: fn(Progress)) {
+    if query.text == "" {
+        send(Progress.Done(false))
+        return
+    }
+    let matcher = matcher_new(query) catch {
+        Invalid(message) => {
+            send(Progress.Failed(message))
+            return
+        }
+    }
+    let overrides = ignore.overrides_of(query.include) catch {
+        failure => {
+            send(Progress.Failed(include_failure(failure)))
+            return
+        }
+    }
+    let scanner = Scanner { matcher, cancel, total: atomic.int(0), full: atomic.int(0), out: chan[Progress](queue_depth) }
+    let paths = chan[str](queue_depth)
+    let count = worker_count()
+    let workers = sync.wait_group()
+    sync.add(workers, count)
+    for _ in 0..count {
+        spawn scanned(scanner, paths, workers)
+    }
+    spawn walked(roots, scanner, overrides, paths, workers)
+    for progress in scanner.out {
+        if atomic.load_int(cancel) == 0 {
+            send(progress)
+        }
+    }
+    send(Progress.Done(atomic.load_int(scanner.full) != 0))
+}

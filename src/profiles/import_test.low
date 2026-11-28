@@ -1,0 +1,170 @@
+import app
+import std/file
+import std/testing
+import std/text
+import std/time
+
+fn ads_settings(secret: str) -> str {
+    let live = "{{ \"options\": {{ \"connectionName\": \"Live\", \"server\": \"sql01,14330\", \"database\": \"\", \"authenticationType\": \"SqlLogin\", \"user\": \"app\", \"password\": \"\", \"applicationIntent\": \"ReadOnly\" }}, \"groupId\": \"reporting\", \"providerName\": \"MSSQL\", \"savePassword\": true, \"id\": \"a\" }}"
+    let reports = "{{ \"options\": {{ \"host\": \"pg01\", \"port\": \"5433\", \"dbname\": \"reports\", \"sslmode\": \"verify-full\", \"authenticationType\": \"SqlLogin\", \"user\": \"reader\", \"password\": \"{secret}\" }}, \"groupId\": \"root\", \"providerName\": \"PGSQL\", \"savePassword\": false, \"id\": \"b\" }}"
+    let integrated = "{{ \"options\": {{ \"server\": \"sql02\", \"authenticationType\": \"Integrated\", \"user\": \"\" }}, \"groupId\": \"cc\", \"providerName\": \"MSSQL\", \"savePassword\": false, \"id\": \"c\" }}"
+    let groups = "[ {{ \"name\": \"ROOT\", \"id\": \"root\" }}, {{ \"name\": \"A&B\", \"id\": \"cc\", \"parentId\": \"root\" }}, {{ \"name\": \"Reporting\", \"id\": \"reporting\", \"parentId\": \"cc\" }}, {{ \"name\": \"Empty\", \"id\": \"empty\", \"parentId\": \"root\" }}, ]"
+    "{{\n// Azure Data Studio writes settings that may carry comments and trailing commas.\n\"workbench.colorTheme\": \"Default Dark Azure Data Studio\",\n\"datasource.connectionGroups\": {groups},\n\"datasource.connections\": [ {live}, {reports}, {integrated}, /* a block comment */ ],\n}}"
+}
+
+fn no_credentials() -> AdsCredentials {
+    AdsCredentials { targets: [], read: fn(target: str) -> str? { none } }
+}
+
+fn imported(t: *testing.T, source: str, credentials: AdsCredentials) -> Import {
+    ads_import_text(source, "settings.json", credentials) catch {
+        e => t.unexpected(failure_text(e), Import { connections: [], groups: [], unsupported: 0 })
+    }
+}
+
+fn connections_and_groups_map_onto_profiles(t: *testing.T) {
+    let secret = "typed-{time.now_nanos()}"
+    let found = imported(t, ads_settings(secret), no_credentials())
+    t.equal(found.groups.len, 3)
+    t.equal(found.groups[0], "A&B")
+    t.equal(found.groups[1], "A&B / Reporting")
+    t.equal(found.groups[2], "Empty")
+    t.equal(found.unsupported, 1)
+    t.equal(found.connections.len, 2)
+    let live = found.connections[0].profile
+    t.equal(live.name, "Live")
+    t.equal(live.kind, Kind.SqlServer)
+    t.equal(live.server, "sql01")
+    t.equal(live.port, 14330)
+    t.equal(live.database, "master")
+    t.equal(live.group, "A&B / Reporting")
+    t.is_true(live.options.read_only)
+    t.equal(found.connections[0].password, none)
+    let reports = found.connections[1].profile
+    t.equal(reports.name, "reader@pg01")
+    t.equal(reports.kind, Kind.Postgres)
+    t.equal(reports.port, 5433)
+    t.equal(reports.tls, Tls.VerifyFull)
+    t.equal(reports.group, "")
+    t.is_false(reports.options.read_only)
+    t.equal(found.connections[1].password, some(secret))
+}
+
+fn a_saved_password_is_found_by_the_target_azure_data_studio_wrote(t: *testing.T) {
+    let secret = "stored-{time.now_nanos()}"
+    let right = "Microsoft.SqlTools|itemtype:Profile|id:providerName:MSSQL|authenticationType:SqlLogin|database:|server:sql01,14330|user:app"
+    let other = "Microsoft.SqlTools|itemtype:Profile|id:providerName:MSSQL|authenticationType:SqlLogin|database:|server:sql01,14330|user:application"
+    let credentials = AdsCredentials { targets: [other, right], read: fn(target: str) -> str? {
+        if target == right {
+            return secret
+        }
+        none
+    } }
+    let found = imported(t, ads_settings("unused"), credentials)
+    t.equal(found.connections[0].password, some(secret))
+}
+
+fn a_target_for_another_database_still_matches_the_server_and_user(t: *testing.T) {
+    let search = AdsSearch { provider: "MSSQL", required: [AdsPair { key: "server", value: "sql01,14330" }, AdsPair { key: "user", value: "app" }] }
+    t.is_true(ads_matches("Microsoft.SqlTools|itemtype:Profile|id:providerName:MSSQL|authenticationType:SqlLogin|database:other|server:sql01,14330|user:app", search))
+    t.is_false(ads_matches("Microsoft.SqlTools|itemtype:Profile|id:providerName:MSSQL|authenticationType:SqlLogin|database:other|server:sql01,14330|user:application", search))
+    t.is_false(ads_matches("Microsoft.SqlTools|itemtype:Profile|id:providerName:PGSQL|server:sql01,14330|user:app", search))
+    let postgres = AdsSearch { provider: "PGSQL", required: [AdsPair { key: "dbname", value: "reports" }, AdsPair { key: "host", value: "pg01" }, AdsPair { key: "user", value: "reader" }] }
+    t.is_true(ads_matches("Microsoft.SqlTools|itemtype:Profile|id:providerName:PGSQL|applicationName:azdata|authenticationType:SqlLogin|dbname:reports|host:pg01|hostaddr:|port:5433|user:reader", postgres))
+}
+
+fn ads_refusal(source: str, path: str) -> str {
+    ads_import_text(source, path, no_credentials()) catch { e => return failure_text(e) }
+    ""
+}
+
+fn ads_file_refusal(path: str) -> str {
+    ads_import_file(path, no_credentials()) catch { e => return failure_text(e) }
+    ""
+}
+
+fn pgadmin_refusal(source: str) -> str {
+    pgadmin_import_text(source, "servers.json") catch { e => return failure_text(e) }
+    ""
+}
+
+fn settings_that_are_not_json_are_refused_with_their_path(t: *testing.T) {
+    let refused = ads_refusal("not settings", "C:\\x\\settings.json")
+    t.is_true(refused.len > 0)
+}
+
+fn parsed_servers(t: *testing.T, source: str) -> Import {
+    pgadmin_import_text(source, "servers.json") catch {
+        e => t.unexpected(failure_text(e), Import { connections: [], groups: [], unsupported: 0 })
+    }
+}
+
+fn pgadmin_servers_round_trip_through_their_json(t: *testing.T) {
+    let source = "{{\"Servers\": {{\"1\": {{\"Name\": \"Reports\", \"Group\": \"Production\", \"Host\": \"db01\", \"Port\": 5433, \"MaintenanceDB\": \"sales\", \"Username\": \"reader\", \"BGColor\": \"#E5484D\", \"ConnectionParameters\": {{\"sslmode\": \"verify-full\", \"connect_timeout\": 10, \"sslrootcert\": \"C:\\\\certs\\\\root.crt\"}}, \"UseSSHTunnel\": 1, \"TunnelHost\": \"jump\", \"TunnelPort\": \"2222\", \"TunnelUsername\": \"me\", \"TunnelAuthentication\": 1, \"TunnelIdentityFile\": \"C:\\\\keys\\\\id\"}}, \"2\": {{\"Name\": \"Old\", \"Group\": \"Servers\", \"Host\": \"db02\", \"Port\": 5432, \"MaintenanceDB\": \"postgres\", \"Username\": \"postgres\", \"SSLMode\": \"require\"}}, \"3\": {{\"Name\": \"Nothing\"}}}}}}"
+    let found = parsed_servers(t, source)
+    t.equal(found.connections.len, 2)
+    t.equal(found.unsupported, 1)
+    t.equal(found.groups.len, 1)
+    t.equal(found.groups[0], "Production")
+    let reports = found.connections[0].profile
+    t.equal(reports.server, "db01")
+    t.equal(reports.port, 5433)
+    t.equal(reports.tls, Tls.VerifyFull)
+    t.equal(reports.options.timeout, 10)
+    t.equal(reports.options.colour, "#e5484d")
+    t.equal(reports.options.root_certificate, "C:\\certs\\root.crt")
+    t.is_true(reports.options.ssh != none)
+    let tunnel = reports.options.ssh ?? Ssh {}
+    t.equal(tunnel.host, "jump")
+    t.equal(tunnel.port, 2222)
+    t.equal(tunnel.method, SshMethod.Key)
+    t.equal(found.connections[1].profile.tls, Tls.Require)
+    t.equal(found.connections[1].profile.group, "")
+    var listed: Profile[] = []
+    for entry in found.connections {
+        listed.push(entry.profile)
+    }
+    let exported = pgadmin_export_text(listed)
+    t.equal(exported.count, 2)
+    let again = parsed_servers(t, exported.text)
+    t.equal(again.connections.len, 2)
+    t.equal(again.connections[0].profile.name, "Reports")
+    t.equal(again.connections[1].profile.name, "Old")
+    t.is_true(ssh_equal(again.connections[0].profile.options.ssh, reports.options.ssh))
+}
+
+fn only_postgres_profiles_are_exported_and_no_password_is_written(t: *testing.T) {
+    let secret = "typed-{time.now_nanos()}"
+    let sql = profile_new("Sql", Kind.SqlServer, "sql01", none, "master", "app", Tls.Prefer)
+    let pg = profile_new("Pg", Kind.Postgres, "db01", none, "sales", "reader", Tls.Prefer)
+    let exported = pgadmin_export_text([sql, pg])
+    t.equal(exported.count, 1)
+    t.is_false(text.contains(exported.text, "assword"))
+    t.is_false(text.contains(exported.text, secret))
+}
+
+fn servers_json_is_refused_when_it_holds_no_servers(t: *testing.T) {
+    let refused = pgadmin_refusal("{{}}")
+    t.equal(refused, "servers.json holds no Servers")
+    let broken = pgadmin_refusal("[")
+    t.is_true(broken.len > 0)
+}
+
+fn a_missing_file_names_where_azure_data_studio_was_looked_for(t: *testing.T) {
+    let directory = file.temp_dir("datum-import-") catch { e => t.unexpected(app.describe_io(e), "") }
+    defer file.remove_all(directory) or {}
+    let path = file.child_path(directory, "settings.json")
+    let refused = ads_file_refusal(path)
+    t.equal(refused, "Azure Data Studio's settings were not found at {path}.")
+}
+
+fn test_importing_connections_from_other_tools(t: *testing.T) {
+    t.sub("connections and groups map onto profiles", connections_and_groups_map_onto_profiles)
+    t.sub("a saved password is found by the target Azure Data Studio wrote", a_saved_password_is_found_by_the_target_azure_data_studio_wrote)
+    t.sub("a target for another database still matches the server and user", a_target_for_another_database_still_matches_the_server_and_user)
+    t.sub("settings that are not JSON are refused with their path", settings_that_are_not_json_are_refused_with_their_path)
+    t.sub("a missing file names where Azure Data Studio was looked for", a_missing_file_names_where_azure_data_studio_was_looked_for)
+    t.sub("pgAdmin servers round trip through their JSON", pgadmin_servers_round_trip_through_their_json)
+    t.sub("only Postgres profiles are exported and no password is written", only_postgres_profiles_are_exported_and_no_password_is_written)
+    t.sub("servers JSON is refused when it holds no servers", servers_json_is_refused_when_it_holds_no_servers)
+}

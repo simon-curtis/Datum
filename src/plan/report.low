@@ -1,0 +1,181 @@
+import std/math
+import std/text
+
+const smallest_total: f64 = 2.2250738585072014e-308
+const arrow_from: f64 = 10.0
+
+/// One operator of the Analysis table, every figure already written out for display.
+pub struct Row {
+    pub number: str
+    pub own: str
+    pub inclusive: str
+    pub rows: str
+    pub loops: str
+    pub depth: i64
+    pub label: str
+    pub hot: bool
+}
+
+/// One line of a Statistics table: what was counted, how many there were, the time or cost they account for and their part of the plan.
+pub struct Statistic {
+    pub name: str
+    pub count: str
+    pub own: str
+    pub share: str
+}
+
+/// A labelled figure of the strip above a plan.
+pub struct Figure {
+    pub label: str
+    pub value: str
+}
+
+/// A plan written out for display: the Graphical cards, the Analysis rows, the Statistics tables and the figures above them.
+pub struct Report {
+    pub analyzed: bool
+    pub own_heading: str
+    pub inclusive_heading: str
+    pub rows: Row[]
+    pub summary: str
+    pub figures: Figure[]
+    pub graph: Card
+    pub kinds: Statistic[]
+    pub relations: Statistic[]
+}
+
+struct Tally {
+    name: str
+    count: i64
+    own: f64
+}
+
+fn tally_add(mut into: Tally[], name: str, own: f64) {
+    for index, entry in into {
+        if entry.name == name {
+            into[index] = Tally { name, count: entry.count + 1, own: entry.own + own }
+            return
+        }
+    }
+    into.push(Tally { name, count: 1, own })
+}
+
+fn tally_before(left: Tally, tally: Tally) -> bool {
+    left.own > tally.own || (left.own == tally.own && left.name < tally.name)
+}
+
+fn tallies_sorted(items: Tally[]) -> Tally[] {
+    var sorted: Tally[] = []
+    for item in items {
+        sorted.push(item)
+        var at = sorted.len - 1
+        for at > 0 && tally_before(sorted[at], sorted[at - 1]) {
+            let above = sorted[at - 1]
+            sorted[at - 1] = sorted[at]
+            sorted[at] = above
+            at -= 1
+        }
+    }
+    sorted
+}
+
+fn measure(plan: Plan, value: f64) -> str {
+    if plan.analyzed {
+        return milliseconds(value)
+    }
+    "{value:f2}"
+}
+
+fn statistics_of(plan: Plan, items: Tally[]) -> Statistic[] {
+    let total = math.max(plan_total(plan), smallest_total)
+    var lines: Statistic[] = []
+    for entry in tallies_sorted(items) {
+        let percent = entry.own / total * 100.0
+        lines.push(Statistic { name: entry.name, count: "{entry.count}", own: measure(plan, entry.own), share: "{percent:f1}%" })
+    }
+    lines
+}
+
+fn time_text(value: f64?) -> str {
+    let shown = value ?? return ""
+    milliseconds(shown)
+}
+
+fn rows_cell(node: Node) -> str {
+    let planned = count(node.plan_rows * node.loops)
+    let actual = node.actual_rows ?? return count(node.plan_rows)
+    let factor = misestimate(node) ?? 0.0
+    let size = math.abs(factor)
+    if size >= arrow_from {
+        var arrow = "↓"
+        if factor > 0.0 {
+            arrow = "↑"
+        }
+        return "{count(actual)} of {planned} ({arrow}{size:f0}×)"
+    }
+    "{count(actual)} of {planned}"
+}
+
+fn row_of(plan: Plan, index: i64, placed: Placed) -> Row {
+    let node = placed.node
+    var own = "{node.exclusive_cost:f2}"
+    var inclusive = "{node.total_cost:f2}"
+    if plan.analyzed {
+        own = time_text(node.exclusive)
+        inclusive = time_text(node.inclusive)
+    }
+    var label = node.kind
+    if node.detail.len > 0 {
+        label = "{node.kind} {node.detail}"
+    }
+    Row { number: "{index + 1}", own, inclusive, rows: rows_cell(node), loops: count(node.loops), depth: placed.depth, label, hot: share_is_hot(node_share(plan, node)) }
+}
+
+fn summary_of(plan: Plan) -> str {
+    var parts: str[] = []
+    match plan.planning {
+        some(time) => parts.push("Planning {milliseconds(time)}")
+        none => {}
+    }
+    match plan.execution {
+        some(time) => parts.push("Execution {milliseconds(time)}")
+        none => {}
+    }
+    text.join(parts, " · ")
+}
+
+fn figures_of(plan: Plan) -> Figure[] {
+    var figures: Figure[] = []
+    match plan.execution {
+        some(time) => figures.push(Figure { label: "Server time", value: milliseconds(time) })
+        none => {}
+    }
+    match plan.planning {
+        some(time) => figures.push(Figure { label: "Planning", value: milliseconds(time) })
+        none => {}
+    }
+    figures.push(Figure { label: "Rows", value: count(plan.root.actual_rows ?? plan.root.plan_rows) })
+    figures
+}
+
+/// Writes out a plan for display.
+pub fn report_of(plan: Plan) -> Report {
+    var rows: Row[] = []
+    var kinds: Tally[] = []
+    var relations: Tally[] = []
+    for index, placed in plan_nodes(plan) {
+        rows.push(row_of(plan, index, placed))
+        let own = node_own(plan, placed.node)
+        kinds.tally_add(placed.node.kind, own)
+        match placed.node.relation {
+            some(relation) => relations.tally_add(relation, own)
+            none => {}
+        }
+    }
+    var own_heading = "Own cost"
+    var inclusive_heading = "Total cost"
+    if plan.analyzed {
+        own_heading = "Exclusive"
+        inclusive_heading = "Inclusive"
+    }
+    Report { analyzed: plan.analyzed, own_heading, inclusive_heading, rows, summary: summary_of(plan), figures: figures_of(plan), graph: graph_of(plan), kinds: statistics_of(plan, kinds), relations: statistics_of(plan, relations) }
+}

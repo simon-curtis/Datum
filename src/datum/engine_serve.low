@@ -1,0 +1,235 @@
+import core
+import mssql
+import pg
+import profiles
+
+struct EngineRan {
+    lost: str?
+    open: i64
+}
+
+fn engine_open_sql_server(session: mssql.Session, job: EngineJob) -> i64 {
+    if job.transactions == none {
+        return 0
+    }
+    mssql.session_transaction_count(session) catch {
+        error => 0
+    }
+}
+
+fn engine_open_postgres(session: pg.Session, job: EngineJob) -> i64 {
+    if job.transactions == none {
+        return 0
+    }
+    pg.session_transaction_count(session) catch {
+        error => 0
+    }
+}
+
+fn engine_unprepared(reason: str) -> str {
+    "the transaction mode could not be set: {reason}"
+}
+
+fn engine_prepared_sql_server(session: mssql.Session, job: EngineJob) -> str? {
+    let autocommit = job.autocommit ?? return none
+    var failure: str? = none
+    mssql.session_implicit_transactions(session, !autocommit) catch {
+        error => {
+            failure = some(engine_unprepared(mssql.describe_session_error(error)))
+        }
+    }
+    failure
+}
+
+fn engine_prepared_postgres(session: pg.Session, job: EngineJob) -> str? {
+    let autocommit = job.autocommit ?? return none
+    if autocommit {
+        return none
+    }
+    let open = pg.session_transaction_count(session) catch {
+        error => return some(engine_unprepared(pg.describe_session_error(error)))
+    }
+    if open > 0 {
+        return none
+    }
+    var failure: str? = none
+    pg.session_begin(session) catch {
+        error => {
+            failure = some(engine_unprepared(pg.describe_session_error(error)))
+        }
+    }
+    failure
+}
+
+fn engine_settled_sql_server(session: mssql.Session, job: EngineJob, commit: bool) {
+    var failure: str? = none
+    mssql.session_end_transaction(session, commit) catch {
+        error => {
+            failure = some(mssql.describe_session_error(error))
+        }
+    }
+    engine_job_settled(job, failure, commit)
+}
+
+fn engine_settled_postgres(session: pg.Session, job: EngineJob, commit: bool) {
+    var failure: str? = none
+    let committed = pg.session_end_transaction(session, commit) catch {
+        error => {
+            failure = some(pg.describe_session_error(error))
+            false
+        }
+    }
+    engine_job_settled(job, failure, committed)
+}
+
+fn engine_batches_run(session: mssql.Session, job: EngineJob, batches: mssql.Batch[]) -> core.Outcome {
+    match job.plan_option {
+        some(option) => mssql.session_run_planned(session, option, batches, job.output, job.cancel)
+        none => mssql.session_run(session, batches, job.output, job.cancel)
+    }
+}
+
+fn engine_run_batches(session: mssql.Session, job: EngineJob, batches: mssql.Batch[]) -> EngineRan {
+    let refused = engine_prepared_sql_server(session, job)
+    match refused {
+        some(reason) => {
+            job.output.engine_lost(reason)
+            return EngineRan { lost: none, open: 0 }
+        }
+        none => {}
+    }
+    let outcome = engine_batches_run(session, job, batches)
+    let lost = engine_lost_reason(outcome)
+    if lost != none {
+        return EngineRan { lost, open: 0 }
+    }
+    EngineRan { lost: none, open: engine_open_sql_server(session, job) }
+}
+
+fn engine_run_script(session: pg.Session, job: EngineJob, text: str, line: i64) -> EngineRan {
+    let refused = engine_prepared_postgres(session, job)
+    match refused {
+        some(reason) => {
+            job.output.engine_lost(reason)
+            return EngineRan { lost: none, open: 0 }
+        }
+        none => {}
+    }
+    let outcome = pg.session_run(session, text, line, job.output, job.cancel)
+    let lost = engine_lost_reason(outcome)
+    if lost != none {
+        return EngineRan { lost, open: 0 }
+    }
+    EngineRan { lost: none, open: engine_open_postgres(session, job) }
+}
+
+fn engine_run_sql_server(session: mssql.Session, link: *EngineLink, job: EngineJob) -> bool {
+    if !link.engine_link_begin(job.cancel) {
+        job.engine_job_lost(engine_closed_reason)
+        engine_job_ended(job, 0)
+        engine_job_settled(job, some(engine_ending_closed_reason), false)
+        return true
+    }
+    var ran = EngineRan { lost: none, open: 0 }
+    match job.work {
+        Batches(batches) => {
+            ran = engine_run_batches(session, job, batches)
+        }
+        Ending(commit) => engine_settled_sql_server(session, job, commit)
+        Script(_, _) => job.output.engine_lost(engine_wrong_work_reason)
+    }
+    link.engine_link_end()
+    engine_job_ended(job, ran.open)
+    match ran.lost {
+        some(reason) => {
+            link.engine_link_lost(reason)
+            false
+        }
+        none => true
+    }
+}
+
+fn engine_run_postgres(session: pg.Session, link: *EngineLink, job: EngineJob) -> bool {
+    if !link.engine_link_begin(job.cancel) {
+        job.engine_job_lost(engine_closed_reason)
+        engine_job_ended(job, 0)
+        engine_job_settled(job, some(engine_ending_closed_reason), false)
+        return true
+    }
+    var ran = EngineRan { lost: none, open: 0 }
+    match job.work {
+        Script(text, line) => {
+            ran = engine_run_script(session, job, text, line)
+        }
+        Ending(commit) => engine_settled_postgres(session, job, commit)
+        Batches(_) => job.output.engine_lost(engine_wrong_work_reason)
+    }
+    link.engine_link_end()
+    engine_job_ended(job, ran.open)
+    match ran.lost {
+        some(reason) => {
+            link.engine_link_lost(reason)
+            false
+        }
+        none => true
+    }
+}
+
+fn engine_lost_reason(outcome: core.Outcome) -> str? {
+    match outcome {
+        Lost(reason) => reason
+        _ => none
+    }
+}
+
+fn engine_serve_sql_server_session(session: mssql.Session, link: *EngineLink) {
+    let read = mssql.session_columns(session)
+    link.engine_link_columns(EngineColumns { read })
+    link.engine_link_opened()
+    for job in engine_link_jobs(link) {
+        if !engine_run_sql_server(session, link, job) {
+            return
+        }
+    }
+}
+
+fn engine_serve_sql_server(target: mssql.Target, link: *EngineLink) {
+    using session = mssql.session_open(target) catch {
+        error => {
+            let reason = mssql.describe_session_error(error)
+            link.engine_link_failed(reason)
+            return
+        }
+    }
+    engine_serve_sql_server_session(session, link)
+}
+
+fn engine_serve_postgres_session(session: pg.Session, link: *EngineLink) {
+    let read = pg.session_columns(session)
+    link.engine_link_columns(EngineColumns { read })
+    link.engine_link_opened()
+    for job in engine_link_jobs(link) {
+        if !engine_run_postgres(session, link, job) {
+            return
+        }
+    }
+}
+
+fn engine_serve_postgres(target: pg.Target, link: *EngineLink) {
+    using session = pg.session_open(target) catch {
+        error => {
+            let reason = pg.describe_endpoint_error(error)
+            link.engine_link_failed(reason)
+            return
+        }
+    }
+    engine_serve_postgres_session(session, link)
+}
+
+pub fn engine_serve_endpoint(endpoint: profiles.Endpoint, link: *EngineLink) {
+    link.engine_link_routed(endpoint)
+    match endpoint {
+        SqlServer(target) => engine_serve_sql_server(target, link)
+        Postgres(target, _) => engine_serve_postgres(target, link)
+    }
+}

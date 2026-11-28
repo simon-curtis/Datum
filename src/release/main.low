@@ -1,0 +1,102 @@
+import std/file
+import std/filepath
+import std/io
+import std/os
+import std/stdio
+
+const usage = "Usage:\n  datum-release keygen\n  datum-release manifest <exe> --version <version> --channel <channel> --file <path under the downloads root> --out <manifest>\n  datum-release verify <manifest> <exe> --public <key>\nmanifest reads the base64 signing key from DATUM_SIGNING_KEY."
+
+const signing_variable = "DATUM_SIGNING_KEY"
+
+pub enum CliError {
+    Message(text: str)
+}
+
+fn describe_release(error: ReleaseError) -> CliError {
+    Message(describe(error))
+}
+
+fn option(arguments: str[], name: str) -> str ! CliError {
+    for at, argument in arguments {
+        if argument == name {
+            if at + 1 < arguments.len {
+                return arguments[at + 1]
+            }
+            break
+        }
+    }
+    fail Message("{name} is missing\n{usage}")
+}
+
+fn argument_at(arguments: str[], index: i64) -> str ! CliError {
+    if index >= arguments.len {
+        fail Message(usage)
+    }
+    arguments[index]
+}
+
+fn content_of_file(location: str) -> Content ! CliError {
+    using opened = file.open(location) catch { error => fail Message("{location} could not be read: {error}") }
+    let reader = io.reader(file.stream(opened))
+    reader.digest() catch { error => fail Message("{location} could not be read: {error}") }
+}
+
+fn keygen_report() -> str {
+    let pair = generate()
+    "Signing key (secret, for the pipeline only): {pair.secret}\nRelease key (public, built into Datum): {pair.public}"
+}
+
+fn manifest_command(arguments: str[]) -> str ! CliError {
+    let exe = argument_at(arguments, 0)?
+    let secret = os.env(signing_variable) ?? fail Message("{signing_variable} is not set")
+    let key = signing_key(secret) catch describe_release
+    let version = option(arguments, "--version")?
+    let channel = option(arguments, "--channel")?
+    let recorded = option(arguments, "--file")?
+    let content = content_of_file(exe)?
+    let signed_manifest = signed(version, channel, recorded, content, key)
+    let out = option(arguments, "--out")?
+    let folder = filepath.dir(out)
+    if folder != "" && folder != "." {
+        file.mkdir_all(folder) catch { error => fail Message("{folder} could not be created: {error}") }
+    }
+    let document = to_json(signed_manifest)
+    file.write_text(out, document) catch { error => fail Message("{out} could not be written: {error}") }
+    "Signed {signed_manifest.channel} {signed_manifest.version} ({signed_manifest.size} bytes) into {out}"
+}
+
+fn verify_command(arguments: str[]) -> str ! CliError {
+    let manifest_path = argument_at(arguments, 0)?
+    let exe = argument_at(arguments, 1)?
+    let document = file.read_text(manifest_path) catch { error => fail Message("{manifest_path} could not be read: {error}") }
+    let read = from_json(document) catch { error => fail Message("{manifest_path} is not a manifest: {error}") }
+    let public = option(arguments, "--public")?
+    verify(read, public) catch describe_release
+    let content = content_of_file(exe)?
+    if !matches(read, content) {
+        fail Message("{exe} does not match {manifest_path}")
+    }
+    "{manifest_path} is signed and matches {exe}"
+}
+
+pub fn run_command(arguments: str[]) -> str ! CliError {
+    let command = if arguments.len > 0 { arguments[0] } else { "" }
+    match command {
+        "keygen" => keygen_report()
+        "manifest" => manifest_command(arguments[1..])?
+        "verify" => verify_command(arguments[1..])?
+        _ => fail Message(usage)
+    }
+}
+
+fn main() {
+    let arguments = os.args()
+    let outcome = run_command(arguments[1..]) catch {
+        Message(text) => {
+            io.write_str(stdio.stderr(), "{text}\n") or {}
+            stdio.exit(1)
+            return
+        }
+    }
+    io.write_str(stdio.stdout(), "{outcome}\n") or {}
+}

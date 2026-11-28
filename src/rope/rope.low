@@ -1,0 +1,383 @@
+import std/builder
+import std/unicode
+
+pub struct Rope {
+    root: Node
+    shape: Shape
+}
+
+pub struct Slice {
+    rope: Rope
+    start: i64
+    end: i64
+}
+
+fn from_pieces(pieces: str[], shape: Shape) -> Rope {
+    var leaves: Node[] = []
+    for piece in pieces {
+        leaves.push(leaf(piece))
+    }
+    Rope { root: grow(leaves, shape), shape }
+}
+
+fn with_shape(text: str, shape: Shape) -> Rope {
+    Rope { root: grow(leaves_of(text, shape), shape), shape }
+}
+
+pub fn from_str(text: str) -> Rope {
+    with_shape(text, standard_shape())
+}
+
+pub fn from_slice(slice: Slice) -> Rope {
+    with_shape(slice_to_string(slice), slice.rope.shape)
+}
+
+pub fn len_bytes(rope: Rope) -> i64 {
+    rope.root.bytes
+}
+
+pub fn len_chars(rope: Rope) -> i64 {
+    rope.root.chars
+}
+
+pub fn len_lines(rope: Rope) -> i64 {
+    rope.root.breaks + 1
+}
+
+pub fn len_utf16_cu(rope: Rope) -> i64 {
+    rope.root.chars + rope.root.wide
+}
+
+fn require_chars(rope: Rope, at: i64, name: str) {
+    if at < 0 || at > rope.root.chars {
+        panic("rope: {name}: char index {at} is out of bounds for {rope.root.chars} chars")
+    }
+}
+
+pub fn insert(mut rope: Rope, at: i64, text: str) {
+    require_chars(rope, at, "insert")
+    if text.len == 0 {
+        return
+    }
+    let pieces = insert_into(rope.root, at, text, rope.shape)
+    rope.root = grow(pieces, rope.shape)
+}
+
+pub fn remove(mut rope: Rope, start: i64, end: i64) {
+    if start > end {
+        panic("rope: remove: range start {start} is after its end {end}")
+    }
+    require_chars(rope, end, "remove")
+    if start < 0 {
+        panic("rope: remove: char index {start} is out of bounds")
+    }
+    if start == end {
+        return
+    }
+    match remove_from(rope.root, start, end, rope.shape) {
+        some(rest) => {
+            rope.root = collapse(rest)
+        }
+        none => {
+            rope.root = leaf("")
+        }
+    }
+}
+
+pub fn char_to_byte(rope: Rope, at: i64) -> i64 {
+    require_chars(rope, at, "char_to_byte")
+    let spot = descend(rope.root, by_chars, at)
+    spot.bytes + byte_of_char(spot.leaf, at - spot.chars)
+}
+
+pub fn byte_to_char(rope: Rope, at: i64) -> i64 {
+    if at < 0 || at > rope.root.bytes {
+        panic("rope: byte_to_char: byte index {at} is out of bounds for {rope.root.bytes} bytes")
+    }
+    let spot = descend(rope.root, by_bytes, at)
+    let within = floor_boundary(spot.leaf.text, at - spot.bytes)
+    spot.chars + chars_before_byte(spot.leaf, within)
+}
+
+pub fn char_to_line(rope: Rope, at: i64) -> i64 {
+    require_chars(rope, at, "char_to_line")
+    let spot = descend(rope.root, by_chars, at)
+    let leaf = spot.leaf
+    let cut = byte_of_char(leaf, at - spot.chars)
+    var count = spot.breaks
+    if cut > 0 {
+        count += if cut == leaf.bytes { leaf.breaks } else { count_breaks(leaf.text, cut) }
+        if spot.after_cr && leaf.starts_lf {
+            count -= 1
+        }
+    }
+    let before_cr = if cut > 0 { leaf.text[cut - 1] == 0x0D } else { spot.after_cr }
+    if before_cr && cut < leaf.bytes && leaf.text[cut] == 0x0A {
+        count -= 1
+    }
+    count
+}
+
+pub fn line_to_char(rope: Rope, line: i64) -> i64 {
+    let total = rope.root.breaks
+    if line < 0 || line > total + 1 {
+        panic("rope: line_to_char: line index {line} is out of bounds for {total + 1} lines")
+    }
+    if line == 0 {
+        return 0
+    }
+    if line == total + 1 {
+        return rope.root.chars
+    }
+    let spot = descend(rope.root, by_lines, line)
+    let leaf = spot.leaf
+    let seam = if spot.after_cr && leaf.starts_lf { 1 } else { 0 }
+    let end = break_end(leaf.text, line - spot.breaks + seam)
+    var at = spot.chars + chars_before_byte(leaf, end)
+    if end == leaf.bytes && leaf.ends_cr && at < rope.root.chars && char(rope, at) == 0x0A {
+        at += 1
+    }
+    at
+}
+
+pub fn byte_to_line(rope: Rope, at: i64) -> i64 {
+    char_to_line(rope, byte_to_char(rope, at))
+}
+
+pub fn line_to_byte(rope: Rope, line: i64) -> i64 {
+    char_to_byte(rope, line_to_char(rope, line))
+}
+
+pub fn char_to_utf16_cu(rope: Rope, at: i64) -> i64 {
+    require_chars(rope, at, "char_to_utf16_cu")
+    let spot = descend(rope.root, by_chars, at)
+    let cut = byte_of_char(spot.leaf, at - spot.chars)
+    at + spot.wide + wide_before_byte(spot.leaf, cut)
+}
+
+pub fn utf16_cu_to_char(rope: Rope, unit: i64) -> i64 {
+    let total = rope.root.chars + rope.root.wide
+    if unit < 0 || unit > total {
+        panic("rope: utf16_cu_to_char: utf16 index {unit} is out of bounds for {total} code units")
+    }
+    let spot = descend(rope.root, by_units, unit)
+    spot.chars + char_of_unit(spot.leaf, unit - spot.chars - spot.wide)
+}
+
+pub fn char(rope: Rope, at: i64) -> u32 {
+    if at < 0 || at >= rope.root.chars {
+        panic("rope: char: char index {at} is out of bounds for {rope.root.chars} chars")
+    }
+    let spot = descend(rope.root, by_chars, at)
+    let cut = byte_of_char(spot.leaf, at - spot.chars)
+    unicode.decode_rune(spot.leaf.text, cut).code
+}
+
+pub fn slice(rope: Rope, start: i64, end: i64) -> Slice {
+    if start > end {
+        panic("rope: slice: range start {start} is after its end {end}")
+    }
+    require_chars(rope, end, "slice")
+    if start < 0 {
+        panic("rope: slice: char index {start} is out of bounds")
+    }
+    Slice { rope, start, end }
+}
+
+pub fn line(rope: Rope, line: i64) -> Slice {
+    if line < 0 || line >= rope.root.breaks + 1 {
+        panic("rope: line: line index {line} is out of bounds for {rope.root.breaks + 1} lines")
+    }
+    Slice { rope, start: line_to_char(rope, line), end: line_to_char(rope, line + 1) }
+}
+
+pub fn to_string(rope: Rope) -> str {
+    gather_range(rope.root, 0, rope.root.chars)
+}
+
+fn gather(node: Node, from: i64, to: i64, mut out: builder.Builder) {
+    if from >= to {
+        return
+    }
+    if is_leaf(node) {
+        builder.write(mut out, node.text[byte_of_char(node, from)..byte_of_char(node, to)])
+        return
+    }
+    var before = 0
+    for kid in node.kids {
+        let after = before + kid.chars
+        if from < after && to > before {
+            gather(kid, if from > before { from - before } else { 0 }, if to < after { to - before } else { kid.chars }, mut out)
+        }
+        before = after
+    }
+}
+
+fn gather_range(root: Node, from: i64, to: i64) -> str {
+    var out = builder.builder()
+    gather(root, from, to, mut out)
+    builder.to_str(out)
+}
+
+pub fn slice_len_chars(slice: Slice) -> i64 {
+    slice.end - slice.start
+}
+
+pub fn slice_len_bytes(slice: Slice) -> i64 {
+    char_to_byte(slice.rope, slice.end) - char_to_byte(slice.rope, slice.start)
+}
+
+pub fn slice_char(slice: Slice, at: i64) -> u32 {
+    if at < 0 || at >= slice.end - slice.start {
+        panic("rope: slice_char: char index {at} is out of bounds for {slice.end - slice.start} chars")
+    }
+    char(slice.rope, slice.start + at)
+}
+
+pub fn slice_as_str(slice: Slice) -> str? {
+    if slice.start == slice.end {
+        return ""
+    }
+    let spot = descend(slice.rope.root, by_chars, slice.start)
+    let leaf = spot.leaf
+    if slice.end > spot.chars + leaf.chars {
+        return none
+    }
+    leaf.text[byte_of_char(leaf, slice.start - spot.chars)..byte_of_char(leaf, slice.end - spot.chars)]
+}
+
+pub fn slice_to_string(slice: Slice) -> str {
+    match slice_as_str(slice) {
+        some(text) => text
+        none => gather_range(slice.rope.root, slice.start, slice.end)
+    }
+}
+
+pub struct Chars {
+    rope: Rope
+    low: i64
+    high: i64
+    pos: i64
+    forward: bool
+    ready: bool
+    leaf: Node
+    leaf_start: i64
+    at: i64
+}
+
+pub fn chars(rope: Rope) -> Chars {
+    chars_at(rope, 0)
+}
+
+pub fn chars_at(rope: Rope, at: i64) -> Chars {
+    require_chars(rope, at, "chars_at")
+    cursor(rope, 0, rope.root.chars, at)
+}
+
+pub fn slice_chars(slice: Slice) -> Chars {
+    cursor(slice.rope, slice.start, slice.end, slice.start)
+}
+
+pub fn slice_chars_at(slice: Slice, at: i64) -> Chars {
+    if at < 0 || at > slice.end - slice.start {
+        panic("rope: slice_chars_at: char index {at} is out of bounds for {slice.end - slice.start} chars")
+    }
+    cursor(slice.rope, slice.start, slice.end, slice.start + at)
+}
+
+fn cursor(rope: Rope, low: i64, high: i64, pos: i64) -> Chars {
+    Chars { rope, low, high, pos, forward: true, ready: false, leaf: leaf(""), leaf_start: 0, at: 0 }
+}
+
+pub fn reversed(it: Chars) -> Chars {
+    var flipped = it
+    flipped.forward = !it.forward
+    flipped
+}
+
+fn seat(mut it: Chars, probe: i64) {
+    let spot = descend(it.rope.root, by_chars, probe)
+    it.leaf = spot.leaf
+    it.leaf_start = spot.chars
+    it.at = byte_of_char(spot.leaf, it.pos - spot.chars)
+    it.ready = true
+}
+
+fn step_forward(mut it: Chars) -> u32? {
+    if it.pos >= it.high {
+        return none
+    }
+    if !it.ready || it.pos < it.leaf_start || it.pos >= it.leaf_start + it.leaf.chars {
+        it.seat(it.pos)
+    }
+    let rune = unicode.decode_rune(it.leaf.text, it.at)
+    it.at += rune.size
+    it.pos += 1
+    rune.code
+}
+
+fn step_backward(mut it: Chars) -> u32? {
+    if it.pos <= it.low {
+        return none
+    }
+    if !it.ready || it.pos <= it.leaf_start || it.pos > it.leaf_start + it.leaf.chars {
+        it.seat(it.pos - 1)
+    }
+    var start = it.at - 1
+    for it.leaf.text[start] & 0xC0 == 0x80 {
+        start -= 1
+    }
+    let rune = unicode.decode_rune(it.leaf.text, start)
+    it.at = start
+    it.pos -= 1
+    rune.code
+}
+
+pub fn next(mut it: Chars) -> u32? {
+    if it.forward {
+        return it.step_forward()
+    }
+    it.step_backward()
+}
+
+pub struct Chunks {
+    rope: Rope
+    pos: i64
+    high: i64
+}
+
+pub fn chunks(rope: Rope) -> Chunks {
+    Chunks { rope, pos: 0, high: rope.root.chars }
+}
+
+pub fn chunks_between(rope: Rope, from: i64, to: i64) -> Chunks {
+    if from > to {
+        panic("rope: chunks_between: range start {from} is after its end {to}")
+    }
+    require_chars(rope, to, "chunks_between")
+    if from < 0 {
+        panic("rope: chunks_between: char index {from} is out of bounds")
+    }
+    Chunks { rope, pos: from, high: to }
+}
+
+pub fn chunks_pos(it: Chunks) -> i64 {
+    it.pos
+}
+
+pub fn next_chunk(mut it: Chunks) -> str? {
+    if it.pos >= it.high {
+        return none
+    }
+    let spot = descend(it.rope.root, by_chars, it.pos)
+    let leaf = spot.leaf
+    let end = spot.chars + leaf.chars
+    let first = byte_of_char(leaf, it.pos - spot.chars)
+    if it.high < end {
+        let last = byte_of_char(leaf, it.high - spot.chars)
+        it.pos = it.high
+        return leaf.text[first..last]
+    }
+    it.pos = end
+    leaf.text[first..]
+}

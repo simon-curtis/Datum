@@ -1,0 +1,151 @@
+import core
+import mssql
+import pg
+import profiles
+import std/text
+
+/// The keys a row action answers to when its row is the only one selected.
+pub enum DashboardKey {
+    Open
+    Delete
+}
+
+/// What running a row action does: opens a query tab, signals a session at once, or asks before it signals.
+pub enum DashboardEffect {
+    Open(body: str, run: bool)
+    Signal(function: str, pid: str)
+    Confirm(function: str, pid: str)
+}
+
+/// A command a row of a dashboard table offers: its element id, label, tooltip and icon, whether it is dangerous, the key that runs it and what it does.
+pub struct DashboardAction {
+    pub id: str
+    pub label: str
+    pub tooltip: str
+    pub icon: str
+    pub danger: bool
+    pub key: DashboardKey?
+    pub effect: DashboardEffect
+}
+
+/// The question that precedes ending a session: its title, the statement it would run and the word on the button that says yes.
+pub struct DashboardConfirm {
+    pub title: str
+    pub detail: str
+    pub verb: str
+}
+
+fn dashboard_first(table: core.Table, row: i64) -> str {
+    if row < 0 || row >= table.rows.len || table.rows[row].len == 0 {
+        return ""
+    }
+    table.rows[row][0].value ?? ""
+}
+
+fn dashboard_session_actions(dashboard: Dashboard, table: core.Table, row: i64) -> DashboardAction[] {
+    let pid = dashboard_first(table, row)
+    if pid == "" || !text.is_digits(pid) {
+        return []
+    }
+    var actions: DashboardAction[] = []
+    if dashboard.kind == profiles.Kind.SqlServer {
+        let command = dashboard_value(table, row, "command") ?? ""
+        let plan = mssql.dashboard_session_plan_of(pid) ?? ""
+        if command != "" && command != "WAITFOR" && plan != "" {
+            actions.push(DashboardAction { id: "open-plan", label: "Open plan for session {pid}", tooltip: "Open the running request's live plan in a query tab (Ctrl+Enter)", icon: "workflow", danger: false, key: some(DashboardKey.Open), effect: DashboardEffect.Open(plan, true) })
+        }
+        actions.push(DashboardAction { id: "end-session", label: "End session {pid}", tooltip: "End the session (KILL), after confirming (Delete)", icon: "x", danger: true, key: some(DashboardKey.Delete), effect: DashboardEffect.Confirm("KILL", pid) })
+        return actions
+    }
+    if dashboard_value(table, row, "backend_type") == some("client backend") {
+        actions.push(DashboardAction { id: "cancel-query", label: "Cancel query {pid}", tooltip: "Cancel the running query (pg_cancel_backend)", icon: "circle-stop", danger: false, key: none, effect: DashboardEffect.Signal("pg_cancel_backend", pid) })
+    }
+    actions.push(DashboardAction { id: "end-session", label: "Terminate {pid}", tooltip: "Terminate the backend (pg_terminate_backend), after confirming (Delete)", icon: "x", danger: true, key: some(DashboardKey.Delete), effect: DashboardEffect.Confirm("pg_terminate_backend", pid) })
+    actions
+}
+
+fn dashboard_plan_actions(table: core.Table, row: i64) -> DashboardAction[] {
+    let plan = dashboard_value(table, row, "_plan") ?? return []
+    let body = mssql.dashboard_plan_of(plan) ?? return []
+    let query = dashboard_value(table, row, "query") ?? ""
+    [DashboardAction { id: "open-plan", label: "Open plan for {dashboard_excerpt(query)}", tooltip: "Open the cached plan in a query tab (Ctrl+Enter)", icon: "workflow", danger: false, key: some(DashboardKey.Open), effect: DashboardEffect.Open(body, true) }]
+}
+
+fn dashboard_fix_actions(table: core.Table, fixes: str?[], row: i64) -> DashboardAction[] {
+    if row < 0 || row >= fixes.len {
+        return []
+    }
+    let fix = fixes[row] ?? return []
+    var target = dashboard_value(table, row, "object") ?? ""
+    if target == "" {
+        target = dashboard_value(table, row, "finding") ?? ""
+    }
+    [DashboardAction { id: "open-fix", label: "Open fix for {dashboard_excerpt(target)}", tooltip: "Open the fix in a query tab (Ctrl+Enter)", icon: "wrench", danger: false, key: some(DashboardKey.Open), effect: DashboardEffect.Open(fix, false) }]
+}
+
+/// The commands the row at stored position `row` of `table` offers on the dashboard's page. Sessions and blocked sessions offer to end the session, and on PostgreSQL to cancel its query, and on SQL Server to open its plan; expensive queries offer their cached plan; findings that carry a fix offer it. A row whose first cell is not a session number, or whose plan text is not a plan, offers nothing.
+pub fn dashboard_actions(dashboard: Dashboard, table: core.Table, fixes: str?[], row: i64) -> DashboardAction[] {
+    if row < 0 || row >= table.rows.len {
+        return []
+    }
+    match dashboard.page {
+        Sessions => dashboard_session_actions(dashboard, table, row)
+        Blocking => dashboard_session_actions(dashboard, table, row)
+        Queries => dashboard_plan_actions(table, row)
+        Health => dashboard_fix_actions(table, fixes, row)
+        Indexes => dashboard_fix_actions(table, fixes, row)
+        _ => []
+    }
+}
+
+/// The action bound to `key`, among the actions of a row.
+pub fn dashboard_action_for(actions: DashboardAction[], key: DashboardKey) -> DashboardAction? {
+    for action in actions {
+        if action.key == some(key) {
+            return some(action)
+        }
+    }
+    none
+}
+
+/// The statement that signals `pid`, or none while `pid` is not a session number: `KILL` on SQL Server, and `function` on PostgreSQL.
+pub fn dashboard_signal_statement(kind: profiles.Kind, function: str, pid: str) -> str? {
+    match kind {
+        SqlServer => mssql.dashboard_kill(pid)
+        Postgres => pg.dashboard_signal(function, pid)
+    }
+}
+
+/// The question asked before ending session `pid`, with the statement that would run.
+pub fn dashboard_confirm(kind: profiles.Kind, function: str, pid: str) -> DashboardConfirm {
+    let statement = dashboard_signal_statement(kind, function, pid) ?? ""
+    let rolled = "Any open transaction in that session is rolled back."
+    match kind {
+        SqlServer => DashboardConfirm { title: "End session {pid}?", detail: "{statement}\n\n{rolled}", verb: "End session" }
+        Postgres => DashboardConfirm { title: "Terminate backend {pid}?", detail: "{statement}\n\n{rolled}", verb: "Terminate" }
+    }
+}
+
+/// What the status strip says once a signal to `pid` was answered: for SQL Server that the session ended, for PostgreSQL whether the backend took `function`, and the reason when the statement failed.
+pub fn dashboard_signalled(kind: profiles.Kind, function: str, pid: str, answer: core.Answer[EngineScalar]) -> DashboardStatus {
+    let reason = answer.failure
+    match reason {
+        some(failure) => return DashboardStatus { text: failure, failed: true }
+        none => {}
+    }
+    if kind == profiles.Kind.SqlServer {
+        return DashboardStatus { text: "Session {pid} was ended", failed: false }
+    }
+    let scalar = answer.value ?? return DashboardStatus { text: "{pid} did not accept {function}", failed: true }
+    let answered = scalar.value ?? ""
+    if answered == "t" || answered == "true" {
+        return DashboardStatus { text: "{function} sent to {pid}", failed: false }
+    }
+    DashboardStatus { text: "{pid} did not accept {function}", failed: true }
+}
+
+/// A message for the status strip and whether it reports a failure.
+pub struct DashboardStatus {
+    pub text: str
+    pub failed: bool
+}

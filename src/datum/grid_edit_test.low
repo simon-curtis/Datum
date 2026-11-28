@@ -1,0 +1,621 @@
+import core
+import islands = std/ui/islands
+import mssql
+import pg
+import profiles
+import sql
+import std/testing
+import std/text
+import std/time
+import std/time/duration
+import std/ui
+import std/ui/platform
+
+const edit_query: str = "select id, name, total from shop.orders"
+
+fn edit_table() -> core.Editable {
+    core.Editable { table: "shop.orders", columns: ["id", "name", ""], keys: [0] }
+}
+
+fn edit_cells() -> core.Cell[][] {
+    [
+        cells_of(["7", "a", "x"])
+        [core.Cell { value: some("8") }, core.Cell { value: none }, core.Cell { value: some("y") }]
+        cells_of(["9", "c", "z"])
+    ]
+}
+
+fn edit_runner(seen: chan[str]) -> Runner {
+    Runner {
+        start: fn(request: RunRequest, output: *core.Output) {
+            core.record(output, core.Entry.Batch(1, 1)) or {}
+            let results = core.begin(output, ["id", "name", "total"])
+            var rows = edit_cells()
+            core.store_rows(output, results, mut rows) or {}
+            core.finish(results)
+            core.record(output, core.Entry.Rows(3)) or {}
+            core.record(output, core.Entry.Finished(core.Outcome.Completed)) or {}
+            seen <- request.script
+        }
+    }
+}
+
+fn edit_target(postgres: bool) -> Target {
+    if postgres {
+        return target_of(profiles.Profile { id: "pg", name: "pg", kind: profiles.Kind.Postgres, server: "host", port: none, database: "sales", user: "reader" })
+    }
+    engine_target()
+}
+
+fn edit_ran(postgres: bool, seen: chan[str]) -> Rig {
+    var s = editing(edit_query)
+    s.tabs = tabs_targeted(s.tabs, edit_target(postgres))
+    let r = rig(s)
+    ui.update(r.state, fn(current: Shell) -> Shell { with_host(current, Host { post: ui.handle(r.cx), runner: edit_runner(seen) }) })
+    run_active(r.state)
+    <-seen
+    settled(r)
+    r
+}
+
+fn edit_ready(postgres: bool, seen: chan[str]) -> Rig {
+    let r = edit_ran(postgres, seen)
+    edit_set(r, Editing.Editable(edit_table()))
+    shot(r)
+    r
+}
+
+fn edit_set(r: Rig, editing: Editing) {
+    edit_run_changed(r, fn(run: Run) -> Run {
+        var next = run
+        next.editing = some(editing)
+        next
+    })
+}
+
+fn edit_run_changed(r: Rig, change: fn(Run) -> Run) {
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, tabs_run_changed(s.tabs, change)) })
+}
+
+fn edit_selected(r: Rig, first: islands.SheetAt, last: islands.SheetAt) {
+    edit_run_changed(r, fn(run: Run) -> Run {
+        var next = run
+        next.grid = islands.sheet_selected(run.grid, first, last)
+        next
+    })
+}
+
+fn edit_at(row: i64, column: i64) -> islands.SheetAt {
+    islands.SheetAt { row, column }
+}
+
+fn edit_run(r: Rig) -> Run {
+    run_of(ui.get(r.state))
+}
+
+fn edit_results(r: Rig) -> *core.Results {
+    let tab = active_tab(r)
+    core.results_of(tab.output)[0]
+}
+
+fn edit_notice(r: Rig) -> str {
+    active_tab(r).notice ?? ""
+}
+
+fn edit_present(r: Rig, id: str) -> bool {
+    shot(r)
+    ui.bounds_of(r.cx, id) != none
+}
+
+fn edit_cell_of(edits: Edits, row: i64, column: i64) -> str {
+    let shown = edits_value(edits, row, column, 3) ?? return "<unedited>"
+    shown.value ?? "<null>"
+}
+
+fn edit_waited(r: Rig, done: fn(Run) -> bool) -> bool {
+    for _ in 0..600 {
+        shot(r)
+        if done(edit_run(r)) {
+            return true
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    false
+}
+
+fn edit_polled(seen: chan[str]) -> str? {
+    select {
+        v = <-seen => v
+        else => none
+    }
+}
+
+fn edit_sent(r: Rig, seen: chan[str]) -> str? {
+    for _ in 0..600 {
+        shot(r)
+        let found = edit_polled(seen)
+        if found != none {
+            return found
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    none
+}
+
+fn edit_nothing_ran(r: Rig, seen: chan[str]) -> bool {
+    for _ in 0..40 {
+        shot(r)
+        if edit_polled(seen) != none {
+            return false
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    true
+}
+
+fn edit_dropped(r: Rig) {
+    core.release_output(active_tab(r).output)
+}
+
+fn test_grid_edit_a_result_that_cannot_be_edited_shows_why_and_offers_no_edit_controls(t: *testing.T) {
+    let r = edit_ran(false, chan[str](2))
+    edit_set(r, Editing.ReadOnly("it has no primary key"))
+    t.is_true(edit_present(r, "data-read-only"))
+    t.is_false(edit_present(r, "data-add-row"))
+    t.is_false(edit_present(r, "data-save"))
+    edit_dropped(r)
+}
+
+fn test_grid_edit_the_bar_says_when_the_rows_are_being_checked_and_when_the_changes_are_being_prepared(t: *testing.T) {
+    let r = edit_ran(false, chan[str](2))
+    edit_set(r, Editing.Checking)
+    t.is_true(edit_present(r, "data-checking"))
+    t.is_false(edit_present(r, "data-add-row"))
+    edit_set(r, Editing.Editable(edit_table()))
+    edit_run_changed(r, fn(run: Run) -> Run {
+        var next = run
+        next.saving = true
+        next
+    })
+    t.is_true(edit_present(r, "data-saving"))
+    t.is_false(edit_present(r, "data-add-row"))
+    edit_dropped(r)
+}
+
+fn test_grid_edit_the_bar_offers_the_edit_controls_and_save_and_discard_only_once_something_changed(t: *testing.T) {
+    let r = edit_ready(false, chan[str](2))
+    for id in ["data-add-row", "data-paste-rows", "data-delete-rows", "data-set-null"] {
+        t.is_true(edit_present(r, id))
+    }
+    t.is_false(edit_present(r, "data-save"))
+    t.is_false(edit_present(r, "data-discard"))
+    grid_edit_commit(r.state, edit_results(r), 0, 1, "Zed")
+    t.is_true(edit_present(r, "data-save"))
+    t.is_true(edit_present(r, "data-discard"))
+    edit_dropped(r)
+}
+
+fn test_grid_edit_a_cell_is_edited_in_place_with_f2_and_kept_with_enter(t: *testing.T) {
+    let r = edit_ready(false, chan[str](2))
+    edit_selected(r, edit_at(0, 1), edit_at(0, 1))
+    ui.set_focus(r.cx, grid_id)
+    chrome_named(r, platform.NamedKey.Function(2), platform.Modifiers {})
+    shot(r)
+    t.is_true(edit_run(r).grid.entry != none)
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Character("Zed"), text: "Zed" }))
+    chrome_named(r, platform.NamedKey.Enter, platform.Modifiers {})
+    shot(r)
+    t.is_none(edit_run(r).grid.entry)
+    t.equal(edit_cell_of(edit_run(r).edits, 0, 1), "Zed")
+    edit_dropped(r)
+}
+
+fn test_grid_edit_an_edit_starts_from_the_value_edited_so_far_and_refuses_a_column_that_is_not_the_tables(t: *testing.T) {
+    let r = edit_ready(false, chan[str](2))
+    let results = edit_results(r)
+    t.equal(grid_edit_begin(r.state, results, 0, 1) ?? "<refused>", "a")
+    t.equal(grid_edit_begin(r.state, results, 1, 1) ?? "<refused>", "")
+    grid_edit_commit(r.state, results, 0, 1, "Zed")
+    t.equal(grid_edit_begin(r.state, results, 0, 1) ?? "<refused>", "Zed")
+    t.is_none(grid_edit_begin(r.state, results, 0, 2))
+    t.equal(edit_notice(r), grid_not_a_column_notice)
+    edit_dropped(r)
+}
+
+fn test_grid_edit_typing_back_the_stored_text_leaves_no_edit_and_nothing_into_a_null_is_an_empty_string(t: *testing.T) {
+    let r = edit_ready(false, chan[str](2))
+    let results = edit_results(r)
+    grid_edit_commit(r.state, results, 0, 1, "Zed")
+    t.is_false(edits_is_empty(edit_run(r).edits))
+    grid_edit_commit(r.state, results, 0, 1, "a")
+    t.is_true(edits_is_empty(edit_run(r).edits))
+    grid_edit_commit(r.state, results, 1, 1, "")
+    t.equal(edit_cell_of(edit_run(r).edits, 1, 1), "")
+    grid_edit_commit(r.state, results, 1, 1, "n")
+    t.equal(edit_cell_of(edit_run(r).edits, 1, 1), "n")
+    edit_dropped(r)
+}
+
+fn test_grid_edit_set_null_changes_only_the_selected_cells_that_are_columns_of_the_table(t: *testing.T) {
+    let r = edit_ready(false, chan[str](2))
+    edit_selected(r, edit_at(0, 1), edit_at(1, 2))
+    grid_edit_null(r.state, edit_results(r))
+    let edits = edit_run(r).edits
+    t.equal(edit_cell_of(edits, 0, 1), "<null>")
+    t.equal(edit_cell_of(edits, 1, 1), "<null>")
+    t.equal(edit_cell_of(edits, 0, 2), "<unedited>")
+    t.equal(edit_cell_of(edits, 2, 1), "<unedited>")
+    edit_selected(r, edit_at(2, 2), edit_at(2, 2))
+    grid_edit_null(r.state, edit_results(r))
+    t.equal(edits_count(edit_run(r).edits), 2)
+    edit_dropped(r)
+}
+
+fn test_grid_edit_adding_a_row_selects_it_and_deleting_selected_rows_marks_stored_rows_and_drops_added_ones(t: *testing.T) {
+    let r = edit_ready(false, chan[str](2))
+    let bar = fn(id: str) { press_output(r, id) }
+    bar("data-add-row")
+    t.equal(edit_run(r).edits.added.len, 1)
+    t.equal(edit_run(r).edits.added[0].len, 3)
+    t.equal((edit_run(r).grid.cell ?? edit_at(-1, -1)).row, 3)
+    bar("data-delete-rows")
+    t.equal(edit_run(r).edits.added.len, 0)
+    edit_selected(r, edit_at(1, 0), edit_at(2, 0))
+    bar("data-delete-rows")
+    t.is_true(edits_deletes(edit_run(r).edits, 1))
+    t.is_true(edits_deletes(edit_run(r).edits, 2))
+    bar("data-delete-rows")
+    t.is_true(edits_is_empty(edit_run(r).edits))
+    edit_dropped(r)
+}
+
+fn test_grid_edit_pasting_adds_the_copied_rows_after_the_header_and_an_empty_clipboard_says_so(t: *testing.T) {
+    let r = edit_ready(false, chan[str](2))
+    ui.set_clipboard(r.cx, "")
+    press_output(r, "data-paste-rows")
+    t.equal(edit_notice(r), grid_nothing_to_paste_notice)
+    ui.set_clipboard(r.cx, "id\tname\ttotal\r\n91\tPasted\t5\r\n92\tNULL\t6")
+    press_output(r, "data-paste-rows")
+    let added = edit_run(r).edits.added
+    t.equal(added.len, 2)
+    t.equal(added[0][1] ?? "<null>", "Pasted")
+    t.is_none(added[0][2])
+    t.is_none(added[1][1])
+    t.equal(edit_notice(r), "Pasted 2 rows to insert; Save (F6) writes them")
+    edit_dropped(r)
+}
+
+fn test_grid_edit_discard_drops_every_edit_and_the_cell_being_edited(t: *testing.T) {
+    let r = edit_ready(false, chan[str](2))
+    grid_edit_commit(r.state, edit_results(r), 0, 1, "Zed")
+    edit_run_changed(r, fn(run: Run) -> Run {
+        var next = run
+        next.grid = islands.sheet_entry_opened(run.grid, 0, 1, "half")
+        next
+    })
+    press_output(r, "data-discard")
+    t.is_true(edits_is_empty(edit_run(r).edits))
+    t.is_none(edit_run(r).grid.entry)
+    edit_dropped(r)
+}
+
+fn test_grid_edit_the_edits_show_over_the_stored_rows_and_added_rows_come_after_them(t: *testing.T) {
+    let r = edit_ready(false, chan[str](2))
+    let results = edit_results(r)
+    grid_edit_commit(r.state, results, 0, 1, "Zed")
+    edit_run_changed(r, fn(run: Run) -> Run {
+        var next = run
+        next.edits = edits_added_with(run.edits, [[none, "new", none]])
+        return next
+    })
+    let source = edits_source(grid_source(results), edit_run(r).edits)
+    t.equal(source.total, 4)
+    let page = source.read(0, 4, 0, 3)
+    t.equal(page.rows[0][1] ?? "<null>", "Zed")
+    t.equal(page.rows[0][2] ?? "<null>", "x")
+    t.equal(page.rows[3][1] ?? "<null>", "new")
+    let marks = source.marks ?? panic("an edited source marks its rows")
+    t.is_true(marks.changed(0, 1))
+    t.is_false(marks.changed(0, 2))
+    t.is_true(marks.row(3) == islands.SheetRowMark.Added)
+    t.is_true(marks.row(1) == islands.SheetRowMark.Plain)
+    let copied = islands.sheet_copied_source(source)
+    t.equal(copied.total, 3)
+    t.equal(copied.read(0, 1, 1, 2).rows[0][0] ?? "<null>", "a")
+    edit_dropped(r)
+}
+
+fn test_grid_edit_saving_runs_the_changes_in_a_transaction_that_keeps_an_open_outer_one_on_sql_server_then_the_query(t: *testing.T) {
+    let seen = chan[str](4)
+    let r = edit_ready(false, seen)
+    grid_edit_commit(r.state, edit_results(r), 0, 1, "Zed")
+    press_output(r, "data-save")
+    let script = edit_sent(r, seen) ?? "<nothing ran>"
+    t.equal(script, "DECLARE @datum_outer int = @@TRANCOUNT;\nBEGIN TRY\nIF @datum_outer = 0 BEGIN TRANSACTION; ELSE SAVE TRANSACTION datum_edits;\nUPDATE shop.orders SET [name] = N'Zed' WHERE [id] = N'7';\nIF @datum_outer = 0 COMMIT TRANSACTION;\nEND TRY\nBEGIN CATCH\nIF @datum_outer = 0 AND @@TRANCOUNT > 0 ROLLBACK TRANSACTION;\nELSE IF XACT_STATE() = 1 ROLLBACK TRANSACTION datum_edits;\nTHROW;\nEND CATCH;\n{edit_query}")
+    t.is_true(settled(r))
+    t.equal(edit_run(r).text ?? "", edit_query)
+    t.is_true(edits_is_empty(edit_run(r).edits))
+    edit_dropped(r)
+}
+
+fn test_grid_edit_saving_on_postgres_sends_the_statements_ahead_of_the_query_as_one_script(t: *testing.T) {
+    let seen = chan[str](4)
+    let r = edit_ready(true, seen)
+    edit_run_changed(r, fn(run: Run) -> Run {
+        var next = run
+        next.edits = edits_added_with(edits_rows_deleted(run.edits, 3, 2, 3), [[none, "new", none]])
+        return next
+    })
+    grid_edits_saved(r.state)
+    let script = edit_sent(r, seen) ?? "<nothing ran>"
+    t.equal(script, "DELETE FROM shop.orders WHERE \"id\" = '9';\nINSERT INTO shop.orders (\"name\") VALUES ('new');\n{edit_query}")
+    t.is_true(settled(r))
+    edit_dropped(r)
+}
+
+fn test_grid_edit_saving_with_nothing_to_write_or_rows_that_cannot_be_edited_runs_nothing(t: *testing.T) {
+    let seen = chan[str](4)
+    let r = edit_ready(false, seen)
+    grid_edits_saved(r.state)
+    edit_set(r, Editing.ReadOnly("no key"))
+    grid_edit_commit(r.state, edit_results(r), 0, 1, "Zed")
+    t.is_true(edits_is_empty(edit_run(r).edits))
+    grid_edits_saved(r.state)
+    shot(r)
+    t.is_false(edit_run(r).saving)
+    t.is_true(edit_nothing_ran(r, seen))
+    edit_dropped(r)
+}
+
+fn test_grid_edit_a_save_prepared_for_a_run_that_has_since_been_replaced_writes_nothing(t: *testing.T) {
+    let seen = chan[str](4)
+    let r = edit_ready(false, seen)
+    let tab = active_tab(r)
+    let run = edit_run(r)
+    saving_launched(r.state, tab.id, tab.output, run.started + 1, some("DELETE FROM t;"), edit_query)
+    t.equal(edit_notice(r), saving_overtaken_notice)
+    t.is_true(edit_nothing_ran(r, seen))
+    t.equal(edit_run(r).started, run.started)
+    edit_dropped(r)
+}
+
+fn test_grid_edit_an_editable_answer_for_an_earlier_run_is_dropped(t: *testing.T) {
+    let seen = chan[str](4)
+    let r = edit_ran(false, seen)
+    let tab = active_tab(r)
+    let run = edit_run(r)
+    let stale = tabs_editing_set(ui.get(r.state).tabs, tab.id, tab.output, run.started + 1, Editing.Editable(edit_table()))
+    t.is_none((stale.items[0].run ?? Run { started: 0 }).editing)
+    let elsewhere = tabs_editing_set(ui.get(r.state).tabs, tab.id, core.new_output(), run.started, Editing.Editable(edit_table()))
+    t.is_none((elsewhere.items[0].run ?? Run { started: 0 }).editing)
+    let current = tabs_editing_set(ui.get(r.state).tabs, tab.id, tab.output, run.started, Editing.Editable(edit_table()))
+    t.is_true((current.items[0].run ?? Run { started: 0 }).editing != none)
+    edit_dropped(r)
+}
+
+fn test_grid_edit_the_check_marks_a_read_only_connection_without_asking_the_server(t: *testing.T) {
+    let r = edit_ran(false, chan[str](2))
+    edit_run_changed(r, fn(run: Run) -> Run {
+        var next = run
+        next.read_only = true
+        return next
+    })
+    let tab = active_tab(r)
+    editing_checked(ui.handle(r.cx), r.state, tab.id, tab.output)
+    let editing = edit_run(r).editing ?? Editing.Checking
+    match editing {
+        ReadOnly(reason) => t.equal(reason, "the connection is read only")
+        _ => t.error("the run is not marked read only")
+    }
+    edit_dropped(r)
+}
+
+fn test_grid_edit_the_check_asks_only_about_a_single_statement_that_returned_one_result_set(t: *testing.T) {
+    let r = edit_ran(false, chan[str](2))
+    edit_run_changed(r, fn(run: Run) -> Run {
+        var next = run
+        next.text = some("select 1; select 2")
+        return next
+    })
+    let tab = active_tab(r)
+    editing_checked(ui.handle(r.cx), r.state, tab.id, tab.output)
+    t.is_none(edit_run(r).editing)
+    edit_run_changed(r, fn(run: Run) -> Run {
+        var next = run
+        next.text = some(edit_query)
+        next.explained = true
+        return next
+    })
+    editing_checked(ui.handle(r.cx), r.state, tab.id, tab.output)
+    t.is_none(edit_run(r).editing)
+    edit_dropped(r)
+}
+
+fn test_grid_edit_the_check_reports_why_a_server_that_cannot_be_reached_cannot_say_whether_rows_are_editable(t: *testing.T) {
+    let r = edit_ran(true, chan[str](2))
+    let engine = engine_new(fn(endpoint: profiles.Endpoint, link: *EngineLink) {}, fn(e: *Engine) {})
+    let tab = active_tab(r)
+    let link = engine_link_started(engine, engine_tab_key(tab.id), "pg/sales", fn(link: *EngineLink) {
+        engine_link_routed(link, profiles.Endpoint.Postgres(pg.target_new("postgres://nobody@127.0.0.1:1/none"), "pg"))
+        engine_link_opened(link)
+    })
+    ui.update(r.state, fn(s: Shell) -> Shell {
+        var host = s.host
+        host.engine = some(engine)
+        with_host(s, host)
+    })
+    editing_checked(ui.handle(r.cx), r.state, tab.id, tab.output)
+    t.is_true(edit_run(r).editing != none)
+    t.is_true(edit_waited(r, fn(run: Run) -> bool {
+        let editing = run.editing ?? return false
+        match editing {
+            ReadOnly(_) => true
+            _ => false
+        }
+    }))
+    engine_link_close(link)
+    edit_dropped(r)
+}
+
+fn test_grid_edit_f6_in_the_grid_writes_its_edits(t: *testing.T) {
+    let seen = chan[str](4)
+    let r = edit_ready(false, seen)
+    grid_edit_commit(r.state, edit_results(r), 0, 1, "Zed")
+    ui.set_focus(r.cx, grid_id)
+    chrome_named(r, platform.NamedKey.Function(6), platform.Modifiers {})
+    t.is_true(edit_sent(r, seen) != none)
+    edit_dropped(r)
+}
+
+fn test_grid_edit_f6_without_edits_still_cycles_the_focus(t: *testing.T) {
+    let seen = chan[str](4)
+    let r = edit_ready(false, seen)
+    ui.set_focus(r.cx, grid_id)
+    chrome_named(r, platform.NamedKey.Function(6), platform.Modifiers {})
+    t.is_true(edit_nothing_ran(r, seen))
+    t.is_true(ui.focused(r.cx) != grid_id)
+    edit_dropped(r)
+}
+
+fn test_grid_edit_a_run_on_a_read_only_connection_is_marked_read_only_when_it_finishes(t: *testing.T) {
+    let seen = chan[str](2)
+    var s = editing(edit_query)
+    s.tabs = tabs_targeted(s.tabs, engine_target())
+    let writable = profiles.Profile { id: "one", name: "one", kind: profiles.Kind.SqlServer, server: "host", port: none, database: "sales", user: "reader" }
+    s.servers = engine_list_of([profiles.profile_with_options(writable, profiles.Options { read_only: true })])
+    let r = rig(s)
+    ui.update(r.state, fn(current: Shell) -> Shell { with_host(current, Host { post: ui.handle(r.cx), runner: edit_runner(seen) }) })
+    run_active(r.state)
+    <-seen
+    t.is_true(edit_waited(r, fn(run: Run) -> bool { run.editing != none }))
+    t.is_true(edit_run(r).read_only)
+    t.equal(edit_run(r).text ?? "", edit_query)
+    t.is_true(edit_present(r, "data-read-only"))
+    edit_dropped(r)
+}
+
+fn test_grid_edit_the_endpoint_of_a_request_decides_whether_it_is_read_only(t: *testing.T) {
+    var request = RunRequest { script: "select 1", work: EngineWork.Script("select 1", 1), target: engine_target(), dialect: sql.Dialect.TSql, cancel: core.new_cancel() }
+    t.is_false(request_read_only(request))
+    let reading = mssql.Target { server: "host", database: "sales", user: "reader", password: "none", read_only: true }
+    request.endpoint = some(profiles.Endpoint.SqlServer(reading))
+    t.is_true(request_read_only(request))
+    let writing = mssql.Target { server: "host", database: "sales", user: "reader", password: "none", read_only: false }
+    request.endpoint = some(profiles.Endpoint.SqlServer(writing))
+    t.is_false(request_read_only(request))
+}
+
+fn edit_value_shown(r: Rig, row: i64) -> str {
+    edit_run_changed(r, fn(run: Run) -> Run {
+        var next = run
+        next.grid.value = none
+        next.grid = islands.sheet_selected(next.grid, edit_at(row, 1), edit_at(row, 1))
+        return next
+    })
+    ui.set_focus(r.cx, grid_id)
+    chrome_named(r, platform.NamedKey.Enter, platform.Modifiers {})
+    if !edit_waited(r, fn(run: Run) -> bool { run.grid.value != none }) {
+        return "<no value view>"
+    }
+    let shown = edit_run(r).grid.value ?? panic("the wait found a value")
+    shown.text
+}
+
+fn test_grid_edit_the_value_view_shows_the_edited_value_of_a_stored_cell_and_the_value_of_an_added_row(t: *testing.T) {
+    let r = edit_ready(false, chan[str](2))
+    grid_edit_commit(r.state, edit_results(r), 0, 1, "Zed")
+    edit_run_changed(r, fn(run: Run) -> Run {
+        var next = run
+        next.edits = edits_added_with(run.edits, [[none, "fresh", none]])
+        return next
+    })
+    t.equal(edit_value_shown(r, 0), "Zed")
+    t.equal(edit_value_shown(r, 3), "fresh")
+    t.equal(edit_value_shown(r, 2), "c")
+    edit_dropped(r)
+}
+
+fn edit_retargeted(r: Rig, change: fn(Tabs, i64) -> Tabs) {
+    let id = active_tab(r).id
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, change(s.tabs, id)) })
+}
+
+fn test_grid_edit_a_save_after_the_tab_was_pointed_at_another_connection_writes_nothing_until_it_points_back(t: *testing.T) {
+    let seen = chan[str](4)
+    let r = edit_ready(false, seen)
+    grid_edit_commit(r.state, edit_results(r), 0, 1, "Zed")
+    edit_retargeted(r, fn(tabs: Tabs, id: i64) -> Tabs { tabs_targeted(tabs, edit_target(true)) })
+    grid_edits_saved(r.state)
+    t.equal(edit_notice(r), saving_retargeted_notice)
+    t.is_false(edit_run(r).saving)
+    t.is_false(edits_is_empty(edit_run(r).edits))
+    t.is_true(edit_nothing_ran(r, seen))
+    edit_retargeted(r, fn(tabs: Tabs, id: i64) -> Tabs { tabs_targeted(tabs, engine_target()) })
+    grid_edits_saved(r.state)
+    let script = edit_sent(r, seen) ?? "<nothing ran>"
+    t.contains(script, "UPDATE shop.orders SET [name] = N'Zed' WHERE [id] = N'7';")
+    edit_dropped(r)
+}
+
+fn test_grid_edit_a_save_prepared_for_a_tab_that_now_points_at_another_database_writes_nothing(t: *testing.T) {
+    let seen = chan[str](4)
+    let r = edit_ready(false, seen)
+    let tab = active_tab(r)
+    let run = edit_run(r)
+    edit_retargeted(r, fn(tabs: Tabs, id: i64) -> Tabs { database_chosen(tabs, id, "archive") })
+    saving_launched(r.state, tab.id, tab.output, run.started, some("DELETE FROM t;"), edit_query)
+    t.equal(edit_notice(r), saving_retargeted_notice)
+    t.is_true(edit_nothing_ran(r, seen))
+    edit_dropped(r)
+}
+
+fn test_grid_edit_saving_runs_the_one_batch_of_a_query_that_ends_in_go_without_the_go_line(t: *testing.T) {
+    let seen = chan[str](4)
+    let r = edit_ready(false, seen)
+    edit_run_changed(r, fn(run: Run) -> Run {
+        var next = run
+        next.text = some("{edit_query}\nGO\n")
+        return next
+    })
+    grid_edit_commit(r.state, edit_results(r), 0, 1, "Zed")
+    grid_edits_saved(r.state)
+    let script = edit_sent(r, seen) ?? "<nothing ran>"
+    t.is_true(text.ends_with(script, "\n{edit_query}"))
+    t.is_false(text.contains(script, "GO"))
+    edit_dropped(r)
+}
+
+fn test_grid_edit_the_check_says_why_query_text_that_writes_or_has_several_batches_cannot_be_edited(t: *testing.T) {
+    let r = edit_ran(false, chan[str](2))
+    let tab = active_tab(r)
+    let reasons = ["UPDATE shop.orders SET name = 'x'\nSELECT * FROM shop.orders", "SELECT 1\nGO\nSELECT 2"]
+    let wanted = ["only a SELECT query can be edited", "only a single statement can be edited"]
+    for at, script in reasons {
+        edit_run_changed(r, fn(run: Run) -> Run {
+            var next = run
+            next.text = some(script)
+            next.editing = none
+            return next
+        })
+        editing_checked(ui.handle(r.cx), r.state, tab.id, tab.output)
+        match edit_run(r).editing ?? Editing.Checking {
+            ReadOnly(reason) => t.equal(reason, wanted[at])
+            _ => t.error("the run is not marked read only")
+        }
+    }
+    edit_dropped(r)
+}
+
+fn test_grid_edit_changing_the_rows_closes_the_cell_being_edited_so_it_cannot_commit_into_another_row(t: *testing.T) {
+    let r = edit_ready(false, chan[str](2))
+    press_output(r, "data-add-row")
+    edit_run_changed(r, fn(run: Run) -> Run {
+        var next = run
+        next.grid = islands.sheet_entry_opened(run.grid, 3, 1, "half")
+        return next
+    })
+    press_output(r, "data-delete-rows")
+    t.equal(edit_run(r).edits.added.len, 0)
+    t.is_none(edit_run(r).grid.entry)
+    edit_dropped(r)
+}

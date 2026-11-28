@@ -1,0 +1,642 @@
+import core
+import std/slices
+import std/text
+
+const live_filter = "d.database_id <> 2 AND d.state = 0 AND d.source_database_id IS NULL"
+
+const parallel_wait = "Parallel queries waiting for their threads; check the cost threshold and MAXDOP and the queries going parallel."
+
+const index_keys_sql = "SELECT {{db}}, s.name, o.name, i.name, CAST(i.is_primary_key | i.is_unique_constraint AS int), CAST(i.has_filter AS int), (SELECT STRING_AGG(CAST(ic.column_id AS varchar(10)) + CASE WHEN ic.is_descending_key = 1 THEN 'd' ELSE '' END, ',') WITHIN GROUP (ORDER BY ic.key_ordinal) FROM {{scope}}.sys.index_columns ic WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0), (SELECT STRING_AGG(QUOTENAME(c.name), N', ') WITHIN GROUP (ORDER BY ic.key_ordinal) FROM {{scope}}.sys.index_columns ic JOIN {{scope}}.sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0), CAST(i.index_id AS int) FROM {{scope}}.sys.indexes i JOIN {{scope}}.sys.objects o ON o.object_id = i.object_id JOIN {{scope}}.sys.schemas s ON s.schema_id = o.schema_id WHERE o.is_ms_shipped = 0 AND o.type = 'U' AND i.type IN (1, 2) AND i.is_hypothetical = 0 ORDER BY s.name, o.name, i.index_id"
+
+pub struct Finding {
+    pub priority: u8
+    pub area: str
+    pub finding: str
+    pub object: str
+    pub detail: str
+    pub fix: str?
+}
+
+pub struct Check {
+    pub priority: u8
+    pub area: str
+    pub finding: str
+    pub sql: str
+    pub object: fn(core.Cell[]) -> str
+    pub detail: fn(core.Cell[]) -> str
+    pub fix: fn(core.Cell[]) -> str?
+}
+
+fn first(row: core.Cell[]) -> str {
+    cell(row, 0)
+}
+
+fn table_name(row: core.Cell[]) -> str {
+    "{cell(row, 1)}.{cell(row, 2)}"
+}
+
+fn qualified(row: core.Cell[]) -> str {
+    "{identifier(cell(row, 0))}.{identifier(cell(row, 1))}.{identifier(cell(row, 2))}"
+}
+
+fn database(row: core.Cell[]) -> str {
+    identifier(cell(row, 0))
+}
+
+fn no_fix(row: core.Cell[]) -> str? {
+    none
+}
+
+fn configure(name: str, value: i64) -> str {
+    "EXEC sys.sp_configure N'show advanced options', 1;\nRECONFIGURE;\nEXEC sys.sp_configure N'{name}', {value};\nRECONFIGURE;"
+}
+
+fn cell_value(row: core.Cell[], index: i64) -> str? {
+    if index >= row.len {
+        return none
+    }
+    row[index].value
+}
+
+fn since(row: core.Cell[], index: i64, never: str, last: str) -> str {
+    let value = cell_value(row, index) ?? return never
+    if text.starts_with(value, "1900") {
+        return never
+    }
+    "{last} {value}."
+}
+
+fn spaced(value: str) -> str {
+    text.replace(value, "_", " ")
+}
+
+fn key_columns(row: core.Cell[]) -> str {
+    var parts: str[] = []
+    if cell(row, 3) != "" {
+        parts.push(cell(row, 3))
+    }
+    if cell(row, 4) != "" {
+        parts.push(cell(row, 4))
+    }
+    text.join(parts, ", ")
+}
+
+fn index_name(table: str, keys: str) -> str {
+    let opened = text.replace(keys, "[", "")
+    let closed = text.replace(opened, "]", "")
+    let joined = text.replace(closed, ", ", "_")
+    first_chars("IX_{table}_{joined}", 120)
+}
+
+fn prefix_meaning(wait: str) -> str {
+    if text.starts_with(wait, "PAGEIOLATCH") {
+        return "Reading data pages from disk; storage is slow or the data does not fit in memory."
+    }
+    if text.starts_with(wait, "LCK_") {
+        return "Waiting for locks held by other sessions; Blocking shows who holds them."
+    }
+    if text.starts_with(wait, "PAGELATCH") {
+        return "Contention on pages in memory, often tempdb allocation or a hot last page of an index."
+    }
+    ""
+}
+
+pub fn wait_meaning(wait: str) -> str {
+    match wait {
+        "THREADPOOL" => "Requests waited for a worker thread, so the server ran out of workers and new work queued; this is usually heavy blocking or too much parallelism."
+        "RESOURCE_SEMAPHORE" => "Queries waited for a memory grant before they could start; large sorts and hashes or a low memory limit cause it."
+        "RESOURCE_SEMAPHORE_QUERY_COMPILE" => "Compilations waited for memory; many large ad hoc queries compiling at once cause it."
+        "CXPACKET" => parallel_wait
+        "CXCONSUMER" => parallel_wait
+        "CXSYNC_PORT" => parallel_wait
+        "CXSYNC_CONSUMER" => parallel_wait
+        "SOS_SCHEDULER_YIELD" => "Queries giving up the CPU to each other; the server is short of CPU."
+        "WRITELOG" => "Waiting for the transaction log to reach disk; the log drive is slow or commits are very frequent."
+        "ASYNC_NETWORK_IO" => "Waiting for clients to read results; the application reads slowly or fetches more rows than it needs."
+        _ => prefix_meaning(wait)
+    }
+}
+
+fn memory_limit(row: core.Cell[]) -> i64 {
+    let total = text.parse_u64(cell(row, 1), 10) catch {
+        _ => 0
+    }
+    i64(total) * 8 / 10
+}
+
+fn missing_index_detail(row: core.Cell[]) -> str {
+    let keys = key_columns(row)
+    var include = ""
+    if cell(row, 5) != "" {
+        include = " including {cell(row, 5)}"
+    }
+    "Queries asked {cell(row, 6)} times for an index on {keys}{include}, expecting {cell(row, 7)}% less cost."
+}
+
+fn missing_index_fix(row: core.Cell[]) -> str {
+    let keys = key_columns(row)
+    var include = ""
+    if cell(row, 5) != "" {
+        include = " INCLUDE ({cell(row, 5)})"
+    }
+    let name = index_name(cell(row, 2), keys)
+    "CREATE INDEX {identifier(name)} ON {qualified(row)} ({keys}){include};"
+}
+
+fn heap_detail(row: core.Cell[]) -> str {
+    let forwarded = cell(row, 4)
+    if forwarded == "0" {
+        return "It holds {cell(row, 3)} rows as a heap; most tables read and write faster with a clustered index."
+    }
+    "It holds {cell(row, 3)} rows as a heap, and {forwarded} reads since startup followed forwarded rows left by updates."
+}
+
+fn foreign_key_fix(row: core.Cell[]) -> str {
+    let name = index_name(cell(row, 2), cell(row, 4))
+    "CREATE INDEX {identifier(name)} ON {qualified(row)} ({cell(row, 4)});"
+}
+
+pub fn health_checks() -> Check[] {
+    [
+        Check {
+            priority: 1,
+            area: "Backups",
+            finding: "No recent full backup",
+            sql: "SELECT d.name, CONVERT(nvarchar(19), MAX(b.backup_finish_date), 120) FROM sys.databases d LEFT JOIN msdb.dbo.backupset b ON b.database_name = d.name AND b.type = 'D' WHERE {{live}} GROUP BY d.name HAVING MAX(b.backup_finish_date) IS NULL OR MAX(b.backup_finish_date) < DATEADD(day, -7, GETDATE()) ORDER BY d.name",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { since(row, 1, "It has never been backed up.", "Its last full backup finished at") },
+            fix: fn(row: core.Cell[]) -> str? { "BACKUP DATABASE {database(row)} TO DISK = N'<backup file>' WITH CHECKSUM;" }
+        },
+        Check {
+            priority: 1,
+            area: "Backups",
+            finding: "Log not backed up",
+            sql: "SELECT d.name, CONVERT(nvarchar(19), MAX(b.backup_finish_date), 120) FROM sys.databases d LEFT JOIN msdb.dbo.backupset b ON b.database_name = d.name AND b.type = 'L' WHERE {{live}} AND d.recovery_model_desc <> 'SIMPLE' GROUP BY d.name HAVING MAX(b.backup_finish_date) IS NULL OR MAX(b.backup_finish_date) < DATEADD(hour, -24, GETDATE()) ORDER BY d.name",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "It uses full or bulk-logged recovery, so its log grows until it is backed up. {since(row, 1, "Its log has never been backed up.", "Its last log backup finished at")}" },
+            fix: fn(row: core.Cell[]) -> str? { "BACKUP LOG {database(row)} TO DISK = N'<log backup file>' WITH CHECKSUM;" }
+        },
+        Check {
+            priority: 1,
+            area: "Integrity",
+            finding: "Not checked for corruption recently",
+            sql: "SELECT d.name, CONVERT(nvarchar(19), CAST(DATABASEPROPERTYEX(d.name, 'LastGoodCheckDbTime') AS datetime), 120) FROM sys.databases d WHERE {{live}} AND ISNULL(CAST(DATABASEPROPERTYEX(d.name, 'LastGoodCheckDbTime') AS datetime), '19000101') < DATEADD(day, -14, GETDATE()) ORDER BY d.name",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { since(row, 1, "DBCC CHECKDB has never finished cleanly on it.", "DBCC CHECKDB last finished cleanly at") },
+            fix: fn(row: core.Cell[]) -> str? { "DBCC CHECKDB ({database(row)}) WITH NO_INFOMSGS, ALL_ERRORMSGS;" }
+        },
+        Check {
+            priority: 1,
+            area: "Integrity",
+            finding: "Suspect pages",
+            sql: "SELECT DB_NAME(s.database_id), CAST(COUNT(*) AS nvarchar(10)), CONVERT(nvarchar(19), MAX(s.last_update_date), 120) FROM msdb.dbo.suspect_pages s GROUP BY s.database_id",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "{cell(row, 1)} pages failed a read, the last at {cell(row, 2)}; the storage may be failing. Run DBCC CHECKDB and check the drives." },
+            fix: fn(row: core.Cell[]) -> str? { "DBCC CHECKDB ({database(row)}) WITH NO_INFOMSGS, ALL_ERRORMSGS;" }
+        },
+        Check {
+            priority: 1,
+            area: "Availability",
+            finding: "Database not online",
+            sql: "SELECT d.name, LOWER(d.state_desc) FROM sys.databases d WHERE d.state NOT IN (0, 6, 10) ORDER BY d.name",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "It is {spaced(cell(row, 1))}, so nobody can use it." },
+            fix: no_fix
+        },
+        Check {
+            priority: 1,
+            area: "Configuration",
+            finding: "Priority boost is on",
+            sql: "SELECT c.name FROM sys.configurations c WHERE c.name = N'priority boost' AND CAST(c.value_in_use AS int) = 1",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "SQL Server runs above every other process, which can starve the operating system and clustering." },
+            fix: fn(row: core.Cell[]) -> str? { configure("priority boost", 0) }
+        },
+        Check {
+            priority: 1,
+            area: "Waits",
+            finding: "Poison wait",
+            sql: "SELECT w.wait_type, CAST(w.wait_time_ms / 1000 AS nvarchar(20)), CAST(w.waiting_tasks_count AS nvarchar(20)) FROM sys.dm_os_wait_stats w WHERE w.wait_type IN (N'THREADPOOL', N'RESOURCE_SEMAPHORE', N'RESOURCE_SEMAPHORE_QUERY_COMPILE') AND w.wait_time_ms > 1000",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "{cell(row, 1)} s over {cell(row, 2)} waits since the server started. {wait_meaning(cell(row, 0))}" },
+            fix: no_fix
+        },
+        Check {
+            priority: 2,
+            area: "Configuration",
+            finding: "Max server memory not set",
+            sql: "SELECT c.name, CAST(m.total_physical_memory_kb / 1024 AS nvarchar(20)) FROM sys.configurations c CROSS JOIN sys.dm_os_sys_memory m WHERE c.name = N'max server memory (MB)' AND CAST(c.value_in_use AS bigint) >= 2147483647",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "SQL Server can take nearly all of the machine's {cell(row, 1)} MB and starve the operating system." },
+            fix: fn(row: core.Cell[]) -> str? { configure("max server memory (MB)", memory_limit(row)) }
+        },
+        Check {
+            priority: 2,
+            area: "Configuration",
+            finding: "Lightweight pooling is on",
+            sql: "SELECT c.name FROM sys.configurations c WHERE c.name = N'lightweight pooling' AND CAST(c.value_in_use AS int) = 1",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "Fiber mode breaks CLR, linked servers and other features and rarely helps." },
+            fix: fn(row: core.Cell[]) -> str? { configure("lightweight pooling", 0) }
+        },
+        Check {
+            priority: 2,
+            area: "Database options",
+            finding: "Auto-shrink is on",
+            sql: "SELECT d.name FROM sys.databases d WHERE {{live}} AND d.is_auto_shrink_on = 1 ORDER BY d.name",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "Shrinking fragments every index and the files grow straight back." },
+            fix: fn(row: core.Cell[]) -> str? { "ALTER DATABASE {database(row)} SET AUTO_SHRINK OFF;" }
+        },
+        Check {
+            priority: 2,
+            area: "Database options",
+            finding: "Auto-close is on",
+            sql: "SELECT d.name FROM sys.databases d WHERE {{live}} AND d.is_auto_close_on = 1 ORDER BY d.name",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "The database closes when the last user leaves and reopens on the next connection, flushing its cached plans and data." },
+            fix: fn(row: core.Cell[]) -> str? { "ALTER DATABASE {database(row)} SET AUTO_CLOSE OFF;" }
+        },
+        Check {
+            priority: 2,
+            area: "Integrity",
+            finding: "Page verification is not CHECKSUM",
+            sql: "SELECT d.name, LOWER(d.page_verify_option_desc) FROM sys.databases d WHERE {{live}} AND d.page_verify_option_desc <> 'CHECKSUM' ORDER BY d.name",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "It verifies pages with {spaced(cell(row, 1))}, which misses most corruption." },
+            fix: fn(row: core.Cell[]) -> str? { "ALTER DATABASE {database(row)} SET PAGE_VERIFY CHECKSUM WITH NO_WAIT;" }
+        },
+        Check {
+            priority: 2,
+            area: "Security",
+            finding: "Trustworthy is on",
+            sql: "SELECT d.name FROM sys.databases d WHERE {{live}} AND d.database_id > 4 AND d.is_trustworthy_on = 1 ORDER BY d.name",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "Code in this database can act with its owner's server permissions." },
+            fix: fn(row: core.Cell[]) -> str? { "ALTER DATABASE {database(row)} SET TRUSTWORTHY OFF;" }
+        },
+        Check {
+            priority: 2,
+            area: "Security",
+            finding: "The sa login is enabled",
+            sql: "SELECT p.name FROM sys.server_principals p WHERE p.sid = 0x01 AND p.is_disabled = 0",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "Every attacker tries sa first." },
+            fix: fn(row: core.Cell[]) -> str? { "ALTER LOGIN {identifier(cell(row, 0))} DISABLE;" }
+        },
+        Check {
+            priority: 2,
+            area: "Agent",
+            finding: "Job failing",
+            sql: "SELECT j.name, CONVERT(nvarchar(19), msdb.dbo.agent_datetime(h.run_date, h.run_time), 120), LEFT(h.message, 300) FROM msdb.dbo.sysjobs j CROSS APPLY (SELECT TOP (1) x.run_status, x.run_date, x.run_time, x.message FROM msdb.dbo.sysjobhistory x WHERE x.job_id = j.job_id AND x.step_id = 0 ORDER BY x.instance_id DESC) h WHERE j.enabled = 1 AND h.run_status = 0 ORDER BY j.name",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "Its last run, at {cell(row, 1)}, failed: {cell(row, 2)}" },
+            fix: no_fix
+        },
+        Check {
+            priority: 2,
+            area: "Reliability",
+            finding: "Memory dump",
+            sql: "SELECT d.filename, CONVERT(nvarchar(19), d.creation_time, 120) FROM sys.dm_server_memory_dumps d WHERE d.creation_time > DATEADD(day, -30, GETDATE()) ORDER BY d.creation_time DESC",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "SQL Server wrote a memory dump at {cell(row, 1)}, after a crash or a serious error." },
+            fix: no_fix
+        },
+        Check {
+            priority: 3,
+            area: "Configuration",
+            finding: "Cost threshold for parallelism at its default",
+            sql: "SELECT c.name FROM sys.configurations c WHERE c.name = N'cost threshold for parallelism' AND CAST(c.value_in_use AS int) = 5",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "Queries go parallel from a cost of 5, so cheap queries take many threads." },
+            fix: fn(row: core.Cell[]) -> str? { configure("cost threshold for parallelism", 50) }
+        },
+        Check {
+            priority: 3,
+            area: "Configuration",
+            finding: "Unlimited parallelism",
+            sql: "SELECT c.name, CAST(i.cpu_count AS nvarchar(10)) FROM sys.configurations c CROSS JOIN sys.dm_os_sys_info i WHERE c.name = N'max degree of parallelism' AND CAST(c.value_in_use AS int) = 0 AND i.cpu_count > 8",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "A single query may use all {cell(row, 1)} processors." },
+            fix: fn(row: core.Cell[]) -> str? { configure("max degree of parallelism", 8) }
+        },
+        Check {
+            priority: 3,
+            area: "Database options",
+            finding: "Statistics not kept up to date",
+            sql: "SELECT d.name FROM sys.databases d WHERE {{live}} AND (d.is_auto_create_stats_on = 0 OR d.is_auto_update_stats_on = 0) ORDER BY d.name",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "Automatic creation or updating of statistics is off, so plans are built on missing or stale estimates." },
+            fix: fn(row: core.Cell[]) -> str? { "ALTER DATABASE {database(row)} SET AUTO_CREATE_STATISTICS ON;\nALTER DATABASE {database(row)} SET AUTO_UPDATE_STATISTICS ON;" }
+        },
+        Check {
+            priority: 3,
+            area: "Logs",
+            finding: "Many virtual log files",
+            sql: "SELECT d.name, CAST(COUNT(*) AS nvarchar(10)) FROM sys.databases d CROSS APPLY sys.dm_db_log_info(d.database_id) l WHERE {{live}} GROUP BY d.name HAVING COUNT(*) > 1000 ORDER BY d.name",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "Its log holds {cell(row, 1)} virtual log files from growing in small steps, which slows startup, restores and log backups." },
+            fix: no_fix
+        },
+        Check {
+            priority: 3,
+            area: "Security",
+            finding: "Member of sysadmin",
+            sql: "SELECT m.name, LOWER(m.type_desc) FROM sys.server_role_members r JOIN sys.server_principals g ON g.principal_id = r.role_principal_id JOIN sys.server_principals m ON m.principal_id = r.member_principal_id WHERE g.name = N'sysadmin' AND m.sid <> 0x01 AND m.name NOT LIKE N'NT SERVICE\\%' AND m.name NOT LIKE N'##%' ORDER BY m.name",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "This {spaced(cell(row, 1))} can do anything on the server." },
+            fix: fn(row: core.Cell[]) -> str? { "ALTER SERVER ROLE [sysadmin] DROP MEMBER {identifier(cell(row, 0))};" }
+        },
+        Check {
+            priority: 3,
+            area: "Security",
+            finding: "Password policy not enforced",
+            sql: "SELECT l.name FROM sys.sql_logins l WHERE l.is_policy_checked = 0 AND l.is_disabled = 0 AND l.name NOT LIKE N'##%' ORDER BY l.name",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "This SQL login's password skips the Windows password policy." },
+            fix: fn(row: core.Cell[]) -> str? { "ALTER LOGIN {identifier(cell(row, 0))} WITH CHECK_POLICY = ON;" }
+        },
+        Check {
+            priority: 3,
+            area: "tempdb",
+            finding: "One tempdb data file",
+            sql: "SELECT N'tempdb', CAST(i.cpu_count AS nvarchar(10)) FROM sys.dm_os_sys_info i WHERE i.cpu_count > 1 AND (SELECT COUNT(*) FROM tempdb.sys.database_files f WHERE f.type = 0) = 1",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "With {cell(row, 1)} processors, a single data file makes tempdb allocation a bottleneck." },
+            fix: no_fix
+        },
+        Check {
+            priority: 4,
+            area: "tempdb",
+            finding: "tempdb data files differ in size",
+            sql: "SELECT N'tempdb' FROM tempdb.sys.database_files f WHERE f.type = 0 HAVING COUNT(DISTINCT f.size) > 1",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "SQL Server fills the largest file most, so the files stop sharing the load." },
+            fix: no_fix
+        },
+        Check {
+            priority: 4,
+            area: "Storage",
+            finding: "Data and log on the same drive",
+            sql: "SELECT DB_NAME(f.database_id), LEFT(f.physical_name, 2) FROM sys.master_files f WHERE f.database_id > 4 GROUP BY f.database_id, LEFT(f.physical_name, 2) HAVING COUNT(DISTINCT f.type) > 1",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "Its data and log files share {cell(row, 1)}, so losing the drive loses both." },
+            fix: no_fix
+        },
+        Check {
+            priority: 4,
+            area: "Database options",
+            finding: "Old compatibility level",
+            sql: "SELECT d.name, CAST(d.compatibility_level AS nvarchar(5)), CAST(m.compatibility_level AS nvarchar(5)) FROM sys.databases d CROSS JOIN sys.databases m WHERE m.name = N'master' AND {{live}} AND d.database_id > 4 AND d.compatibility_level < m.compatibility_level ORDER BY d.name",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "It runs at level {cell(row, 1)} where the server offers {cell(row, 2)}, missing the newer optimizer." },
+            fix: fn(row: core.Cell[]) -> str? { "ALTER DATABASE {database(row)} SET COMPATIBILITY_LEVEL = {cell(row, 2)};" }
+        },
+        Check {
+            priority: 4,
+            area: "Configuration",
+            finding: "Ad hoc plans cached whole",
+            sql: "SELECT c.name FROM sys.configurations c WHERE c.name = N'optimize for ad hoc workloads' AND CAST(c.value_in_use AS int) = 0",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "Plans run once are cached in full; caching a stub until the second run saves plan cache memory." },
+            fix: fn(row: core.Cell[]) -> str? { configure("optimize for ad hoc workloads", 1) }
+        },
+        Check {
+            priority: 4,
+            area: "Configuration",
+            finding: "Dedicated admin connection only from the server",
+            sql: "SELECT c.name FROM sys.configurations c WHERE c.name = N'remote admin connections' AND CAST(c.value_in_use AS int) = 0",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "When the server is too busy to answer, the admin connection is the way in, and it only works on the machine itself." },
+            fix: fn(row: core.Cell[]) -> str? { configure("remote admin connections", 1) }
+        },
+        Check {
+            priority: 4,
+            area: "Storage",
+            finding: "Instant file initialization off",
+            sql: "SELECT s.servicename FROM sys.dm_server_services s WHERE s.instant_file_initialization_enabled = 'N' AND s.servicename LIKE N'SQL Server (%'",
+            object: first,
+            detail: fn(row: core.Cell[]) -> str { "Data files are zeroed as they grow, so growth and restores take longer. Grant the service account Perform volume maintenance tasks." },
+            fix: no_fix
+        }
+    ]
+}
+
+pub fn index_checks() -> Check[] {
+    [
+        Check {
+            priority: 2,
+            area: "Missing indexes",
+            finding: "Missing index",
+            sql: "SELECT {{db}}, OBJECT_SCHEMA_NAME(d.object_id, d.database_id), OBJECT_NAME(d.object_id, d.database_id), d.equality_columns, d.inequality_columns, d.included_columns, CAST(s.user_seeks + s.user_scans AS nvarchar(20)), CAST(CAST(s.avg_user_impact AS decimal(5, 1)) AS nvarchar(10)) FROM sys.dm_db_missing_index_details d JOIN sys.dm_db_missing_index_groups g ON g.index_handle = d.index_handle JOIN sys.dm_db_missing_index_group_stats s ON s.group_handle = g.index_group_handle WHERE d.database_id = DB_ID({{db}}) ORDER BY s.avg_total_user_cost * s.avg_user_impact * (s.user_seeks + s.user_scans) DESC",
+            object: table_name,
+            detail: missing_index_detail,
+            fix: fn(row: core.Cell[]) -> str? { missing_index_fix(row) }
+        },
+        Check {
+            priority: 2,
+            area: "Index health",
+            finding: "Disabled index",
+            sql: "SELECT {{db}}, s.name, o.name, i.name FROM {{scope}}.sys.indexes i JOIN {{scope}}.sys.objects o ON o.object_id = i.object_id JOIN {{scope}}.sys.schemas s ON s.schema_id = o.schema_id WHERE o.is_ms_shipped = 0 AND i.is_disabled = 1 ORDER BY s.name, o.name, i.name",
+            object: table_name,
+            detail: fn(row: core.Cell[]) -> str { "{identifier(cell(row, 3))} is disabled, so no query can use it; a disabled clustered index makes the table unreadable." },
+            fix: fn(row: core.Cell[]) -> str? { "ALTER INDEX {identifier(cell(row, 3))} ON {qualified(row)} REBUILD;" }
+        },
+        Check {
+            priority: 3,
+            area: "Unused indexes",
+            finding: "Unused index",
+            sql: "SELECT {{db}}, s.name, o.name, i.name, CAST(ISNULL(u.user_updates, 0) AS nvarchar(20)), (SELECT CONVERT(nvarchar(16), x.sqlserver_start_time, 120) FROM sys.dm_os_sys_info x) FROM {{scope}}.sys.indexes i JOIN {{scope}}.sys.objects o ON o.object_id = i.object_id JOIN {{scope}}.sys.schemas s ON s.schema_id = o.schema_id LEFT JOIN sys.dm_db_index_usage_stats u ON u.database_id = DB_ID({{db}}) AND u.object_id = i.object_id AND u.index_id = i.index_id WHERE o.is_ms_shipped = 0 AND o.type = 'U' AND i.type = 2 AND i.is_primary_key = 0 AND i.is_unique_constraint = 0 AND i.is_unique = 0 AND i.is_disabled = 0 AND ISNULL(u.user_seeks + u.user_scans + u.user_lookups, 0) = 0 ORDER BY ISNULL(u.user_updates, 0) DESC, s.name, o.name",
+            object: table_name,
+            detail: fn(row: core.Cell[]) -> str { "No query has read {identifier(cell(row, 3))} since the server started at {cell(row, 5)}, yet it was written {cell(row, 4)} times." },
+            fix: fn(row: core.Cell[]) -> str? { "DROP INDEX {identifier(cell(row, 3))} ON {qualified(row)};" }
+        },
+        Check {
+            priority: 3,
+            area: "Heaps",
+            finding: "Table without a clustered index",
+            sql: "SELECT {{db}}, s.name, o.name, CAST(ISNULL((SELECT SUM(p.rows) FROM {{scope}}.sys.partitions p WHERE p.object_id = o.object_id AND p.index_id = 0), 0) AS nvarchar(20)), CAST(ISNULL(f.forwarded_fetch_count, 0) AS nvarchar(20)) FROM {{scope}}.sys.indexes i JOIN {{scope}}.sys.objects o ON o.object_id = i.object_id JOIN {{scope}}.sys.schemas s ON s.schema_id = o.schema_id OUTER APPLY (SELECT SUM(x.forwarded_fetch_count) AS forwarded_fetch_count FROM sys.dm_db_index_operational_stats(DB_ID({{db}}), o.object_id, 0, NULL) x) f WHERE o.is_ms_shipped = 0 AND o.type = 'U' AND i.index_id = 0 ORDER BY ISNULL(f.forwarded_fetch_count, 0) DESC, s.name, o.name",
+            object: table_name,
+            detail: heap_detail,
+            fix: fn(row: core.Cell[]) -> str? { "ALTER TABLE {qualified(row)} REBUILD;" }
+        },
+        Check {
+            priority: 3,
+            area: "Foreign keys",
+            finding: "Foreign key without an index",
+            sql: "SELECT {{db}}, s.name, o.name, f.name, (SELECT STRING_AGG(QUOTENAME(c.name), N', ') WITHIN GROUP (ORDER BY k.constraint_column_id) FROM {{scope}}.sys.foreign_key_columns k JOIN {{scope}}.sys.columns c ON c.object_id = k.parent_object_id AND c.column_id = k.parent_column_id WHERE k.constraint_object_id = f.object_id) FROM {{scope}}.sys.foreign_keys f JOIN {{scope}}.sys.objects o ON o.object_id = f.parent_object_id JOIN {{scope}}.sys.schemas s ON s.schema_id = o.schema_id WHERE o.is_ms_shipped = 0 AND NOT EXISTS (SELECT 1 FROM {{scope}}.sys.indexes i WHERE i.object_id = f.parent_object_id AND i.type IN (1, 2) AND NOT EXISTS ( SELECT 1 FROM {{scope}}.sys.foreign_key_columns k LEFT JOIN {{scope}}.sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.column_id = k.parent_column_id AND ic.key_ordinal = k.constraint_column_id WHERE k.constraint_object_id = f.object_id AND ic.column_id IS NULL)) ORDER BY s.name, o.name, f.name",
+            object: table_name,
+            detail: fn(row: core.Cell[]) -> str { "{identifier(cell(row, 3))} on {cell(row, 4)} has no index starting with those columns, so deletes from the referenced table and joins on it scan." },
+            fix: fn(row: core.Cell[]) -> str? { foreign_key_fix(row) }
+        },
+        Check {
+            priority: 3,
+            area: "Foreign keys",
+            finding: "Untrusted constraint",
+            sql: "SELECT {{db}}, s.name, o.name, c.name, N'foreign key' FROM {{scope}}.sys.foreign_keys c JOIN {{scope}}.sys.objects o ON o.object_id = c.parent_object_id JOIN {{scope}}.sys.schemas s ON s.schema_id = o.schema_id WHERE c.is_not_trusted = 1 AND c.is_disabled = 0 AND o.is_ms_shipped = 0 UNION ALL SELECT {{db}}, s.name, o.name, c.name, N'check' FROM {{scope}}.sys.check_constraints c JOIN {{scope}}.sys.objects o ON o.object_id = c.parent_object_id JOIN {{scope}}.sys.schemas s ON s.schema_id = o.schema_id WHERE c.is_not_trusted = 1 AND c.is_disabled = 0 AND o.is_ms_shipped = 0 ORDER BY 2, 3, 4",
+            object: table_name,
+            detail: fn(row: core.Cell[]) -> str { "The {cell(row, 4)} {identifier(cell(row, 3))} was enabled without checking existing rows, so the optimizer cannot rely on it." },
+            fix: fn(row: core.Cell[]) -> str? { "ALTER TABLE {qualified(row)} WITH CHECK CHECK CONSTRAINT {identifier(cell(row, 3))};" }
+        },
+        Check {
+            priority: 3,
+            area: "Index health",
+            finding: "Hypothetical index",
+            sql: "SELECT {{db}}, s.name, o.name, i.name FROM {{scope}}.sys.indexes i JOIN {{scope}}.sys.objects o ON o.object_id = i.object_id JOIN {{scope}}.sys.schemas s ON s.schema_id = o.schema_id WHERE o.is_ms_shipped = 0 AND i.is_hypothetical = 1 ORDER BY s.name, o.name, i.name",
+            object: table_name,
+            detail: fn(row: core.Cell[]) -> str { "{identifier(cell(row, 3))} was left behind by the tuning advisor and holds no data." },
+            fix: fn(row: core.Cell[]) -> str? { "DROP INDEX {identifier(cell(row, 3))} ON {qualified(row)};" }
+        },
+        Check {
+            priority: 4,
+            area: "Index health",
+            finding: "Many indexes",
+            sql: "SELECT {{db}}, s.name, o.name, CAST(COUNT(*) AS nvarchar(10)) FROM {{scope}}.sys.indexes i JOIN {{scope}}.sys.objects o ON o.object_id = i.object_id JOIN {{scope}}.sys.schemas s ON s.schema_id = o.schema_id WHERE o.is_ms_shipped = 0 AND o.type = 'U' AND i.type = 2 GROUP BY s.name, o.name HAVING COUNT(*) > 10 ORDER BY COUNT(*) DESC",
+            object: table_name,
+            detail: fn(row: core.Cell[]) -> str { "It has {cell(row, 3)} nonclustered indexes, each written on every insert and on updates to its columns." },
+            fix: no_fix
+        }
+    ]
+}
+
+pub fn check_sql(check: Check, scope: str, database_name: str) -> str {
+    let live = text.replace(check.sql, "{{live}}", live_filter)
+    let scoped = text.replace(live, "{{scope}}", scope)
+    text.replace(scoped, "{{db}}", database_name)
+}
+
+pub fn index_keys_query(scope: str, database_name: str) -> str {
+    let scoped = text.replace(index_keys_sql, "{{scope}}", scope)
+    text.replace(scoped, "{{db}}", database_name)
+}
+
+pub fn finding_of(check: Check, row: core.Cell[]) -> Finding {
+    Finding { priority: check.priority, area: check.area, finding: check.finding, object: check.object(row), detail: check.detail(row), fix: check.fix(row) }
+}
+
+pub fn unchecked(check: Check, error: str) -> Finding {
+    Finding { priority: 4, area: "Not checked", finding: check.finding, object: "", detail: error, fix: none }
+}
+
+pub fn findings_of(check: Check, rows: core.Cell[][]) -> Finding[] {
+    var found: Finding[] = []
+    for row in rows {
+        found.push(finding_of(check, row))
+    }
+    found
+}
+
+fn finding_before(left: Finding, right: Finding) -> bool {
+    if left.priority != right.priority {
+        return left.priority < right.priority
+    }
+    if left.area != right.area {
+        return left.area < right.area
+    }
+    left.object < right.object
+}
+
+pub fn sorted_findings(findings: Finding[]) -> Finding[] {
+    var ordered: Finding[] = []
+    for found in findings {
+        ordered.push(found)
+    }
+    slices.sort_stable_by(mut ordered, finding_before)
+    ordered
+}
+
+struct IndexGroup {
+    schema: str
+    name: str
+    rows: core.Cell[][]
+}
+
+fn index_groups(rows: core.Cell[][]) -> IndexGroup[] {
+    var groups: IndexGroup[] = []
+    for row in rows {
+        if flag(row, 5) {
+            continue
+        }
+        var placed = false
+        for position in 0..groups.len {
+            if groups[position].schema == cell(row, 1) && groups[position].name == cell(row, 2) {
+                groups[position].rows.push(row)
+                placed = true
+            }
+        }
+        if !placed {
+            groups.push(IndexGroup { schema: cell(row, 1), name: cell(row, 2), rows: [row] })
+        }
+    }
+    slices.sort_stable_by(mut groups, fn(index_group: IndexGroup, group: IndexGroup) -> bool { index_group.schema < group.schema || (index_group.schema == group.schema && index_group.name < group.name) })
+    groups
+}
+
+fn duplicate_finding(keep: core.Cell[], removed: core.Cell[], object: str) -> Finding {
+    Finding {
+        priority: 2,
+        area: "Duplicate indexes",
+        finding: "Duplicate index",
+        object,
+        detail: "{identifier(cell(removed, 3))} has the same keys as {identifier(cell(keep, 3))} ({cell(keep, 7)}), so every write maintains both.",
+        fix: "DROP INDEX {identifier(cell(removed, 3))} ON {qualified(removed)};"
+    }
+}
+
+fn overlapping_finding(narrow: core.Cell[], wide: core.Cell[], object: str) -> Finding {
+    Finding {
+        priority: 3,
+        area: "Duplicate indexes",
+        finding: "Overlapping index",
+        object,
+        detail: "{identifier(cell(narrow, 3))}'s keys ({cell(narrow, 7)}) begin {identifier(cell(wide, 3))}'s ({cell(wide, 7)}), which can serve the same seeks.",
+        fix: none
+    }
+}
+
+fn pair_finding(kept: core.Cell[], other: core.Cell[], mut dropped: str[]) -> Finding? {
+    let keys = cell(kept, 6)
+    let other_keys = cell(other, 6)
+    let object = table_name(kept)
+    if keys == other_keys {
+        var keep = kept
+        var removed = other
+        if flag(other, 4) {
+            keep = other
+            removed = kept
+        }
+        if flag(removed, 4) || slices.contains(dropped, cell(removed, 3)) {
+            return none
+        }
+        dropped.push(cell(removed, 3))
+        return duplicate_finding(keep, removed, object)
+    }
+    var narrow = other
+    var wide = kept
+    if text.starts_with(other_keys, "{keys},") {
+        narrow = kept
+        wide = other
+    } else if !text.starts_with(keys, "{other_keys},") {
+        return none
+    }
+    if flag(narrow, 4) || cell(narrow, 8) == "1" {
+        return none
+    }
+    overlapping_finding(narrow, wide, object)
+}
+
+pub fn overlapping(rows: core.Cell[][]) -> Finding[] {
+    var findings: Finding[] = []
+    for group in index_groups(rows) {
+        var dropped: str[] = []
+        for position in 0..group.rows.len {
+            for next in position + 1..group.rows.len {
+                let kept = group.rows[position]
+                let other = group.rows[next]
+                let found = pair_finding(kept, other, mut dropped) ?? continue
+                findings.push(found)
+            }
+        }
+    }
+    findings
+}

@@ -1,0 +1,201 @@
+import std/base64
+import std/crypto/ed25519
+import std/io
+import std/testing
+import std/text
+
+const rfc8032_seed = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+const rfc8032_public = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+const rfc8032_signature = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+
+const reference_secret = "nWGxne/9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A="
+const reference_public = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
+const reference_manifest = "{{\n  \"version\": \"0.2.0\",\n  \"channel\": \"stable\",\n  \"file\": \"0.2.0/datum.exe\",\n  \"sha256\": \"9ee21b8d7c7929c647dbf44c8c11b453c6253cf6eec9e3690b839ba63453f75c\",\n  \"size\": 15,\n  \"signature\": \"Tp5pLJQjJAXfyPylK21wq6AJhp5IyoOKLNwyyy+zGx0OsB4oG7ajrpGCZ/FgPSjjn4rj9YCvapxNFOGHyPemAQ==\"\n}}"
+
+fn unhex(encoded: str) -> u8[] {
+    text.decode_hex(encoded) or []
+}
+
+fn empty_content() -> Content {
+    Content { sha256: "", size: 0 }
+}
+
+fn content_of(t: *testing.T, data: str) -> Content {
+    let reader = io.bytes_reader(bytes(data))
+    digest(reader) catch { e => t.unexpected(e, empty_content()) }
+}
+
+fn manifest_of(t: *testing.T, document: str) -> Manifest {
+    let fallback = Manifest { version: "", channel: "", file: "", sha256: "", size: 0, signature: "" }
+    from_json(document) catch { e => t.unexpected(e, fallback) }
+}
+
+fn key_of(t: *testing.T, secret: str) -> SigningKey {
+    let fallback = SigningKey { seed: [] }
+    signing_key(secret) catch { e => t.unexpected(e, fallback) }
+}
+
+fn verdict(m: Manifest, public: str) -> ReleaseError? {
+    verify(m, public) catch { e => return e }
+    none
+}
+
+fn key_failure(secret: str) -> ReleaseError? {
+    signing_key(secret) catch { e => return e }
+    none
+}
+
+fn public_failure(public: str) -> ReleaseError? {
+    verifying_key(public) catch { e => return e }
+    none
+}
+
+fn test_signed_manifests_verify_and_any_change_breaks_them(t: *testing.T) {
+    let pair = generate()
+    let key = key_of(t, pair.secret)
+    let content = content_of(t, "datum.exe bytes")
+    let manifest = signed("0.2.0", "stable", "0.2.0/datum.exe", content, key)
+    t.equal(verdict(manifest, pair.public), none)
+    t.is_true(matches(manifest, content))
+    var altered = manifest
+    altered.sha256 = content_of(t, "something else").sha256
+    t.is_true(verdict(altered, pair.public) != none)
+    let stranger = generate()
+    t.is_true(verdict(manifest, stranger.public) != none)
+}
+
+fn test_versions_compare_as_semver_with_previews_before_releases(t: *testing.T) {
+    let pair = generate()
+    let key = key_of(t, pair.secret)
+    let offered = fn(version: str) -> Manifest { signed(version, "stable", "datum.exe", empty_content(), key) }
+    t.is_true(newer_than(offered("0.2.0"), "0.1.9"))
+    t.is_true(newer_than(offered("0.2.0"), "0.2.0-preview.40"))
+    t.is_false(newer_than(offered("0.2.0-preview.40"), "0.2.0"))
+    t.is_true(newer_than(offered("0.2.0-preview.41"), "0.2.0-preview.40"))
+    t.is_false(newer_than(offered("0.2.0"), "0.2.0"))
+    t.is_false(newer_than(offered("nonsense"), "0.1.0"))
+}
+
+fn test_digests_are_lowercase_hex_with_the_size(t: *testing.T) {
+    let content = content_of(t, "abc")
+    t.equal(content.sha256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    t.equal(content.size, u64(3))
+}
+
+fn test_digests_span_buffer_boundaries(t: *testing.T) {
+    let data = text.repeat("0123456789abcdef", 10000)
+    let content = content_of(t, data)
+    t.equal(content.size, u64(160000))
+    t.equal(content.sha256.len, 64)
+    let empty = content_of(t, "")
+    t.equal(empty.sha256, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    t.equal(empty.size, u64(0))
+}
+
+fn test_versions_with_a_leading_v_or_a_missing_part_are_not_newer(t: *testing.T) {
+    let pair = generate()
+    let key = key_of(t, pair.secret)
+    let offered = fn(version: str) -> Manifest { signed(version, "stable", "datum.exe", empty_content(), key) }
+    t.is_false(newer_than(offered("v0.3.0"), "0.1.0"))
+    t.is_false(newer_than(offered("0.3.0"), "v0.1.0"))
+    t.is_false(newer_than(offered("0.3"), "0.1.0"))
+    t.is_false(newer_than(offered("0.3.0"), ""))
+}
+
+fn test_rfc8032_seed_gives_the_published_public_key(t: *testing.T) {
+    let secret = base64.encode(unhex(rfc8032_seed))
+    let key = key_of(t, secret)
+    let public = public_key(key)
+    t.equal(text.encode_hex(public.bytes), rfc8032_public)
+    t.equal(base64.encode(public.bytes), base64.encode(unhex(rfc8032_public)))
+}
+
+fn test_a_reference_manifest_signed_by_the_rust_crate_verifies(t: *testing.T) {
+    let manifest = manifest_of(t, reference_manifest)
+    t.equal(verdict(manifest, reference_public), none)
+    t.equal(manifest.version, "0.2.0")
+    t.equal(manifest.size, u64(15))
+}
+
+fn test_signing_reproduces_the_rust_crates_manifest_byte_for_byte(t: *testing.T) {
+    let key = key_of(t, reference_secret)
+    let content = content_of(t, "datum.exe bytes")
+    let manifest = signed("0.2.0", "stable", "0.2.0/datum.exe", content, key)
+    t.equal(to_json(manifest), reference_manifest)
+    t.equal(base64.encode(public_key(key).bytes), reference_public)
+}
+
+fn test_a_reference_manifest_with_altered_fields_fails(t: *testing.T) {
+    let manifest = manifest_of(t, reference_manifest)
+    var wrong_channel = manifest
+    wrong_channel.channel = "preview"
+    t.equal(verdict(wrong_channel, reference_public), some(SignatureMismatch))
+    var wrong_size = manifest
+    wrong_size.size = 16
+    t.equal(verdict(wrong_size, reference_public), some(SignatureMismatch))
+    var wrong_file = manifest
+    wrong_file.file = "0.2.0/other.exe"
+    t.equal(verdict(wrong_file, reference_public), some(SignatureMismatch))
+}
+
+fn test_the_rfc8032_signature_verifies_through_the_ed25519_primitive(t: *testing.T) {
+    t.is_true(ed25519.verify(unhex(rfc8032_public), [], unhex(rfc8032_signature)))
+    t.is_false(ed25519.verify(unhex(rfc8032_public), [1], unhex(rfc8032_signature)))
+    t.equal(text.encode_hex(ed25519.sign(unhex(rfc8032_seed), [])), rfc8032_signature)
+}
+
+fn test_unreadable_keys_and_signatures_are_named(t: *testing.T) {
+    t.equal(key_failure("not base64!"), some(SigningKeyUnreadable))
+    t.equal(key_failure(base64.encode(unhex("00"))), some(SigningKeyUnreadable))
+    t.equal(key_failure("  {reference_secret}\n"), none)
+    t.equal(public_failure("not base64!"), some(ReleaseKeyUnreadable))
+    t.equal(public_failure(base64.encode(unhex("00"))), some(ReleaseKeyUnreadable))
+    t.equal(public_failure(" {reference_public}\n"), none)
+    var off_curve: u8[] = []
+    for i in 0..32 {
+        off_curve.push(if i == 0 { 2 } else { 0 })
+    }
+    t.equal(public_failure(base64.encode(off_curve)), some(ReleaseKeyInvalid))
+
+    let manifest = manifest_of(t, reference_manifest)
+    var garbled = manifest
+    garbled.signature = "!!!"
+    t.equal(verdict(garbled, reference_public), some(SignatureUnreadable))
+    var short = manifest
+    short.signature = base64.encode(unhex("00"))
+    t.equal(verdict(short, reference_public), some(SignatureUnreadable))
+    t.equal(verdict(manifest, "!!!"), some(ReleaseKeyUnreadable))
+}
+
+fn test_error_messages_match_the_release_tool(t: *testing.T) {
+    t.equal(describe(SigningKeyUnreadable), "The signing key is not 32 bytes of base64")
+    t.equal(describe(ReleaseKeyUnreadable), "The release key is not 32 bytes of base64")
+    t.equal(describe(ReleaseKeyInvalid), "The release key is not a valid Ed25519 key")
+    t.equal(describe(SignatureUnreadable), "The update's signature is not readable")
+    t.equal(describe(SignatureMismatch), "The update's signature does not match Datum's release key")
+}
+
+fn test_generated_keys_are_32_bytes_of_base64_and_distinct(t: *testing.T) {
+    let first = generate()
+    let second = generate()
+    t.equal(key_failure(first.secret), none)
+    t.equal(public_failure(first.public), none)
+    t.is_true(first.secret != second.secret)
+    t.is_true(first.public != second.public)
+    let key = key_of(t, first.secret)
+    t.equal(base64.encode(public_key(key).bytes), first.public)
+}
+
+fn test_manifests_round_trip_through_json(t: *testing.T) {
+    let key = key_of(t, reference_secret)
+    let content = Content { sha256: "ab", size: 7 }
+    let manifest = signed("1.0.0", "preview", "1.0.0/datum.exe", content, key)
+    let document = to_json(manifest)
+    let again = manifest_of(t, document)
+    t.equal(again, manifest)
+}
+
+fn test_a_manifest_missing_fields_is_not_a_manifest(t: *testing.T) {
+    let rejected = from_json("{{\"version\": \"1\"}}") catch { _ => return }
+    t.fatal("a partial manifest was accepted: {rejected}")
+}

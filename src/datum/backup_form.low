@@ -1,0 +1,430 @@
+import backup
+import std/slices
+import std/text
+import std/time
+import std/time/duration
+import std/ui
+
+pub const backup_dialog_id: str = "backup-dialog"
+pub const backup_settle_milliseconds: i64 = 250
+
+/// Whether the dialog is reading the archive it was pointed at, and why it could not.
+pub enum BackupReading {
+    Idle
+    Busy
+    Failed(reason: str)
+}
+
+/// What looking for a PostgreSQL client program found: where it is and its major version, or why it could not be used.
+pub struct BackupProbe {
+    pub tool: backup.Tool
+    pub version: i64
+    pub path: str
+    pub failure: str?
+}
+
+/// Everything the backup and restore dialog holds: the choices, the page shown, the tools found and the archive read.
+pub struct BackupForm {
+    pub server: str
+    pub choices: backup.Choices
+    pub page: backup.Page = backup.Page.General
+    pub filter: str = ""
+    pub probes: BackupProbe[] = []
+    pub generation: i64 = 0
+    pub reading: BackupReading = BackupReading.Idle
+}
+
+/// The programs the dialog needs: a restore may be a script, which psql runs.
+pub fn backup_wanted(choices: backup.Choices) -> backup.Tool[] {
+    if choices.request.restoring {
+        return [backup.Tool.Restore, backup.Tool.Script]
+    }
+    [backup.tool_of(choices)]
+}
+
+pub fn backup_form_new(server: str, request: backup.Request, documents: str) -> BackupForm {
+    BackupForm { server, choices: backup.new_choices(request, documents) }
+}
+
+/// The reason the program the choices need could not be used, or none while it is found or still being looked for.
+pub fn backup_missing_tool(form: BackupForm) -> str? {
+    let tool = backup.tool_of(form.choices)
+    for probe in form.probes {
+        if probe.tool == tool {
+            return probe.failure
+        }
+    }
+    none
+}
+
+/// The probe of the program the choices need, or none while it is still being looked for.
+pub fn backup_probe_of(form: BackupForm, tool: backup.Tool) -> BackupProbe? {
+    for probe in form.probes {
+        if probe.tool == tool {
+            return some(probe)
+        }
+    }
+    none
+}
+
+/// The plan the choices make, or why they make none yet.
+pub struct BackupPlanned {
+    pub plan: backup.Plan?
+    pub problem: str?
+}
+
+pub fn backup_planned(form: BackupForm) -> BackupPlanned {
+    let made = backup.plan(form.choices) catch {
+        Message(reason) => return BackupPlanned { plan: none, problem: some(reason) }
+    }
+    BackupPlanned { plan: some(made), problem: none }
+}
+
+/// The note under the dialog and whether it is a problem that stops the run.
+pub struct BackupNote {
+    pub text: str
+    pub problem: bool
+}
+
+pub fn backup_note(form: BackupForm) -> BackupNote {
+    match backup_missing_tool(form) {
+        some(reason) => return BackupNote { text: reason, problem: true }
+        none => {}
+    }
+    let planned = backup_planned(form)
+    match planned.problem {
+        some(reason) => return BackupNote { text: reason, problem: true }
+        none => {}
+    }
+    let tool = backup.tool_of(form.choices)
+    let program = backup.tool_program(tool)
+    match backup_probe_of(form, tool) {
+        some(probe) => BackupNote { text: "{program} {probe.version} from {backup_folder_of(probe.path)}", problem: false }
+        none => BackupNote { text: "Looking for {program}…", problem: false }
+    }
+}
+
+fn backup_folder_of(path: str) -> str {
+    let at = text.last_index_byte(path, '\\')
+    if at < 0 {
+        return ""
+    }
+    path[..at]
+}
+
+fn backup_set_value(form: BackupForm, index: i64, value: str) -> BackupForm {
+    var next = form
+    var values: str[] = []
+    for at, held in form.choices.values {
+        values.push(if at == index { value } else { held })
+    }
+    next.choices.values = values
+    next
+}
+
+fn backup_toggled(flags: bool[], index: i64) -> bool[] {
+    var next: bool[] = []
+    for at, held in flags {
+        next.push(if at == index { !held } else { held })
+    }
+    next
+}
+
+pub fn backup_form_value(form: BackupForm, index: i64, value: str) -> BackupForm {
+    backup_set_value(form, index, value)
+}
+
+pub fn backup_form_name(form: BackupForm, name: str) -> BackupForm {
+    var next = form
+    next.choices.name = name
+    next
+}
+
+pub fn backup_form_filter(form: BackupForm, filter: str) -> BackupForm {
+    var next = form
+    next.filter = filter
+    next
+}
+
+pub fn backup_form_page(form: BackupForm, page: backup.Page) -> BackupForm {
+    var next = form
+    next.page = page
+    next
+}
+
+pub fn backup_form_format(form: BackupForm, format: backup.Format) -> BackupForm {
+    var next = form
+    next.choices.format = format
+    backup.rename_for_format(mut next.choices)
+    next
+}
+
+pub fn backup_form_cluster(form: BackupForm, cluster: backup.Cluster) -> BackupForm {
+    var next = form
+    next.choices.cluster = cluster
+    next
+}
+
+pub fn backup_form_compression(form: BackupForm, compression: backup.Compression) -> BackupForm {
+    var next = form
+    next.choices.compression = compression
+    next
+}
+
+pub fn backup_form_content(form: BackupForm, content: backup.Content) -> BackupForm {
+    var next = form
+    next.choices.content = content
+    next
+}
+
+pub fn backup_form_large_objects(form: BackupForm, toggle: backup.Toggle) -> BackupForm {
+    var next = form
+    next.choices.large_objects = toggle
+    next
+}
+
+pub fn backup_form_statistics(form: BackupForm, toggle: backup.Toggle) -> BackupForm {
+    var next = form
+    next.choices.statistics = toggle
+    next
+}
+
+pub fn backup_form_section(form: BackupForm, index: i64) -> BackupForm {
+    var next = form
+    next.choices.sections = backup_toggled(form.choices.sections, index)
+    next
+}
+
+pub fn backup_form_switch(form: BackupForm, index: i64) -> BackupForm {
+    var next = form
+    next.choices.switches = backup_toggled(form.choices.switches, index)
+    next
+}
+
+pub fn backup_form_children(form: BackupForm) -> BackupForm {
+    var next = form
+    next.choices.children = !form.choices.children
+    next
+}
+
+fn backup_named_after(form: BackupForm) -> BackupForm {
+    var next = form
+    if !backup.is_server(form.choices.request.target) || text.trim(form.choices.name).len > 0 {
+        return next
+    }
+    let contents = form.choices.contents ?? return next
+    let database = contents.database ?? return next
+    next.choices.name = database
+    next
+}
+
+pub fn backup_form_creation(form: BackupForm, creation: backup.Creation) -> BackupForm {
+    var next = form
+    next.choices.creation = creation
+    backup_named_after(next)
+}
+
+fn backup_entries_set(form: BackupForm, chosen: fn(backup.Entry, i64) -> bool) -> BackupForm {
+    var next = form
+    let contents = form.choices.contents ?? return next
+    var entries: backup.Entry[] = []
+    for index, entry in contents.entries {
+        entries.push(backup.Entry { line: entry.line, shown: entry.shown, on: chosen(entry, index) })
+    }
+    var changed = contents
+    changed.entries = entries
+    next.choices.contents = some(changed)
+    next
+}
+
+pub fn backup_form_entry(form: BackupForm, index: i64) -> BackupForm {
+    backup_entries_set(form, fn(entry: backup.Entry, at: i64) -> bool { if at == index { !entry.on } else { entry.on } })
+}
+
+/// The positions of the entries whose text holds the filter, ignoring case.
+pub fn backup_entries_shown(form: BackupForm) -> i64[] {
+    var shown: i64[] = []
+    let contents = form.choices.contents ?? return shown
+    let filter = text.lower(text.trim(form.filter))
+    for index, entry in contents.entries {
+        if filter.len == 0 || text.contains(text.lower(entry.shown), filter) {
+            shown.push(index)
+        }
+    }
+    shown
+}
+
+/// Switches every entry the filter shows on or off and leaves the others as they are.
+pub fn backup_form_shown_chosen(form: BackupForm, on: bool) -> BackupForm {
+    let shown = backup_entries_shown(form)
+    backup_entries_set(form, fn(entry: backup.Entry, at: i64) -> bool { if slices.contains(shown, at) { on } else { entry.on } })
+}
+
+fn backup_form_probed(form: BackupForm, found: BackupProbe[]) -> BackupForm {
+    var next = form
+    var versions: backup.ToolVersion[] = []
+    for probe in found {
+        match probe.failure {
+            some(_) => {}
+            none => versions.push(backup.ToolVersion { tool: probe.tool, version: probe.version })
+        }
+    }
+    next.probes = found
+    next.choices.versions = versions
+    next
+}
+
+fn backup_probe_run(tools: JobTools, directory: str, tool: backup.Tool) -> BackupProbe {
+    let program = backup.tool_program(tool)
+    let found = tools.locate(directory, program)
+    match found.failure {
+        some(reason) => return BackupProbe { tool, version: 0, path: "", failure: some(reason) }
+        none => {}
+    }
+    let version = tools.version(found.path)
+    BackupProbe { tool, version: version.major, path: found.path, failure: version.failure }
+}
+
+fn backup_probe_job(post: ui.Handle, form: ui.Signal[BackupForm], tools: JobTools, directory: str, wanted: backup.Tool[]) {
+    var found: BackupProbe[] = []
+    for tool in wanted {
+        found.push(backup_probe_run(tools, directory, tool))
+    }
+    ui.post(post, fn() { ui.set(form, backup_form_probed(ui.get(form), found)) })
+}
+
+/// Looks for the programs the dialog needs on a thread of its own and records where they are and which version they are.
+pub fn backup_probe_started(state: ui.Signal[Shell], form: ui.Signal[BackupForm]) {
+    let shell = ui.get(state)
+    let post = shell.host.post ?? return
+    let wanted = backup_wanted(ui.get(form).choices)
+    spawn backup_probe_job(post, form, shell.jobs.tools, shell.host.directory, wanted)
+}
+
+/// What reading an archive found.
+pub struct BackupRead {
+    pub archive: backup.Archive
+    pub contents: backup.Contents?
+    pub failure: str?
+}
+
+fn backup_read_of(tools: JobTools, directory: str, file: str) -> BackupRead {
+    let archive = backup.detect(file)
+    if !backup.archive_listed(archive) {
+        return BackupRead { archive, contents: none, failure: none }
+    }
+    let found = tools.locate(directory, backup.tool_program(backup.Tool.Restore))
+    match found.failure {
+        some(reason) => return BackupRead { archive, contents: none, failure: some(reason) }
+        none => {}
+    }
+    let listing = tools.list(found.path, file)
+    match listing.failure {
+        some(reason) => return BackupRead { archive, contents: none, failure: some(reason) }
+        none => {}
+    }
+    BackupRead { archive, contents: some(backup.parse_contents(listing.text)), failure: none }
+}
+
+fn backup_form_read(form: BackupForm, read: BackupRead) -> BackupForm {
+    var next = form
+    next.choices.archive = read.archive
+    next.choices.contents = read.contents
+    next.reading = match read.failure {
+        some(reason) => BackupReading.Failed(reason)
+        none => BackupReading.Idle
+    }
+    backup_named_after(next)
+}
+
+fn backup_read_job(post: ui.Handle, form: ui.Signal[BackupForm], tools: JobTools, directory: str, generation: i64, file: str) {
+    let read = backup_read_of(tools, directory, file)
+    ui.post(post, fn() {
+        let held = ui.get(form)
+        if held.generation == generation {
+            ui.set(form, backup_form_read(held, read))
+        }
+    })
+}
+
+fn backup_settled_job(post: ui.Handle, form: ui.Signal[BackupForm], tools: JobTools, directory: str, generation: i64, file: str) {
+    time.sleep_for(duration.milliseconds(backup_settle_milliseconds))
+    ui.post(post, fn() {
+        if ui.get(form).generation == generation {
+            spawn backup_read_job(post, form, tools, directory, generation, file)
+        }
+    })
+}
+
+/// Records the file the dialog points at. A restore reads the archive once the name has stopped changing for a moment.
+pub fn backup_file_edited(state: ui.Signal[Shell], form: ui.Signal[BackupForm], file: str) {
+    let held = ui.get(form)
+    if file == held.choices.file {
+        return
+    }
+    var next = held
+    next.choices.file = file
+    if !held.choices.request.restoring {
+        ui.set(form, next)
+        return
+    }
+    next.generation = held.generation + 1
+    next.reading = BackupReading.Busy
+    ui.set(form, next)
+    let shell = ui.get(state)
+    let post = shell.host.post ?? return
+    spawn backup_settled_job(post, form, shell.jobs.tools, shell.host.directory, next.generation, file)
+}
+
+/// Whether the dialog asks for a database name.
+pub fn backup_asks_name(form: BackupForm) -> bool {
+    let tool = backup.tool_of(form.choices)
+    tool == backup.Tool.Script || form.choices.creation == backup.Creation.Named
+}
+
+/// Whether the file creates a database the restore into the server can name.
+pub fn backup_creates_database(form: BackupForm) -> bool {
+    if !backup.is_server(form.choices.request.target) {
+        return false
+    }
+    match form.choices.archive {
+        Script(cluster, creates) => !cluster && !creates
+        Custom => true
+        Directory => true
+        Tar => true
+        _ => false
+    }
+}
+
+pub fn backup_form_reading(form: BackupForm) -> bool {
+    match form.reading {
+        Busy => true
+        _ => false
+    }
+}
+
+pub fn backup_form_failed(form: BackupForm) -> str? {
+    match form.reading {
+        Failed(reason) => some(reason)
+        _ => none
+    }
+}
+
+/// How many entries the archive holds, for the dialog's count.
+pub fn backup_entries_total(form: BackupForm) -> i64 {
+    let contents = form.choices.contents ?? return 0
+    contents.entries.len
+}
+
+pub fn backup_entries_chosen(form: BackupForm) -> i64 {
+    let contents = form.choices.contents ?? return 0
+    backup.contents_chosen(contents)
+}
+
+pub fn backup_command_shown(form: BackupForm) -> str {
+    let planned = backup_planned(form)
+    match planned.plan {
+        some(plan) => backup.preview(plan)
+        none => "-- The command appears once the choices are complete"
+    }
+}

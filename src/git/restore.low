@@ -1,0 +1,108 @@
+import std/file
+import std/process
+
+/// What the working tree holds after a commit's change to a file is undone: how many places later edits overlapped it, each left between conflict markers.
+pub struct Reverted {
+    pub conflicts: i64 = 0
+}
+
+fn version(repository: Repository, spec: str) -> u8[] ! GitError {
+    let content = run(repository, ["cat-file", "--filters", spec], [])?
+    if binary(content) {
+        fail Binary(spec)
+    }
+    content
+}
+
+fn working(location: str) -> u8[] ! GitError {
+    if !file.exists(location) {
+        return []
+    }
+    let content = file.read_file(location) catch { error => fail Failed("{location} could not be read: {io_reason(error)}") }
+    if binary(content) {
+        fail Binary(location)
+    }
+    content
+}
+
+fn written(location: str, content: u8[]) ! GitError {
+    let parent = parent_of(location) ?? location
+    file.mkdir_all(parent) catch { error => fail Failed("{parent} could not be created: {io_reason(error)}") }
+    file.write_file(location, content) catch { error => fail Failed("{location} could not be written: {io_reason(error)}") }
+}
+
+fn removed(location: str) ! GitError {
+    if file.exists(location) {
+        file.remove(location) catch { error => fail NotDeleted(location, io_reason(error)) }
+    }
+}
+
+fn staged_in(folder: str, name: str, content: u8[]) -> str ! GitError {
+    let location = file.child_path(folder, name)
+    written(location, content)?
+    location
+}
+
+fn merged_in(repository: Repository, folder: str, labels: str[], ours: u8[], base: u8[], theirs: u8[]) -> process.Output ! GitError {
+    var args = ["merge-file", "--stdout"]
+    for label in labels {
+        args.push("-L")
+        args.push(label)
+    }
+    args.push(staged_in(folder, "working", ours)?)
+    args.push(staged_in(folder, "base", base)?)
+    args.push(staged_in(folder, "theirs", theirs)?)
+    execute(repository.root, args, [])?
+}
+
+fn merged(repository: Repository, labels: str[], ours: u8[], base: u8[], theirs: u8[]) -> process.Output ! GitError {
+    let folder = file.temp_dir("datum-revert") catch { error => fail Failed("No folder to merge in: {io_reason(error)}") }
+    defer file.remove_all(folder) or {}
+    merged_in(repository, folder, labels, ours, base, theirs)?
+}
+
+fn conflicts_of(output: process.Output) -> i64 ! GitError {
+    match output.status {
+        Exited(code) => {
+            if code < 128 {
+                return i64(code)
+            }
+        }
+        _ => {}
+    }
+    fail Failed(failure_text(output))
+}
+
+/// Undoes what `commit` did to `changed`, keeping edits made to the file since: the working copy is merged with the file before the commit, the commit's own version standing as their common ancestor. A file the commit added is deleted when nothing has touched it since, a deleted one comes back, and a renamed one moves back to its old name.
+pub fn revert_file(repository: Repository, commit: Commit, changed: CommitFile) -> Reverted ! GitError {
+    let created = commit.parents.len == 0 || changed.status == Status.Added || changed.status == Status.Copied
+    let renamed = changed.status == Status.Renamed
+    let earlier = if renamed { changed.original ?? changed.path } else { changed.path }
+    let before = if created { [] } else { version(repository, "{commit.parents[0]}:{earlier}")? }
+    let after = if changed.status == Status.Deleted { [] } else { version(repository, "{commit.id}:{changed.path}")? }
+    let location = file_path(repository, changed.path)
+    let target = file_path(repository, earlier)
+    if !created && changed.status != Status.Deleted && !file.exists(location) {
+        fail Failed("{changed.path} is not in the working tree, so there is no change to revert")
+    }
+    if renamed && file.exists(target) {
+        fail Failed("{earlier} already exists, so {changed.path} cannot move back to it")
+    }
+    let labels = ["working tree", short_id(commit.id), if created { "absent" } else { short_id(commit.parents[0]) }]
+    let output = merged(repository, labels, working(location)?, after, before)?
+    let conflicts = conflicts_of(output)?
+    if created && conflicts == 0 && output.stdout.len == 0 {
+        removed(location)?
+        return Reverted {}
+    }
+    written(target, output.stdout)?
+    if renamed {
+        removed(location)?
+    }
+    Reverted { conflicts }
+}
+
+/// Overwrites the working copy of `relative` with its content at `revision`.
+pub fn restore_file(repository: Repository, revision: str, relative: str) ! GitError {
+    run_paths(repository, ["restore", "--source={revision}", "--worktree"], [relative])?
+}

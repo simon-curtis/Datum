@@ -1,0 +1,96 @@
+import core
+import std/testing
+import std/text
+import std/time/duration
+
+fn table_of(rows: core.Cell[][]) -> core.Table {
+    core.Table { columns: [], rows, truncated: false }
+}
+
+fn empty_answer(sql: str) -> core.Answer[core.Table] {
+    core.answered(table_of([]))
+}
+
+fn test_a_check_the_server_cannot_run_becomes_a_finding_and_the_rest_are_sorted_most_urgent_first(t: *testing.T) {
+    let backup = check_of(t, health_checks(), "No recent full backup")
+    let memory = check_of(t, health_checks(), "Max server memory not set")
+    let backup_sql = check_sql(backup, "", "")
+    let memory_sql = check_sql(memory, "", "")
+    let ask = fn(sql: str) -> core.Answer[core.Table] {
+        match sql {
+            (backup_sql) => core.answered(table_of([row_of(["Shop", ""]), row_of(["Alpha", ""])]))
+            (memory_sql) => core.unanswered_by[core.Table]("permission denied")
+            _ => empty_answer(sql)
+        }
+    }
+    let ran = health_check(ask)
+    let found = ran.value ?? []
+    t.equal(found.len, 3)
+    t.equal(found[0].object, "Alpha")
+    t.equal(found[1].object, "Shop")
+    t.equal(found[2].area, "Not checked")
+    t.equal(found[2].detail, "permission denied")
+}
+
+fn test_a_server_that_stops_answering_ends_the_health_check_with_its_failure(t: *testing.T) {
+    var asked = 0
+    let ask = fn(sql: str) -> core.Answer[core.Table] {
+        asked += 1
+        core.unanswered_by[core.Table](core.unanswered(duration.seconds(5)))
+    }
+    let ran = health_check(ask)
+    t.is_none(ran.value)
+    t.is_true(core.is_unanswered(ran.failure ?? ""))
+    t.equal(asked, 1)
+}
+
+fn test_the_index_review_scopes_every_check_to_its_database_and_adds_the_overlaps_the_keys_show(t: *testing.T) {
+    var scoped = 0
+    let ask = fn(sql: str) -> core.Answer[core.Table] {
+        if text.contains(sql, "FROM [Sales].sys.") {
+            scoped += 1
+        }
+        if sql == index_keys_query("[Sales]", "N'Sales'") {
+            return core.answered(table_of([
+                row_of(["Sales", "dbo", "Orders", "PK_Orders", "1", "0", "1", "[Id]", "1"]),
+                row_of(["Sales", "dbo", "Orders", "IX_Id", "0", "0", "1", "[Id]", "2"])
+            ]))
+        }
+        empty_answer(sql)
+    }
+    let found = index_review("Sales", ask).value ?? []
+    t.equal(found.len, 1)
+    t.equal(found[0].finding, "Duplicate index")
+    t.is_true(scoped >= index_checks().len)
+}
+
+fn test_an_index_review_whose_keys_cannot_be_read_fails_instead_of_passing_clean(t: *testing.T) {
+    let ask = fn(sql: str) -> core.Answer[core.Table] {
+        if sql == index_keys_query("[Sales]", "N'Sales'") {
+            return core.unanswered_by[core.Table]("login failed")
+        }
+        empty_answer(sql)
+    }
+    let ran = index_review("Sales", ask)
+    t.is_none(ran.value)
+    t.equal(ran.failure ?? "", "login failed")
+}
+
+fn test_the_deadlock_page_reads_the_events_of_the_system_health_session(t: *testing.T) {
+    var asked = ""
+    let ask = fn(sql: str) -> core.Answer[core.Table] {
+        asked = sql
+        core.answered(table_of([]))
+    }
+    let read = deadlocks_read(ask)
+    t.equal(asked, deadlocks_query)
+    let table = read.value ?? table_of([])
+    t.equal(table.columns.len, deadlock_columns().len)
+    t.equal(table.rows.len, 0)
+}
+
+fn test_a_sample_the_server_cannot_give_fails_instead_of_reading_as_zero(t: *testing.T) {
+    let failing = fn(sql: str) -> core.Answer[core.Table] { core.unanswered_by[core.Table]("down") }
+    t.equal(sample_taken(failing).failure ?? "", "down")
+    t.is_some(sample_taken(empty_answer).value)
+}

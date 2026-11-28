@@ -1,0 +1,225 @@
+import complete
+import islands = std/ui/islands
+import rope
+import std/text
+import std/ui
+
+pub const completion_refreshed_notice: str = "Reading the catalog again for completion"
+const completion_word_chars: i64 = 1024
+const completion_statement_chars: i64 = 8000
+const completion_least_typed: i64 = 2
+
+struct CompletionWord {
+    word: complete.Word
+    start: i64
+}
+
+fn completion_word_at(tab: Tab, caret: i64) -> CompletionWord {
+    let from = if caret > completion_word_chars { caret - completion_word_chars } else { 0 }
+    let span = rope.slice(tab.text, from, caret)
+    let before = rope.slice_to_string(span)
+    let word = complete.word_in(before)
+    CompletionWord { word, start: caret - text.char_count(word.prefix) }
+}
+
+fn completion_statement(tab: Tab, start: i64) -> str {
+    let total = rope.len_chars(tab.text)
+    let from = if start > completion_statement_chars { start - completion_statement_chars } else { 0 }
+    let to = if start + completion_statement_chars < total { start + completion_statement_chars } else { total }
+    let span = rope.slice(tab.text, from, to)
+    let body = rope.slice_to_string(span)
+    let word_byte = rope.char_to_byte(tab.text, start)
+    let from_byte = rope.char_to_byte(tab.text, from)
+    let at = word_byte - from_byte
+    complete.statement_around(body, at)
+}
+
+fn completion_kept_row(held: CompletionPopup?, tab: Tab, start: i64, count: i64) -> i64 {
+    let previous = held ?? return 0
+    if previous.tab != tab.id || previous.start != start {
+        return 0
+    }
+    let last = if count > 0 { count - 1 } else { 0 }
+    if previous.selected > last { last } else { previous.selected }
+}
+
+/// Returns the open list of `tab` while the text and the caret are as it was made for, and none once either has moved. A press on a row moves focus before it chooses the row, so focus is not asked here; the list is drawn only while the editor has focus, and is closed when a frame finds it has not.
+pub fn completion_live(shell: Shell, tab: Tab) -> CompletionPopup? {
+    let popup = shell.completion.popup ?? return none
+    if popup.tab != tab.id || popup.revision != tab.revision || popup.key != completion_target_key(tab) {
+        return none
+    }
+    let cx = shell.host.context ?? return none
+    let field = editor_key(tab.id)
+    let area = ui.text_area_selection(cx, field)
+    let chosen = tab_offsets_of(tab, area)
+    if chosen.anchor != popup.caret || chosen.head != popup.caret {
+        return none
+    }
+    some(popup)
+}
+
+/// Closes the list and forgets the word waiting for names.
+pub fn completion_closed(state: ui.Signal[Shell]) {
+    let held = ui.get(state).completion
+    if held.popup == none && held.wanted == none {
+        return
+    }
+    ui.update(state, completion_closed_in)
+}
+
+/// Returns the handler that closes the list when the text is pressed, which moves the caret.
+pub fn completion_pointer_closed(state: ui.Signal[Shell]) -> fn(ui.MouseDownEvent) {
+    fn(event: ui.MouseDownEvent) { completion_closed(state) }
+}
+
+/// Lists what the word at the caret of the active tab may be. A list opens for a word of two characters or more, or behind a dot, and `explicit` opens it for any word and shows it when nothing matches. A word that matches nothing is remembered, so that the list opens when the catalog answers.
+pub fn completion_suggest(state: ui.Signal[Shell], explicit: bool) {
+    let site = editor_site(state) ?? return
+    completion_names_loaded(state, site.tab)
+    let caret = site_selection(site).head
+    let at = completion_word_at(site.tab, caret)
+    let word = at.word
+    if !explicit && word.qualifier.len == 0 && text.char_count(word.prefix) < completion_least_typed {
+        completion_closed(state)
+        return
+    }
+    completion_scan(state, site.tab, caret)
+    let shell = ui.get(state)
+    let statement = completion_statement(site.tab, at.start)
+    let known = completion_known(shell, site.tab)
+    let found = complete.candidates(known, word, statement)
+    completion_wants_sent(state, site.tab, found.wants)
+    let items = complete.filter(found.items, word.prefix)
+    if items.len == 0 && !explicit {
+        let wanted = CompletionWanted { tab: site.tab.id, start: at.start }
+        ui.update(state, fn(current: Shell) -> Shell { completion_listed_in(current, none, some(wanted)) })
+        return
+    }
+    let selected = completion_kept_row(shell.completion.popup, site.tab, at.start, items.len)
+    let popup = CompletionPopup { tab: site.tab.id, key: completion_target_key(site.tab), start: at.start, caret, revision: site.tab.revision, items, selected }
+    ui.update(state, fn(current: Shell) -> Shell { completion_listed_in(current, some(popup), none) })
+}
+
+/// Lists again what the open list or the word waiting for names asked for, once what it was waiting for has arrived.
+pub fn completion_refreshed(state: ui.Signal[Shell]) {
+    let site = editor_site(state) ?? return
+    let shell = ui.get(state)
+    if completion_live(shell, site.tab) != none {
+        completion_suggest(state, true)
+        return
+    }
+    let wanted = shell.completion.wanted ?? return
+    let caret = site_selection(site).head
+    let at = completion_word_at(site.tab, caret)
+    if wanted.tab == site.tab.id && wanted.start == at.start {
+        completion_suggest(state, false)
+    }
+}
+
+/// Follows an answer that arrived for the catalog, a session or a script.
+pub fn completion_answered(state: ui.Signal[Shell]) {
+    star_retried(state)
+    completion_refreshed(state)
+}
+
+/// Ctrl+Shift+R. Forgets what the catalog told completion about the connection and database of the active query, reads the objects again, and lists again when a list is open.
+pub fn completion_cache_refreshed(state: ui.Signal[Shell]) {
+    let site = editor_site(state) ?? return
+    let target = site.tab.target ?? return
+    let key = completion_key(target)
+    ui.update(state, fn(shell: Shell) -> Shell { completion_cache_cleared_in(shell, key, site.tab.id) })
+    completion_names_loaded(state, site.tab)
+    completion_refreshed(state)
+    noticed(state, completion_refreshed_notice)
+}
+
+/// Opens the list for the word at the caret even when it is empty.
+pub fn completion_requested(state: ui.Signal[Shell]) {
+    completion_suggest(state, true)
+}
+
+fn completion_edit_settled(state: ui.Signal[Shell], id: i64, revision: u64, typed: str, was_live: bool) {
+    let tab = tabs_active(ui.get(state).tabs) ?? return
+    if tab.id != id || tab.revision != revision {
+        return
+    }
+    if complete.continues_word(typed) {
+        completion_suggest(state, false)
+        return
+    }
+    if typed.len > 0 {
+        completion_closed(state)
+        return
+    }
+    if was_live {
+        completion_suggest(state, false)
+    }
+}
+
+/// Returns whether the list of tab `id` is showing, for asking before the tab is edited.
+pub fn completion_showing(state: ui.Signal[Shell], id: i64) -> bool {
+    let shell = ui.get(state)
+    let tab = tabs_find(shell.tabs, id) ?? return false
+    completion_live(shell, tab) != none
+}
+
+/// Follows an edit the text area made to tab `id`, once the area has placed its caret: text made of word characters and dots lists again, any other text closes the list, and an erasure lists again when the list was `was_live` before it.
+pub fn completion_typed(state: ui.Signal[Shell], id: i64, edit: ui.TextEdit, was_live: bool) {
+    let shell = ui.get(state)
+    let post = shell.host.post ?? return
+    let tab = tabs_find(shell.tabs, id) ?? return
+    let revision = tab.revision
+    let typed = edit.text
+    ui.post(post, fn() { completion_edit_settled(state, id, revision, typed, was_live) })
+}
+
+fn completion_row_stepped(popup: CompletionPopup, rows: i64) -> i64 {
+    let moved = popup.selected + rows
+    let last = popup.items.len - 1
+    if moved > last {
+        return if last > 0 { last } else { 0 }
+    }
+    if moved < 0 { 0 } else { moved }
+}
+
+/// Moves the chosen row of the list showing by `rows`, stopping at either end, and returns whether a list was showing to move.
+pub fn completion_stepped(state: ui.Signal[Shell], rows: i64) -> bool {
+    let shell = ui.get(state)
+    let tab = tabs_active(shell.tabs) ?? return false
+    let popup = completion_live(shell, tab) ?? return false
+    let next = completion_row_stepped(popup, rows)
+    ui.update(state, fn(current: Shell) -> Shell { completion_selected_in(current, next) })
+    let cx = shell.host.context ?? return true
+    let list = completion_list(shell, tab)
+    islands.completion_scrolled(cx, list, popup.items.len, next)
+    true
+}
+
+/// Replaces the word the list showing was made for with row `index`, or with the chosen row when there is none, and returns whether a list was showing. A list left behind by a caret that moved is dropped and does not count.
+pub fn completion_accepted(state: ui.Signal[Shell], index: i64?) -> bool {
+    let site = editor_site(state) ?? return false
+    let shell = ui.get(state)
+    let popup = completion_live(shell, site.tab)
+    completion_closed(state)
+    let shown = popup ?? return false
+    let row = index ?? shown.selected
+    if row < 0 || row >= shown.items.len {
+        return true
+    }
+    let dialect = tab_dialect(site.tab)
+    let chosen = shown.items[row]
+    let inserted = complete.item_insertion(chosen, dialect)
+    let caret = shown.start + text.char_count(inserted)
+    site_spliced(state, site, shown.start, shown.caret, inserted, caret)
+    true
+}
+
+/// Closes the list showing and returns whether one was.
+pub fn completion_dismissed(state: ui.Signal[Shell]) -> bool {
+    let shell = ui.get(state)
+    let tab = tabs_active(shell.tabs) ?? return false
+    let shown = completion_live(shell, tab) != none
+    completion_closed(state)
+    shown
+}

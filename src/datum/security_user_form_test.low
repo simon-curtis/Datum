@@ -1,0 +1,232 @@
+import core
+import mssql
+import std/testing
+import std/ui
+
+fn sec_user_tables(authentication: str, orphaned: str) -> core.Table[] {
+    [
+        sec_rows([["app", "S", authentication, "dbo", "app", orphaned]]),
+        sec_rows([["db_datareader"]]),
+        sec_rows([["app", "S", "0"], ["other", "S", "0"]]),
+        sec_rows([["dbo", "dbo"], ["sales", "app"]]),
+        sec_rows([["db_datareader"], ["db_datawriter"]]),
+        sec_rows([["0"]])
+    ]
+}
+
+fn sec_new_user_tables(containment: str) -> core.Table[] {
+    [
+        sec_rows([["app", "S", "0"], ["other", "S", "0"]]),
+        sec_rows([["dbo", "dbo"], ["sales", "app"]]),
+        sec_rows([["db_datareader"], ["db_datawriter"]]),
+        sec_rows([[containment]])
+    ]
+}
+
+fn sec_user_model() -> SecurityUserModel {
+    security_user_model(false, "Harbour", sec_user_tables("1", "0")) ?? panic("no user model")
+}
+
+fn sec_new_user_model(containment: str) -> SecurityUserModel {
+    security_user_model(true, "Harbour", sec_new_user_tables(containment)) ?? panic("no user model")
+}
+
+fn sec_user_kind(authentication: str) -> mssql.UserKind {
+    let model = security_user_model(false, "Harbour", sec_user_tables(authentication, "0")) ?? panic("no user model")
+    model.original.kind
+}
+
+fn test_security_user_the_model_reads_the_kind_login_schemas_roles_and_whether_the_login_is_missing(t: *testing.T) {
+    let model = sec_user_model()
+    t.is_true(model.original.kind == mssql.UserKind.ForLogin)
+    t.equal(model.original.login, "app")
+    t.equal(model.original.default_schema, "dbo")
+    t.equal_slice(model.original.owned_schemas, ["sales"])
+    t.equal_slice(model.original.roles, ["db_datareader"])
+    t.is_false(model.orphaned)
+    t.is_false(model.contained)
+    t.equal_slice(model.logins, ["app", "other"])
+    t.equal_slice(model.schemas, ["dbo", "sales"])
+    t.equal_slice(model.roles, ["db_datareader", "db_datawriter"])
+    let orphan = security_user_model(false, "Harbour", sec_user_tables("1", "1")) ?? panic("no user model")
+    t.is_true(orphan.orphaned)
+}
+
+fn test_security_user_the_authentication_type_decides_the_kind_and_a_contained_database_is_read_from_its_containment(t: *testing.T) {
+    t.is_true(sec_user_kind("0") == mssql.UserKind.WithoutLogin)
+    t.is_true(sec_user_kind("1") == mssql.UserKind.ForLogin)
+    t.is_true(sec_user_kind("2") == mssql.UserKind.WithPassword)
+    t.is_true(sec_user_kind("3") == mssql.UserKind.Windows)
+    t.is_true(sec_new_user_model("1").contained)
+    t.is_false(sec_new_user_model("0").contained)
+    var tables = sec_user_tables("1", "0")
+    tables[0] = sec_rows([])
+    t.is_true(security_user_model(false, "Harbour", tables) == none)
+}
+
+fn test_security_user_a_new_user_for_a_login_takes_the_login_name_and_needs_a_login_that_exists(t: *testing.T) {
+    let model = sec_new_user_model("0")
+    var values = security_user_values(model)
+    t.equal(security_user_plan(model, values).problem ?? "", "The user needs a name")
+    values.login = " app "
+    t.equal(security_user_spec(model, values).name, "app")
+    t.equal_slice(sec_step_runs(security_user_plan(model, values).steps), ["EXEC [Harbour].sys.sp_executesql N'CREATE USER [app] FOR LOGIN [app]'"])
+    t.is_true(security_user_plan(model, values).problem == none)
+    values.login = "ghost"
+    t.equal(security_user_plan(model, values).problem ?? "", "There is no login called ghost")
+    values.name = "svc"
+    values.kind = mssql.UserKind.WithoutLogin
+    t.is_true(security_user_plan(model, values).problem == none)
+    t.equal_slice(sec_step_runs(security_user_plan(model, values).steps), ["EXEC [Harbour].sys.sp_executesql N'CREATE USER [svc] WITHOUT LOGIN'"])
+}
+
+fn test_security_user_a_default_schema_that_is_not_there_is_refused_and_a_kept_one_is_not_checked(t: *testing.T) {
+    let model = sec_new_user_model("0")
+    var values = security_user_values(model)
+    values.login = "app"
+    values.schema = "nowhere"
+    t.equal(security_user_plan(model, values).problem ?? "", "There is no schema called nowhere")
+    var tables = sec_user_tables("1", "0")
+    tables[0] = sec_rows([["app", "S", "1", "gone", "app", "0"]])
+    let kept = security_user_model(false, "Harbour", tables) ?? panic("no user model")
+    let plan = security_user_plan(kept, security_user_values(kept))
+    t.is_true(plan.problem == none)
+    t.equal(plan.steps.len, 0)
+}
+
+fn test_security_user_an_existing_user_plan_changes_schema_ownership_and_roles_and_cannot_be_renamed(t: *testing.T) {
+    let model = sec_user_model()
+    var values = security_user_values(model)
+    t.equal(security_user_plan(model, values).steps.len, 0)
+    values.name = "renamed"
+    values.schema = "sales"
+    values.owned = [true, false]
+    values.roles = [false, true]
+    t.equal(security_user_spec(model, values).name, "app")
+    t.equal_slice(sec_step_runs(security_user_plan(model, values).steps), [
+        "EXEC [Harbour].sys.sp_executesql N'ALTER USER [app] WITH DEFAULT_SCHEMA = [sales]'",
+        "EXEC [Harbour].sys.sp_executesql N'ALTER AUTHORIZATION ON SCHEMA::[sales] TO [dbo]'",
+        "EXEC [Harbour].sys.sp_executesql N'ALTER AUTHORIZATION ON SCHEMA::[dbo] TO [app]'",
+        "EXEC [Harbour].sys.sp_executesql N'ALTER ROLE [db_datareader] DROP MEMBER [app]'",
+        "EXEC [Harbour].sys.sp_executesql N'ALTER ROLE [db_datawriter] ADD MEMBER [app]'"
+    ])
+}
+
+fn test_security_user_the_built_in_users_and_the_owners_of_schemas_are_refused_a_drop_with_the_reason(t: *testing.T) {
+    for name in ["dbo", "guest", "sys", "INFORMATION_SCHEMA"] {
+        t.equal(security_user_drop_refusal(name, []) ?? "", "{name} is built in and cannot be dropped")
+    }
+    t.equal(security_user_drop_refusal("app", ["sales", "ops"]) ?? "", "app owns the schemas sales, ops. Hand them to another user in its properties first")
+    t.is_none(security_user_drop_refusal("app", []))
+}
+
+fn test_security_user_a_map_waits_for_a_login_that_exists(t: *testing.T) {
+    let logins = ["app", "other"]
+    t.equal(security_user_map_plan("Harbour", "old", " ", logins).problem ?? "", "Choose the login to map the user to")
+    t.equal(security_user_map_plan("Harbour", "old", "ghost", logins).problem ?? "", "There is no login called ghost")
+    let plan = security_user_map_plan("Harbour", "old", " other ", logins)
+    t.is_true(plan.problem == none)
+    t.equal_slice(sec_step_runs(plan.steps), ["EXEC [Harbour].sys.sp_executesql N'ALTER USER [old] WITH LOGIN = [other]'"])
+}
+
+fn test_security_user_a_new_user_form_offers_the_password_kind_only_in_a_contained_database_and_saves_for_a_login(t: *testing.T) {
+    let id = "su1"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    let r = tr.r
+    let seen = sec_recorder(r)
+    let folder = core.Path.Section(some("Harbour"), core.Section.Users)
+    security_user_shown(r.state, sec_runner(seen), "s1", folder, sec_new_user_model("0"))
+    shot(r)
+    t.is_true(ui.bounds_of(r.cx, "security-user-kind-2") != none)
+    t.is_true(ui.bounds_of(r.cx, "security-user-kind-3") == none)
+    click_centre(r, "dialog-save")
+    t.is_true(sec_open(r, security_user_dialog_id))
+    t.equal(ui.get(seen).len, 0)
+    ui.set_focus(r.cx, "{security_user_login_id}-entry")
+    typed(r, "app")
+    click_centre(r, "dialog-save")
+    t.is_false(sec_open(r, security_user_dialog_id))
+    let statements = ui.get(seen)
+    t.equal(statements.len, 1)
+    t.equal(statements[0].sql, "EXEC [Harbour].sys.sp_executesql N'CREATE USER [app] FOR LOGIN [app]';")
+    t.equal(statements[0].shown ?? "", "Saved user [app] in [Harbour]")
+    t.is_true(statements[0].after == TreeAfter.Added)
+    t.is_true(core.paths_equal(statements[0].path, folder))
+    let contained = tree_sql_rig("su1b")
+    defer tree_sql_forgotten("su1b")
+    security_user_shown(contained.r.state, sec_runner(sec_recorder(contained.r)), "s1", folder, sec_new_user_model("1"))
+    shot(contained.r)
+    t.is_true(ui.bounds_of(contained.r.cx, "security-user-kind-3") != none)
+}
+
+fn test_security_user_a_drop_is_refused_while_the_user_owns_schemas_and_runs_once_confirmed(t: *testing.T) {
+    let id = "su2"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    let r = tr.r
+    let seen = sec_recorder(r)
+    let node = sec_item(some("Harbour"), core.Section.Users, "app")
+    let row = sec_rows([["app", "S", "1", "dbo", "app", "0"]])
+    security_user_drop_shown(r.state, sec_runner(seen), "s1", node, "Harbour", [row, sec_rows([["sales"], ["ops"]])])
+    shot(r)
+    t.is_false(sec_open(r, security_user_drop_dialog_id))
+    t.equal(sec_status(r).text, "app owns the schemas sales, ops. Hand them to another user in its properties first")
+    security_user_drop_shown(r.state, sec_runner(seen), "s1", node, "Harbour", [sec_rows([]), sec_rows([])])
+    shot(r)
+    t.equal(sec_status(r).text, "app no longer exists")
+    security_user_drop_shown(r.state, sec_runner(seen), "s1", node, "Harbour", [row, sec_rows([])])
+    shot(r)
+    t.is_true(sec_open(r, security_user_drop_dialog_id))
+    t.equal(ui.get(seen).len, 0)
+    click_centre(r, "dialog-save")
+    let statements = ui.get(seen)
+    t.equal(statements.len, 1)
+    t.equal(statements[0].sql, "EXEC [Harbour].sys.sp_executesql N'DROP USER [app]';")
+    t.is_true(statements[0].after == TreeAfter.Removed)
+}
+
+fn test_security_user_map_to_login_refuses_a_user_that_is_not_orphaned_and_names_its_login(t: *testing.T) {
+    let id = "su3"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    let r = tr.r
+    let seen = sec_recorder(r)
+    let node = sec_item(some("Harbour"), core.Section.Users, "app")
+    let logins = sec_rows([["app", "S", "0"], ["other", "S", "0"]])
+    security_user_map_shown(r.state, sec_runner(seen), "s1", node, "Harbour", [sec_rows([["app", "S", "1", "dbo", "app", "0"]]), logins])
+    shot(r)
+    t.is_false(sec_open(r, security_user_map_dialog_id))
+    t.equal(sec_status(r).text, "app is mapped to the login app; only a user whose login is missing can be mapped again")
+    security_user_map_shown(r.state, sec_runner(seen), "s1", node, "Harbour", [sec_rows([["app", "S", "0", "dbo", "", "0"]]), logins])
+    shot(r)
+    t.equal(sec_status(r).text, "app has no login to replace; only a user whose login is missing can be mapped again")
+    security_user_map_shown(r.state, sec_runner(seen), "s1", node, "Harbour", [sec_rows([]), logins])
+    shot(r)
+    t.equal(sec_status(r).text, "app no longer exists")
+    t.equal(ui.get(seen).len, 0)
+}
+
+fn test_security_user_map_to_login_maps_an_orphan_to_a_login_that_exists(t: *testing.T) {
+    let id = "su4"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    let r = tr.r
+    let seen = sec_recorder(r)
+    let node = sec_item(some("Harbour"), core.Section.Users, "app")
+    let logins = sec_rows([["app", "S", "0"], ["other", "S", "0"]])
+    security_user_map_shown(r.state, sec_runner(seen), "s1", node, "Harbour", [sec_rows([["app", "S", "1", "dbo", "", "1"]]), logins])
+    shot(r)
+    t.is_true(sec_open(r, security_user_map_dialog_id))
+    click_centre(r, "dialog-save")
+    t.is_true(sec_open(r, security_user_map_dialog_id))
+    ui.set_focus(r.cx, "{security_user_login_id}-entry")
+    typed(r, "other")
+    click_centre(r, "dialog-save")
+    t.is_false(sec_open(r, security_user_map_dialog_id))
+    let statements = ui.get(seen)
+    t.equal(statements.len, 1)
+    t.equal(statements[0].sql, "EXEC [Harbour].sys.sp_executesql N'ALTER USER [app] WITH LOGIN = [other]';")
+    t.is_true(statements[0].after == TreeAfter.Changed)
+    t.is_true(core.paths_equal(statements[0].path, node))
+}

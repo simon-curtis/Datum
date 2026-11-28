@@ -1,0 +1,368 @@
+import std/cancel
+import std/io
+import std/net
+import std/os
+import std/sync
+import std/text
+
+const max_frame_bytes = 64 << 20
+const max_sendable_frame_bytes = 4294967295
+const dial_timeout_millis = 2500
+const host_link = 0
+const first_guest_link = 1
+
+pub enum LinkEvent {
+    Opened(link: i64)
+    Delivered(link: i64, message: Message)
+    Closed(link: i64, reason: str)
+}
+
+enum LinkFailure {
+    Failed(reason: str)
+}
+
+enum Input {
+    Frame(bytes: u8[])
+    Failed(reason: str)
+    Outgoing(data: u8[])
+    Stop
+}
+
+struct Mailbox {
+    lock: sync.Mutex
+    items: Input[]
+    wake: chan[bool]
+}
+
+struct MeshState {
+    lock: sync.Mutex
+    links: [i64: *Mailbox]
+    next: i64
+    key: u8[]
+    device: str
+    events: chan[LinkEvent]
+    token: *cancel.Token
+}
+
+struct Conversation {
+    state: *MeshState
+    link: i64
+    mailbox: *Mailbox
+    conn: net.ConnHandle
+    channel: *SecureChannel
+    pending: u8[][]
+}
+
+pub struct MeshHandle {
+    pub port: i64
+    state: *MeshState
+}
+
+pub struct Mesh {
+    pub handle: MeshHandle
+    drop handle.shutdown()
+}
+
+fn failure(reason: str) -> LinkFailure {
+    LinkFailure.Failed(reason)
+}
+
+fn new_mailbox() -> *Mailbox {
+    new(Mailbox { lock: sync.mutex(), items: [], wake: chan[bool](1) })
+}
+
+fn post(mailbox: *Mailbox, input: Input) {
+    sync.lock(mailbox.lock)
+    mailbox.items.push(input)
+    sync.unlock(mailbox.lock)
+    select {
+        mailbox.wake <- true => {}
+        else => {}
+    }
+}
+
+fn take(mailbox: *Mailbox) -> Input[] {
+    sync.lock(mailbox.lock)
+    let batch = mailbox.items
+    mailbox.items = []
+    sync.unlock(mailbox.lock)
+    batch
+}
+
+fn new_state(key: u8[], device: str, events: chan[LinkEvent], first: i64) -> *MeshState {
+    new(MeshState { lock: sync.mutex(), links: [:], next: first, key, device, events, token: cancel.token() })
+}
+
+fn emit(state: *MeshState, event: LinkEvent) {
+    let stopped = cancel.done(state.token)
+    select {
+        state.events <- event => {}
+        <-stopped => {}
+    }
+}
+
+fn computer_name() -> str {
+    let named = os.env("COMPUTERNAME") ?? ""
+    if named.len > 0 {
+        return named
+    }
+    os.hostname() or ""
+}
+
+pub fn local_hosts() -> str[] {
+    let name = computer_name()
+    var hosts: str[] = []
+    if name.len > 0 {
+        hosts.push(name)
+    }
+    hosts
+}
+
+pub fn listen(key: u8[], device: str, events: chan[LinkEvent]) -> Mesh ! io.Error {
+    using var listener = net.listen("", 0)?
+    let port = listener.handle.addr.port
+    let accepting = net.detach_listener(mut listener)
+    let state = new_state(key, device, events, first_guest_link)
+    let _ = cancel.on_cancel_handle(state.token, fn() { net.close_listener_on(accepting) })
+    spawn accept_links(state, accepting)
+    Mesh { handle: MeshHandle { port, state } }
+}
+
+pub fn dial(invite: Invite, device: str, events: chan[LinkEvent]) -> Mesh {
+    let state = new_state(invite.key, device, events, host_link)
+    spawn dial_hosts(state, invite.hosts, invite.port)
+    Mesh { handle: MeshHandle { port: invite.port, state } }
+}
+
+pub fn send_outgoing(handle: MeshHandle, outgoing: Outgoing[]) {
+    for sent in outgoing {
+        let data = encode_message(sent.message)
+        for mailbox in mailboxes_for(handle.state, sent.to) {
+            mailbox.post(Input.Outgoing(data))
+        }
+    }
+}
+
+pub fn close_link(handle: MeshHandle, link: i64) {
+    sync.lock(handle.state.lock)
+    let mailbox = handle.state.links[link]
+    handle.state.links.delete(link)
+    sync.unlock(handle.state.lock)
+    match mailbox {
+        some(found) => found.post(Input.Stop)
+        none => {}
+    }
+}
+
+pub fn shutdown(handle: MeshHandle) {
+    cancel.cancel(handle.state.token)
+}
+
+fn wanted(to: Target, link: i64) -> bool {
+    match to {
+        Everyone => true
+        Except(skipped) => link != skipped
+        Only(only) => link == only
+    }
+}
+
+fn mailboxes_for(state: *MeshState, to: Target) -> *Mailbox[] {
+    var chosen: *Mailbox[] = []
+    sync.lock(state.lock)
+    for link, mailbox in state.links {
+        if wanted(to, link) {
+            chosen.push(mailbox)
+        }
+    }
+    sync.unlock(state.lock)
+    chosen
+}
+
+fn start_link(state: *MeshState, handle: net.ConnHandle) {
+    let mailbox = new_mailbox()
+    sync.lock(state.lock)
+    let link = state.next
+    state.next += 1
+    state.links[link] = mailbox
+    sync.unlock(state.lock)
+    spawn converse(state, link, mailbox, handle)
+}
+
+fn accept_links(state: *MeshState, listener: net.ListenerHandle) {
+    for {
+        let handle = net.accept_handle(listener) catch {
+            error => return
+        }
+        state.start_link(handle)
+    }
+}
+
+fn dial_host(host: str, port: i64) -> net.ConnHandle ! LinkFailure {
+    using var conn = net.dial_within(host, port, dial_timeout_millis) catch {
+        TimedOut => fail failure("{host}: no answer")
+        error => fail failure("{host}: {error}")
+    }
+    net.detach(mut conn)
+}
+
+fn dial_hosts(state: *MeshState, hosts: str[], port: i64) {
+    var problems: str[] = []
+    for host in hosts {
+        if cancel.cancelled(state.token) {
+            return
+        }
+        let handle = dial_host(host, port) catch {
+            Failed(reason) => {
+                problems.push(reason)
+                continue
+            }
+        }
+        state.start_link(handle)
+        return
+    }
+    let detail = text.join(problems, "; ")
+    emit(state, LinkEvent.Closed(host_link, "The host could not be reached on port {port} ({detail})"))
+}
+
+fn lost(error: io.Error) -> str {
+    match error {
+        Eof => "The other side left"
+        _ => "{error}"
+    }
+}
+
+fn read_frame(reader: *io.Reader) -> u8[] ! LinkFailure {
+    let header = io.read_exact(reader, 4) catch {
+        error => fail failure(lost(error))
+    }
+    let length = io.be32(header, 0)
+    if length > max_frame_bytes {
+        fail failure("A frame of {length} bytes is too large")
+    }
+    io.read_exact(reader, length) catch {
+        error => fail failure(lost(error))
+    }
+}
+
+fn read_frames(handle: net.ConnHandle, mailbox: *Mailbox) {
+    let reader = io.reader(net.stream_on(handle))
+    for {
+        let frame = reader.read_frame() catch {
+            Failed(reason) => {
+                mailbox.post(Input.Failed(reason))
+                return
+            }
+        }
+        mailbox.post(Input.Frame(frame))
+    }
+}
+
+fn write_frame(handle: net.ConnHandle, frame: u8[]) ! LinkFailure {
+    if frame.len > max_sendable_frame_bytes {
+        fail failure("A frame is too large to send")
+    }
+    var framed: u8[] = []
+    io.put_be32(mut framed, frame.len)
+    io.append(mut framed, frame)
+    net.write_all_on(handle, framed) catch {
+        error => fail failure("{error}")
+    }
+}
+
+fn open_channel(conversation: *Conversation) ! LinkFailure {
+    emit(conversation.state, LinkEvent.Opened(conversation.link))
+    let held = conversation.pending
+    conversation.pending = []
+    for data in held {
+        match conversation.channel.seal_data(data) {
+            some(sealed) => write_frame(conversation.conn, sealed)?
+            none => fail failure("The channel closed")
+        }
+    }
+}
+
+fn deliver_data(conversation: *Conversation, data: u8[]) ! LinkFailure {
+    let message = decode_message(data) catch {
+        Unreadable(reason) => fail failure(reason)
+    }
+    emit(conversation.state, LinkEvent.Delivered(conversation.link, message))
+}
+
+fn receive(conversation: *Conversation, frame: u8[]) ! LinkFailure {
+    let event = conversation.channel.receive_frame(frame) catch {
+        Broken(reason) => fail failure(reason)
+    }
+    match event {
+        Reply(reply) => write_frame(conversation.conn, reply)?
+        Opened => conversation.open_channel()?
+        Data(data) => deliver_data(conversation, data)?
+        KeepAlive => {}
+    }
+}
+
+fn send_or_hold(conversation: *Conversation, data: u8[]) ! LinkFailure {
+    match conversation.channel.seal_data(data) {
+        some(sealed) => write_frame(conversation.conn, sealed)?
+        none => conversation.pending.push(data)
+    }
+}
+
+fn step(conversation: *Conversation, input: Input) -> bool ! LinkFailure {
+    match input {
+        Frame(bytes) => {
+            conversation.receive(bytes)?
+            true
+        }
+        Failed(reason) => fail failure(reason)
+        Outgoing(data) => {
+            conversation.send_or_hold(data)?
+            true
+        }
+        Stop => false
+    }
+}
+
+fn await_input(conversation: *Conversation) -> bool {
+    let stopped = cancel.done(conversation.state.token)
+    select {
+        <-conversation.mailbox.wake => true
+        <-stopped => false
+    }
+}
+
+fn exchange(conversation: *Conversation) -> str {
+    write_frame(conversation.conn, channel_hello(conversation.channel)) catch {
+        Failed(reason) => return reason
+    }
+    for {
+        let batch = conversation.mailbox.take()
+        if batch.len == 0 {
+            if !await_input(conversation) {
+                return "The link closed"
+            }
+            continue
+        }
+        for input in batch {
+            let keep = conversation.step(input) catch {
+                Failed(reason) => return reason
+            }
+            if !keep {
+                return "The link closed"
+            }
+        }
+    }
+}
+
+fn converse(state: *MeshState, link: i64, mailbox: *Mailbox, handle: net.ConnHandle) {
+    using conn = net.adopt(handle)
+    using hook = cancel.on_cancel(state.token, fn() { net.close_on(handle) })
+    net.set_nodelay(conn, true) or {}
+    spawn read_frames(handle, mailbox)
+    let conversation = new(Conversation { state, link, mailbox, conn: handle, channel: new_channel(state.key, state.device), pending: [] })
+    let reason = conversation.exchange()
+    net.close_on(handle)
+    sync.lock(state.lock)
+    state.links.delete(link)
+    sync.unlock(state.lock)
+    emit(state, LinkEvent.Closed(link, reason))
+}

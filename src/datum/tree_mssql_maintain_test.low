@@ -1,0 +1,214 @@
+import core
+import mssql
+import std/testing
+import std/ui
+
+fn mm_table() -> core.Path {
+    core.Path.Object("Sales", core.Folder.Tables, "dbo", "Orders")
+}
+
+fn mm_view() -> core.Path {
+    core.Path.Object("Sales", core.Folder.Views, "dbo", "Recent")
+}
+
+fn mm_index() -> core.Path {
+    core.Path.Item(new(core.Path.Part(new(mm_table()), core.Part.Indexes)), "IX_Orders")
+}
+
+fn mm_context(edition: str, major: str, present: str, indexed: str) -> core.Answer[core.Table] {
+    tf_answer(["edition", "major", "present", "indexed"], [some(edition), some(major), some(present), some(indexed)])
+}
+
+fn mm_enterprise() -> core.Answer[core.Table] {
+    mm_context("3", "16", "1", "1")
+}
+
+fn mm_loaded(tr: TreeRig, path: core.Path, answer: core.Answer[core.Table]) {
+    let target = tree_mssql_maintain_target(path) ?? panic("no maintenance target")
+    tree_mssql_maintain_loaded(tr.r.state, admin_subject(tr.id), path, target, tree_form_asked(tr.r.state), answer)
+    shot(tr.r)
+}
+
+fn mm_open(r: Rig) -> bool {
+    ui.overlay_open(r.cx, tree_mssql_maintain_dialog_id)
+}
+
+fn test_the_maintenance_target_is_a_database_a_table_or_view_or_an_index_and_nothing_else(t: *testing.T) {
+    let database = tree_mssql_maintain_target(core.Path.Database("Sales")) ?? panic("a database has maintenance")
+    t.is_true(database.scope == mssql.MaintainScope.Database)
+    t.equal(database.database, "Sales")
+    let table = tree_mssql_maintain_target(mm_table()) ?? panic("a table has maintenance")
+    t.is_true(table.scope == mssql.MaintainScope.Table)
+    t.equal(table.schema, "dbo")
+    t.equal(table.object, "Orders")
+    let view = tree_mssql_maintain_target(mm_view()) ?? panic("a view has maintenance")
+    t.equal(view.object, "Recent")
+    let index = tree_mssql_maintain_target(mm_index()) ?? panic("an index has maintenance")
+    t.is_true(index.scope == mssql.MaintainScope.Index)
+    t.equal(index.object, "Orders")
+    t.equal(index.index, "IX_Orders")
+    t.is_none(tree_mssql_maintain_target(core.Path.Server))
+    t.is_none(tree_mssql_maintain_target(core.Path.Object("Sales", core.Folder.Procedures, "dbo", "Refresh")))
+    t.is_none(tree_mssql_maintain_target(core.Path.Item(new(core.Path.Part(new(mm_table()), core.Part.Columns)), "Id")))
+    t.equal(tree_mssql_maintain_entries(mm_index()).len, 1)
+    t.equal(tree_mssql_maintain_entries(core.Path.Server).len, 0)
+}
+
+fn test_a_maintenance_plan_is_the_statement_or_the_reason_the_fields_make_none(t: *testing.T) {
+    let target = tree_mssql_maintain_target(mm_table()) ?? panic("no target")
+    let server = mssql.MaintainServer { online_indexes: true }
+    let ready = tree_mssql_maintain_plan(server, target, mssql.MaintainOperation.Rebuild, mssql.MaintainInput { online: true })
+    t.equal(ready.sql ?? "", "ALTER INDEX ALL ON [dbo].[Orders] REBUILD WITH (ONLINE = ON);")
+    let refused = tree_mssql_maintain_plan(server, target, mssql.MaintainOperation.Rebuild, mssql.MaintainInput { fill_factor: "0" })
+    t.is_none(refused.sql)
+    t.is_true(refused.problem != "")
+}
+
+fn test_the_maintenance_form_runs_the_chosen_statement_in_a_new_tab_on_the_objects_database(t: *testing.T) {
+    let id = "mm1"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    tree_connected(tr)
+    mm_loaded(tr, mm_table(), mm_enterprise())
+    t.is_true(mm_open(tr.r))
+    t.is_true(admin_drawn(tr.r, "mssql-maintenance-online") == false)
+    let before = ui.get(tr.r.state).tabs.items.len
+    click_centre(tr.r, "mssql-maintenance-rebuild")
+    t.is_true(admin_drawn(tr.r, "mssql-maintenance-online"))
+    click_centre(tr.r, "mssql-maintenance-online")
+    click_centre(tr.r, "dialog-save")
+    t.is_false(mm_open(tr.r))
+    t.equal(ui.get(tr.r.state).tabs.items.len, before + 1)
+    t.equal(tree_tab_text(tr.r), "ALTER INDEX ALL ON [dbo].[Orders] REBUILD WITH (ONLINE = ON);")
+    t.equal(tree_tab_database(tr.r), "Sales")
+}
+
+fn test_a_server_that_cannot_rebuild_online_or_check_extended_logic_is_not_offered_either(t: *testing.T) {
+    let id = "mm2"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    tree_connected(tr)
+    mm_loaded(tr, mm_index(), mm_context("2", "12", "1", "1"))
+    t.is_true(mm_open(tr.r))
+    click_centre(tr.r, "mssql-maintenance-rebuild")
+    t.is_true(admin_drawn(tr.r, "mssql-maintenance-fill"))
+    t.is_false(admin_drawn(tr.r, "mssql-maintenance-online"))
+    ui.close_overlay(tr.r.cx, tree_mssql_maintain_dialog_id)
+    shot(tr.r)
+    mm_loaded(tr, core.Path.Database("Sales"), mm_context("2", "12", "1", "1"))
+    t.is_true(admin_drawn(tr.r, "mssql-maintenance-purity"))
+    t.is_false(admin_drawn(tr.r, "mssql-maintenance-extended"))
+    ui.close_overlay(tr.r.cx, tree_mssql_maintain_dialog_id)
+    shot(tr.r)
+    mm_loaded(tr, core.Path.Database("Sales"), mm_enterprise())
+    t.is_true(admin_drawn(tr.r, "mssql-maintenance-extended"))
+}
+
+fn mm_flagged(edition: str, blocks: str, columnstore: str) -> core.Answer[core.Table] {
+    tf_answer(["edition", "major", "present", "indexed", "blocks", "columnstore"], [some(edition), some("16"), some("1"), some("1"), some(blocks), some(columnstore)])
+}
+
+fn test_online_is_not_offered_for_an_object_one_of_whose_indexes_forbids_it_even_on_enterprise(t: *testing.T) {
+    let id = "mm6"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    tree_connected(tr)
+    mm_loaded(tr, mm_table(), mm_flagged("3", "1", "0"))
+    click_centre(tr.r, "mssql-maintenance-rebuild")
+    t.is_true(admin_drawn(tr.r, "mssql-maintenance-fill"))
+    t.is_false(admin_drawn(tr.r, "mssql-maintenance-online"))
+    ui.close_overlay(tr.r.cx, tree_mssql_maintain_dialog_id)
+    shot(tr.r)
+    mm_loaded(tr, mm_table(), mm_flagged("3", "0", "0"))
+    click_centre(tr.r, "mssql-maintenance-rebuild")
+    t.is_true(admin_drawn(tr.r, "mssql-maintenance-online"))
+}
+
+fn test_a_columnstore_index_rebuild_offers_columnstore_compressions_and_any_other_index_none_row_and_page(t: *testing.T) {
+    let id = "mm7"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    tree_connected(tr)
+    mm_loaded(tr, mm_index(), mm_flagged("3", "0", "1"))
+    click_centre(tr.r, "mssql-maintenance-rebuild")
+    t.is_true(admin_drawn(tr.r, "mssql-maintenance-compression-columnstore"))
+    t.is_true(admin_drawn(tr.r, "mssql-maintenance-compression-columnstore_archive"))
+    t.is_false(admin_drawn(tr.r, "mssql-maintenance-compression-page"))
+    ui.close_overlay(tr.r.cx, tree_mssql_maintain_dialog_id)
+    shot(tr.r)
+    mm_loaded(tr, mm_index(), mm_flagged("3", "0", "0"))
+    click_centre(tr.r, "mssql-maintenance-rebuild")
+    t.is_true(admin_drawn(tr.r, "mssql-maintenance-compression-page"))
+    t.is_false(admin_drawn(tr.r, "mssql-maintenance-compression-columnstore"))
+}
+
+fn test_the_database_maintenance_form_starts_on_the_check_and_runs_it_on_enter(t: *testing.T) {
+    let id = "mm3"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    tree_connected(tr)
+    mm_loaded(tr, core.Path.Database("Sales"), mm_enterprise())
+    admin_enter(tr.r)
+    t.is_false(mm_open(tr.r))
+    t.equal(tree_tab_text(tr.r), "DBCC CHECKDB (N'Sales') WITH NO_INFOMSGS;")
+    t.equal(tree_tab_database(tr.r), "Sales")
+}
+
+fn test_an_invalid_field_disables_run_and_leaves_no_tab(t: *testing.T) {
+    let id = "mm4"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    tree_connected(tr)
+    mm_loaded(tr, mm_table(), mm_enterprise())
+    click_centre(tr.r, "mssql-maintenance-rebuild")
+    click_centre(tr.r, "mssql-maintenance-fill")
+    typed(tr.r, "0")
+    shot(tr.r)
+    let before = ui.get(tr.r.state).tabs.items.len
+    click_centre(tr.r, "dialog-save")
+    t.is_true(mm_open(tr.r))
+    t.equal(ui.get(tr.r.state).tabs.items.len, before)
+}
+
+fn test_a_maintenance_answer_is_reported_when_the_object_is_gone_has_no_index_or_failed_to_read(t: *testing.T) {
+    let id = "mm5"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    tree_connected(tr)
+    mm_loaded(tr, mm_table(), mm_context("3", "16", "0", "0"))
+    t.is_false(mm_open(tr.r))
+    t.equal(pg_status(tr.r).text, "Orders no longer exists")
+    t.is_true(pg_status(tr.r).failed)
+    tree_status_dismissed(tr.r.state)
+
+    mm_loaded(tr, core.Path.Database("Sales"), core.Answer[core.Table] { value: some(core.Table { columns: [], rows: [], truncated: false }), failure: none })
+    t.is_false(mm_open(tr.r))
+    t.equal(pg_status(tr.r).text, "Sales no longer exists")
+    tree_status_dismissed(tr.r.state)
+
+    mm_loaded(tr, mm_view(), mm_context("3", "16", "1", "0"))
+    t.is_false(mm_open(tr.r))
+    t.equal(pg_status(tr.r).text, "Recent has no index, so there is nothing to maintain")
+    tree_status_dismissed(tr.r.state)
+
+    mm_loaded(tr, mm_table(), core.Answer[core.Table] { value: none, failure: some("timeout") })
+    t.is_false(mm_open(tr.r))
+    t.is_true(pg_status(tr.r).failed)
+
+    mm_loaded(tr, mm_table(), mm_context("3", "16", "1", "0"))
+    t.is_true(mm_open(tr.r))
+}
+
+fn test_a_maintenance_answer_for_a_form_asked_before_another_is_dropped(t: *testing.T) {
+    let id = "mm6"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    tree_connected(tr)
+    let target = tree_mssql_maintain_target(mm_table()) ?? panic("no target")
+    let overtaken = tree_form_asked(tr.r.state)
+    tree_form_asked(tr.r.state)
+    tree_mssql_maintain_loaded(tr.r.state, admin_subject(id), mm_table(), target, overtaken, mm_enterprise())
+    shot(tr.r)
+    t.is_false(mm_open(tr.r))
+    t.is_true(ui.get(tr.r.state).servers.tree.status == none)
+}

@@ -1,0 +1,1035 @@
+import git
+import islands = std/ui/islands
+import std/file
+import std/filepath
+import std/slices
+import std/text
+import std/ui
+import std/unicode
+
+pub const scm_reading_text: str = "Reading the repository's status…"
+pub const scm_no_changes_text: str = "No changes"
+pub const scm_looking_text: str = "Looking for repositories…"
+pub const scm_indent: f32 = 14.0
+pub const scm_base_indent: f32 = 8.0
+pub const scm_note_extra: f32 = 6.0
+pub const scm_row_height: f32 = islands.control_height - 4.0
+pub const scm_discard_dialog_id: str = "git-discard"
+pub const scm_repository_gone_text: str = "The repository is no longer open in the panel."
+const scm_listed: i64 = 12
+
+pub enum ScmLoad {
+    Loading
+    Ready(snapshot: git.Snapshot)
+    Failed(message: str)
+}
+
+pub struct ScmTracked {
+    pub repository: git.Repository
+    pub load: ScmLoad
+}
+
+pub struct ScmReading {
+    pub repository: git.Repository
+    pub load: ScmLoad
+}
+
+pub struct ScmFound {
+    pub repositories: git.Repository[] = []
+    pub problems: str[] = []
+}
+
+pub struct ScmSelection {
+    pub root: str
+    pub area: git.Area
+    pub path: str
+}
+
+pub struct ScmOpenFile {
+    pub path: str
+    pub dirty: bool
+}
+
+pub struct ScmState {
+    pub handle: ui.Handle? = none
+    pub folders: str[] = []
+    pub open: str[] = []
+    pub dirty: str[] = []
+    pub tracked: ScmTracked[] = []
+    pub problems: str[] = []
+    pub problem: str? = none
+    pub discovered: bool = false
+    pub discovering: bool = false
+    pub refreshing: bool = false
+    pub again: bool = false
+    pub busy: bool = false
+    pub transferring: ScmTransfer? = none
+    pub tree: bool = true
+    pub changes_open: bool = true
+    pub collapsed: str[] = []
+    pub selected: ScmSelection? = none
+    pub target: str? = none
+    pub generation: i64 = 0
+    pub message: str[] = [""]
+    pub message_epoch: i64 = 0
+    pub menu: PanelMenu? = none
+    pub subject: ScmScope? = none
+    pub log: CommitsState = CommitsState {}
+}
+
+pub struct ScmConfirmation {
+    pub title: str
+    pub detail: str
+    pub verb: str
+}
+
+pub enum ScmItem {
+    Folder(path: str, label: str, expanded: bool)
+    File(change: i64)
+}
+
+pub struct ScmPlaced {
+    pub depth: i64
+    pub item: ScmItem
+}
+
+pub struct ScmPath {
+    pub path: str
+    pub change: i64
+}
+
+struct ScmEntry {
+    parts: str[]
+    change: i64
+}
+
+pub enum ScmLine {
+    Heading(index: i64)
+    Group(repository: i64, area: git.Area, count: i64)
+    Directory(repository: i64, area: git.Area, folder: str, label: str)
+    Changed(repository: i64, change: i64)
+    Note(message: str, failed: bool)
+}
+
+pub struct ScmRow {
+    pub depth: i64
+    pub expanded: bool
+    pub line: ScmLine
+}
+
+pub enum ScmAct {
+    Stage
+    Unstage
+    Discard
+}
+
+pub struct ScmScope {
+    pub repository: i64
+    pub area: git.Area
+    pub folder: str? = none
+    pub change: i64? = none
+}
+
+pub fn scm_indent_of(depth: i64) -> f32 {
+    scm_base_indent + f32(depth) * scm_indent
+}
+
+pub fn scm_file_name(path: str) -> str {
+    let cut = text.last_cut(path, "/")
+    if cut.found {
+        return cut.after
+    }
+    path
+}
+
+pub fn scm_folder_of(path: str) -> str {
+    let cut = text.last_cut(path, "/")
+    if cut.found {
+        return cut.before
+    }
+    ""
+}
+
+pub fn scm_within(change: git.Change, folder: str?) -> bool {
+    match folder {
+        some(prefix) => {
+            match text.strip_prefix(change.path, prefix) {
+                some(rest) => text.starts_with(rest, "/")
+                none => false
+            }
+        }
+        none => true
+    }
+}
+
+pub fn scm_is_sql(path: str) -> bool {
+    text.ends_with(text.lower(path), ".sql")
+}
+
+pub fn scm_detail(change: git.Change, tree: bool) -> str? {
+    match change.original {
+        some(original) => return "← {original}"
+        none => {}
+    }
+    if tree {
+        return none
+    }
+    let folder = scm_folder_of(change.path)
+    if folder.len == 0 {
+        return none
+    }
+    folder
+}
+
+pub fn scm_key(root: str, area: git.Area?, folder: str) -> str {
+    let name = match area {
+        some(chosen) => git.area_name(chosen)
+        none => ""
+    }
+    "{root}\x01{name}\x01{folder}"
+}
+
+fn scm_stable_order(keys: str[]) -> i64[] {
+    var order: i64[] = []
+    for at in 0..keys.len {
+        order.push(at)
+    }
+    slices.sort_by(mut order, fn(left: i64, right: i64) -> bool {
+        if keys[left] == keys[right] {
+            return left < right
+        }
+        keys[left] < keys[right]
+    })
+    order
+}
+
+fn scm_folder_names(entries: ScmEntry[]) -> str[] {
+    var names: str[] = []
+    for entry in entries {
+        if entry.parts.len > 1 && !slices.contains(names, entry.parts[0]) {
+            names.push(entry.parts[0])
+        }
+    }
+    names
+}
+
+fn scm_below(entries: ScmEntry[], name: str) -> ScmEntry[] {
+    var inner: ScmEntry[] = []
+    for entry in entries {
+        if entry.parts.len > 1 && entry.parts[0] == name {
+            inner.push(ScmEntry { parts: entry.parts[1..], change: entry.change })
+        }
+    }
+    inner
+}
+
+fn scm_leaves(entries: ScmEntry[]) -> ScmEntry[] {
+    var leaves: ScmEntry[] = []
+    for entry in entries {
+        if entry.parts.len == 1 {
+            leaves.push(entry)
+        }
+    }
+    leaves
+}
+
+fn scm_only_folder(entries: ScmEntry[]) -> str? {
+    let names = scm_folder_names(entries)
+    if names.len == 1 && scm_leaves(entries).len == 0 {
+        return names[0]
+    }
+    none
+}
+
+fn scm_sorted_folders(entries: ScmEntry[]) -> str[] {
+    let names = scm_folder_names(entries)
+    var keys: str[] = []
+    for name in names {
+        keys.push(unicode.lower(name))
+    }
+    var sorted: str[] = []
+    for at in scm_stable_order(keys) {
+        sorted.push(names[at])
+    }
+    sorted
+}
+
+fn scm_sorted_leaves(entries: ScmEntry[]) -> ScmEntry[] {
+    let leaves = scm_leaves(entries)
+    var keys: str[] = []
+    for leaf in leaves {
+        keys.push(unicode.lower(leaf.parts[0]))
+    }
+    var sorted: ScmEntry[] = []
+    for at in scm_stable_order(keys) {
+        sorted.push(leaves[at])
+    }
+    sorted
+}
+
+fn scm_flatten(entries: ScmEntry[], prefix: str, depth: i64, collapsed: fn(str) -> bool, mut items: ScmPlaced[]) {
+    for name in scm_sorted_folders(entries) {
+        var label = name
+        var path = if prefix.len == 0 { name } else { "{prefix}/{name}" }
+        var inner = scm_below(entries, name)
+        for {
+            let next = scm_only_folder(inner) ?? break
+            label = "{label}/{next}"
+            path = "{path}/{next}"
+            inner = scm_below(inner, next)
+        }
+        let expanded = !collapsed(path)
+        items.push(ScmPlaced { depth, item: ScmItem.Folder(path, label, expanded) })
+        if expanded {
+            scm_flatten(inner, path, depth + 1, collapsed, mut items)
+        }
+    }
+    for leaf in scm_sorted_leaves(entries) {
+        items.push(ScmPlaced { depth, item: ScmItem.File(leaf.change) })
+    }
+}
+
+pub fn scm_tree(paths: ScmPath[], collapsed: fn(str) -> bool) -> ScmPlaced[] {
+    var entries: ScmEntry[] = []
+    for entry in paths {
+        entries.push(ScmEntry { parts: text.split(entry.path, '/'), change: entry.change })
+    }
+    var items: ScmPlaced[] = []
+    scm_flatten(entries, "", 0, collapsed, mut items)
+    items
+}
+
+fn scm_discover_at(mut located: ScmFound, folder: str) {
+    let discovered: git.Repository? = git.discover(folder) catch {
+        error => {
+            let message = git.describe(error)
+            if !slices.contains(located.problems, message) {
+                located.problems.push(message)
+            }
+            none
+        }
+    }
+    match discovered {
+        some(repository) => {
+            if !slices.contains(located.repositories, repository) {
+                located.repositories.push(repository)
+            }
+        }
+        none => {}
+    }
+}
+
+fn scm_nested(folder: str) -> str[] {
+    var nested: str[] = []
+    let listing = file.list(folder) or return nested
+    for name in listing {
+        let candidate = file.child_path(folder, name)
+        if file.exists(file.child_path(candidate, ".git")) {
+            nested.push(candidate)
+        }
+    }
+    nested
+}
+
+fn scm_enclosed(located: ScmFound, location: str) -> bool {
+    for repository in located.repositories {
+        if git.encloses(repository, location) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn scm_find(folders: str[], open: str[]) -> ScmFound {
+    var located = ScmFound {}
+    for folder in folders {
+        located.scm_discover_at(folder)
+        for nested in scm_nested(folder) {
+            located.scm_discover_at(nested)
+        }
+    }
+    for opened in open {
+        if scm_enclosed(located, opened) {
+            continue
+        }
+        located.scm_discover_at(filepath.dir(opened))
+    }
+    located
+}
+
+pub fn scm_folders(shell: Shell) -> str[] {
+    var folders: str[] = []
+    for root in shell.files.tree.workspace.roots {
+        folders.push(root.path)
+    }
+    folders
+}
+
+pub fn scm_places(tabs: Tabs) -> ScmOpenFile[] {
+    var open: ScmOpenFile[] = []
+    for tab in tabs.items {
+        match tab.document.path {
+            some(path) => open.push(ScmOpenFile { path, dirty: tab.dirty })
+            none => {}
+        }
+    }
+    open
+}
+
+pub fn scm_dirty_paths(open: ScmOpenFile[]) -> str[] {
+    var dirty: str[] = []
+    for entry in open {
+        if entry.dirty {
+            dirty.push(entry.path)
+        }
+    }
+    dirty
+}
+
+pub fn scm_places_changed(scm: ScmState, open: ScmOpenFile[]) -> bool {
+    !slices.equal(scm_paths(open), scm.open) || !slices.equal(scm_dirty_paths(open), scm.dirty)
+}
+
+pub fn scm_tracked_at(scm: ScmState, index: i64) -> ScmTracked? {
+    scm.tracked[index] when index >= 0 && index < scm.tracked.len
+}
+
+pub fn scm_index_of(scm: ScmState, repository: git.Repository) -> i64? {
+    for at, tracked in scm.tracked {
+        if tracked.repository == repository {
+            return some(at)
+        }
+    }
+    none
+}
+
+pub fn scm_snapshot(scm: ScmState, index: i64) -> git.Snapshot? {
+    let tracked = scm_tracked_at(scm, index) ?? return none
+    match tracked.load {
+        Ready(snapshot) => snapshot
+        _ => none
+    }
+}
+
+pub fn scm_change_at(scm: ScmState, index: i64, change: i64) -> git.Change? {
+    let snapshot = scm_snapshot(scm, index) ?? return none
+    snapshot.changes[change] when change >= 0 && change < snapshot.changes.len
+}
+
+pub fn scm_branch(scm: ScmState) -> str? {
+    if scm.tracked.len != 1 {
+        return none
+    }
+    let snapshot = scm_snapshot(scm, 0) ?? return none
+    git.branch_label(snapshot.branch)
+}
+
+pub fn scm_root_of(scm: ScmState, index: i64) -> str {
+    let tracked = scm_tracked_at(scm, index) ?? return ""
+    tracked.repository.root
+}
+
+pub fn scm_repository_name(scm: ScmState, index: i64) -> str {
+    let tracked = scm_tracked_at(scm, index) ?? return ""
+    git.name(tracked.repository)
+}
+
+pub fn scm_is_collapsed(scm: ScmState, index: i64, area: git.Area?, folder: str) -> bool {
+    slices.contains(scm.collapsed, scm_key(scm_root_of(scm, index), area, folder))
+}
+
+fn scm_note(depth: i64, message: str, failed: bool) -> ScmRow {
+    ScmRow { depth, expanded: false, line: ScmLine.Note(message, failed) }
+}
+
+fn scm_area_paths(snapshot: git.Snapshot, area: git.Area) -> ScmPath[] {
+    var paths: ScmPath[] = []
+    for at, change in snapshot.changes {
+        if change.area == area {
+            paths.push(ScmPath { path: change.path, change: at })
+        }
+    }
+    paths
+}
+
+fn scm_push_changes(scm: ScmState, index: i64, snapshot: git.Snapshot, depth: i64, mut rows: ScmRow[]) {
+    for area in git.all_areas() {
+        let paths = scm_area_paths(snapshot, area)
+        if paths.len == 0 {
+            continue
+        }
+        let expanded = !scm_is_collapsed(scm, index, some(area), "")
+        rows.push(ScmRow { depth, expanded, line: ScmLine.Group(index, area, paths.len) })
+        if !expanded {
+            continue
+        }
+        if !scm.tree {
+            for entry in paths {
+                rows.push(ScmRow { depth: depth + 1, expanded: false, line: ScmLine.Changed(index, entry.change) })
+            }
+            continue
+        }
+        let folded = fn(folder: str) -> bool { scm_is_collapsed(scm, index, some(area), folder) }
+        for placed in scm_tree(paths, folded) {
+            match placed.item {
+                Folder(path, label, open) => rows.push(ScmRow { depth: depth + 1 + placed.depth, expanded: open, line: ScmLine.Directory(index, area, path, label) })
+                File(change) => rows.push(ScmRow { depth: depth + 1 + placed.depth, expanded: false, line: ScmLine.Changed(index, change) })
+            }
+        }
+    }
+}
+
+pub fn scm_rows(scm: ScmState) -> ScmRow[] {
+    var rows: ScmRow[] = []
+    let several = scm.tracked.len > 1
+    let depth = if several { 1 } else { 0 }
+    for index, tracked in scm.tracked {
+        if several {
+            let expanded = !scm_is_collapsed(scm, index, none, "")
+            rows.push(ScmRow { depth: 0, expanded, line: ScmLine.Heading(index) })
+            if !expanded {
+                continue
+            }
+        }
+        match tracked.load {
+            Loading => rows.push(scm_note(depth, scm_reading_text, false))
+            Failed(message) => rows.push(scm_note(depth, message, true))
+            Ready(snapshot) => {
+                if snapshot.changes.len == 0 {
+                    rows.push(scm_note(depth, scm_no_changes_text, false))
+                } else {
+                    scm_push_changes(scm, index, snapshot, depth, mut rows)
+                }
+            }
+        }
+    }
+    rows
+}
+
+pub fn scm_changes(scm: ScmState, scope: ScmScope) -> git.Change[] {
+    let snapshot = scm_snapshot(scm, scope.repository) ?? return []
+    var found: git.Change[] = []
+    match scope.change {
+        some(at) => {
+            match scm_change_at(scm, scope.repository, at) {
+                some(change) => found.push(change)
+                none => {}
+            }
+        }
+        none => {
+            for change in snapshot.changes {
+                if change.area == scope.area && scm_within(change, scope.folder) {
+                    found.push(change)
+                }
+            }
+        }
+    }
+    found
+}
+
+pub fn scm_target(scm: ScmState) -> i64? {
+    match scm.target {
+        some(root) => {
+            for at, tracked in scm.tracked {
+                if tracked.repository.root == root {
+                    return at
+                }
+            }
+        }
+        none => {}
+    }
+    for at in 0..scm.tracked.len {
+        match scm_snapshot(scm, at) {
+            some(snapshot) => {
+                if snapshot.changes.len > 0 {
+                    return at
+                }
+            }
+            none => {}
+        }
+    }
+    if scm.tracked.len > 0 {
+        return 0
+    }
+    none
+}
+
+pub fn scm_acts(area: git.Area) -> ScmAct[] {
+    match area {
+        Merge => [ScmAct.Stage]
+        Staged => [ScmAct.Unstage]
+        Changes => [ScmAct.Discard, ScmAct.Stage]
+    }
+}
+
+pub fn scm_act_name(act: ScmAct) -> str {
+    match act {
+        Stage => "stage"
+        Unstage => "unstage"
+        Discard => "discard"
+    }
+}
+
+pub fn scm_act_glyph(act: ScmAct) -> str {
+    match act {
+        Stage => "plus"
+        Unstage => "minus"
+        Discard => "undo-2"
+    }
+}
+
+pub fn scm_act_label(act: ScmAct, many: bool) -> str {
+    match act {
+        Stage => if many { "Stage all changes" } else { "Stage changes" }
+        Unstage => if many { "Unstage all changes" } else { "Unstage changes" }
+        Discard => if many { "Discard all changes" } else { "Discard changes" }
+    }
+}
+
+pub fn scm_untracked_paths(changes: git.Change[]) -> str[] {
+    var paths: str[] = []
+    for change in changes {
+        if change.status == git.Status.Untracked {
+            paths.push(change.path)
+        }
+    }
+    paths
+}
+
+pub fn scm_tracked_paths(changes: git.Change[]) -> str[] {
+    var paths: str[] = []
+    for change in changes {
+        if change.status != git.Status.Untracked {
+            paths.push(change.path)
+        }
+    }
+    paths
+}
+
+pub fn scm_discarding(changes: git.Change[]) -> ScmConfirmation {
+    let untracked = scm_untracked_paths(changes)
+    let tracked = scm_tracked_paths(changes)
+    var title = "Discard {changes.len} changes?"
+    if changes.len == 1 {
+        let name = scm_file_name(changes[0].path)
+        title = if untracked.len == 0 { "Discard the changes to {name}?" } else { "Delete {name}?" }
+    }
+    var lines: str[] = []
+    for at, change in changes {
+        if at >= scm_listed {
+            break
+        }
+        lines.push(change.path)
+    }
+    if changes.len > scm_listed {
+        lines.push("and {changes.len - scm_listed} more")
+    }
+    if untracked.len > 0 {
+        let noun = if untracked.len == 1 { "file is" } else { "files are" }
+        lines.push("")
+        lines.push("{untracked.len} untracked {noun} deleted for good.")
+    }
+    if tracked.len > 0 {
+        lines.push("")
+        lines.push("Unstaged edits are lost for good.")
+    }
+    let verb = if tracked.len == 0 { "Delete" } else { "Discard" }
+    ScmConfirmation { title, detail: text.join(lines, "\n"), verb }
+}
+
+pub fn scm_act_paths(act: ScmAct, changes: git.Change[]) -> str[] {
+    var paths: str[] = []
+    for change in changes {
+        paths.push(change.path)
+        if act == ScmAct.Unstage {
+            match change.original {
+                some(original) => paths.push(original)
+                none => {}
+            }
+        }
+    }
+    paths
+}
+
+pub fn scm_toggled(scm: ScmState, key: str) -> ScmState {
+    var next = scm
+    var kept: str[] = []
+    for existing in scm.collapsed {
+        if existing != key {
+            kept.push(existing)
+        }
+    }
+    if kept.len == scm.collapsed.len {
+        kept.push(key)
+    }
+    next.collapsed = kept
+    next
+}
+
+pub fn scm_flipped(scm: ScmState) -> ScmState {
+    var next = scm
+    next.tree = !scm.tree
+    next
+}
+
+pub fn scm_changes_toggled(scm: ScmState) -> ScmState {
+    var next = scm
+    next.changes_open = !scm.changes_open
+    next
+}
+
+pub fn scm_change_count(scm: ScmState) -> i64 {
+    var count = 0
+    for tracked in scm.tracked {
+        match tracked.load {
+            Ready(snapshot) => {
+                count += snapshot.changes.len
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+pub fn scm_collapsed_all(scm: ScmState) -> ScmState {
+    var next = scm
+    var keys = slices.clone(scm.collapsed)
+    for row in scm_rows(scm) {
+        var key = ""
+        match row.line {
+            Group(repository, area, _) => {
+                key = scm_key(scm_root_of(scm, repository), some(area), "")
+            }
+            Directory(repository, area, folder, _) => {
+                key = scm_key(scm_root_of(scm, repository), some(area), folder)
+            }
+            _ => continue
+        }
+        if !slices.contains(keys, key) {
+            keys.push(key)
+        }
+    }
+    next.collapsed = keys
+    next
+}
+
+pub fn scm_targeted(scm: ScmState, index: i64) -> ScmState {
+    scm_aimed(scm, scm_root_of(scm, index))
+}
+
+pub fn scm_aimed(scm: ScmState, root: str) -> ScmState {
+    var next = scm
+    next.target = some(root)
+    next
+}
+
+pub fn scm_chosen(scm: ScmState, index: i64, change: i64) -> ScmState {
+    let found = scm_change_at(scm, index, change) ?? return scm
+    let root = scm_root_of(scm, index)
+    var next = scm
+    next.selected = ScmSelection { root, area: found.area, path: found.path }
+    next.target = some(root)
+    next
+}
+
+pub fn scm_is_selected(scm: ScmState, index: i64, change: git.Change) -> bool {
+    match scm.selected {
+        some(chosen) => chosen.root == scm_root_of(scm, index) && chosen.area == change.area && chosen.path == change.path
+        none => false
+    }
+}
+
+pub fn scm_needs_discovery(scm: ScmState, folders: str[]) -> bool {
+    !scm.discovered || !slices.equal(scm.folders, folders)
+}
+
+pub fn scm_discovering(scm: ScmState, folders: str[]) -> ScmState {
+    var next = scm
+    next.generation = scm.generation + 1
+    next.folders = folders
+    next.discovered = true
+    next.discovering = true
+    next
+}
+
+pub fn scm_found(scm: ScmState, generation: i64, located: ScmFound) -> ScmState {
+    if generation != scm.generation {
+        return scm
+    }
+    var tracked: ScmTracked[] = []
+    for repository in located.repositories {
+        var load = ScmLoad.Loading
+        for previous in scm.tracked {
+            if previous.repository == repository {
+                load = previous.load
+            }
+        }
+        tracked.push(ScmTracked { repository, load })
+    }
+    var next = scm
+    next.discovering = false
+    next.tracked = tracked
+    next.problems = located.problems
+    next
+}
+
+pub fn scm_refreshing(scm: ScmState) -> ScmState {
+    var next = scm
+    next.refreshing = true
+    next
+}
+
+pub fn scm_remembered(scm: ScmState) -> ScmState {
+    var next = scm
+    next.again = true
+    next
+}
+
+pub fn scm_forgotten(scm: ScmState) -> ScmState {
+    var next = scm
+    next.again = false
+    next
+}
+
+pub fn scm_settled(scm: ScmState, readings: ScmReading[]) -> ScmState {
+    var tracked: ScmTracked[] = []
+    for entry in scm.tracked {
+        var load = entry.load
+        for reading in readings {
+            if reading.repository == entry.repository {
+                load = reading.load
+            }
+        }
+        tracked.push(ScmTracked { repository: entry.repository, load })
+    }
+    var next = scm
+    next.refreshing = false
+    next.tracked = tracked
+    next
+}
+
+pub fn scm_running(scm: ScmState, index: i64) -> ScmState {
+    var next = scm
+    next.busy = true
+    next.problem = none
+    next.target = some(scm_root_of(scm, index))
+    next
+}
+
+pub fn scm_ran(scm: ScmState, failure: str?) -> ScmState {
+    var next = scm
+    next.busy = false
+    next.problem = failure
+    next
+}
+
+pub fn scm_paths(open: ScmOpenFile[]) -> str[] {
+    var paths: str[] = []
+    for entry in open {
+        paths.push(entry.path)
+    }
+    paths
+}
+
+pub fn scm_saved(scm: ScmState, open: ScmOpenFile[]) -> bool {
+    for entry in open {
+        if !entry.dirty && slices.contains(scm.dirty, entry.path) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn scm_opened(scm: ScmState, open: ScmOpenFile[]) -> ScmState {
+    var next = scm
+    next.dirty = scm_dirty_paths(open)
+    let paths = scm_paths(open)
+    if !slices.equal(paths, scm.open) {
+        next.open = paths
+        next.discovered = false
+    }
+    next
+}
+
+fn scm_update(state: ui.Signal[Shell], change: fn(ScmState) -> ScmState) {
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var next = shell
+        next.source_control = change(shell.source_control)
+        next
+    })
+}
+
+pub fn scm_attach(state: ui.Signal[Shell], handle: ui.Handle) {
+    scm_update(state, fn(scm: ScmState) -> ScmState {
+        var next = scm
+        next.handle = some(handle)
+        next
+    })
+}
+
+fn scm_find_job(handle: ui.Handle, state: ui.Signal[Shell], generation: i64, folders: str[], open: str[]) {
+    let located = scm_find(folders, open)
+    ui.post(handle, fn() {
+        scm_update(state, fn(scm: ScmState) -> ScmState { scm_found(scm, generation, located) })
+        if ui.get(state).source_control.generation == generation {
+            scm_refresh(state)
+        }
+    })
+}
+
+pub fn scm_discover(state: ui.Signal[Shell]) {
+    let current = ui.get(state)
+    let handle = current.source_control.handle ?? return
+    let folders = scm_folders(current)
+    let generation = current.source_control.generation + 1
+    let open = current.source_control.open
+    scm_update(state, fn(scm: ScmState) -> ScmState { scm_discovering(scm, folders) })
+    spawn scm_find_job(handle, state, generation, folders, open)
+}
+
+fn scm_read(repository: git.Repository) -> ScmLoad {
+    let snapshot = git.status(repository) catch { error => return ScmLoad.Failed(git.describe(error)) }
+    ScmLoad.Ready(snapshot)
+}
+
+fn scm_status_job(handle: ui.Handle, state: ui.Signal[Shell], repositories: git.Repository[]) {
+    var readings: ScmReading[] = []
+    for repository in repositories {
+        readings.push(ScmReading { repository, load: scm_read(repository) })
+    }
+    ui.post(handle, fn() {
+        scm_update(state, fn(scm: ScmState) -> ScmState { scm_settled(scm, readings) })
+        commits_refresh(state)
+        if ui.get(state).source_control.again {
+            scm_update(state, scm_forgotten)
+            scm_refresh(state)
+        }
+    })
+}
+
+pub fn scm_stale(scm: ScmState) -> ScmState {
+    var next = scm
+    next.discovered = false
+    next
+}
+
+pub fn scm_refresh(state: ui.Signal[Shell]) {
+    let shell = ui.get(state)
+    if !panel_shown(shell, Panel.SourceControl) {
+        scm_update(state, scm_stale)
+        return
+    }
+    let current = shell.source_control
+    if current.refreshing {
+        scm_update(state, scm_remembered)
+        return
+    }
+    if current.tracked.len == 0 {
+        return
+    }
+    let handle = current.handle ?? return
+    var repositories: git.Repository[] = []
+    for tracked in current.tracked {
+        repositories.push(tracked.repository)
+    }
+    scm_update(state, scm_refreshing)
+    spawn scm_status_job(handle, state, repositories)
+}
+
+fn scm_perform(repository: git.Repository, act: ScmAct, changes: git.Change[]) -> str? {
+    match act {
+        Stage => git.stage(repository, scm_act_paths(act, changes)) catch { error => return some(git.describe(error)) }
+        Unstage => git.unstage(repository, scm_act_paths(act, changes)) catch { error => return some(git.describe(error)) }
+        Discard => git.discard(repository, scm_tracked_paths(changes), scm_untracked_paths(changes)) catch { error => return some(git.describe(error)) }
+    }
+    none
+}
+
+fn scm_run_job(handle: ui.Handle, state: ui.Signal[Shell], repository: git.Repository, act: ScmAct, changes: git.Change[]) {
+    let failure = scm_perform(repository, act, changes)
+    ui.post(handle, fn() {
+        scm_update(state, fn(scm: ScmState) -> ScmState { scm_ran(scm, failure) })
+        scm_refresh(state)
+    })
+}
+
+fn scm_start(state: ui.Signal[Shell], repository: git.Repository, act: ScmAct, changes: git.Change[]) {
+    let current = ui.get(state).source_control
+    let handle = current.handle ?? return
+    if changes.len == 0 || current.busy {
+        return
+    }
+    let index = scm_index_of(current, repository) ?? {
+        scm_update(state, fn(scm: ScmState) -> ScmState { scm_ran(scm, some(scm_repository_gone_text)) })
+        return
+    }
+    scm_update(state, fn(scm: ScmState) -> ScmState { scm_running(scm, index) })
+    spawn scm_run_job(handle, state, repository, act, changes)
+}
+
+pub fn scm_ask(state: ui.Signal[Shell], repository: git.Repository, dialog_id: str, confirmation: ScmConfirmation, confirmed: fn()) {
+    let shell = ui.get(state)
+    let shown = shell.source_control.menu ?? return
+    let look = islands.theme(shell.scheme)
+    let dismissed = fn() {}
+    scm_update(state, fn(scm: ScmState) -> ScmState { scm_aimed(scm, repository.root) })
+    islands.open_confirm_dialog(shown.cx, look, dialog_id, confirmation.title, confirmation.detail, confirmation.verb, confirmed, dismissed)
+}
+
+fn scm_confirm_discard(state: ui.Signal[Shell], repository: git.Repository, changes: git.Change[]) {
+    let confirmed = fn() { scm_start(state, repository, ScmAct.Discard, changes) }
+    scm_ask(state, repository, scm_discard_dialog_id, scm_discarding(changes), confirmed)
+}
+
+pub fn scm_act(state: ui.Signal[Shell], act: ScmAct, scope: ScmScope) {
+    let current = ui.get(state).source_control
+    let changes = scm_changes(current, scope)
+    let tracked = scm_tracked_at(current, scope.repository) ?? return
+    if changes.len == 0 || current.busy {
+        return
+    }
+    match act {
+        Discard => scm_confirm_discard(state, tracked.repository, changes)
+        _ => scm_start(state, tracked.repository, act, changes)
+    }
+}
+
+pub fn scm_choose_change(state: ui.Signal[Shell], index: i64, change: i64, open: bool) {
+    let current = ui.get(state).source_control
+    let found = scm_change_at(current, index, change) ?? return
+    let tracked = scm_tracked_at(current, index) ?? return
+    scm_update(state, fn(scm: ScmState) -> ScmState { scm_chosen(scm, index, change) })
+    if (open || found.area == git.Area.Merge) && found.status != git.Status.Deleted {
+        changes_opened_instead(state, git.file_path(tracked.repository, found.path))
+        return
+    }
+    changes_open(state, tracked.repository, found)
+}
+
+/// Brings the panel up to date with the open files and their unsaved marks, refreshing the status when a file that was unsaved is now saved. The shell calls it for every frame, so no save path calls it.
+pub fn scm_sync(state: ui.Signal[Shell]) {
+    let open = scm_places(ui.get(state).tabs)
+    if scm_places_changed(ui.get(state).source_control, open) {
+        scm_set_open(state, open)
+    }
+}
+
+fn scm_set_open(state: ui.Signal[Shell], open: ScmOpenFile[]) {
+    let current = ui.get(state).source_control
+    let saved = scm_saved(current, open)
+    let unchanged = slices.equal(scm_paths(open), current.open)
+    scm_update(state, fn(scm: ScmState) -> ScmState { scm_opened(scm, open) })
+    if unchanged && saved {
+        scm_refresh(state)
+    }
+}
+
+pub fn scm_pump(state: ui.Signal[Shell], shell: Shell) {
+    if shell.source_control.handle == none {
+        return
+    }
+    if scm_needs_discovery(shell.source_control, scm_folders(shell)) {
+        scm_discover(state)
+    }
+    commits_sync(state, shell)
+}

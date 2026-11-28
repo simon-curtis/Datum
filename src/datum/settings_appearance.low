@@ -1,0 +1,227 @@
+import app
+import islands = std/ui/islands
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+const swatch_tile: f32 = 56.0
+const swatch_ring: f32 = 26.0
+const swatch_pad: f32 = 4.0
+const face_sample: str = "SELECT id, total FROM orders;"
+const face_sample_size: f32 = 14.0
+const face_sample_height: f32 = 22.0
+const face_summary_height: f32 = 15.0
+const settings_smoothing_smooth: str = "smooth"
+const settings_smoothing_cleartype: str = "cleartype"
+
+struct CodeFace {
+    id: str
+    label: str
+    family: str
+    summary: str
+}
+
+struct SettingsSmoothingChoice {
+    value: str
+    label: str
+}
+
+fn faces() -> CodeFace[] {
+    [
+        CodeFace { id: "cascadia", label: "Cascadia Mono", family: "Cascadia Mono", summary: "The Windows Terminal face. Wide and even." },
+        CodeFace { id: "jetbrains", label: "JetBrains Mono", family: "JetBrains Mono", summary: "Tall letters and clear shapes for code." },
+        CodeFace { id: "ia-mono", label: "iA Writer Mono", family: "iA Writer Mono S", summary: "The monospaced iA Writer face." },
+        CodeFace { id: "consolas", label: "Consolas", family: "Consolas", summary: "The long-standing Windows code face." },
+    ]
+}
+
+fn smoothing_choices() -> SettingsSmoothingChoice[] {
+    [SettingsSmoothingChoice { value: settings_smoothing_smooth, label: "Smooth" }, SettingsSmoothingChoice { value: settings_smoothing_cleartype, label: "ClearType" }]
+}
+
+pub fn code_sizes() -> i64[] {
+    [12, 13, 14, 15, 16, 18]
+}
+
+pub fn tab_sizes() -> i64[] {
+    [2, 3, 4, 5, 6, 7, 8]
+}
+
+pub fn settings_code_family(shell: Shell) -> str {
+    for face in faces() {
+        if face.id == shell.appearance.code_font {
+            return face.family
+        }
+    }
+    islands.code_font
+}
+
+fn settings_appearance_stored(shell: Shell) -> app.Appearance {
+    if shell.host.directory.len == 0 {
+        return appearance_of(shell)
+    }
+    app.load_appearance(shell.host.directory) catch {
+        error => appearance_of(shell)
+    }
+}
+
+fn persisted(state: ui.Signal[Shell]) {
+    let shell = ui.get(state)
+    if shell.host.directory.len == 0 {
+        return
+    }
+    var failure: str? = none
+    app.save_appearance(appearance_of(shell), shell.host.directory) catch {
+        error => {
+            failure = some("The appearance could not be saved: {failure_message(error)}")
+        }
+    }
+    ui.update(state, fn(next: Shell) -> Shell { settings_failed(next, failure) })
+}
+
+fn settings_appearance_changed(state: ui.Signal[Shell], change: fn(app.Appearance) -> app.Appearance) -> fn() {
+    fn() {
+        ui.update(state, fn(shell: Shell) -> Shell { art_refreshed(with_appearance(shell, change(settings_appearance_stored(shell)))) })
+        persisted(state)
+    }
+}
+
+fn scheme_chosen(state: ui.Signal[Shell], name: str) -> fn() {
+    let changed = settings_appearance_changed(state, fn(appearance: app.Appearance) -> app.Appearance { app.appearance_with_scheme(appearance, name) })
+    fn() {
+        changed()
+        icons_followed(state)
+    }
+}
+
+fn size_chosen(state: ui.Signal[Shell], size: i64) -> fn() {
+    settings_appearance_changed(state, fn(appearance: app.Appearance) -> app.Appearance { app.appearance_with_code_size(appearance, u16(size)) })
+}
+
+fn tab_size_chosen(state: ui.Signal[Shell], size: i64) -> fn() {
+    settings_appearance_changed(state, fn(appearance: app.Appearance) -> app.Appearance { app.appearance_with_tab_size(appearance, size) })
+}
+
+fn settings_font_chosen(state: ui.Signal[Shell], id: str) -> fn() {
+    settings_appearance_changed(state, fn(appearance: app.Appearance) -> app.Appearance {
+        var next = appearance
+        next.code_font = id
+        next
+    })
+}
+
+fn settings_smoothing_chosen(state: ui.Signal[Shell], value: str) -> fn() {
+    settings_appearance_changed(state, fn(appearance: app.Appearance) -> app.Appearance {
+        var next = appearance
+        next.text_smoothing = value
+        next
+    })
+}
+
+fn settings_whitespace_chosen(state: ui.Signal[Shell], shown: bool) -> fn() {
+    settings_appearance_changed(state, fn(appearance: app.Appearance) -> app.Appearance {
+        var next = appearance
+        next.show_whitespace = shown
+        next
+    })
+}
+
+fn settings_blame_chosen(state: ui.Signal[Shell], shown: bool) -> fn() {
+    settings_appearance_changed(state, fn(appearance: app.Appearance) -> app.Appearance {
+        var next = appearance
+        next.show_blame = shown
+        next
+    })
+}
+
+/// Shows the editor's blame column when it is hidden, hides it when it is shown, and saves the choice.
+pub fn blame_toggled(state: ui.Signal[Shell]) {
+    let shown = ui.get(state).appearance.show_blame
+    let toggle = settings_blame_chosen(state, !shown)
+    toggle()
+}
+
+/// Shows the editor's space and tab marks when they are hidden, hides them when they are shown, and saves the choice.
+pub fn whitespace_toggled(state: ui.Signal[Shell]) {
+    let shown = ui.get(state).appearance.show_whitespace
+    let toggle = settings_whitespace_chosen(state, !shown)
+    toggle()
+}
+
+fn scheme_row(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    var swatches: ui.Element[] = []
+    for scheme in islands.schemes() {
+        swatches.push(islands.swatch(look, "scheme-{scheme.name}", scheme.accent, scheme.label, shell.scheme == scheme.name, scheme_chosen(state, scheme.name)))
+    }
+    let bleed = 0.0 - (swatch_tile - swatch_ring) / 2.0
+    ui.row(ui.div()).shrink(0.0).justify_between().margin_left(bleed).margin_right(bleed).margin_top(0.0 - swatch_pad).margin_bottom(0.0 - swatch_pad).children(swatches)
+}
+
+fn settings_smoothing_row(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    var items: ui.Element[] = []
+    for choice in smoothing_choices() {
+        items.push(islands.segment(look, "text-smoothing-{choice.value}", choice.label, shell.appearance.text_smoothing == choice.value, settings_smoothing_chosen(state, choice.value)))
+    }
+    ui.row(ui.div()).shrink(0.0).child(islands.segmented(look, items))
+}
+
+fn settings_size_row(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    var items: ui.Element[] = []
+    for size in code_sizes() {
+        items.push(islands.segment(look, "code-size-{size}", "{size} px", shell.code_size == size, size_chosen(state, size)))
+    }
+    ui.row(ui.div()).shrink(0.0).child(islands.segmented(look, items))
+}
+
+fn settings_tab_size_row(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    var items: ui.Element[] = []
+    for size in tab_sizes() {
+        items.push(islands.segment(look, "tab-size-{size}", "{size}", shell.tab_size == size, tab_size_chosen(state, size)))
+    }
+    ui.row(ui.div()).shrink(0.0).child(islands.segmented(look, items))
+}
+
+fn face_card(state: ui.Signal[Shell], look: islands.Theme, face: CodeFace, selected: bool) -> ui.Element {
+    var heading: ui.Element[] = [ui.text(face.label).text_size(islands.small_size).text_color(look.text).font_weight(islands.semibold)]
+    if selected {
+        heading.push(islands.small_icon_in("check", look.accent))
+    }
+    let title = ui.row(ui.div()).height(16.0).shrink(0.0).items_center().justify_between().children(heading)
+    let sample = ui.row(ui.div()).shrink(0.0).overflow_hidden().child(ui.line_height(ui.text(face_sample).font_family(face.family).text_size(face_sample_size).text_color(look.text).nowrap(), face_sample_height))
+    let summary = ui.line_height(ui.text(face.summary).text_size(islands.caption_size).text_color(look.muted), face_summary_height)
+    let base = ui.column(ui.div()).id("code-font-{face.id}").grow(1.0).basis(0.0).min_width(0.0).gap(islands.step(1.0)).padding(islands.step(3.0)).rounded(islands.radius).cursor(platform.Cursor.Pointer).on_click(islands.click(settings_font_chosen(state, face.id))).child(title).child(sample).child(summary)
+    if selected {
+        return base.background(look.selected).border(1.0, look.accent)
+    }
+    base.background(look.control).border(1.0, geometry.Color {})
+}
+
+fn face_grid(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    var rows: ui.Element[] = []
+    var current: ui.Element[] = []
+    for face in faces() {
+        current.push(face_card(state, look, face, shell.appearance.code_font == face.id))
+        if current.len == 2 {
+            rows.push(ui.row(ui.div()).shrink(0.0).gap(islands.step(2.0)).children(current))
+            current = []
+        }
+    }
+    ui.column(ui.div()).shrink(0.0).gap(islands.step(2.0)).children(rows)
+}
+
+fn settings_whitespace_row(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let shown = shell.appearance.show_whitespace
+    ui.row(ui.div()).shrink(0.0).child(islands.checkbox(look, "settings-whitespace", "Show whitespace", shown, settings_whitespace_chosen(state, !shown)))
+}
+
+pub fn settings_appearance_body(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let parts = [
+        section(look, scheme_title, "The accent for selection, focus and primary actions.", scheme_row(state, shell, look), true),
+        section(look, "Text smoothing", "Smooth uses grayscale edges throughout; ClearType uses the sharper colour edges Windows tunes for the screen.", settings_smoothing_row(state, shell, look), false),
+        section(look, code_size_title, "The SQL editor's text; lines grow with it.", settings_size_row(state, shell, look), false),
+        section(look, "Code font", "The SQL editor, completion and the results grid.", face_grid(state, shell, look), false),
+        section(look, "Whitespace", "Marks spaces with dots and tabs with arrows in the SQL editor. Ctrl+R Ctrl+W switches it from anywhere.", settings_whitespace_row(state, shell, look), false),
+        section(look, tab_size_title, "The columns between tab stops. Tab and Shift+Tab in the SQL editor move to the next or previous stop.", settings_tab_size_row(state, shell, look), false),
+    ]
+    ui.column(ui.div()).shrink(0.0).children(parts)
+}

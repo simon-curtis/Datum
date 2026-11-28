@@ -1,0 +1,69 @@
+import std/io
+import std/text
+
+extern "kernel32" {
+    fn GetFinalPathNameByHandleW(handle: i64, buffer: ptr, size: u32, flags: u32) -> u32
+    fn ReplaceFileW(replaced: ptr, replacement: ptr, backup: ptr, flags: u32, exclude: ptr, reserved: ptr) -> i32
+}
+
+const share_all: u32 = 7
+const flag_backup_semantics: u32 = 0x02000000
+const replace_ignore_merge_errors: u32 = 2
+const verbatim_prefix: str = "\\\\?\\"
+const verbatim_network_prefix: str = "\\\\?\\UNC\\"
+const network_prefix: str = "\\\\"
+const first_capacity = 520
+
+fn final_path_filled(handle: i64, units: u8[], capacity: i64) -> i64 {
+    let at = pin(units)
+    defer unpin(at)
+    i64(GetFinalPathNameByHandleW(handle, at, u32(capacity), 0))
+}
+
+fn without_verbatim(path: str) -> str {
+    if text.starts_with(path, verbatim_network_prefix) {
+        return "{network_prefix}{path[verbatim_network_prefix.len..]}"
+    }
+    if text.starts_with(path, verbatim_prefix) {
+        return path[verbatim_prefix.len..]
+    }
+    path
+}
+
+pub fn final_path(path: str) -> str? {
+    let units = wide(path)
+    let address = pin(units)
+    defer unpin(address)
+    let handle = CreateFileW(address, 0, share_all, null, open_existing, flag_backup_semantics, 0)
+    if handle == no_handle {
+        return none
+    }
+    defer {
+        let _ = CloseHandle(handle)
+    }
+    var capacity = first_capacity
+    for {
+        let buffer = io.buffer(capacity * 2)
+        let length = final_path_filled(handle, buffer, capacity)
+        if length == 0 {
+            return none
+        }
+        if length < capacity {
+            return some(without_verbatim(narrow_units(buffer, length)))
+        }
+        capacity = length + 1
+    }
+    none
+}
+
+pub fn replace_file(replaced: str, replacement: str) ! ReplaceError {
+    let replaced_units = wide(replaced)
+    let replaced_at = pin(replaced_units)
+    defer unpin(replaced_at)
+    let replacement_units = wide(replacement)
+    let replacement_at = pin(replacement_units)
+    defer unpin(replacement_at)
+    if ReplaceFileW(replaced_at, replacement_at, null, replace_ignore_merge_errors, null, null) == 0 {
+        fail Failed("ReplaceFileW", last_error())
+    }
+}

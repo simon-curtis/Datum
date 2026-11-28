@@ -1,0 +1,120 @@
+import std/file
+import std/testing
+import std/text
+
+fn sample_row(index: i64) -> Cell[] {
+    let name: str? = "row {index} ü" when index % 3 != 0
+    [Cell { value: "{index}" }, Cell { value: name }]
+}
+
+fn test_rows_read_back_with_nulls_across_spilled_chunks(t: *testing.T) {
+    let results = new_result_set(["id", "name"])
+    defer release_result(results)
+    let count = row_chunk * 2 + 5
+    var rows: Cell[][] = []
+    for index in 0..count {
+        rows.push(sample_row(index))
+    }
+    for row in rows {
+        result_push(results, row) catch { e => t.fatal("row not stored: {e}") }
+    }
+    t.equal(result_len(results), rows.len)
+    let straddling = result_read(results, row_chunk - 1, row_chunk + 1) catch { e => t.must(e, no_rows()) }
+    t.is_true(same_rows(straddling, rows[row_chunk - 1..row_chunk + 1]))
+    let everything = result_read(results, 0, rows.len) catch { e => t.must(e, no_rows()) }
+    t.is_true(same_rows(everything, rows))
+    t.equal_slice(result_widths(results), [4, 9])
+    t.is_true(result_is_numeric(results, 0))
+    t.is_false(result_is_numeric(results, 1))
+}
+
+fn test_numeric_detection_follows_decimal_syntax(t: *testing.T) {
+    let accepted = ["1", " 42 ", "-3.5", "+.5", "5.", "1e5", "1E-3", "Inf", "-infinity", "NaN"]
+    let rejected = ["", " ", "abc", "1_000", "0x10", "1e", "e5", ".", "+", "1.2.3", "--1", "infinit"]
+    for value in accepted {
+        t.is_true(cell_is_number(value))
+    }
+    for value in rejected {
+        t.is_false(cell_is_number(value))
+    }
+}
+
+fn test_a_column_turns_text_once_a_cell_is_not_a_number(t: *testing.T) {
+    let results = new_result_set(["a", "b", "c"])
+    defer release_result(results)
+    let first = [Cell { value: "1" }, Cell { value: "x" }, Cell { value: none }]
+    let second = [Cell { value: "2" }, Cell { value: "1" }, Cell { value: none }]
+    let third = [Cell { value: "z" }, Cell { value: "1" }, Cell { value: none }]
+    for row in [first, second, third] {
+        result_push(results, row) catch { e => t.fatal("row not stored: {e}") }
+    }
+    t.is_false(result_is_numeric(results, 0))
+    t.is_false(result_is_numeric(results, 1))
+    t.is_false(result_is_numeric(results, 2))
+    t.is_false(result_is_numeric(results, 9))
+}
+
+fn test_widths_are_capped_and_null_cells_count_four(t: *testing.T) {
+    let results = new_result_set(["a-rather-long-column-name-that-goes-on-and-on-and-on-and-on-forever", "x"])
+    defer release_result(results)
+    let long = [Cell { value: "0123456789012345678901234567890123456789012345678901234567890123456789" }, Cell { value: none }]
+    result_push(results, long) catch { e => t.fatal("row not stored: {e}") }
+    t.equal_slice(result_widths(results), [60, 4])
+}
+
+fn test_a_result_set_reports_completion(t: *testing.T) {
+    let results = new_result_set(["id"])
+    defer release_result(results)
+    t.is_true(result_is_empty(results))
+    t.is_false(result_is_complete(results))
+    finish_result(results)
+    t.is_true(result_is_complete(results))
+    t.equal_slice(result_columns(results), ["id"])
+}
+
+fn test_capped_tables_truncate_and_flag(t: *testing.T) {
+    let rows = [cells(["1"]), cells(["2"]), cells(["3"])]
+    let capped = capped_table(["id"], rows, 2)
+    t.is_true(capped.truncated)
+    t.equal(capped.rows.len, 2)
+    let whole = capped_table(["id"], rows, 3)
+    t.is_false(whole.truncated)
+    t.equal(whole.rows.len, 3)
+}
+
+fn test_result_set_release_removes_the_spill_file(t: *testing.T) {
+    let results = new_result_set(["id", "name"])
+    for index in 0..row_chunk {
+        result_push(results, sample_row(index)) catch { e => t.fatal("row not stored: {e}") }
+    }
+    let spill = results.rows.spill ?? new(Spill { path: "", offsets: [], written: 0 })
+    t.is_true(file.exists(spill.path))
+    release_result(results)
+    t.is_false(file.exists(spill.path))
+}
+
+fn test_rows_past_a_flush_read_back_from_the_file_and_from_memory_alike(t: *testing.T) {
+    let results = new_result_set(["id", "body"])
+    defer release_result(results)
+    let body = text.repeat("x", 1000)
+    let count = spill_flush_bytes / body.len * 2 + 7
+    var rows: Cell[][] = []
+    for index in 0..count {
+        rows.push([Cell { value: "{index}" }, Cell { value: "{index} {body}" }])
+    }
+    for row in rows {
+        result_push(results, row) catch { e => t.fatal("row not stored: {e}") }
+    }
+    let spill = results.rows.spill ?? new(Spill { path: "", offsets: [], written: 0 })
+    let info = file.stat(spill.path) catch { e => return t.fatal("the spill file cannot be read: {e}") }
+    let on_disk = info.size
+    t.is_true(on_disk >= spill_flush_bytes)
+    t.is_true(on_disk < spill.written)
+    let everything = result_read(results, 0, rows.len) catch { e => t.must(e, no_rows()) }
+    t.is_true(same_rows(everything, rows))
+    finish_result(results)
+    let finished = file.stat(spill.path) catch { e => return t.fatal("the spill file cannot be read: {e}") }
+    t.equal(finished.size, spill.written)
+    let again = result_read(results, 0, rows.len) catch { e => t.must(e, no_rows()) }
+    t.is_true(same_rows(again, rows))
+}

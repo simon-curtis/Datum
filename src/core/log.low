@@ -1,0 +1,199 @@
+import std/io
+import std/time
+
+const log_chunk = 4096
+const no_line: u64 = 0xFFFF_FFFF_FFFF_FFFF
+const error_class_floor: u8 = 10
+
+pub struct Refusal {
+    pub line_offset: i64
+    pub reason: str
+}
+
+pub enum Outcome {
+    Completed
+    Cancelled(line: i64)
+    Lost(reason: str)
+}
+
+pub enum Entry {
+    Batch(number: i64, line: i64)
+    Message(line: i64?, procedure: str?, code: str, class: u8, text: str)
+    Rows(count: u64)
+    Affected(count: u64)
+    Finished(outcome: Outcome)
+}
+
+pub struct Summary {
+    pub messages: u64 = 0
+    pub errors: u64 = 0
+    pub rows: u64 = 0
+    pub affected: u64 = 0
+    pub batch: i64 = 0
+    pub database: str = ""
+    pub outcome: Outcome? = none
+}
+
+pub struct Log {
+    entries: *Chunks[Entry]
+    summary: Summary
+    unseen_since: i64?
+}
+
+pub fn entry_is_error(entry: Entry) -> bool {
+    match entry {
+        Message(_, _, _, class, _) => class > error_class_floor
+        _ => false
+    }
+}
+
+fn encode_outcome(encoder: *Encoder, outcome: Outcome) {
+    match outcome {
+        Completed => encoder.encode_byte(0)
+        Cancelled(line) => {
+            encoder.encode_byte(1)
+            encoder.encode_number(u64(line))
+        }
+        Lost(reason) => {
+            encoder.encode_byte(2)
+            encoder.encode_text(reason)
+        }
+    }
+}
+
+fn encode_entry(entry: Entry, encoder: *Encoder) {
+    match entry {
+        Batch(number, line) => {
+            encoder.encode_byte(0)
+            encoder.encode_number(u64(number))
+            encoder.encode_number(u64(line))
+        }
+        Message(line, procedure, code, class, text) => {
+            encoder.encode_byte(1)
+            match line {
+                some(at) => encoder.encode_number(u64(at))
+                none => encoder.encode_number(no_line)
+            }
+            encoder.encode_optional_text(procedure)
+            encoder.encode_text(code)
+            encoder.encode_byte(class)
+            encoder.encode_text(text)
+        }
+        Rows(count) => {
+            encoder.encode_byte(2)
+            encoder.encode_number(count)
+        }
+        Affected(count) => {
+            encoder.encode_byte(3)
+            encoder.encode_number(count)
+        }
+        Finished(outcome) => {
+            encoder.encode_byte(4)
+            encoder.encode_outcome(outcome)
+        }
+    }
+}
+
+fn decode_outcome(decoder: *Decoder) -> Outcome ! io.Error {
+    match decoder.decode_byte()? {
+        0 => Outcome.Completed
+        1 => Outcome.Cancelled(i64(decoder.decode_number()?))
+        _ => Outcome.Lost(decoder.decode_text()?)
+    }
+}
+
+fn decode_message(decoder: *Decoder) -> Entry ! io.Error {
+    let line = decoder.decode_number()?
+    let procedure = decoder.decode_optional_text()?
+    let code = decoder.decode_text()?
+    let class = decoder.decode_byte()?
+    let text = decoder.decode_text()?
+    let at: i64? = i64(line) when line != no_line
+    Entry.Message(at, procedure, code, class, text)
+}
+
+fn decode_entry(decoder: *Decoder) -> Entry ! io.Error {
+    match decoder.decode_byte()? {
+        0 => {
+            let number = i64(decoder.decode_number()?)
+            let line = i64(decoder.decode_number()?)
+            Entry.Batch(number, line)
+        }
+        1 => decoder.decode_message()?
+        2 => Entry.Rows(decoder.decode_number()?)
+        3 => Entry.Affected(decoder.decode_number()?)
+        4 => Entry.Finished(decoder.decode_outcome()?)
+        _ => fail Malformed
+    }
+}
+
+fn entry_codec() -> Codec[Entry] {
+    Codec[Entry] { encode: encode_entry, decode: decode_entry }
+}
+
+pub fn new_log() -> *Log {
+    new(Log { entries: new_chunks(log_chunk, entry_codec()), summary: Summary {}, unseen_since: none })
+}
+
+pub fn log_len(log: *Log) -> i64 {
+    chunks_len(log.entries)
+}
+
+pub fn log_is_empty(log: *Log) -> bool {
+    log_len(log) == 0
+}
+
+pub fn log_summary(log: *Log) -> Summary {
+    log.summary
+}
+
+fn count_entry(log: *Log, entry: Entry) {
+    match entry {
+        Batch(number, _) => {
+            log.summary.batch = number
+        }
+        Message(_, _, _, _, _) => {
+            if entry_is_error(entry) {
+                log.summary.errors += 1
+            } else {
+                log.summary.messages += 1
+            }
+        }
+        Rows(count) => {
+            log.summary.rows += count
+        }
+        Affected(count) => {
+            log.summary.affected += count
+        }
+        Finished(outcome) => {
+            log.summary.outcome = outcome
+        }
+    }
+}
+
+/// Notes that the run has moved to database `name`.
+pub fn log_database(log: *Log, name: str) {
+    log.summary.database = name
+}
+
+pub fn take_unseen_since(log: *Log) -> i64? {
+    let since = log.unseen_since
+    log.unseen_since = none
+    since
+}
+
+pub fn log_push(log: *Log, entry: Entry) ! io.Error {
+    if log.unseen_since == none {
+        log.unseen_since = time.monotonic()
+    }
+    log.count_entry(entry)
+    log.entries.chunks_push(entry)?
+}
+
+pub fn log_read(log: *Log, start: i64, end: i64) -> Entry[] ! io.Error {
+    log.entries.chunks_read(start, end)?
+}
+
+pub fn release_log(log: *Log) {
+    log.entries.release_chunks()
+}

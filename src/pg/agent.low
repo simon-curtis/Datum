@@ -1,0 +1,476 @@
+import core
+import std/text
+
+/// The statement that lists every job with its class, last and next run and the status of its latest run.
+pub const agent_jobs_sql: str = "SELECT j.jobid, j.jobname, c.jclname, j.jobenabled, coalesce(to_char(j.joblastrun, 'YYYY-MM-DD HH24:MI'), ''), coalesce(to_char(j.jobnextrun, 'YYYY-MM-DD HH24:MI'), ''), coalesce((SELECT l.jlgstatus::text FROM pgagent.pga_joblog l WHERE l.jlgjobid = j.jobid ORDER BY l.jlgid DESC LIMIT 1), ''), j.jobdesc, j.jobhostagent FROM pgagent.pga_job j JOIN pgagent.pga_jobclass c ON c.jclid = j.jobjclid ORDER BY j.jobname, j.jobid"
+/// The statement that lists the job classes and names the current database.
+pub const agent_classes_sql: str = "SELECT jclname, current_database() FROM pgagent.pga_jobclass ORDER BY jclname"
+const agent_flag_on = "t"
+const agent_flag_off = "f"
+const agent_last_day = 32
+const agent_default_class = "Miscellaneous"
+
+pub const agent_missing_text: str = "pgAgent is not installed in this connection's maintenance database; run CREATE EXTENSION pgagent there"
+pub const agent_weekday_count: i64 = 7
+pub const agent_step_sql: str = "s"
+pub const agent_step_batch: str = "b"
+pub const agent_on_error_fail: str = "f"
+pub const agent_on_error_succeed: str = "s"
+pub const agent_on_error_ignore: str = "i"
+
+/// Why a job could not be turned into statements.
+pub enum AgentError {
+    Invalid(reason: str)
+}
+
+/// A row of the job list: the job as pgAgent stores it, with the status of its latest run as pgAgent's one-letter code.
+pub struct AgentJob {
+    pub id: i64
+    pub name: str
+    pub class: str
+    pub enabled: bool
+    pub last_run: str
+    pub next_run: str
+    pub status: str
+    pub description: str
+    pub host: str
+}
+
+/// A step of a job. A step that is not yet saved has no id.
+pub struct AgentStep {
+    pub id: i64?
+    pub name: str
+    pub database: str
+    pub code: str
+    pub sql: bool
+    pub on_error: str
+    pub enabled: bool
+}
+
+/// A schedule of a job. Its lists hold the numbers as a person writes them; the weekdays are Sunday first.
+pub struct AgentSchedule {
+    pub id: i64?
+    pub name: str
+    pub start: str
+    pub end: str
+    pub minutes: str
+    pub hours: str
+    pub monthdays: str
+    pub months: str
+    pub weekdays: bool[]
+    pub enabled: bool
+}
+
+/// A job being edited: its fields, its steps and schedules, and the ids of the steps and schedules taken away since it was loaded.
+pub struct AgentDraft {
+    pub id: i64?
+    pub name: str
+    pub class: str
+    pub description: str
+    pub host: str
+    pub enabled: bool
+    pub steps: AgentStep[]
+    pub schedules: AgentSchedule[]
+    pub removed_steps: i64[]
+    pub removed_schedules: i64[]
+}
+
+/// The job classes pgAgent defines and the database the jobs were read from.
+pub struct AgentClasses {
+    pub names: str[]
+    pub database: str
+}
+
+/// How the latest run of a job ended.
+pub enum AgentRun {
+    Succeeded
+    Failed
+    Running
+    Aborted
+    NotRun
+}
+
+fn agent_cell(row: core.Cell[], at: i64) -> str {
+    if at >= row.len {
+        return ""
+    }
+    row[at].value ?? ""
+}
+
+fn agent_number(value: str) -> i64 {
+    text.parse_int(value) or 0
+}
+
+fn agent_id(value: str) -> i64? {
+    let parsed = text.parse_int(value) or return none
+    some(parsed)
+}
+
+fn agent_truth(value: str) -> bool {
+    value == "t" || value == "true"
+}
+
+/// The jobs a job list statement returned, in its order.
+pub fn agent_jobs_of(table: core.Table) -> AgentJob[] {
+    var jobs: AgentJob[] = []
+    for row in table.rows {
+        jobs.push(AgentJob {
+            id: agent_number(agent_cell(row, 0)),
+            name: agent_cell(row, 1),
+            class: agent_cell(row, 2),
+            enabled: agent_truth(agent_cell(row, 3)),
+            last_run: agent_cell(row, 4),
+            next_run: agent_cell(row, 5),
+            status: agent_cell(row, 6),
+            description: agent_cell(row, 7),
+            host: agent_cell(row, 8),
+        })
+    }
+    jobs
+}
+
+/// The class names a class statement returned and the database it named, or nothing when no class is defined.
+pub fn agent_classes_of(table: core.Table) -> AgentClasses {
+    var names: str[] = []
+    var database = ""
+    for at, row in table.rows {
+        names.push(agent_cell(row, 0))
+        if at == 0 {
+            database = agent_cell(row, 1)
+        }
+    }
+    AgentClasses { names, database }
+}
+
+/// How a job's latest run ended, from pgAgent's one-letter status.
+pub fn agent_run_of(code: str) -> AgentRun {
+    match code {
+        "s" => AgentRun.Succeeded
+        "f" => AgentRun.Failed
+        "i" => AgentRun.Failed
+        "r" => AgentRun.Running
+        "d" => AgentRun.Aborted
+        _ => AgentRun.NotRun
+    }
+}
+
+pub fn agent_run_label(run: AgentRun) -> str {
+    match run {
+        Succeeded => "Succeeded"
+        Failed => "Failed"
+        Running => "Running"
+        Aborted => "Aborted"
+        NotRun => "Not run"
+    }
+}
+
+/// The line under a job's name in the job list: its class, whether it is enabled, and when it last ran and runs next.
+pub fn agent_job_summary(job: AgentJob) -> str {
+    let state = if job.enabled { "enabled" } else { "disabled" }
+    let last = if job.last_run == "" { "never" } else { job.last_run }
+    let next = if job.next_run == "" { "not scheduled" } else { job.next_run }
+    "{job.class} · {state} · last {last} · next {next}"
+}
+
+/// What to show for a failed pgAgent statement: the install hint when the server does not know the pgagent schema, the server's own words otherwise.
+pub fn agent_failure(reason: str) -> str {
+    if text.contains(reason, "pgagent") {
+        return agent_missing_text
+    }
+    reason
+}
+
+fn agent_flag_error(part: str) -> AgentError {
+    AgentError.Invalid("{part} is not a number or range")
+}
+
+fn agent_flag_number(part: str, value: str) -> i64 ! AgentError {
+    let trimmed = text.trim(value)
+    if !text.is_digits(trimmed) {
+        fail agent_flag_error(part)
+    }
+    text.parse_uint(trimmed, 10) catch {
+        error => fail agent_flag_error(part)
+    }
+}
+
+fn agent_flag_range(part: str, size: i64) -> i64[] ! AgentError {
+    if text.equal_fold(part, "last") && size == agent_last_day {
+        return [agent_last_day, agent_last_day]
+    }
+    let dash = text.index(part, "-")
+    if dash < 0 {
+        let value = agent_flag_number(part, part)?
+        return [value, value]
+    }
+    let from = agent_flag_number(part, part[..dash])?
+    let to = agent_flag_number(part, part[dash + 1..])?
+    [from, to]
+}
+
+fn agent_flag_array(on: bool[]) -> str {
+    var marks: str[] = []
+    for value in on {
+        marks.push(if value { agent_flag_on } else { agent_flag_off })
+    }
+    let list = text.join(marks, ",")
+    "'{{{list}}}'::boolean[]"
+}
+
+/// The boolean array literal pgAgent stores for a list such as `0, 6-7, 23` over `size` positions that start at `first`. An empty list or `*` switches every position off, which pgAgent reads as every one; `last` names the 32nd day of the month.
+pub fn agent_flags(value: str, size: i64, first: i64) -> str ! AgentError {
+    var on: bool[] = []
+    for _ in 0..size {
+        on.push(false)
+    }
+    for raw in text.split(value, ',') {
+        let part = text.trim(raw)
+        if part == "" || part == "*" {
+            continue
+        }
+        let range = agent_flag_range(part, size)?
+        let last = size + first - 1
+        for edge in range {
+            if edge < first || edge > last {
+                fail AgentError.Invalid("{edge} is outside {first} to {last}")
+            }
+        }
+        if range[0] > range[1] {
+            fail AgentError.Invalid("{part} runs backwards; write {range[0]}-{last}, {first}-{range[1]}")
+        }
+        let stop = range[1] + 1
+        for number in range[0]..stop {
+            on[number - first] = true
+        }
+    }
+    agent_flag_array(on)
+}
+
+fn agent_listed(column: str, first: i64) -> str {
+    "array_to_string(ARRAY(SELECT i - 1 + {first} FROM generate_subscripts({column}, 1) i WHERE {column}[i]), ',')"
+}
+
+/// The statement that lists a job's steps.
+pub fn agent_steps_sql(id: i64) -> str {
+    "SELECT jstid, jstname, jstdbname, jstcode, jstkind::text, jstonerror::text, jstenabled FROM pgagent.pga_jobstep WHERE jstjobid = {id} ORDER BY jstname, jstid"
+}
+
+/// The statement that lists a job's schedules, with each list of numbers written as a person would.
+pub fn agent_schedules_sql(id: i64) -> str {
+    let minutes = agent_listed("jscminutes", 0)
+    let hours = agent_listed("jschours", 0)
+    let monthdays = agent_listed("jscmonthdays", 1)
+    let months = agent_listed("jscmonths", 1)
+    let weekdays = agent_listed("jscweekdays", 0)
+    "SELECT jscid, jscname, to_char(jscstart, 'YYYY-MM-DD HH24:MI'), coalesce(to_char(jscend, 'YYYY-MM-DD HH24:MI'), ''), {minutes}, {hours}, replace({monthdays}, '32', 'last'), {months}, {weekdays}, jscenabled FROM pgagent.pga_schedule WHERE jscjobid = {id} ORDER BY jscname, jscid"
+}
+
+/// The statement that lists a job's runs, newest first, each with the steps it ran.
+pub fn agent_history_sql(id: i64) -> str {
+    "SELECT l.jlgid AS run, CASE l.jlgstatus WHEN 'r' THEN 'running' WHEN 's' THEN 'succeeded' WHEN 'f' THEN 'failed' WHEN 'i' THEN 'agent failure' ELSE 'aborted' END AS status, to_char(l.jlgstart, 'YYYY-MM-DD HH24:MI:SS') AS started, coalesce(l.jlgduration::text, '') AS took, coalesce(s.jstname, '') AS step, coalesce(CASE sl.jslstatus WHEN 'r' THEN 'running' WHEN 's' THEN 'succeeded' WHEN 'f' THEN 'failed' WHEN 'i' THEN 'ignored' WHEN 'd' THEN 'aborted' END, '') AS step_status, coalesce(sl.jslresult::text, '') AS result, coalesce(left(sl.jsloutput, 300), '') AS output FROM pgagent.pga_joblog l LEFT JOIN pgagent.pga_jobsteplog sl ON sl.jsljlgid = l.jlgid LEFT JOIN pgagent.pga_jobstep s ON s.jstid = sl.jsljstid WHERE l.jlgjobid = {id} ORDER BY l.jlgid DESC, sl.jslid LIMIT 200"
+}
+
+/// The statement that makes pgAgent run a job when an agent next checks.
+pub fn agent_run_sql(id: i64) -> str {
+    "UPDATE pgagent.pga_job SET jobnextrun = now() WHERE jobid = {id}"
+}
+
+/// The statement that deletes a job with its steps, schedules and history.
+pub fn agent_delete_sql(id: i64) -> str {
+    "DELETE FROM pgagent.pga_job WHERE jobid = {id}"
+}
+
+fn agent_step_of(row: core.Cell[]) -> AgentStep {
+    let on_error = agent_cell(row, 5)
+    AgentStep {
+        id: agent_id(agent_cell(row, 0)),
+        name: agent_cell(row, 1),
+        database: agent_cell(row, 2),
+        code: agent_cell(row, 3),
+        sql: agent_cell(row, 4) == agent_step_sql,
+        on_error: if on_error == "" { agent_on_error_fail } else { on_error[..1] },
+        enabled: agent_truth(agent_cell(row, 6)),
+    }
+}
+
+/// The steps a step statement returned.
+pub fn agent_steps_of(table: core.Table) -> AgentStep[] {
+    var steps: AgentStep[] = []
+    for row in table.rows {
+        steps.push(agent_step_of(row))
+    }
+    steps
+}
+
+fn agent_weekdays_of(listed: str) -> bool[] {
+    var days: bool[] = []
+    for _ in 0..agent_weekday_count {
+        days.push(false)
+    }
+    for part in text.split(listed, ',') {
+        let day = text.parse_int(part) or continue
+        if day >= 0 && day < agent_weekday_count {
+            days[day] = true
+        }
+    }
+    days
+}
+
+fn agent_schedule_of(row: core.Cell[]) -> AgentSchedule {
+    AgentSchedule {
+        id: agent_id(agent_cell(row, 0)),
+        name: agent_cell(row, 1),
+        start: agent_cell(row, 2),
+        end: agent_cell(row, 3),
+        minutes: agent_cell(row, 4),
+        hours: agent_cell(row, 5),
+        monthdays: agent_cell(row, 6),
+        months: agent_cell(row, 7),
+        weekdays: agent_weekdays_of(agent_cell(row, 8)),
+        enabled: agent_truth(agent_cell(row, 9)),
+    }
+}
+
+/// The schedules a schedule statement returned.
+pub fn agent_schedules_of(table: core.Table) -> AgentSchedule[] {
+    var schedules: AgentSchedule[] = []
+    for row in table.rows {
+        schedules.push(agent_schedule_of(row))
+    }
+    schedules
+}
+
+/// A step a person adds: named for its place, running SQL in `database`, failing the job on error.
+pub fn agent_new_step(number: i64, database: str) -> AgentStep {
+    AgentStep { id: none, name: "Step {number}", database, code: "", sql: true, on_error: agent_on_error_fail, enabled: true }
+}
+
+fn agent_weekdays_none() -> bool[] {
+    var days: bool[] = []
+    for _ in 0..agent_weekday_count {
+        days.push(false)
+    }
+    days
+}
+
+/// A schedule a person adds: at minute 0 of every hour, from now on.
+pub fn agent_new_schedule() -> AgentSchedule {
+    AgentSchedule { id: none, name: "Schedule", start: "", end: "", minutes: "0", hours: "", monthdays: "", months: "", weekdays: agent_weekdays_none(), enabled: true }
+}
+
+/// A job a person starts: in the Miscellaneous class when the server has it, with one step in `database` and a daily schedule at 02:00.
+pub fn agent_new_draft(classes: str[], database: str) -> AgentDraft {
+    var class = ""
+    if classes.len > 0 {
+        class = classes[0]
+    }
+    for name in classes {
+        if name == agent_default_class {
+            class = name
+        }
+    }
+    let daily = AgentSchedule { id: none, name: "Daily", start: "", end: "", minutes: "0", hours: "2", monthdays: "", months: "", weekdays: agent_weekdays_none(), enabled: true }
+    AgentDraft { id: none, name: "", class, description: "", host: "", enabled: true, steps: [agent_new_step(1, database)], schedules: [daily], removed_steps: [], removed_schedules: [] }
+}
+
+/// The draft of an existing job, with the steps and schedules still to be read.
+pub fn agent_draft_of(job: AgentJob) -> AgentDraft {
+    AgentDraft { id: some(job.id), name: job.name, class: job.class, description: job.description, host: job.host, enabled: job.enabled, steps: [], schedules: [], removed_steps: [], removed_schedules: [] }
+}
+
+/// The position of the first step of the draft that has no code to run, or none when every step has some.
+pub fn agent_blank_step(draft: AgentDraft) -> i64? {
+    for at, step in draft.steps {
+        if text.trim(step.code) == "" {
+            return some(at)
+        }
+    }
+    none
+}
+
+fn agent_job_statement(draft: AgentDraft, name: str) -> str {
+    let class = "(SELECT jclid FROM pgagent.pga_jobclass WHERE jclname = {literal(text.trim(draft.class))})"
+    let description = literal(text.trim(draft.description))
+    let host = literal(text.trim(draft.host))
+    match draft.id {
+        some(id) => "job := {id};\n    UPDATE pgagent.pga_job SET jobname = {literal(name)}, jobjclid = {class}, jobdesc = {description}, jobhostagent = {host}, jobenabled = {draft.enabled}, jobchanged = now() WHERE jobid = job;"
+        none => "INSERT INTO pgagent.pga_job (jobjclid, jobname, jobdesc, jobhostagent, jobenabled) VALUES ({class}, {literal(name)}, {description}, {host}, {draft.enabled}) RETURNING jobid INTO job;"
+    }
+}
+
+fn agent_step_statement(step: AgentStep) -> str ! AgentError {
+    let name = text.trim(step.name)
+    if name == "" {
+        fail AgentError.Invalid("Every step needs a name")
+    }
+    let database = text.trim(step.database)
+    if step.sql && database == "" {
+        fail AgentError.Invalid("{name} runs SQL, so it needs a database")
+    }
+    let kind = if step.sql { agent_step_sql } else { agent_step_batch }
+    let place = if step.sql { literal(database) } else { "''" }
+    if text.trim(step.code) == "" {
+        fail AgentError.Invalid("{name} has no code to run")
+    }
+    let code = literal(step.code)
+    match step.id {
+        some(id) => "UPDATE pgagent.pga_jobstep SET jstname = {literal(name)}, jstkind = '{kind}', jstdbname = {place}, jstcode = {code}, jstonerror = '{step.on_error}', jstenabled = {step.enabled} WHERE jstid = {id};"
+        none => "INSERT INTO pgagent.pga_jobstep (jstjobid, jstname, jstkind, jstdbname, jstcode, jstonerror, jstenabled) VALUES (job, {literal(name)}, '{kind}', {place}, {code}, '{step.on_error}', {step.enabled});"
+    }
+}
+
+fn agent_timestamp(value: str, blank: str) -> str {
+    let trimmed = text.trim(value)
+    if trimmed == "" {
+        return blank
+    }
+    "{literal(trimmed)}::timestamptz"
+}
+
+fn agent_list(label: str, value: str, size: i64, first: i64) -> str ! AgentError {
+    agent_flags(text.trim(value), size, first) catch {
+        Invalid(reason) => fail AgentError.Invalid("{label}: {reason}")
+    }
+}
+
+fn agent_schedule_statement(schedule: AgentSchedule) -> str ! AgentError {
+    let name = text.trim(schedule.name)
+    if name == "" {
+        fail AgentError.Invalid("Every schedule needs a name")
+    }
+    let start = agent_timestamp(schedule.start, "now()")
+    let end = agent_timestamp(schedule.end, "NULL")
+    let minutes = agent_list("Minutes", schedule.minutes, 60, 0)?
+    let hours = agent_list("Hours", schedule.hours, 24, 0)?
+    let monthdays = agent_list("Days of the month", schedule.monthdays, agent_last_day, 1)?
+    let months = agent_list("Months", schedule.months, 12, 1)?
+    let weekdays = agent_flag_array(schedule.weekdays)
+    match schedule.id {
+        some(id) => "UPDATE pgagent.pga_schedule SET jscname = {literal(name)}, jscenabled = {schedule.enabled}, jscstart = {start}, jscend = {end}, jscminutes = {minutes}, jschours = {hours}, jscweekdays = {weekdays}, jscmonthdays = {monthdays}, jscmonths = {months} WHERE jscid = {id};"
+        none => "INSERT INTO pgagent.pga_schedule (jscjobid, jscname, jscenabled, jscstart, jscend, jscminutes, jschours, jscweekdays, jscmonthdays, jscmonths) VALUES (job, {literal(name)}, {schedule.enabled}, {start}, {end}, {minutes}, {hours}, {weekdays}, {monthdays}, {months});"
+    }
+}
+
+/// The one statement that saves a draft: it inserts or updates the job, deletes the steps and schedules taken away, writes every step and schedule, and clears the job's next run so pgAgent works it out again. Fails with the first thing a person must put right.
+pub fn agent_statements(draft: AgentDraft) -> str ! AgentError {
+    let name = text.trim(draft.name)
+    if name == "" {
+        fail AgentError.Invalid("The job needs a name")
+    }
+    var body: str[] = [agent_job_statement(draft, name)]
+    for id in draft.removed_steps {
+        body.push("DELETE FROM pgagent.pga_jobstep WHERE jstid = {id};")
+    }
+    for id in draft.removed_schedules {
+        body.push("DELETE FROM pgagent.pga_schedule WHERE jscid = {id};")
+    }
+    for step in draft.steps {
+        body.push(agent_step_statement(step)?)
+    }
+    for schedule in draft.schedules {
+        body.push(agent_schedule_statement(schedule)?)
+    }
+    body.push("UPDATE pgagent.pga_job SET jobnextrun = NULL WHERE jobid = job;")
+    let joined = text.join(body, "\n    ")
+    "DO $pgagent$\nDECLARE\n    job integer;\nBEGIN\n    {joined}\nEND\n$pgagent$;"
+}

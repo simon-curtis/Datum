@@ -1,0 +1,120 @@
+import std/text
+
+/// Statements that go to the server as one text, which PostgreSQL runs as a single transaction, and how many statements the text holds.
+pub struct Batch {
+    pub sql: str
+    pub count: i64
+}
+
+fn words(sql: str) -> str[] {
+    var spaced = text.lower(sql)
+    for mark in ["(", ")", ",", "=", ";"] {
+        spaced = text.replace(spaced, mark, " ")
+    }
+    text.fields(spaced)
+}
+
+fn has_word(found: str[], word: str) -> bool {
+    for each in found {
+        if each == word {
+            return true
+        }
+    }
+    false
+}
+
+fn follows(found: str[], first: str, second: str) -> bool {
+    if found.len < 2 {
+        return false
+    }
+    for at in 1..found.len {
+        if found[at - 1] == first && found[at] == second {
+            return true
+        }
+    }
+    false
+}
+
+fn subscription_waits_for_the_publisher(found: str[]) -> bool {
+    if follows(found, "refresh", "publication") {
+        return true
+    }
+    if has_word(found, "failover") || has_word(found, "two_phase") {
+        return true
+    }
+    has_word(found, "publication") && !follows(found, "refresh", "false")
+}
+
+fn created_alone(found: str[], second: str) -> bool {
+    match second {
+        "database" => true
+        "tablespace" => true
+        "subscription" => !follows(found, "create_slot", "false")
+        "index" => has_word(found, "concurrently")
+        "unique" => has_word(found, "concurrently")
+        _ => false
+    }
+}
+
+fn dropped_alone(found: str[], second: str) -> bool {
+    match second {
+        "database" => true
+        "tablespace" => true
+        "subscription" => true
+        "index" => has_word(found, "concurrently")
+        _ => false
+    }
+}
+
+fn altered_alone(found: str[], second: str) -> bool {
+    match second {
+        "system" => true
+        "database" => follows(found, "set", "tablespace")
+        "table" => has_word(found, "concurrently")
+        "subscription" => subscription_waits_for_the_publisher(found)
+        _ => false
+    }
+}
+
+/// Whether PostgreSQL refuses the statement inside a transaction block, and so inside a text of several statements: VACUUM, CLUSTER, REINDEX, CREATE and DROP of a database or tablespace, ALTER SYSTEM, ALTER DATABASE SET TABLESPACE, anything built or detached CONCURRENTLY, a subscription created with its slot, dropped, or refreshed.
+pub fn runs_alone(statement: str) -> bool {
+    let found = words(statement)
+    if found.len == 0 {
+        return false
+    }
+    let second = if found.len > 1 { found[1] } else { "" }
+    match found[0] {
+        "vacuum" => true
+        "cluster" => true
+        "reindex" => true
+        "create" => created_alone(found, second)
+        "drop" => dropped_alone(found, second)
+        "alter" => altered_alone(found, second)
+        _ => false
+    }
+}
+
+fn closed(group: str[]) -> Batch {
+    Batch { sql: text.join(group, "\n"), count: group.len }
+}
+
+/// The statements in the order they run, as texts: consecutive statements that may share a transaction are one text, so a failure applies none of them, and each statement that must run alone is a text of its own.
+pub fn batches(statements: str[]) -> Batch[] {
+    var out: Batch[] = []
+    var group: str[] = []
+    for statement in statements {
+        if !runs_alone(statement) {
+            group.push(statement)
+            continue
+        }
+        if group.len > 0 {
+            out.push(closed(group))
+            group = []
+        }
+        out.push(Batch { sql: statement, count: 1 })
+    }
+    if group.len > 0 {
+        out.push(closed(group))
+    }
+    out
+}

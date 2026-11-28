@@ -1,0 +1,384 @@
+import pg
+import std/file
+import std/os
+import std/testing
+import std/text
+
+fn expected_plain() -> Profile {
+    Profile { id: "a1", name: "Plain", kind: Kind.SqlServer, server: "sql01", port: 14330, database: "master", user: "app" }
+}
+
+fn expected_full() -> Profile {
+    let ssh = Ssh { host: "jump01", port: 2222, user: "tunnel", method: SshMethod.Key, key: "C:\\keys\\id_ed25519" }
+    let options = Options {
+        ssh: ssh
+        service: "reports"
+        role: "report writer"
+        root_certificate: "C:\\certs\\root.crt"
+        revocation_list: "C:\\certs\\root.crl"
+        client_certificate: "C:\\certs\\me.crt"
+        client_key: "C:\\certs\\me.key"
+        passfile: "C:\\pg\\pgpass.conf"
+        timeout: 10
+        setup: "SET search_path TO a;\nSET role TO b;\t-- end"
+        databases: ["sales", "hr"]
+        colour: "blue"
+        read_only: true
+    }
+    Profile { id: "b2", name: "R&D \"Reports\" é密码", kind: Kind.Postgres, server: "db01", port: none, database: "it's", user: "reader", tls: Tls.VerifyFull, group: "R&D Team", options }
+}
+
+fn expected_tunnelled() -> Profile {
+    let ssh = Ssh { host: "jump02", user: "u", method: SshMethod.Password }
+    Profile { id: "c3", name: "Tunnelled", kind: Kind.SqlServer, server: "sql02", port: 1433, database: "Stock", user: "svc", tls: Tls.Disable, group: "archive", options: Options { ssh } }
+}
+
+const required_fields: str = "\"name\":\"n\",\"kind\":\"postgres\",\"server\":\"s\",\"port\":null,\"database\":\"d\",\"user\":\"u\""
+
+fn document_of(fields: str) -> str {
+    "[{{{fields}}}]"
+}
+
+fn put(t: *testing.T, mut store: Profiles, profile: Profile, secrets: Secrets) {
+    profiles_put(mut store, profile, secrets) catch { e => t.fatal(failure_text(e)) }
+}
+
+fn restore_variable(previous: str?) {
+    match previous {
+        some(value) => {
+            os.set_env(data_variable, value) or {}
+        }
+        none => {
+            os.unset_env(data_variable) or {}
+        }
+    }
+}
+
+fn rejects(t: *testing.T, document: str, reason: str) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    write_file(t, connections_path(directory), document)
+    let loaded = profiles_load_with(directory, unique_service())
+    t.contains(failed(loaded.error), reason)
+    t.is_false(loaded.store.writable)
+    t.equal(loaded.store.items.len, 0)
+}
+
+fn profiles_round_trip_through_the_file_without_passwords(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    var store = opened(t, directory, unique_service())
+    let profile = profile_new("Reports", Kind.Postgres, "db01", 5433, "reports", "reader", Tls.VerifyFull) |> profile_in_group("R&D Team")
+    store.items.push(profile)
+    t.equal(save_failure(store), "")
+    let written = read_file(t, connections_path(directory))
+    t.is_false(text.contains(text.lower(written), "password"))
+    let reloaded = opened(t, directory, unique_service())
+    t.equal(reloaded.items.len, 1)
+    t.is_true(profile_equal(reloaded.items[0], profile))
+}
+
+fn groups_outlive_their_connections_and_placing_moves_and_orders_them(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    let service = unique_service()
+    write_file(t, connections_path(directory), "[{sample_json("1", "Reports")},{sample_json("2", "")},{sample_json("3", "")}]")
+    var store = opened(t, directory, service)
+    t.equal_slice(store.groups, ["Reports"])
+    profiles_add_group(mut store, "archive") catch { e => t.fatal(failure_text(e)) }
+    profiles_place(mut store, "1", "archive", none) catch { e => t.fatal(failure_text(e)) }
+    profiles_place(mut store, "3", "archive", Beside { anchor: "1", after: true }) catch { e => t.fatal(failure_text(e)) }
+    profiles_place(mut store, "2", "", Beside { anchor: "2", after: false }) catch { e => t.fatal(failure_text(e)) }
+    var edited = store.items[1]
+    edited.name = "renamed"
+    put(t, mut store, edited, Secrets {})
+    let reloaded = opened(t, directory, service)
+    t.equal_slice(reloaded.groups, ["archive", "Reports"])
+    t.equal(reloaded.items.len, 3)
+    t.equal(reloaded.items[0].id, "2")
+    t.equal(reloaded.items[0].name, "n")
+    t.equal(reloaded.items[0].group, "")
+    t.equal(reloaded.items[1].id, "1")
+    t.equal(reloaded.items[1].name, "renamed")
+    t.equal(reloaded.items[1].group, "archive")
+    t.equal(reloaded.items[2].id, "3")
+    t.equal(reloaded.items[2].name, "n")
+    t.equal(reloaded.items[2].group, "archive")
+}
+
+fn sql_server_profiles_carry_their_port_in_the_server(t: *testing.T) {
+    let profile = profile_new("Named", Kind.SqlServer, "sql01", 14330, "master", "app", Tls.Prefer)
+    t.equal(profile_address(profile), "sql01,14330")
+    let unported = profile_new("Default", Kind.SqlServer, "sql01", none, "master", "app", Tls.Prefer)
+    t.equal(profile_address(unported), "sql01")
+}
+
+fn postgres_profiles_quote_their_settings_and_leave_out_empty_ones(t: *testing.T) {
+    let profile = profile_new("Odd", Kind.Postgres, "db01", none, "it's", "reader", Tls.Require)
+    t.equal(pg.conninfo_text(profile_conninfo(profile, "pa'ss\\word")), "host='db01' dbname='it\\'s' user='reader' password='pa\\'ss\\\\word' sslmode='require' application_name='Datum'")
+    let options = Options { service: "reports", role: "report writer", client_certificate: "C:\\certs\\me.crt", timeout: 10 }
+    let served = profile_new("Served", Kind.Postgres, "", none, "sales", "reader", Tls.VerifyFull) |> profile_with_options(options)
+    let conninfo = profile_conninfo(served, none)
+    t.equal(pg.conninfo_get(conninfo, "service"), "reports")
+    t.equal(pg.conninfo_get(conninfo, "host"), none)
+    t.equal(pg.conninfo_get(conninfo, "password"), none)
+    t.equal(pg.conninfo_get(conninfo, "options"), "-c role=report\\ writer")
+    t.equal(pg.conninfo_get(conninfo, "sslcert"), "C:\\certs\\me.crt")
+    t.equal(pg.conninfo_get(conninfo, "connect_timeout"), "10")
+    t.equal(profile_label(served), "reader@service reports")
+    t.equal(profile_label(profile), "reader@db01")
+}
+
+fn read_only_postgres_profiles_start_their_sessions_read_only(t: *testing.T) {
+    let options = Options { role: "reader", read_only: true }
+    let profile = profile_new("Live", Kind.Postgres, "db01", none, "sales", "reader", Tls.Prefer) |> profile_with_options(options)
+    let conninfo = profile_conninfo(profile, none)
+    t.equal(pg.conninfo_get(conninfo, "options"), "-c role=reader -c default_transaction_read_only=on")
+    t.is_true(pg.conninfo_read_only(conninfo))
+}
+
+fn profiles_saved_without_a_tls_setting_prefer_tls(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    write_file(t, connections_path(directory), "[{sample_json("1", "")}]")
+    let store = opened(t, directory, unique_service())
+    t.equal(store.items.len, 1)
+    t.equal(store.items[0].tls, Tls.Prefer)
+    t.equal(store.items[0].group, "")
+}
+
+fn files_written_by_the_rust_app_are_read_and_written_back_byte_for_byte(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    copy_fixture(t, directory)
+    let store = opened(t, directory, unique_service())
+    t.equal(store.items.len, 3)
+    t.is_true(profile_equal(store.items[0], expected_plain()))
+    t.is_true(profile_equal(store.items[1], expected_full()))
+    t.is_true(profile_equal(store.items[2], expected_tunnelled()))
+    t.equal_slice(store.groups, ["archive", "R&D Team"])
+    t.is_true(store.writable)
+    t.equal(save_failure(store), "")
+    t.is_true(read_file(t, connections_path(directory)) == read_file(t, "testdata/rust_connections.json"))
+    t.is_true(read_file(t, groups_path(directory)) == read_file(t, "testdata/rust_groups.json"))
+}
+
+fn the_profiles_that_are_built_here_serialise_like_the_rust_app(t: *testing.T) {
+    let items = [expected_plain(), expected_full(), expected_tunnelled()]
+    t.is_true(profiles_text(items) == read_file(t, "testdata/rust_connections.json"))
+    t.is_true(groups_text(["archive", "R&D Team"]) == read_file(t, "testdata/rust_groups.json"))
+    t.equal(profiles_text([]), "[]")
+    t.equal(groups_text([]), "[]")
+}
+
+fn missing_files_give_an_empty_writable_store(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    let loaded = profiles_load_with(directory, unique_service())
+    t.equal(loaded.error, none)
+    t.is_true(loaded.store.writable)
+    t.equal(loaded.store.items.len, 0)
+    t.equal(loaded.store.groups.len, 0)
+}
+
+fn an_unreadable_file_is_reported_and_left_unchanged(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    write_file(t, connections_path(directory), "this is not json")
+    let loaded = profiles_load_with(directory, unique_service())
+    t.contains(failed(loaded.error), "connections.json")
+    t.is_false(loaded.store.writable)
+    t.contains(save_failure(loaded.store), "left unchanged")
+    t.equal(read_file(t, connections_path(directory)), "this is not json")
+    t.is_false(file.exists(groups_path(directory)))
+}
+
+fn an_unreadable_group_file_also_blocks_saving(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    write_file(t, groups_path(directory), "{{}}")
+    let loaded = profiles_load_with(directory, unique_service())
+    t.contains(failed(loaded.error), "groups.json")
+    t.is_false(loaded.store.writable)
+}
+
+fn a_directory_that_cannot_be_written_is_reported(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    let blocker = file.child_path(directory, "blocker")
+    write_file(t, blocker, "a file")
+    let store = Profiles { directory: file.child_path(blocker, "inside"), service: unique_service(), items: [], groups: [], writable: true }
+    t.is_true(save_failure(store).len > 0)
+}
+
+fn required_fields_and_variants_are_checked_like_serde(t: *testing.T) {
+    rejects(t, document_of(required_fields), "missing field `id`")
+    rejects(t, document_of("\"id\":\"1\",\"name\":\"n\",\"kind\":\"oracle\",\"server\":\"s\",\"port\":null,\"database\":\"d\",\"user\":\"u\""), "unknown variant `oracle`")
+    rejects(t, document_of("\"id\":\"1\",{required_fields},\"tls\":\"sometimes\""), "unknown variant `sometimes`")
+    rejects(t, document_of("\"id\":\"1\",\"name\":\"n\",\"kind\":\"postgres\",\"server\":\"s\",\"port\":70000,\"database\":\"d\",\"user\":\"u\""), "`port`")
+    rejects(t, document_of("\"id\":\"1\",\"name\":\"n\",\"kind\":\"postgres\",\"server\":\"s\",\"port\":-1,\"database\":\"d\",\"user\":\"u\""), "`port`")
+    rejects(t, document_of("\"id\":1,{required_fields}"), "`id`")
+    rejects(t, "{{}}", "sequence")
+    rejects(t, "not json", "connection list")
+}
+
+fn unknown_fields_are_ignored_and_optional_ones_may_be_missing(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    write_file(t, connections_path(directory), document_of("\"id\":\"1\",\"name\":\"n\",\"kind\":\"sql-server\",\"server\":\"s\",\"database\":\"d\",\"user\":\"u\",\"extra\":{{\"a\":[1,2]}},\"options\":{{\"ssh\":{{\"host\":\"j\"}},\"future\":true}}"))
+    let store = opened(t, directory, unique_service())
+    t.equal(store.items.len, 1)
+    t.equal(store.items[0].port, none)
+    let ssh = store.items[0].options.ssh ?? Ssh { host: "missing" }
+    t.equal(ssh.host, "j")
+    t.equal(ssh.method, SshMethod.Agent)
+    t.equal(ssh.port, none)
+    t.equal(store.items[0].options.databases.len, 0)
+}
+
+fn groups_are_sorted_ignoring_case_and_never_empty_or_repeated(t: *testing.T) {
+    var store = Profiles { directory: "", service: unique_service(), items: [], groups: [], writable: true }
+    for name in ["beta", "Alpha", "", "alpha", "Gamma", "beta"] {
+        profiles_include(mut store, name)
+    }
+    t.equal_slice(store.groups, ["Alpha", "alpha", "beta", "Gamma"])
+}
+
+fn the_same_place_ignores_case_in_the_server_and_database(t: *testing.T) {
+    let profile = profile_new("A", Kind.Postgres, "DB01", 5432, "Sales", "reader", Tls.Prefer)
+    let shouting = profile_new("B", Kind.Postgres, "db01", 5432, "sales", "reader", Tls.Require)
+    let other_user = profile_new("C", Kind.Postgres, "db01", 5432, "sales", "Reader", Tls.Prefer)
+    t.is_true(profile_same_place(profile, shouting))
+    t.is_false(profile_same_place(profile, other_user))
+    t.is_false(profile_same_place(profile, profile_new("D", Kind.SqlServer, "DB01", 5432, "Sales", "reader", Tls.Prefer)))
+}
+
+fn new_profiles_get_distinct_ids(t: *testing.T) {
+    let first = profile_new("A", Kind.Postgres, "db", none, "d", "u", Tls.Prefer)
+    let second = profile_new("A", Kind.Postgres, "db", none, "d", "u", Tls.Prefer)
+    t.not_equal(first.id, second.id)
+    t.is_true(first.id.len > 0)
+}
+
+fn passwords_and_ssh_secrets_follow_the_profile(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    let service = unique_service()
+    var store = opened(t, directory, service)
+    let keyed = Options { ssh: Ssh { host: "jump", user: "u", method: SshMethod.Key } }
+    let profile = profile_new("Tunnelled", Kind.SqlServer, "sql01", none, "master", "app", Tls.Prefer) |> profile_with_options(keyed)
+    defer purge(service, profile.id)
+    put(t, mut store, profile, Secrets { password: "made-up-password", ssh: "made-up-passphrase" })
+    t.is_true((password_of(store, profile) ?? "") == "made-up-password")
+    t.is_true((ssh_secret_of(store, profile) ?? "") == "made-up-passphrase")
+    put(t, mut store, profile, Secrets {})
+    t.is_true((password_of(store, profile) ?? "") == "made-up-password")
+    t.is_true((ssh_secret_of(store, profile) ?? "") == "made-up-passphrase")
+    let agent = Options { ssh: Ssh { host: "jump", user: "u", method: SshMethod.Agent } }
+    put(t, mut store, profile |> profile_with_options(agent), Secrets {})
+    t.is_true((password_of(store, profile) ?? "") == "made-up-password")
+    t.equal(ssh_secret_of(store, profile) == none, true)
+}
+
+fn a_profile_without_a_tunnel_forgets_its_ssh_secret(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    let service = unique_service()
+    var store = opened(t, directory, service)
+    let passworded = Options { ssh: Ssh { host: "jump", user: "u", method: SshMethod.Password } }
+    let profile = profile_new("Tunnelled", Kind.SqlServer, "sql01", none, "master", "app", Tls.Prefer) |> profile_with_options(passworded)
+    defer purge(service, profile.id)
+    put(t, mut store, profile, Secrets { ssh: "made-up-ssh-password" })
+    t.is_true((ssh_secret_of(store, profile) ?? "") == "made-up-ssh-password")
+    put(t, mut store, profile |> profile_with_options(Options {}), Secrets {})
+    t.equal(ssh_secret_of(store, profile) == none, true)
+}
+
+fn removing_a_profile_forgets_its_secrets_and_saves(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    let service = unique_service()
+    var store = opened(t, directory, service)
+    let keyed = Options { ssh: Ssh { host: "jump", user: "u", method: SshMethod.Key } }
+    let kept = profile_new("Kept", Kind.Postgres, "db02", none, "d", "u", Tls.Prefer)
+    let doomed = profile_new("Doomed", Kind.Postgres, "db01", none, "d", "u", Tls.Prefer) |> profile_with_options(keyed)
+    defer purge(service, kept.id)
+    defer purge(service, doomed.id)
+    put(t, mut store, kept, Secrets { password: "made-up-kept" })
+    put(t, mut store, doomed, Secrets { password: "made-up-doomed", ssh: "made-up-key-passphrase" })
+    profiles_remove(mut store, doomed.id) catch { e => t.fatal(failure_text(e)) }
+    t.equal(store.items.len, 1)
+    t.equal(password_of(store, doomed) == none, true)
+    t.equal(ssh_secret_of(store, doomed) == none, true)
+    t.is_true((password_of(store, kept) ?? "") == "made-up-kept")
+    let reloaded = opened(t, directory, service)
+    t.equal(reloaded.items.len, 1)
+    t.equal(reloaded.items[0].id, kept.id)
+}
+
+fn importing_skips_known_places_and_counts_the_missing_passwords(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    let service = unique_service()
+    var store = opened(t, directory, service)
+    let existing = profile_new("A", Kind.Postgres, "db1", none, "d", "u", Tls.Prefer)
+    let duplicate = profile_new("A again", Kind.Postgres, "DB1", none, "D", "u", Tls.Prefer)
+    let fresh = profile_new("B", Kind.Postgres, "db2", none, "d", "u", Tls.Prefer) |> profile_in_group("Brought in")
+    let bare = profile_new("C", Kind.Postgres, "db3", none, "d", "u", Tls.Prefer)
+    defer purge(service, existing.id)
+    defer purge(service, duplicate.id)
+    defer purge(service, fresh.id)
+    defer purge(service, bare.id)
+    put(t, mut store, existing, Secrets {})
+    let entries = [
+        Imported { profile: duplicate, password: "made-up-duplicate" }
+        Imported { profile: fresh, password: "made-up-fresh" }
+        Imported { profile: bare, password: none }
+    ]
+    let counts = profiles_import(mut store, entries, ["Extra"]) catch { e => t.unexpected(failure_text(e), ImportCounts { added: -1, without_password: -1 }) }
+    t.equal(counts.added, 2)
+    t.equal(counts.without_password, 1)
+    t.equal(store.items.len, 3)
+    t.equal_slice(store.groups, ["Brought in", "Extra"])
+    t.is_true((password_of(store, fresh) ?? "") == "made-up-fresh")
+    t.equal(password_of(store, duplicate) == none, true)
+    t.equal(password_of(store, bare) == none, true)
+    let reloaded = opened(t, directory, service)
+    t.equal(reloaded.items.len, 3)
+}
+
+fn the_data_directory_follows_the_environment(t: *testing.T) {
+    let folder = scratch_directory(t)
+    defer file.remove_all(folder) or {}
+    defer restore_variable(os.env(data_variable))
+    os.set_env(data_variable, folder) catch { e => t.fatal("the environment variable was not set") }
+    t.is_true(data_directory() == folder)
+    os.unset_env(data_variable) catch { e => t.fatal("the environment variable was not cleared") }
+    t.is_true(data_directory() == file.child_path(os.config_dir() ?? "", "Datum"))
+}
+
+fn test_profiles(t: *testing.T) {
+    defer sweep(t, run_prefix())
+    t.sub("profiles round trip through the file without passwords", profiles_round_trip_through_the_file_without_passwords)
+    t.sub("groups outlive their connections and placing moves and orders them", groups_outlive_their_connections_and_placing_moves_and_orders_them)
+    t.sub("sql server profiles carry their port in the server", sql_server_profiles_carry_their_port_in_the_server)
+    t.sub("postgres profiles quote their settings and leave out empty ones", postgres_profiles_quote_their_settings_and_leave_out_empty_ones)
+    t.sub("read only postgres profiles start their sessions read only", read_only_postgres_profiles_start_their_sessions_read_only)
+    t.sub("profiles saved without a tls setting prefer tls", profiles_saved_without_a_tls_setting_prefer_tls)
+    t.sub("files written by the rust app are read and written back byte for byte", files_written_by_the_rust_app_are_read_and_written_back_byte_for_byte)
+    t.sub("the profiles that are built here serialise like the rust app", the_profiles_that_are_built_here_serialise_like_the_rust_app)
+    t.sub("missing files give an empty writable store", missing_files_give_an_empty_writable_store)
+    t.sub("an unreadable file is reported and left unchanged", an_unreadable_file_is_reported_and_left_unchanged)
+    t.sub("an unreadable group file also blocks saving", an_unreadable_group_file_also_blocks_saving)
+    t.sub("a directory that cannot be written is reported", a_directory_that_cannot_be_written_is_reported)
+    t.sub("required fields and variants are checked like serde", required_fields_and_variants_are_checked_like_serde)
+    t.sub("unknown fields are ignored and optional ones may be missing", unknown_fields_are_ignored_and_optional_ones_may_be_missing)
+    t.sub("groups are sorted ignoring case and never empty or repeated", groups_are_sorted_ignoring_case_and_never_empty_or_repeated)
+    t.sub("the same place ignores case in the server and database", the_same_place_ignores_case_in_the_server_and_database)
+    t.sub("new profiles get distinct ids", new_profiles_get_distinct_ids)
+    t.sub("passwords and ssh secrets follow the profile", passwords_and_ssh_secrets_follow_the_profile)
+    t.sub("a profile without a tunnel forgets its ssh secret", a_profile_without_a_tunnel_forgets_its_ssh_secret)
+    t.sub("removing a profile forgets its secrets and saves", removing_a_profile_forgets_its_secrets_and_saves)
+    t.sub("importing skips known places and counts the missing passwords", importing_skips_known_places_and_counts_the_missing_passwords)
+    t.sub("the data directory follows the environment", the_data_directory_follows_the_environment)
+}

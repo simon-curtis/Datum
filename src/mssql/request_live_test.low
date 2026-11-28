@@ -1,0 +1,238 @@
+import core
+import std/testing
+import std/text
+import std/time
+import std/time/duration
+
+fn catalog_abandoned_after(catalog: *Catalog, milliseconds: i64) {
+    time.sleep_for(duration.milliseconds(milliseconds))
+    catalog_abandon(catalog)
+}
+
+fn shown_cell_at(table: core.Table, row: i64, column: i64) -> str {
+    table.rows[row][column].value ?? "NULL"
+}
+
+fn test_every_result_set_of_a_text_comes_back_and_statements_without_rows_add_none(t: *testing.T) {
+    let target = live_target(t)
+    using session = session_open(target) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    let tables = query_tables(session.connection.handle, "SELECT 1 AS a UNION ALL SELECT 2 UNION ALL SELECT 3; DECLARE @x int = 1; SELECT N'x' AS b, NULL AS c", 2) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    t.equal(tables.len, 2)
+    t.equal_slice(tables[0].columns, ["a"])
+    t.equal(tables[0].rows.len, 2)
+    t.is_true(tables[0].truncated)
+    t.equal_slice(tables[1].columns, ["b", "c"])
+    t.is_false(tables[1].truncated)
+    t.equal(tables[1].rows[0][0].value, some("x"))
+    t.is_none(tables[1].rows[0][1].value)
+}
+
+fn test_a_server_error_in_a_text_is_reported_as_msg_and_level(t: *testing.T) {
+    let target = live_target(t)
+    using session = session_open(target) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    query_tables(session.connection.handle, "SELECT 1/0", 10) catch {
+        e => {
+            t.equal(describe_session_error(e), "Msg 8134, Level 16: Divide by zero error encountered.")
+            return
+        }
+    }
+    t.fatal("a divide by zero did not fail")
+}
+
+fn test_read_keeps_the_rows_up_to_the_limit_and_says_when_there_are_more(t: *testing.T) {
+    let target = live_target(t)
+    let table = read(target, "SELECT TOP (10) object_id FROM sys.all_objects ORDER BY object_id", 3, core.new_cancel()) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    t.equal(table.rows.len, 3)
+    t.is_true(table.truncated)
+    let whole = read(target, "SELECT 1 AS a", 3, core.new_cancel()) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    t.equal(whole.rows.len, 1)
+    t.is_false(whole.truncated)
+}
+
+fn test_read_refuses_anything_but_one_select_without_connecting(t: *testing.T) {
+    let target = Target { server: "unreachable.invalid", database: "master", user: "u", password: "p", read_only: false }
+    read(target, "SELECT 1; SELECT 2", 3, core.new_cancel()) catch {
+        e => {
+            t.equal(describe_session_error(e), "Only one statement can run at a time.")
+            return
+        }
+    }
+    t.fatal("two statements were read")
+}
+
+fn test_explain_returns_the_plan_without_running_the_query(t: *testing.T) {
+    let target = live_target(t)
+    let plan = explain(target, "SELECT name FROM sys.all_objects WHERE object_id = 1", core.new_cancel()) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    t.is_true(text.contains(plan, "all_objects") || text.contains(plan, "sysschobjs") || text.contains(plan, "Scan") || text.contains(plan, "Seek"))
+    t.is_false(text.contains(plan, "NULL"))
+}
+
+fn test_a_catalog_keeps_its_connection_between_requests_and_applies_its_lock_limit(t: *testing.T) {
+    let target = live_target(t)
+    let catalog = catalog_new(target)
+    catalog_bound(catalog, some(duration.seconds(7)))
+    defer catalog_close(catalog)
+    let first = catalog_table(catalog, "SELECT CAST(@@SPID AS int) AS spid, @@LOCK_TIMEOUT AS locks") catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    let second = catalog_table(catalog, "SELECT CAST(@@SPID AS int) AS spid") catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    t.equal(shown_cell_at(first, 0, 0), shown_cell_at(second, 0, 0))
+    t.equal(shown_cell_at(first, 0, 1), "7000")
+}
+
+fn test_a_failed_request_drops_the_catalog_connection_and_the_next_one_opens_afresh(t: *testing.T) {
+    let target = live_target(t)
+    let catalog = catalog_new(target)
+    defer catalog_close(catalog)
+    let before = catalog_table(catalog, "SELECT CAST(@@SPID AS int) AS spid") catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    let failed = catalog_table(catalog, "SELECT 1/0") catch {
+        e => core.Table { columns: [], rows: [], truncated: true }
+    }
+    t.is_true(failed.truncated)
+    let after = catalog_table(catalog, "SELECT CAST(@@SPID AS int) AS spid") catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    t.not_equal(shown_cell_at(before, 0, 0), shown_cell_at(after, 0, 0))
+}
+
+fn test_abandoning_a_catalog_stops_its_running_statement_within_a_second(t: *testing.T) {
+    let target = live_target(t)
+    let catalog = catalog_new(target)
+    defer catalog_close(catalog)
+    spawn catalog_abandoned_after(catalog, 400)
+    let started = time.monotonic()
+    catalog_table(catalog, "WAITFOR DELAY '00:00:30'; SELECT 1") catch {
+        e => {
+            t.equal(describe_session_error(e), "it was cancelled")
+            t.is_true(time.monotonic() - started < 3000000000)
+            return
+        }
+    }
+    t.fatal("the wait ran to its end")
+}
+
+fn test_a_catalog_abandoned_before_it_runs_refuses_the_request(t: *testing.T) {
+    let target = live_target(t)
+    let catalog = catalog_new(target)
+    catalog_abandon(catalog)
+    catalog_table(catalog, "SELECT 1") catch {
+        e => {
+            t.equal(describe_session_error(e), "it was cancelled")
+            return
+        }
+    }
+    t.fatal("an abandoned catalog answered")
+}
+
+fn test_a_read_cancelled_while_it_waits_stops_within_a_second(t: *testing.T) {
+    let target = live_target(t)
+    let cancel = core.new_cancel()
+    spawn cancel_after(cancel, 400)
+    let started = time.monotonic()
+    read(target, "SELECT COUNT_BIG(*) FROM sys.all_objects a CROSS JOIN sys.all_objects b CROSS JOIN sys.all_objects c CROSS JOIN sys.all_objects d", 10, cancel) catch {
+        e => {
+            t.equal(describe_session_error(e), "it was cancelled")
+            t.is_true(time.monotonic() - started < 3000000000)
+            return
+        }
+    }
+    t.fatal("the read ran to its end")
+}
+
+fn test_temporary_columns_come_back_with_types_and_leave_implicit_transactions_as_they_were(t: *testing.T) {
+    let target = live_target(t)
+    using session = session_open(target) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    query_tables(session.connection.handle, "CREATE TABLE #Staged ([Id] int NOT NULL, [Label] nvarchar(40) NULL, [Amount] decimal(9, 2) NOT NULL); SET IMPLICIT_TRANSACTIONS ON", 1) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    let columns = temporary_columns(session.connection.handle, "#Staged") catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    t.equal(columns.len, 3)
+    t.equal(columns[0].name, "Id")
+    t.equal(columns[0].kind, "int, not null")
+    t.equal(columns[1].kind, "nvarchar(40), null")
+    t.equal(columns[2].kind, "decimal(9,2), not null")
+    let after = query_tables(session.connection.handle, "SELECT CAST(@@OPTIONS & 2 AS int) AS implicit, CAST(@@TRANCOUNT AS int) AS pending", 1) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    t.equal(shown_cell_at(after[0], 0, 0), "2")
+    t.equal(shown_cell_at(after[0], 0, 1), "0")
+}
+
+fn test_temporary_columns_of_a_table_the_session_does_not_have_are_empty(t: *testing.T) {
+    let target = live_target(t)
+    using session = session_open(target) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    let columns = temporary_columns(session.connection.handle, "#Nothing") catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            return
+        }
+    }
+    t.equal(columns.len, 0)
+}

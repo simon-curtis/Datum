@@ -1,0 +1,510 @@
+import std/builder
+import std/slices
+
+pub enum Rejected {
+    Invalid(reason: str)
+}
+
+pub struct UndoStep {
+    pub operation: Operation
+    pub changes: TextChange[]
+}
+
+pub struct InsertionDeletion {
+    pub operation: Operation
+    pub changes: TextChange[]
+}
+
+pub struct Document {
+    replica: i64
+    fragments: Fragment[]
+    insertion_lengths: [i64: i64]
+    deletions: [i64: bool]
+    undo_counts: [i64: i64]
+    observed: [i64: i64]
+    undo_stack: OperationId[][]
+    redo_stack: OperationId[][]
+    lamport: i64
+}
+
+struct CharAt {
+    index: i64
+    offset: i64
+}
+
+pub fn new_document(replica: i64, base_text: str) -> *Document {
+    let document = new(Document {
+        replica,
+        fragments: [],
+        insertion_lengths: [:],
+        deletions: [:],
+        undo_counts: [:],
+        observed: [:],
+        undo_stack: [],
+        redo_stack: [],
+        lamport: 0
+    })
+    let timestamp = Timestamp { lamport: 0, replica: 0 }
+    let root_fragment = new_fragment(root(), timestamp, 0, base_text)
+    document.insertion_lengths[key(root())] = root_fragment.len
+    if root_fragment.len > 0 {
+        document.fragments.push(root_fragment)
+    }
+    document
+}
+
+pub fn replica(document: *Document) -> i64 {
+    document.replica
+}
+
+pub fn text(document: *Document) -> str {
+    var out = builder.builder()
+    for fragment in document.fragments {
+        if is_visible(document, fragment) {
+            out.write(fragment.text)
+        }
+    }
+    out.to_str()
+}
+
+pub fn length(document: *Document) -> i64 {
+    var total = 0
+    for fragment in document.fragments {
+        if is_visible(document, fragment) {
+            total += fragment.len
+        }
+    }
+    total
+}
+
+pub fn is_empty(document: *Document) -> bool {
+    length(document) == 0
+}
+
+pub fn observed_counter(document: *Document, replica: i64) -> i64 {
+    document.observed[replica] ?? 0
+}
+
+pub fn edit(document: *Document, start: i64, end: i64, text: str, group: bool) -> Operation[] {
+    let operations = document.perform(start, end, text)
+    if operations.len == 0 {
+        return operations
+    }
+    var ids: OperationId[] = []
+    for operation in operations {
+        ids.push(id(operation))
+    }
+    if group && document.undo_stack.len > 0 {
+        let last = document.undo_stack.len - 1
+        for added in ids {
+            document.undo_stack[last].push(added)
+        }
+    } else {
+        document.undo_stack.push(ids)
+    }
+    document.redo_stack = []
+    operations
+}
+
+pub fn edit_outside_history(document: *Document, start: i64, end: i64, text: str) -> Operation[] {
+    document.perform(start, end, text)
+}
+
+pub fn delete_insertions(document: *Document, ids: OperationId[]) -> InsertionDeletion? {
+    var ranges: CharRange[] = []
+    for target in ids {
+        if target == root() {
+            continue
+        }
+        let size = document.insertion_lengths[key(target)] ?? continue
+        if has_visible_fragment(document, target) {
+            ranges.push(CharRange { insertion: target, start: 0, end: size })
+        }
+    }
+    if ranges.len == 0 {
+        return none
+    }
+    let next = next_id(document)
+    let stamp = next_lamport(document)
+    let deletion = Operation.Delete(next, stamp, ranges)
+    let changes = document.integrate(deletion)
+    InsertionDeletion { operation: deletion, changes }
+}
+
+fn has_visible_fragment(document: *Document, insertion: OperationId) -> bool {
+    for fragment in document.fragments {
+        if fragment.insertion == insertion && is_visible(document, fragment) {
+            return true
+        }
+    }
+    false
+}
+
+fn perform(document: *Document, start: i64, end: i64, text: str) -> Operation[] {
+    if document.replica == root_replica {
+        panic("the root replica cannot edit")
+    }
+    let size = length(document)
+    if start > end || end > size {
+        panic("edit {start}..{end} is outside 0..{size}")
+    }
+    var operations: Operation[] = []
+    if end > start {
+        let next = next_id(document)
+        let stamp = next_lamport(document)
+        let ranges = char_ranges(document, start, end)
+        let deletion = Operation.Delete(next, stamp, ranges)
+        let _ = document.integrate(deletion)
+        operations.push(deletion)
+    }
+    if text.len > 0 {
+        let next = next_id(document)
+        let stamp = next_lamport(document)
+        let after = insertion_point_at(document, start)
+        let insertion = Operation.Insert(next, stamp, after, text)
+        let _ = document.integrate(insertion)
+        operations.push(insertion)
+    }
+    operations
+}
+
+pub fn undo(document: *Document) -> UndoStep? {
+    let transaction = document.undo_stack.pop() ?? return none
+    let step = document.revert(transaction)
+    document.redo_stack.push(transaction)
+    step
+}
+
+pub fn redo(document: *Document) -> UndoStep? {
+    let transaction = document.redo_stack.pop() ?? return none
+    let step = document.revert(transaction)
+    document.undo_stack.push(transaction)
+    step
+}
+
+pub fn apply(document: *Document, operation: Operation) -> TextChange[] ! Rejected {
+    let operation_replica = id(operation).replica
+    let observed = observed_counter(document, operation_replica)
+    if id(operation).counter <= observed {
+        return []
+    }
+    validate(document, operation, observed)?
+    document.integrate(operation)
+}
+
+pub fn create_anchor(document: *Document, offset: i64, bias: Bias) -> Anchor {
+    let size = length(document)
+    let clamped = if offset < size { offset } else { size }
+    match bias {
+        Left => {
+            if clamped == 0 {
+                return Anchor.Start
+            }
+            let found = char_at(document, clamped - 1)
+            Anchor.Char(document.fragments[found.index].insertion, found.offset, bias)
+        }
+        Right => {
+            if clamped == size {
+                return Anchor.End
+            }
+            let found = char_at(document, clamped)
+            Anchor.Char(document.fragments[found.index].insertion, found.offset, bias)
+        }
+    }
+}
+
+pub fn resolve(document: *Document, anchor: Anchor) -> i64? {
+    match anchor {
+        Start => some(0)
+        End => some(length(document))
+        Char(insertion, offset, bias) => resolve_char(document, insertion, offset, bias)
+    }
+}
+
+fn resolve_char(document: *Document, insertion: OperationId, offset: i64, bias: Bias) -> i64? {
+    var position = 0
+    for fragment in document.fragments {
+        let visible = is_visible(document, fragment)
+        if contains(fragment, insertion, offset) {
+            if visible {
+                let past = if bias == Left { 1 } else { 0 }
+                position += offset - fragment.insertion_offset + past
+            }
+            return position
+        }
+        if visible {
+            position += fragment.len
+        }
+    }
+    none
+}
+
+fn revert(document: *Document, transaction: OperationId[]) -> UndoStep {
+    var counts: UndoCount[] = []
+    for target in transaction {
+        let current = document.undo_counts[key(target)] ?? 0
+        counts.push(UndoCount { target, count: current + 1 })
+    }
+    let next = next_id(document)
+    let stamp = next_lamport(document)
+    let operation = Operation.Undo(next, stamp, counts)
+    let changes = document.integrate(operation)
+    UndoStep { operation, changes }
+}
+
+fn next_id(document: *Document) -> OperationId {
+    operation_id(document.replica, observed_counter(document, document.replica) + 1)
+}
+
+fn next_lamport(document: *Document) -> i64 {
+    document.lamport + 1
+}
+
+fn reject(message: str) -> Rejected {
+    Rejected.Invalid(message)
+}
+
+fn validate(document: *Document, operation: Operation, observed: i64) ! Rejected {
+    let operation_id = id(operation)
+    if operation_id.replica == root_replica || operation_id.replica == document.replica {
+        fail reject("{operation_id} comes from a replica that cannot send operations here")
+    }
+    if operation_id.counter != observed + 1 {
+        fail reject("{operation_id} skips counters after {observed}")
+    }
+    if lamport(operation) == 0 {
+        fail reject("{operation_id} has Lamport timestamp 0")
+    }
+    match operation {
+        Insert(_, _, after, text) => validate_insert(document, operation_id, after, text)?
+        Delete(_, _, ranges) => validate_delete(document, operation_id, ranges)?
+        Undo(_, _, counts) => validate_undo(document, operation_id, counts)?
+    }
+}
+
+fn validate_insert(document: *Document, operation_id: OperationId, after: InsertionPoint, text: str) ! Rejected {
+    if text.len == 0 {
+        fail reject("{operation_id} inserts no text")
+    }
+    let minimum = if after.insertion == root() { 0 } else { 1 }
+    let size = document.insertion_lengths[key(after.insertion)] ?? -1
+    if size < 0 || after.offset < minimum || after.offset > size {
+        fail reject("{operation_id} inserts after unknown position {after}")
+    }
+}
+
+fn validate_delete(document: *Document, operation_id: OperationId, ranges: CharRange[]) ! Rejected {
+    if ranges.len == 0 {
+        fail reject("{operation_id} deletes nothing")
+    }
+    for range in ranges {
+        let size = document.insertion_lengths[key(range.insertion)] ?? -1
+        if size < 0 || range.start >= range.end || range.end > size {
+            fail reject("{operation_id} deletes unknown range {range}")
+        }
+    }
+}
+
+fn validate_undo(document: *Document, operation_id: OperationId, counts: UndoCount[]) ! Rejected {
+    if counts.len == 0 {
+        fail reject("{operation_id} undoes nothing")
+    }
+    for count in counts {
+        let target_key = key(count.target)
+        let known = document.insertion_lengths[target_key] != none || document.deletions[target_key] != none
+        if !known || count.target.replica != operation_id.replica || count.count == 0 {
+            fail reject("{operation_id} cannot set undo count {count.count} on {count.target}")
+        }
+    }
+}
+
+fn integrate(document: *Document, operation: Operation) -> TextChange[] {
+    let operation_id = id(operation)
+    document.observed[operation_id.replica] = operation_id.counter
+    let stamp = lamport(operation)
+    if stamp > document.lamport {
+        document.lamport = stamp
+    }
+    match operation {
+        Insert(id, lamport, after, text) => document.integrate_insert(id, lamport, after, text)
+        Delete(id, _, ranges) => document.integrate_delete(id, ranges)
+        Undo(_, _, counts) => document.integrate_undo(counts)
+    }
+}
+
+fn integrate_insert(document: *Document, id: OperationId, lamport: i64, after: InsertionPoint, text: str) -> TextChange[] {
+    let timestamp = Timestamp { lamport, replica: id.replica }
+    var index = document.index_after(after)
+    for index < document.fragments.len && later(document.fragments[index].timestamp, timestamp) {
+        index += 1
+    }
+    let fragment = new_fragment(id, timestamp, 0, text)
+    document.insertion_lengths[key(id)] = fragment.len
+    slices.insert(mut document.fragments, index, fragment)
+    var offset = 0
+    for before in document.fragments[..index] {
+        if is_visible(document, before) {
+            offset += before.len
+        }
+    }
+    [TextChange { from: offset, to: offset, insert: text }]
+}
+
+fn integrate_delete(document: *Document, id: OperationId, ranges: CharRange[]) -> TextChange[] {
+    for range in ranges {
+        document.split_at(range.insertion, range.start)
+        document.split_at(range.insertion, range.end)
+    }
+    let before = visibility(document)
+    document.deletions[key(id)] = true
+    for index, fragment in document.fragments {
+        if covered_by_any(ranges, fragment) {
+            document.fragments[index].deletions.push(id)
+        }
+    }
+    changes_since(document, before)
+}
+
+fn covered_by_any(ranges: CharRange[], fragment: Fragment) -> bool {
+    for range in ranges {
+        if covers(range, fragment) {
+            return true
+        }
+    }
+    false
+}
+
+fn integrate_undo(document: *Document, counts: UndoCount[]) -> TextChange[] {
+    let before = visibility(document)
+    for count in counts {
+        let current = document.undo_counts[key(count.target)] ?? 0
+        if count.count > current {
+            document.undo_counts[key(count.target)] = count.count
+        }
+    }
+    changes_since(document, before)
+}
+
+fn is_undone(document: *Document, id: OperationId) -> bool {
+    let count = document.undo_counts[key(id)] ?? 0
+    count % 2 == 1
+}
+
+fn is_visible(document: *Document, fragment: Fragment) -> bool {
+    if is_undone(document, fragment.insertion) {
+        return false
+    }
+    for deletion in fragment.deletions {
+        if !is_undone(document, deletion) {
+            return false
+        }
+    }
+    true
+}
+
+fn visibility(document: *Document) -> bool[] {
+    var flags: bool[] = []
+    for fragment in document.fragments {
+        flags.push(is_visible(document, fragment))
+    }
+    flags
+}
+
+fn changes_since(document: *Document, before: bool[]) -> TextChange[] {
+    var changes: TextChange[] = []
+    var offset = 0
+    for index, fragment in document.fragments {
+        let was_visible = before[index]
+        let now_visible = is_visible(document, fragment)
+        if was_visible && !now_visible {
+            changes.add_change(TextChange { from: offset, to: offset + fragment.len, insert: "" })
+        } else if !was_visible && now_visible {
+            changes.add_change(TextChange { from: offset, to: offset, insert: fragment.text })
+        }
+        if was_visible {
+            offset += fragment.len
+        }
+    }
+    changes
+}
+
+fn index_after(document: *Document, point: InsertionPoint) -> i64 {
+    if point.offset == 0 {
+        return 0
+    }
+    document.split_at(point.insertion, point.offset)
+    for index, fragment in document.fragments {
+        if fragment.insertion == point.insertion && insertion_end(fragment) == point.offset {
+            return index + 1
+        }
+    }
+    0
+}
+
+fn split_at(document: *Document, insertion: OperationId, offset: i64) {
+    for index, fragment in document.fragments {
+        if fragment.insertion == insertion && fragment.insertion_offset < offset && offset < insertion_end(fragment) {
+            let halves = split_fragment(fragment, offset)
+            document.fragments[index] = halves.left
+            slices.insert(mut document.fragments, index + 1, halves.right)
+            return
+        }
+    }
+}
+
+fn char_at(document: *Document, offset: i64) -> CharAt {
+    var remaining = offset
+    for index, fragment in document.fragments {
+        if !is_visible(document, fragment) {
+            continue
+        }
+        if remaining < fragment.len {
+            return CharAt { index, offset: fragment.insertion_offset + remaining }
+        }
+        remaining -= fragment.len
+    }
+    panic("offset {offset} is past the end of the document")
+}
+
+fn insertion_point_at(document: *Document, offset: i64) -> InsertionPoint {
+    if offset == 0 {
+        return InsertionPoint { insertion: root(), offset: 0 }
+    }
+    let found = char_at(document, offset - 1)
+    InsertionPoint { insertion: document.fragments[found.index].insertion, offset: found.offset + 1 }
+}
+
+fn char_ranges(document: *Document, start: i64, end: i64) -> CharRange[] {
+    var ranges: CharRange[] = []
+    var offset = 0
+    for fragment in document.fragments {
+        if !is_visible(document, fragment) {
+            continue
+        }
+        let from = if start > offset { start } else { offset }
+        let limit = offset + fragment.len
+        let to = if end < limit { end } else { limit }
+        if from < to {
+            let insertion_start = fragment.insertion_offset + from - offset
+            ranges.push(CharRange { insertion: fragment.insertion, start: insertion_start, end: insertion_start + to - from })
+        }
+        offset = limit
+    }
+    ranges
+}
+
+fn covers(range: CharRange, fragment: Fragment) -> bool {
+    fragment.insertion == range.insertion && range.start <= fragment.insertion_offset && insertion_end(fragment) <= range.end
+}
+
+fn add_change(mut changes: TextChange[], change: TextChange) {
+    if changes.len > 0 {
+        let last = changes.len - 1
+        if changes[last].to == change.from {
+            changes[last].to = change.to
+            changes[last].insert += change.insert
+            return
+        }
+    }
+    changes.push(change)
+}

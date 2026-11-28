@@ -1,0 +1,337 @@
+import std/math
+import std/slices
+
+pub const long_line: i64 = 20_000
+
+pub struct Change {
+    pub first: i64
+    pub removed: i64
+    pub inserted: i64
+}
+
+pub struct OwedLine {
+    pub line: i64
+    pub start: State
+    pub token: u64
+}
+
+pub struct Settled {
+    pub separator: bool
+    pub end: State
+}
+
+struct Owed {
+    line: i64
+    end: i64
+    token: u64
+}
+
+struct Relexed {
+    line: i64
+    end: i64
+}
+
+struct Region {
+    start: i64
+    end: i64
+}
+
+pub struct Syntax {
+    lines: LineInfo[] = []
+    indexed: bool = false
+    owed: Owed[] = []
+    tokens: u64 = 0
+    version: u64 = 0
+    dialect: Dialect
+}
+
+pub fn pending(dialect: Dialect) -> *Syntax {
+    new(Syntax { dialect })
+}
+
+pub fn index_lines(source: Source, dialect: Dialect) -> LineInfo[] {
+    var lines: LineInfo[] = []
+    var state = State.Code
+    for line in 0..line_count(source) {
+        let content = line_text(source, line)
+        lines.push(LineInfo { start: state, separator: is_batch_separator(content, state, dialect) })
+        state = end_state(content, state, dialect)
+    }
+    lines
+}
+
+pub fn version(syntax: *Syntax) -> u64 {
+    syntax.version
+}
+
+pub fn dialect_of(syntax: *Syntax) -> Dialect {
+    syntax.dialect
+}
+
+pub fn change_dialect(syntax: *Syntax, dialect: Dialect) {
+    syntax.dialect = dialect
+    syntax.version += 1
+    syntax.owed.truncate(0)
+}
+
+pub fn install(syntax: *Syntax, version: u64, lines: LineInfo[]) -> bool {
+    if version != syntax.version {
+        return false
+    }
+    syntax.lines = lines
+    syntax.indexed = true
+    syntax.owed.truncate(0)
+    true
+}
+
+pub fn start_state(syntax: *Syntax, line: i64) -> State? {
+    if !syntax.indexed || line < 0 || line >= syntax.lines.len {
+        return none
+    }
+    syntax.lines[line].start
+}
+
+pub fn is_separator(syntax: *Syntax, line: i64) -> bool? {
+    if !syntax.indexed || line < 0 || line >= syntax.lines.len {
+        return none
+    }
+    syntax.lines[line].separator
+}
+
+pub fn batch_count(syntax: *Syntax) -> i64? {
+    if !syntax.indexed {
+        return none
+    }
+    var count = 1
+    for info in syntax.lines {
+        if info.separator {
+            count += 1
+        }
+    }
+    count
+}
+
+fn moved(line: i64, first: i64, last: i64, removed: i64, inserted: i64) -> i64 {
+    match line {
+        <= first => line
+        > last => line + inserted - removed
+        _ => first + inserted
+    }
+}
+
+fn owed_position(owed: Owed[], line: i64) -> i64 {
+    var low = 0
+    var high = owed.len
+    for low < high {
+        let middle = (low + high) / 2
+        if owed[middle].line < line {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+fn owed_get(owed: Owed[], line: i64) -> Owed? {
+    let at = owed_position(owed, line)
+    owed[at] when at < owed.len && owed[at].line == line
+}
+
+fn owed_put(mut owed: Owed[], entry: Owed) {
+    let at = owed_position(owed, entry.line)
+    if at < owed.len && owed[at].line == entry.line {
+        owed[at] = entry
+        return
+    }
+    slices.insert(mut owed, at, entry)
+}
+
+fn shift_owed(syntax: *Syntax, first: i64, removed: i64, inserted: i64) {
+    if syntax.owed.len == 0 {
+        return
+    }
+    let last = first + removed
+    let old = syntax.owed
+    var shifted: Owed[] = []
+    for entry in old {
+        let edited = entry.line >= first && entry.line <= last
+        let line = if edited { first } else { moved(entry.line, first, last, removed, inserted) }
+        let known = (owed_get(shifted, line) ?? Owed { line, end: 0, token: 0 }).end
+        let end = math.max(known, moved(entry.end, first, last, removed, inserted))
+        var token = entry.token
+        if edited {
+            syntax.tokens += 1
+            token = syntax.tokens
+        }
+        shifted.owed_put(Owed { line, end, token })
+    }
+    syntax.owed = shifted
+}
+
+fn splice_lines(lines: LineInfo[], from: i64, to: i64, inserted: i64) -> LineInfo[] {
+    var out: LineInfo[] = []
+    for at in 0..from {
+        out.push(lines[at])
+    }
+    for _ in 0..inserted {
+        out.push(LineInfo {})
+    }
+    for at in to..lines.len {
+        out.push(lines[at])
+    }
+    out
+}
+
+fn owe(syntax: *Syntax, found: Relexed?) {
+    match found {
+        some(relexed) => {
+            syntax.tokens += 1
+            let known = (owed_get(syntax.owed, relexed.line) ?? Owed { line: relexed.line, end: relexed.end, token: 0 }).end
+            syntax.owed.owed_put(Owed { line: relexed.line, end: math.max(known, relexed.end), token: syntax.tokens })
+        }
+        none => {}
+    }
+}
+
+fn relex(lines: LineInfo[], source: Source, first: i64, edited_end: i64, dialect: Dialect) -> Relexed? {
+    var line = first
+    for line < lines.len && line < line_count(source) {
+        if line_chars(source, line) > long_line {
+            return Relexed { line, end: edited_end }
+        }
+        let content = line_text(source, line)
+        let start = lines[line].start
+        lines[line].separator = is_batch_separator(content, start, dialect)
+        let end = end_state(content, start, dialect)
+        if line + 1 >= lines.len {
+            break
+        }
+        if line >= edited_end && lines[line + 1].start == end {
+            break
+        }
+        lines[line + 1].start = end
+        line += 1
+    }
+    none
+}
+
+pub fn edited(syntax: *Syntax, source: Source, first: i64, removed: i64, inserted: i64) {
+    syntax.version += 1
+    syntax.shift_owed(first, removed, inserted)
+    if !syntax.indexed {
+        return
+    }
+    let head = math.min(first + 1, syntax.lines.len)
+    let tail = math.max(head, math.min(first + 1 + removed, syntax.lines.len))
+    syntax.lines = splice_lines(syntax.lines, head, tail, inserted)
+    syntax.owe(syntax.lines.relex(source, first, first + inserted, syntax.dialect))
+}
+
+pub fn next_owed(syntax: *Syntax) -> OwedLine? {
+    if syntax.owed.len == 0 {
+        return none
+    }
+    let first = syntax.owed[0]
+    let start = start_state(syntax, first.line) ?? return none
+    OwedLine { line: first.line, start, token: first.token }
+}
+
+pub fn settle(syntax: *Syntax, token: u64, source: Source, separator: bool, end: State) -> bool {
+    var found = -1
+    for at, entry in syntax.owed {
+        if entry.token == token {
+            found = at
+            break
+        }
+    }
+    if found < 0 {
+        return false
+    }
+    let line = syntax.owed[found].line
+    let edited_end = syntax.owed[found].end
+    let _ = slices.remove(mut syntax.owed, found)
+    if !syntax.indexed || line < 0 || line >= syntax.lines.len {
+        return false
+    }
+    syntax.lines[line].separator = separator
+    if line + 1 >= syntax.lines.len {
+        return true
+    }
+    if syntax.lines[line + 1].start != end || edited_end > line {
+        syntax.lines[line + 1].start = end
+        syntax.owe(syntax.lines.relex(source, line + 1, math.max(edited_end, line + 1), syntax.dialect))
+    }
+    true
+}
+
+pub fn edited_many(syntax: *Syntax, source: Source, changes: Change[]) {
+    syntax.version += 1
+    for change in changes {
+        syntax.shift_owed(change.first, change.removed, change.inserted)
+    }
+    if !syntax.indexed {
+        return
+    }
+    var untouched = true
+    for change in changes {
+        if change.removed != 0 || change.inserted != 0 {
+            untouched = false
+        }
+    }
+    if untouched {
+        syntax.relex_edited_lines(source, changes)
+        return
+    }
+    let old = syntax.lines
+    var rebuilt: LineInfo[] = []
+    var regions: Region[] = []
+    var kept = 0
+    for at in 0..changes.len {
+        let change = changes[changes.len - 1 - at]
+        let through = math.min(change.first + 1, old.len)
+        if through > kept {
+            for at in kept..through {
+                rebuilt.push(old[at])
+            }
+        }
+        let start = math.max(rebuilt.len - 1, 0)
+        for _ in 0..change.inserted {
+            rebuilt.push(LineInfo {})
+        }
+        kept = math.max(kept, math.min(change.first + 1 + change.removed, old.len))
+        let last = regions.len - 1
+        if last >= 0 && start <= regions[last].end {
+            regions[last].end = math.max(regions[last].end, start + change.inserted)
+        } else {
+            regions.push(Region { start, end: start + change.inserted })
+        }
+    }
+    for at in math.min(kept, old.len)..old.len {
+        rebuilt.push(old[at])
+    }
+    if rebuilt.len != line_count(source) {
+        syntax.lines = index_lines(source, syntax.dialect)
+        return
+    }
+    syntax.lines = rebuilt
+    for region in regions {
+        syntax.owe(syntax.lines.relex(source, region.start, region.end, syntax.dialect))
+    }
+}
+
+fn relex_edited_lines(syntax: *Syntax, source: Source, changes: Change[]) {
+    var edited: i64[] = []
+    for change in changes {
+        edited.push(change.first)
+    }
+    slices.sort(mut edited)
+    for first in slices.unique(edited) {
+        syntax.owe(syntax.lines.relex(source, first, first, syntax.dialect))
+    }
+}
+
+pub fn settled(source: Source, line: i64, start: State, dialect: Dialect) -> Settled {
+    let content = line_text(source, line)
+    Settled { separator: is_batch_separator(content, start, dialect), end: end_state(content, start, dialect) }
+}

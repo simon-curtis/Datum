@@ -1,0 +1,100 @@
+import app
+import islands = std/ui/islands
+import git
+import std/file
+import std/testing
+import std/ui
+
+struct WatchLog {
+    started: WatchPlace[] = []
+    stopped: str[] = []
+}
+
+fn watch_logged(log: *WatchLog) -> Watcher {
+    Watcher {
+        start: fn(folder: str, recursive: bool, deliver: fn(FolderChanges)) -> fn()? {
+            log.started.push(WatchPlace { folder, recursive })
+            some(fn() { log.stopped.push(folder) })
+        }
+    }
+}
+
+fn watch_rig(log: *WatchLog, paths: str[]) -> Rig {
+    var s = initial()
+    s.panel_open = false
+    var tabs = Tabs {}
+    for path in paths {
+        var document = app.untitled_document("", "").document
+        document.path = some(path)
+        tabs = tabs_added(tabs, document, "", none)
+    }
+    s.tabs = tabs
+    let cx = ui.headless(islands.default_theme().canvas)
+    let host = Host { post: some(ui.handle(cx)), context: some(cx), watcher: some(watch_logged(log)) }
+    let state = ui.signal(cx, with_host(s, host))
+    Rig { cx, state, paint: render(cx, state) }
+}
+
+fn test_a_root_inside_another_is_watched_through_it(t: *testing.T) {
+    let places = watch_places(["C:\\work\\repo\\Databases", "C:\\work\\repo", "C:\\work\\repo\\.git"], [])
+    t.equal_slice(places, [WatchPlace { folder: "C:\\work\\repo", recursive: true }])
+}
+
+fn test_a_file_outside_every_root_is_watched_through_its_own_folder_once(t: *testing.T) {
+    let places = watch_places(["C:\\work\\repo"], ["C:\\work\\repo\\a.sql", "D:\\loose\\b.sql", "d:/LOOSE/c.sql"])
+    t.equal_slice(places, [WatchPlace { folder: "C:\\work\\repo", recursive: true }, WatchPlace { folder: "D:\\loose", recursive: false }])
+}
+
+fn test_places_compare_without_case_or_separator(t: *testing.T) {
+    t.is_true(place_within("C:\\Work", "c:/work/repo/a.sql"))
+    t.is_true(place_within("C:\\Work", "C:\\Work"))
+    t.is_false(place_within("C:\\Work", "C:\\Workshop\\a.sql"))
+    t.is_false(place_within("", "C:\\Work"))
+}
+
+fn test_watches_follow_the_open_files(t: *testing.T) {
+    let log = new(WatchLog {})
+    let r = watch_rig(log, ["D:\\one\\a.sql", "D:\\two\\b.sql"])
+    shot(r)
+    t.equal_slice(log.started, [WatchPlace { folder: "D:\\one", recursive: false }, WatchPlace { folder: "D:\\two", recursive: false }])
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, tabs_closed(s.tabs, 0)) })
+    shot(r)
+    t.equal_slice(log.stopped, ["D:\\one"])
+    t.equal(log.started.len, 2)
+}
+
+fn watch_scm_rig(t: *testing.T, fixture: ScmFixture) -> ScmRig {
+    let r = scm_rig(some(fixture.folder))
+    ui.update(r.state, fn(s: Shell) -> Shell { with_host(s, Host { post: some(ui.handle(r.cx)), context: some(r.cx) }) })
+    scm_settle(t, r)
+    r
+}
+
+fn watch_scm_shows(t: *testing.T, r: ScmRig, wanted: str) {
+    for _ in 0..400 {
+        scm_shot(r)
+        if scm_position(scm_panel_state(r), wanted) >= 0 {
+            return
+        }
+        sleep(20)
+    }
+    t.fatal("{wanted} did not show")
+}
+
+fn test_a_change_in_a_tracked_repository_refreshes_source_control(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = watch_scm_rig(t, fixture)
+    scm_write(t, fixture.repository, "Extra.sql", "select 4\n")
+    watching_changed(r.state, FolderChanges { folder: fixture.folder, paths: [git.file_path(fixture.repository, "Extra.sql")] })
+    watch_scm_shows(t, r, "Extra.sql U")
+}
+
+fn test_the_window_coming_to_the_front_refreshes_source_control(t: *testing.T) {
+    let fixture = scm_dirty_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = watch_scm_rig(t, fixture)
+    scm_write(t, fixture.repository, "Extra.sql", "select 4\n")
+    watching_activated(r.state)
+    watch_scm_shows(t, r, "Extra.sql U")
+}

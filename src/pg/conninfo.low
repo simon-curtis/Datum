@@ -1,0 +1,617 @@
+import std/builder
+import std/file
+import std/os
+import std/text
+import std/unicode
+
+const default_port = "5432"
+const read_only_setting = "default_transaction_read_only"
+
+pub const read_only_option = "-c default_transaction_read_only=on"
+
+pub enum ConninfoError {
+    Invalid(reason: str)
+}
+
+pub struct Setting {
+    pub key: str
+    pub value: str
+}
+
+pub struct Conninfo {
+    pub settings: Setting[]
+}
+
+struct Cursor {
+    text: str
+    at: i64
+}
+
+struct Hosts {
+    names: str[]
+    ports: str[]
+}
+
+fn peek(cursor: *Cursor) -> u32? {
+    let rune = unicode.decode_rune(cursor.text, cursor.at)
+    if rune.size == 0 {
+        return none
+    }
+    rune.code
+}
+
+fn advance(cursor: *Cursor) -> u32? {
+    let rune = unicode.decode_rune(cursor.text, cursor.at)
+    if rune.size == 0 {
+        return none
+    }
+    cursor.at += rune.size
+    rune.code
+}
+
+fn skip_white_space(cursor: *Cursor) {
+    for {
+        let next = peek(cursor) ?? return
+        if !unicode.is_space(next) {
+            return
+        }
+        cursor.advance()
+    }
+}
+
+fn trim_start_white_space(value: str) -> str {
+    for at, code in value {
+        if !unicode.is_space(code) {
+            return value[at..]
+        }
+    }
+    ""
+}
+
+fn trim_white_space(value: str) -> str {
+    var start = -1
+    var trailing = -1
+    for at, code in value {
+        if unicode.is_space(code) {
+            if trailing < 0 {
+                trailing = at
+            }
+            continue
+        }
+        if start < 0 {
+            start = at
+        }
+        trailing = -1
+    }
+    if start < 0 {
+        return ""
+    }
+    let end = if trailing < 0 { value.len } else { trailing }
+    value[start..end]
+}
+
+fn hex_pair(pair: str) -> i64 {
+    if pair.len != 2 {
+        return -1
+    }
+    let first = pair[0]
+    if first == '+' {
+        return text.hex_digit(pair[1])
+    }
+    let high = text.hex_digit(first)
+    let low = text.hex_digit(pair[1])
+    if high < 0 || low < 0 {
+        return -1
+    }
+    high * 16 + low
+}
+
+fn continuation(value: str, at: i64) -> bool {
+    at < value.len && value[at] & 0xC0 == 0x80
+}
+
+fn decode(value: str) -> str ! ConninfoError {
+    var decoded: u8[] = []
+    var index = 0
+    for index < value.len {
+        if value[index] != '%' {
+            decoded.push(value[index])
+            index += 1
+            continue
+        }
+        let end = index + 3
+        if end > value.len || continuation(value, index + 1) || continuation(value, end) {
+            fail ConninfoError.Invalid("{value} ends inside a percent escape")
+        }
+        let pair = value[index + 1..end]
+        let byte = hex_pair(pair)
+        if byte < 0 {
+            fail ConninfoError.Invalid("%{pair} is not a percent escape")
+        }
+        decoded.push(u8(byte))
+        index = end
+    }
+    let result = str(decoded)
+    if !unicode.utf8_valid(result) {
+        fail ConninfoError.Invalid("{value} does not decode to UTF-8")
+    }
+    result
+}
+
+fn quote(value: str) -> str {
+    let escaped = value |> text.replace("\\", "\\\\") |> text.replace("'", "\\'")
+    "'{escaped}'"
+}
+
+fn read_value(cursor: *Cursor, key: str) -> str ! ConninfoError {
+    var value: u8[] = []
+    if peek(cursor) == '\'' {
+        let _ = cursor.advance()
+        for {
+            match cursor.advance() {
+                some(code) => match code {
+                    '\\' => cursor.push_escaped(mut value)
+                    '\'' => break
+                    _ => text.append_char(mut value, code)
+                }
+                none => fail ConninfoError.Invalid("the value of {key} has no closing quote")
+            }
+        }
+        return str(value)
+    }
+    for {
+        let code = peek(cursor) ?? break
+        if unicode.is_space(code) {
+            break
+        }
+        let _ = cursor.advance()
+        if code == '\\' {
+            cursor.push_escaped(mut value)
+        } else {
+            text.append_char(mut value, code)
+        }
+    }
+    str(value)
+}
+
+fn push_escaped(cursor: *Cursor, mut out: u8[]) {
+    match cursor.advance() {
+        some(next) => text.append_char(mut out, next)
+        none => {}
+    }
+}
+
+fn pairs(value: str) -> Setting[] ! ConninfoError {
+    let cursor = new(Cursor { text: value, at: 0 })
+    var found: Setting[] = []
+    for {
+        cursor.skip_white_space()
+        if peek(cursor) == none {
+            return found
+        }
+        var name: u8[] = []
+        for {
+            let code = peek(cursor) ?? break
+            if code == '=' || unicode.is_space(code) {
+                break
+            }
+            text.append_char(mut name, code)
+            cursor.advance()
+        }
+        let key = str(name)
+        cursor.skip_white_space()
+        if cursor.advance() != '=' {
+            fail ConninfoError.Invalid("{key} is missing \"=\" in the connection settings")
+        }
+        cursor.skip_white_space()
+        let setting = cursor.read_value(key)?
+        found.push(Setting { key, value: setting })
+    }
+    found
+}
+
+fn option_words(options: str) -> str[] {
+    var words: str[] = []
+    var word: u8[] = []
+    let cursor = new(Cursor { text: options, at: 0 })
+    for {
+        let code = cursor.advance() ?? break
+        if code == '\\' {
+            cursor.push_escaped(mut word)
+        } else if unicode.is_space(code) {
+            if word.len > 0 {
+                words.push(str(word))
+                word = []
+            }
+        } else {
+            text.append_char(mut word, code)
+        }
+    }
+    if word.len > 0 {
+        words.push(str(word))
+    }
+    words
+}
+
+fn switched_on(value: str) -> bool {
+    let lowered = text.lower(value)
+    if lowered == "on" || lowered == "1" {
+        return true
+    }
+    if lowered.len == 0 {
+        return false
+    }
+    for word in ["true", "yes"] {
+        if text.starts_with(word, lowered) {
+            return true
+        }
+    }
+    false
+}
+
+fn host_of(original: str, host: str) -> Setting ! ConninfoError {
+    if text.starts_with(host, "[") {
+        let bracketed = host[1..]
+        let closing = text.cut(bracketed, "]")
+        if !closing.found {
+            fail ConninfoError.Invalid("{original} has an unclosed IPv6 address")
+        }
+        let port = text.strip_prefix(closing.after, ":") ?? ""
+        return Setting { key: decode(closing.before)?, value: port }
+    }
+    let split = text.last_cut(host, ":")
+    if split.found {
+        return Setting { key: decode(split.before)?, value: split.after }
+    }
+    Setting { key: decode(host)?, value: "" }
+}
+
+fn hosts_of(original: str, hosts: str) -> Hosts ! ConninfoError {
+    var names: str[] = []
+    var ports: str[] = []
+    for host in text.split(hosts, ',') {
+        if host.len == 0 {
+            continue
+        }
+        let parsed = host_of(original, host)?
+        names.push(parsed.key)
+        ports.push(parsed.value)
+    }
+    Hosts { names, ports }
+}
+
+fn url(original: str, rest: str) -> Setting[] ! ConninfoError {
+    let queried = text.cut(rest, "?")
+    let address = queried.before
+    let pathed = text.cut(address, "/")
+    let authority = pathed.before
+    let at = text.last_cut(authority, "@")
+    let hosts = if at.found { at.after } else { authority }
+    var found: Setting[] = []
+    if at.found {
+        let credentials = text.cut(at.before, ":")
+        if credentials.before.len > 0 {
+            found.push(Setting { key: "user", value: decode(credentials.before)? })
+        }
+        if credentials.found {
+            found.push(Setting { key: "password", value: decode(credentials.after)? })
+        }
+    }
+    let listed = hosts_of(original, hosts)?
+    if listed.names.len > 0 {
+        found.push(Setting { key: "host", value: text.join(listed.names, ",") })
+    }
+    var any_port = false
+    var ports: str[] = []
+    for port in listed.ports {
+        if port.len > 0 {
+            any_port = true
+            ports.push(port)
+        } else {
+            ports.push(default_port)
+        }
+    }
+    if any_port {
+        found.push(Setting { key: "port", value: text.join(ports, ",") })
+    }
+    if pathed.found && pathed.after.len > 0 {
+        found.push(Setting { key: "dbname", value: decode(pathed.after)? })
+    }
+    if queried.found {
+        for parameter in text.split(queried.after, '&') {
+            if parameter.len == 0 {
+                continue
+            }
+            let pair = text.cut(parameter, "=")
+            if !pair.found {
+                fail ConninfoError.Invalid("{parameter} is not a key=value parameter")
+            }
+            found.push(Setting { key: decode(pair.before)?, value: decode(pair.after)? })
+        }
+    }
+    found
+}
+
+fn config_file(name: str) -> str? {
+    let folder = os.env("APPDATA") ?? return none
+    file.child_path(file.child_path(folder, "postgresql"), name)
+}
+
+fn service_files() -> str[] {
+    var files: str[] = []
+    match os.env("PGSERVICEFILE") {
+        some(named) => files.push(named)
+        none => {}
+    }
+    match config_file(".pg_service.conf") {
+        some(user) => files.push(user)
+        none => {}
+    }
+    match os.env("PGSYSCONFDIR") {
+        some(folder) => files.push(file.child_path(folder, "pg_service.conf"))
+        none => {}
+    }
+    files
+}
+
+fn read_utf8(path: str) -> str? {
+    let contents = file.read_text(path) or return none
+    if !unicode.utf8_valid(contents) {
+        return none
+    }
+    contents
+}
+
+fn section_name(line: str) -> str? {
+    let opened = text.strip_prefix(line, "[") ?? return none
+    text.strip_suffix(opened, "]")
+}
+
+fn service_in(contents: str, name: str) -> Setting[]? {
+    var inside = false
+    var settings: Setting[] = []
+    for raw in text.lines(contents) {
+        let line = trim_white_space(raw)
+        if line.len == 0 || text.starts_with(line, "#") {
+            continue
+        }
+        match section_name(line) {
+            some(header) => {
+                if inside {
+                    break
+                }
+                if header == name {
+                    inside = true
+                }
+            }
+            none => {
+                let pair = text.cut(line, "=")
+                if inside && pair.found {
+                    settings.push(Setting { key: trim_white_space(pair.before), value: trim_white_space(pair.after) })
+                }
+            }
+        }
+    }
+    if inside {
+        return settings
+    }
+    none
+}
+
+fn pgpass_file(passfile: str?) -> str? {
+    passfile ?? os.env("PGPASSFILE") ?? config_file("pgpass.conf")
+}
+
+fn pgpass_fields(line: str) -> str[] {
+    var fields: str[] = []
+    var field: u8[] = []
+    let cursor = new(Cursor { text: line, at: 0 })
+    for {
+        let code = cursor.advance() ?? break
+        match code {
+            '\\' => cursor.push_escaped(mut field)
+            ':' => {
+                fields.push(str(field))
+                field = []
+            }
+            _ => text.append_char(mut field, code)
+        }
+    }
+    fields.push(str(field))
+    fields
+}
+
+pub fn pgpass_in(contents: str, wanted: str[]) -> str? {
+    for line in text.lines(contents) {
+        if text.starts_with(trim_start_white_space(line), "#") {
+            continue
+        }
+        let fields = pgpass_fields(line)
+        if fields.len != 5 {
+            continue
+        }
+        var matched = true
+        for at in 0..4 {
+            if fields[at] != "*" && fields[at] != wanted[at] {
+                matched = false
+            }
+        }
+        if matched {
+            return fields[4]
+        }
+    }
+    none
+}
+
+pub fn conninfo_parse(value: str) -> Conninfo ! ConninfoError {
+    let trimmed = trim_white_space(value)
+    let parsed = match text.strip_prefix(trimmed, "postgresql://") {
+        some(rest) => url(trimmed, rest)?
+        none => match text.strip_prefix(trimmed, "postgres://") {
+            some(rest) => url(trimmed, rest)?
+            none => pairs(trimmed)?
+        }
+    }
+    Conninfo { settings: parsed }
+}
+
+pub fn conninfo_get(conninfo: Conninfo, key: str) -> str? {
+    var at = conninfo.settings.len - 1
+    for at >= 0 {
+        if conninfo.settings[at].key == key {
+            return conninfo.settings[at].value
+        }
+        at -= 1
+    }
+    none
+}
+
+fn without(settings: Setting[], key: str) -> Setting[] {
+    var kept: Setting[] = []
+    for setting in settings {
+        if setting.key != key {
+            kept.push(setting)
+        }
+    }
+    kept
+}
+
+pub fn conninfo_set(mut conninfo: Conninfo, key: str, value: str) {
+    var settings = without(conninfo.settings, key)
+    settings.push(Setting { key, value })
+    conninfo.settings = settings
+}
+
+pub fn conninfo_take(mut conninfo: Conninfo, key: str) -> str? {
+    let value = conninfo_get(conninfo, key)
+    conninfo.settings = without(conninfo.settings, key)
+    value
+}
+
+pub fn conninfo_with_database(conninfo: Conninfo, database: str) -> Conninfo {
+    var retargeted = Conninfo { settings: conninfo.settings }
+    retargeted.conninfo_set("dbname", database)
+    retargeted
+}
+
+fn option_prefix(word: str) -> str? {
+    match text.strip_prefix(word, "--") {
+        some(rest) => return rest
+        none => {}
+    }
+    text.strip_prefix(word, "-c")
+}
+
+pub fn conninfo_options(conninfo: Conninfo) -> Setting[] {
+    let words = option_words(conninfo_get(conninfo, "options") ?? "")
+    var assignments: Setting[] = []
+    var at = 0
+    for at < words.len {
+        let word = words[at]
+        at += 1
+        var assignment = option_prefix(word) ?? continue
+        if assignment == "" {
+            if at >= words.len {
+                continue
+            }
+            assignment = words[at]
+            at += 1
+        }
+        let pair = text.cut(assignment, "=")
+        if pair.found {
+            assignments.push(Setting { key: pair.before, value: pair.after })
+        }
+    }
+    assignments
+}
+
+pub fn conninfo_read_only(conninfo: Conninfo) -> bool {
+    var read_only = false
+    for assignment in conninfo_options(conninfo) {
+        if text.lower(text.replace(assignment.key, "-", "_")) == read_only_setting {
+            read_only = switched_on(assignment.value)
+        }
+    }
+    read_only
+}
+
+pub fn conninfo_host(conninfo: Conninfo) -> str {
+    conninfo_get(conninfo, "host") ?? "localhost"
+}
+
+pub fn conninfo_port(conninfo: Conninfo) -> u16 {
+    let port = conninfo_get(conninfo, "port") ?? return 5432
+    let parsed = text.parse_u64(port, 10) or return 5432
+    if parsed > 65535 {
+        return 5432
+    }
+    u16(parsed)
+}
+
+pub fn conninfo_label(conninfo: Conninfo) -> str {
+    let host = conninfo_host(conninfo)
+    match conninfo_get(conninfo, "user") {
+        some(user) => "{user}@{host}"
+        none => host
+    }
+}
+
+fn apply_service(mut conninfo: Conninfo) ! ConninfoError {
+    let name = conninfo.conninfo_take("service") ?? return
+    var defined: Setting[]? = none
+    for path in service_files() {
+        let contents = read_utf8(path) ?? continue
+        match service_in(contents, name) {
+            some(settings) => {
+                defined = settings
+                break
+            }
+            none => {}
+        }
+    }
+    let settings = defined ?? fail ConninfoError.Invalid("no pg_service.conf defines the service {name}")
+    var merged: Setting[] = []
+    for setting in settings {
+        if conninfo_get(conninfo, setting.key) == none {
+            merged.push(setting)
+        }
+    }
+    for setting in conninfo.settings {
+        merged.push(setting)
+    }
+    conninfo.settings = merged
+}
+
+fn apply_pgpass(mut conninfo: Conninfo) {
+    let passfile = conninfo.conninfo_take("passfile")
+    if conninfo_get(conninfo, "password") != none {
+        return
+    }
+    let path = pgpass_file(passfile) ?? return
+    let contents = read_utf8(path) ?? return
+    let port = "{conninfo_port(conninfo)}"
+    let user = conninfo_get(conninfo, "user") ?? os.env("USERNAME") ?? ""
+    let database = conninfo_get(conninfo, "dbname") ?? user
+    let found = pgpass_in(contents, [conninfo_host(conninfo), port, database, user]) ?? return
+    conninfo.conninfo_set("password", found)
+}
+
+pub fn conninfo_expand(conninfo: Conninfo) -> Conninfo ! ConninfoError {
+    var expanded = Conninfo { settings: conninfo.settings }
+    expanded.apply_service()?
+    expanded.apply_pgpass()
+    expanded
+}
+
+pub fn conninfo_text(conninfo: Conninfo) -> str {
+    var out = builder.builder()
+    for at, setting in conninfo.settings {
+        if at > 0 {
+            builder.write(mut out, " ")
+        }
+        builder.write(mut out, setting.key)
+        builder.write(mut out, "=")
+        builder.write(mut out, quote(setting.value))
+    }
+    builder.to_str(out)
+}

@@ -1,0 +1,124 @@
+import core
+import std/testing
+import std/ui
+
+struct MaintainCase {
+    operation: TreeMaintainOperation
+    on: bool[]
+    sql: str
+}
+
+fn maintain_table() -> TreeMaintainTarget {
+    TreeMaintainTarget { target: "\"public\".\"orders\"", scope: TreeMaintainScope.Table }
+}
+
+fn maintain_index() -> TreeMaintainTarget {
+    TreeMaintainTarget { target: "\"public\".\"orders_pkey\"", scope: TreeMaintainScope.Index, cluster_on: some("\"public\".\"orders\" USING \"orders_pkey\"") }
+}
+
+fn maintain_cases() -> MaintainCase[] {
+    [
+        MaintainCase { operation: TreeMaintainOperation.Vacuum, on: tree_maintain_defaults(), sql: "VACUUM (ANALYZE, VERBOSE) \"public\".\"orders\";" },
+        MaintainCase { operation: TreeMaintainOperation.Vacuum, on: [true, true, false, true, true, true, false], sql: "VACUUM (FULL, FREEZE, DISABLE_PAGE_SKIPPING, SKIP_LOCKED) \"public\".\"orders\";" },
+        MaintainCase { operation: TreeMaintainOperation.Vacuum, on: [false, false, false, false, false, false, false], sql: "VACUUM \"public\".\"orders\";" },
+        MaintainCase { operation: TreeMaintainOperation.Analyze, on: tree_maintain_defaults(), sql: "ANALYZE (VERBOSE) \"public\".\"orders\";" },
+        MaintainCase { operation: TreeMaintainOperation.Analyze, on: [true, true, true, true, true, true, true], sql: "ANALYZE (SKIP_LOCKED, VERBOSE) \"public\".\"orders\";" },
+        MaintainCase { operation: TreeMaintainOperation.Reindex, on: tree_maintain_defaults(), sql: "REINDEX (VERBOSE) TABLE \"public\".\"orders\";" },
+        MaintainCase { operation: TreeMaintainOperation.Reindex, on: [false, false, false, false, false, true, false], sql: "REINDEX TABLE CONCURRENTLY \"public\".\"orders\";" },
+        MaintainCase { operation: TreeMaintainOperation.Cluster, on: tree_maintain_defaults(), sql: "CLUSTER (VERBOSE) \"public\".\"orders\";" },
+    ]
+}
+
+fn test_a_maintenance_statement_lists_only_the_ticked_options_its_operation_takes(t: *testing.T) {
+    for each in maintain_cases() {
+        t.equal(tree_maintain_statement(maintain_table(), each.operation, each.on), each.sql)
+    }
+}
+
+fn test_a_database_maintenance_names_no_object_except_for_reindex(t: *testing.T) {
+    let database = TreeMaintainTarget { target: "\"sales\"", scope: TreeMaintainScope.Database }
+    t.equal(tree_maintain_statement(database, TreeMaintainOperation.Vacuum, tree_maintain_defaults()), "VACUUM (ANALYZE, VERBOSE);")
+    t.equal(tree_maintain_statement(database, TreeMaintainOperation.Cluster, tree_maintain_defaults()), "CLUSTER (VERBOSE);")
+    t.equal(tree_maintain_statement(database, TreeMaintainOperation.Reindex, [false, false, false, false, false, true, false]), "REINDEX DATABASE CONCURRENTLY \"sales\";")
+}
+
+fn test_an_index_reindexes_by_its_own_name_and_clusters_its_table_on_it(t: *testing.T) {
+    t.equal(tree_maintain_statement(maintain_index(), TreeMaintainOperation.Reindex, tree_maintain_defaults()), "REINDEX (VERBOSE) INDEX \"public\".\"orders_pkey\";")
+    t.equal(tree_maintain_statement(maintain_index(), TreeMaintainOperation.Cluster, tree_maintain_defaults()), "CLUSTER (VERBOSE) \"public\".\"orders\" USING \"orders_pkey\";")
+}
+
+fn maintain_index_path() -> core.Path {
+    core.Path.Entry(new(core.path_group(pg_orders(), core.Kind.Index)), core.Kind.Index, 16390, "orders_pkey", "")
+}
+
+fn test_the_maintenance_target_of_an_object_depends_on_its_kind(t: *testing.T) {
+    let database = tree_maintain_target(core.Path.Database("sales")) ?? panic("a database has maintenance")
+    t.equal(database.target, "\"sales\"")
+    t.is_true(database.scope == TreeMaintainScope.Database)
+    let table = tree_maintain_target(pg_orders()) ?? panic("a table has maintenance")
+    t.equal(table.target, "\"public\".\"orders\"")
+    t.is_true(table.scope == TreeMaintainScope.Table)
+    let index = tree_maintain_target(maintain_index_path()) ?? panic("an index has maintenance")
+    t.equal(index.target, "\"public\".\"orders_pkey\"")
+    t.equal(index.cluster_on ?? "", "\"public\".\"orders\" USING \"orders_pkey\"")
+    t.is_false(tree_maintain_offered(pg_schema()))
+    t.is_false(tree_maintain_offered(pg_policy()))
+}
+
+fn maintain_form_opened(id: str) -> TreeRig {
+    let tr = pg_rig(id)
+    tree_connect_with(tr, pg_seeds())
+    tree_reveal(tr.r.state, id, pg_orders())
+    pg_choose(pg_menu(tr, "orders"), "Maintenance…")
+    shot(tr.r)
+    tr
+}
+
+fn test_the_maintenance_item_of_a_table_opens_a_form_whose_choices_open_and_run_the_statement_in_a_tab(t: *testing.T) {
+    let id = "am1"
+    defer tree_sql_forgotten(id)
+    let tr = maintain_form_opened(id)
+    t.is_true(ui.overlay_open(tr.r.cx, tree_maintain_dialog_id))
+    let before = ui.get(tr.r.state).tabs.items.len
+    click_centre(tr.r, "maintenance-reindex")
+    click_centre(tr.r, "maintenance-option-0")
+    click_centre(tr.r, "dialog-save")
+    t.is_false(ui.overlay_open(tr.r.cx, tree_maintain_dialog_id))
+    t.equal(ui.get(tr.r.state).tabs.items.len, before + 1)
+    t.equal(tree_tab_text(tr.r), "REINDEX (VERBOSE) TABLE CONCURRENTLY \"public\".\"orders\";")
+    t.equal(tree_tab_database(tr.r), pg_db)
+}
+
+fn test_the_maintenance_form_of_a_database_runs_on_enter_and_cancel_opens_nothing(t: *testing.T) {
+    let id = "am2"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    let before = ui.get(tr.r.state).tabs.items.len
+    pg_choose(pg_menu(tr, pg_db), "Maintenance…")
+    shot(tr.r)
+    click_centre(tr.r, "dialog-cancel")
+    t.is_false(ui.overlay_open(tr.r.cx, tree_maintain_dialog_id))
+    t.equal(ui.get(tr.r.state).tabs.items.len, before)
+    pg_choose(pg_menu(tr, pg_db), "Maintenance…")
+    shot(tr.r)
+    admin_enter(tr.r)
+    t.is_false(ui.overlay_open(tr.r.cx, tree_maintain_dialog_id))
+    t.equal(tree_tab_text(tr.r), "VACUUM (ANALYZE, VERBOSE);")
+    t.equal(tree_tab_database(tr.r), pg_db)
+}
+
+fn test_an_index_maintenance_form_offers_reindex_and_cluster_and_starts_on_reindex(t: *testing.T) {
+    let id = "am3"
+    defer tree_sql_forgotten(id)
+    let tr = pg_rig(id)
+    t.is_true(pg_ready(tr))
+    tree_maintain_opened(tr.r.state, admin_subject(id), maintain_index_path())
+    shot(tr.r)
+    t.is_true(ui.overlay_open(tr.r.cx, tree_maintain_dialog_id))
+    t.is_false(admin_drawn(tr.r, "maintenance-vacuum"))
+    t.is_true(admin_drawn(tr.r, "maintenance-reindex"))
+    click_centre(tr.r, "maintenance-cluster")
+    click_centre(tr.r, "dialog-save")
+    t.equal(tree_tab_text(tr.r), "CLUSTER (VERBOSE) \"public\".\"orders\" USING \"orders_pkey\";")
+}

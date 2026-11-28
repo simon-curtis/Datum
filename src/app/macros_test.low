@@ -1,0 +1,90 @@
+import std/file
+import std/testing
+import std/text
+
+fn loaded_macros(t: *testing.T, folder: str) -> Macro[] {
+    load_macros(folder) catch { e => t.unexpected(failure_text(e), no_macros()) }
+}
+
+fn no_macros() -> Macro[] {
+    []
+}
+
+fn macro_failure(folder: str) -> str {
+    let macros = load_macros(folder) catch { e => return failure_text(e) }
+    "loaded {macros.len}"
+}
+
+fn test_macros_fill_nine_slots_and_take_the_selection(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    t.equal(loaded_macros(t, folder).len, 9)
+    var macros = loaded_macros(t, folder)
+    macros[2] = Macro { name: "Count", sql: "SELECT count(*) FROM $SELECTION$;" }
+    save_macros(folder, macros) catch { e => t.fatal(failure_text(e)) }
+    let again = loaded_macros(t, folder)
+    t.equal(again[2].name, "Count")
+    t.equal(expand_macro(again[2].sql, "shop.orders"), "SELECT count(*) FROM shop.orders;")
+}
+
+fn test_the_file_the_rust_app_writes_loads_and_pads_to_nine_slots(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    write_file(t, "{folder}/macros.json", "[\n  {{\n    \"name\": \"Count\",\n    \"sql\": \"SELECT count(*) FROM $SELECTION$;\"\n  }},\n  {{\n    \"name\": \"\",\n    \"sql\": \"\"\n  }}\n]")
+    let macros = loaded_macros(t, folder)
+    t.equal(macros.len, 9)
+    t.equal(macros[0], Macro { name: "Count", sql: "SELECT count(*) FROM $SELECTION$;" })
+    for i in 1..9 {
+        t.equal(macros[i], Macro { name: "", sql: "" })
+    }
+}
+
+fn test_a_longer_list_is_cut_to_nine_and_unknown_fields_are_ignored(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    var items: str[] = []
+    for i in 0..12 {
+        items.push("{{\"name\":\"n{i}\",\"sql\":\"s{i}\",\"extra\":[1,2]}}")
+    }
+    write_file(t, "{folder}/macros.json", "[{text.join(items, ",")}]")
+    let macros = loaded_macros(t, folder)
+    t.equal(macros.len, 9)
+    t.equal(macros[8], Macro { name: "n8", sql: "s8" })
+}
+
+fn test_saving_writes_the_pretty_text_serde_json_writes_and_leaves_no_temporary_file(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    var macros = loaded_macros(t, folder)
+    macros[0] = Macro { name: "Tab\t\"quoted\"", sql: "SELECT 1\nFROM t" }
+    save_macros(folder, macros) catch { e => t.fatal(failure_text(e)) }
+    let written = read_file(t, "{folder}/macros.json")
+    t.is_true(text.starts_with(written, "[\n  {{\n    \"name\": \"Tab\\t\\\"quoted\\\"\",\n    \"sql\": \"SELECT 1\\nFROM t\"\n  }},\n  {{\n    \"name\": \"\",\n    \"sql\": \"\"\n  }},"))
+    t.is_true(text.ends_with(written, "\n  }}\n]"))
+    t.is_false(file.exists("{folder}/macros.json.saving"))
+    t.equal(loaded_macros(t, folder)[0], macros[0])
+}
+
+fn test_an_unreadable_macro_file_is_reported_with_its_name(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    write_file(t, "{folder}/macros.json", "{{\"name\": 1}}")
+    let failure = macro_failure(folder)
+    t.is_true(text.starts_with(failure, "macros.json is not a valid macro list: "))
+}
+
+fn test_a_macro_missing_its_sql_is_invalid_as_it_is_for_serde(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    write_file(t, "{folder}/macros.json", "[{{\"name\": \"a\"}}]")
+    let failure = macro_failure(folder)
+    t.is_true(text.starts_with(failure, "macros.json is not a valid macro list: "))
+}
+
+fn test_a_directory_where_the_file_should_be_is_a_read_failure(t: *testing.T) {
+    let folder = workspace_folder(t)
+    defer file.remove_all(folder) or {}
+    file.mkdir_all("{folder}/macros.json") catch { e => t.fatal("not prepared") }
+    let failure = macro_failure(folder)
+    t.is_true(text.starts_with(failure, "macros.json could not be read: "))
+}

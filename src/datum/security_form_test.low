@@ -1,0 +1,130 @@
+import core
+import mssql
+import std/testing
+import std/text
+import std/ui
+
+fn sec_rows(rows: str[][]) -> core.Table {
+    var cells: core.Cell[][] = []
+    for row in rows {
+        var cell_row: core.Cell[] = []
+        for value in row {
+            cell_row.push(core.Cell { value: if value == "" { none } else { some(value) } })
+        }
+        cells.push(cell_row)
+    }
+    core.Table { columns: [], rows: cells, truncated: false }
+}
+
+fn sec_item(database: str?, section: core.Section, name: str) -> core.Path {
+    core.Path.Item(new(core.Path.Section(database, section)), name)
+}
+
+fn sec_recorder(r: Rig) -> ui.Signal[TreeStatement[]] {
+    var empty: TreeStatement[] = []
+    return ui.signal(r.cx, empty)
+}
+
+fn sec_runner(seen: ui.Signal[TreeStatement[]]) -> fn(TreeStatement) {
+    fn(statement: TreeStatement) {
+        ui.update(seen, fn(list: TreeStatement[]) -> TreeStatement[] {
+            var next = list
+            next.push(statement)
+            next
+        })
+    }
+}
+
+fn sec_open(r: Rig, id: str) -> bool {
+    ui.overlay_open(r.cx, id)
+}
+
+fn sec_status(r: Rig) -> TreeStatus {
+    ui.get(r.state).servers.tree.status ?? TreeStatus { text: "", failed: false }
+}
+
+fn test_security_cells_read_text_and_flags_and_treat_a_null_or_missing_cell_as_empty(t: *testing.T) {
+    let table = sec_rows([["a", "1", "true", "0", ""]])
+    let row = table.rows[0]
+    t.equal(security_cell(row, 0), "a")
+    t.equal(security_cell(row, 4), "")
+    t.equal(security_cell(row, 5), "")
+    t.equal(security_cell(row, 9), "")
+    t.is_true(security_flag(row, 1))
+    t.is_true(security_flag(row, 2))
+    t.is_false(security_flag(row, 3))
+    t.is_false(security_flag(row, 4))
+    t.equal_slice(security_column(sec_rows([["x", "1"], ["y", "2"]]), 0), ["x", "y"])
+}
+
+fn test_security_choices_map_between_names_and_flags_and_merge_without_repeats(t: *testing.T) {
+    let labels = ["a", "b", "c"]
+    t.equal_slice(security_flags_of(labels, ["c", "a", "zz"]), [true, false, true])
+    t.equal_slice(security_chosen(labels, [true, false, true]), ["a", "c"])
+    t.equal_slice(security_chosen(labels, [true]), ["a"])
+    t.equal_slice(security_with(["a", "b"], ["b", "c", "c"]), ["a", "b", "c"])
+    t.equal_slice(security_without(["a", "b", "a"], "a"), ["b"])
+}
+
+fn sec_password_statement() -> TreeStatement {
+    let steps = mssql.security_login_create(mssql.LoginSpec { name: "app", kind: mssql.LoginKind.Sql, password: "pw1", check_policy: true, check_expiration: true, must_change: false, default_database: "", default_language: "", disabled: false, server_roles: [], mappings: [] })
+    security_statement("s1", core.Path.Section(none, core.Section.Logins), steps, TreeAfter.Added, "Saved login [app]")
+}
+
+fn test_security_a_statement_carries_the_password_in_its_text_and_runs_as_one_part(t: *testing.T) {
+    let statement = sec_password_statement()
+    t.is_true(text.contains(statement.sql, "N'pw1'"))
+    t.equal_slice(statement.parts, [statement.sql])
+}
+
+fn test_security_the_status_after_a_statement_that_holds_a_password_names_the_summary_and_never_the_password(t: *testing.T) {
+    let id = "sf3"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    let statement = sec_password_statement()
+    ui.update(tr.r.state, fn(s: Shell) -> Shell { tree_statement_settled(s, statement, core.answered(EngineScalar { value: none })) })
+    t.equal(sec_status(tr.r).text, "Done: Saved login [app]")
+    t.is_false(sec_status(tr.r).failed)
+    t.is_false(text.contains(sec_status(tr.r).text, "pw1"))
+}
+
+fn test_security_a_reply_is_dropped_once_another_form_was_asked_for_and_a_failure_is_reported_for_the_current_one(t: *testing.T) {
+    let id = "sf1"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    let seen = ui.signal(tr.r.cx, 0)
+    let shown = fn(tables: core.Table[]) { ui.update(seen, fn(n: i64) -> i64 { n + 1 }) }
+    let answer = core.answered([sec_rows([["x"]])])
+    let first = tree_form_asked(tr.r.state)
+    let second = tree_form_asked(tr.r.state)
+    security_read_settled(tr.r.state, first, answer, shown)
+    t.equal(ui.get(seen), 0)
+    security_read_settled(tr.r.state, second, answer, shown)
+    t.equal(ui.get(seen), 1)
+    security_read_settled(tr.r.state, second, core.unanswered_by[core.Table[]]("permission denied"), shown)
+    t.equal(ui.get(seen), 1)
+    t.equal(sec_status(tr.r).text, "permission denied")
+    t.is_true(sec_status(tr.r).failed)
+}
+
+fn test_security_a_reply_to_an_older_question_is_dropped_by_a_form_that_is_already_open(t: *testing.T) {
+    let id = "sf2"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    let asked = ui.signal(tr.r.cx, 1)
+    let shown = ui.signal(tr.r.cx, 0)
+    let failed = ui.signal(tr.r.cx, "")
+    let arrived = fn(tables: core.Table[]) { ui.update(shown, fn(n: i64) -> i64 { n + 1 }) }
+    let broke = fn(reason: str) { ui.set(failed, reason) }
+    let current = fn() -> bool { ui.get(asked) == 1 }
+    security_read_answered(core.answered([sec_rows([["x"]])]), current, arrived, broke)
+    t.equal(ui.get(shown), 1)
+    ui.set(asked, 2)
+    security_read_answered(core.answered([sec_rows([["x"]])]), current, arrived, broke)
+    security_read_answered(core.unanswered_by[core.Table[]]("late failure"), current, arrived, broke)
+    t.equal(ui.get(shown), 1)
+    t.equal(ui.get(failed), "")
+    ui.set(asked, 1)
+    security_read_answered(core.unanswered_by[core.Table[]]("denied"), current, arrived, broke)
+    t.equal(ui.get(failed), "denied")
+}

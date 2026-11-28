@@ -1,0 +1,374 @@
+import islands = std/ui/islands
+import std/filepath
+import std/text
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+const changes_tint_alpha: f32 = 0.12
+const changes_fallback_width: f32 = 800.0
+const changes_fallback_height: f32 = 400.0
+const changes_copy_break: str = "\r\n"
+const changes_loading_title: str = "Comparing"
+const changes_loading_detail: str = "Reading both sides and lining up their lines."
+const changes_failed_title: str = "The comparison could not be made"
+pub const changes_view_id: str = "compare"
+pub const changes_body_id: str = "compare-body"
+pub const changes_left_id: str = "compare-left"
+pub const changes_right_id: str = "compare-right"
+pub const changes_previous_id: str = "compare-previous"
+pub const changes_next_id: str = "compare-next"
+pub const changes_fold_id: str = "compare-fold"
+
+fn changes_tint(look: islands.Theme, left: bool, kind: ChangeKind) -> geometry.Color? {
+    if kind == ChangeKind.Same {
+        return none
+    }
+    if left && kind != ChangeKind.Added {
+        return some(look.danger)
+    }
+    if !left && kind != ChangeKind.Removed {
+        return some(look.ok)
+    }
+    none
+}
+
+fn changes_side_key(left: bool) -> str {
+    if left { changes_left_id } else { changes_right_id }
+}
+
+fn changes_found(state: ui.Signal[Shell]) -> ChangesDiff? {
+    let held = ui.get(state).tabs.changes.open ?? return none
+    match held.load {
+        Ready(found) => some(found)
+        _ => none
+    }
+}
+
+fn changes_line_at(found: ChangesDiff, left: bool, row: i64) -> i64? {
+    if row < 0 || row >= found.rows.len {
+        return none
+    }
+    if left { found.rows[row].left } else { found.rows[row].right }
+}
+
+fn changes_text_at(found: ChangesDiff, left: bool, row: i64) -> str? {
+    let at = changes_line_at(found, left, row) ?? return none
+    let lines = if left { found.left } else { found.right }
+    if at >= lines.len {
+        return none
+    }
+    some(lines[at])
+}
+
+fn changes_fill(look: islands.Theme, found: ChangesDiff, left: bool, row: i64) -> geometry.Color? {
+    if changes_line_at(found, left, row) == none {
+        return some(look.hover)
+    }
+    let tint = changes_tint(look, left, found.rows[row].kind) ?? return none
+    some(geometry.with_alpha(tint, changes_tint_alpha))
+}
+
+fn changes_runs(state: ui.Signal[Shell], look: islands.Theme, left: bool, row: i64) -> ui.TextRun[] {
+    let held = ui.get(state).tabs.changes.open ?? return []
+    let found = changes_found(state) ?? return []
+    let line = changes_text_at(found, left, row) ?? return []
+    let at = changes_line_at(found, left, row) ?? return []
+    let starts = if left { found.left_starts } else { found.right_starts }
+    if at >= starts.len {
+        return []
+    }
+    line_runs(look, line, starts[at], held.dialect)
+}
+
+fn changes_folds_of(state: ui.Signal[Shell]) -> ChangesFolds {
+    let held = ui.get(state).tabs.changes.open ?? return ChangesFolds {}
+    held.folds
+}
+
+fn changes_separator(span: ChangesSpan) -> str {
+    let count = span.stop - span.start
+    "⋯ {count} unchanged {if count == 1 { "line" } else { "lines" }}"
+}
+
+fn changes_source(state: ui.Signal[Shell], look: islands.Theme, left: bool) -> ui.LineSource {
+    let count = fn() -> i64 {
+        let found = changes_found(state) ?? return 0
+        found.rows.len
+    }
+    let line = fn(row: i64) -> str {
+        let found = changes_found(state) ?? return ""
+        match changes_fold_at(changes_folds_of(state), row) {
+            some(span) => changes_separator(span)
+            none => changes_text_at(found, left, row) ?? ""
+        }
+    }
+    var source = ui.line_source(count, line, fn(edit: ui.TextEdit) {})
+    source.line_runs = fn(row: i64) -> ui.TextRun[] {
+        if changes_fold_at(changes_folds_of(state), row) != none {
+            return []
+        }
+        changes_runs(state, look, left, row)
+    }
+    source.line_fill = fn(row: i64) -> geometry.Color? {
+        let found = changes_found(state) ?? return none
+        if changes_fold_at(changes_folds_of(state), row) != none {
+            return some(look.hover)
+        }
+        changes_fill(look, found, left, row)
+    }
+    source.line_hidden = fn(row: i64) -> bool { changes_row_hidden(changes_folds_of(state), row) }
+    source.hidden_before = fn(row: i64) -> i64 { changes_hidden_before(changes_folds_of(state), row) }
+    source
+}
+
+fn changes_unfold_clicked(state: ui.Signal[Shell], key: str) -> fn(ui.ClickEvent) {
+    fn(event: ui.ClickEvent) {
+        let cx = ui.get(state).host.context ?? return
+        let at = ui.text_area_position_at(cx, key, event.position) ?? return
+        if changes_fold_at(changes_folds_of(state), at.line) == none {
+            return
+        }
+        ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, changes_unfolded(shell.tabs, at.line)) })
+    }
+}
+
+fn changes_selected_text(found: ChangesDiff, left: bool, chosen: ui.TextSelection) -> str[] {
+    let forward = chosen.anchor.line < chosen.caret.line || (chosen.anchor.line == chosen.caret.line && chosen.anchor.column <= chosen.caret.column)
+    let start = if forward { chosen.anchor } else { chosen.caret }
+    let end = if forward { chosen.caret } else { chosen.anchor }
+    var lines: str[] = []
+    for row in start.line..end.line + 1 {
+        let line = changes_text_at(found, left, row) ?? continue
+        let from = if row == start.line { start.column } else { 0 }
+        let to = if row == end.line && end.column < line.len { end.column } else { line.len }
+        lines.push(if from < to { line[from..to] } else { "" })
+    }
+    lines
+}
+
+fn changes_copied(state: ui.Signal[Shell], left: bool) -> fn() {
+    fn() {
+        let cx = ui.get(state).host.context ?? return
+        let found = changes_found(state) ?? return
+        var lines: str[] = []
+        var any = false
+        for chosen in ui.text_area_selections(cx, changes_side_key(left)) {
+            if chosen.anchor != chosen.caret {
+                any = true
+                for line in changes_selected_text(found, left, chosen) {
+                    lines.push(line)
+                }
+            }
+        }
+        if !any {
+            return
+        }
+        ui.stop_propagation(cx)
+        ui.set_clipboard(cx, text.join(lines, changes_copy_break))
+    }
+}
+
+fn changes_synced(shell: Shell, held: ChangesState) {
+    let cx = shell.host.context ?? return
+    let post = shell.host.post ?? return
+    let left = changes_top(cx, changes_left_id)
+    let right = changes_top(cx, changes_right_id)
+    if !changes_level(held.scroll, left) {
+        changes_follow(cx, held.scroll, changes_right_id, left)
+    } else if !changes_level(held.scroll, right) {
+        changes_follow(cx, held.scroll, changes_left_id, right)
+    } else {
+        return
+    }
+    ui.post(post, fn() {})
+}
+
+fn changes_top(cx: ui.Context, key: str) -> ChangesScroll {
+    ChangesScroll { line: ui.text_area_top_line(cx, key), shift: ui.text_area_top_shift(cx, key) }
+}
+
+fn changes_level(held: *ChangesScroll, top: ChangesScroll) -> bool {
+    held.line == top.line && held.shift == top.shift
+}
+
+fn changes_follow(cx: ui.Context, held: *ChangesScroll, key: str, top: ChangesScroll) {
+    ui.scroll_text_area_to(cx, key, top.line, top.shift)
+    held.line = top.line
+    held.shift = top.shift
+}
+
+fn changes_room(shell: Shell) -> geometry.Size {
+    let fallback = geometry.size(changes_fallback_width, changes_fallback_height)
+    let cx = shell.host.context ?? return fallback
+    let bounds = ui.bounds_of(cx, changes_body_id) ?? return fallback
+    let half = (bounds.width - 1.0) / 2.0
+    geometry.size(if half < 1.0 { 1.0 } else { half }, if bounds.height < 1.0 { 1.0 } else { bounds.height })
+}
+
+fn changes_current_rows(found: ChangesDiff, current: i64?) -> ChangesSpan {
+    let at = current ?? return ChangesSpan {}
+    let start = found.hunks[at]
+    var stop = start
+    for stop < found.rows.len && found.rows[stop].kind != ChangeKind.Same {
+        stop += 1
+    }
+    ChangesSpan { start, stop }
+}
+
+fn changes_drawn(folds: ChangesFolds, first: i64, count: i64, total: i64) -> i64[] {
+    var rows: i64[] = []
+    var row = first
+    for rows.len < count && row < total {
+        if !changes_row_hidden(folds, row) {
+            rows.push(row)
+        }
+        row += 1
+    }
+    rows
+}
+
+fn changes_label(look: islands.Theme, held: ChangesState, found: ChangesDiff, left: bool, row: i64, current: ChangesSpan) -> islands.GutterLabel {
+    if changes_fold_at(held.folds, row) != none {
+        return islands.GutterLabel { text: "", fill: some(look.hover) }
+    }
+    let fill = changes_fill(look, found, left, row)
+    let edge: geometry.Color? = if row >= current.start && row < current.stop { look.accent } else { changes_tint(look, left, found.rows[row].kind) }
+    match changes_line_at(found, left, row) {
+        some(at) => islands.GutterLabel { text: "{at + 1}", fill, edge }
+        none => islands.GutterLabel { text: "", fill }
+    }
+}
+
+fn changes_labels(look: islands.Theme, held: ChangesState, found: ChangesDiff, left: bool, rows: i64[]) -> islands.GutterLabel[] {
+    let current = changes_current_rows(found, held.current)
+    var labels: islands.GutterLabel[] = []
+    for row in rows {
+        labels.push(changes_label(look, held, found, left, row, current))
+    }
+    labels
+}
+
+fn changes_side(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, held: ChangesState, found: ChangesDiff, left: bool, room: geometry.Size) -> ui.Element {
+    let key = changes_side_key(left)
+    let row = row_height(f32(shell.code_size))
+    let total = found.rows.len
+    let widest = if found.left.len > found.right.len { found.left.len } else { found.right.len }
+    let width = islands.gutter_width(islands.ruler(), widest, f32(shell.code_size))
+    let gutter = islands.Gutter { width, row, left: 0.0, gap: islands.gutter_padding, opacity: islands.code_number_opacity }
+    var first = 0
+    var shift: f32 = 0.0
+    match shell.host.context {
+        some(cx) => {
+            first = ui.text_area_top_line(cx, key)
+            shift = ui.text_area_top_shift(cx, key)
+        }
+        none => {}
+    }
+    let rows = changes_drawn(held.folds, first, islands.gutter_end(0, room.height, row, total), total)
+    let across = if room.width - width < 1.0 { 1.0 } else { room.width - width }
+    let area = ui.text_area(changes_source(state, look, left)).id(key).read_only().size(across, room.height).shrink(0.0).line_height(row).scrollbar(islands.scrollbars(look)).capture_action(copy_action, changes_copied(state, left)).on_click(changes_unfold_clicked(state, key))
+    ui.row(ui.div()).size(room.width, room.height).shrink(0.0).overflow_hidden().child(islands.gutter_labels(look, gutter, changes_labels(look, held, found, left, rows), shift)).child(area)
+}
+
+fn changes_compared(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, held: ChangesState, found: ChangesDiff) -> ui.Element {
+    changes_synced(shell, held)
+    let room = changes_room(shell)
+    let divider = ui.div().width(1.0).shrink(0.0).background(look.border)
+    ui.row(ui.div()).id(changes_body_id).grow(1.0).min_height(0.0).overflow_hidden().font_family(settings_code_family(shell)).text_size(f32(shell.code_size)).text_color(look.syntax_plain).child(changes_side(state, shell, look, held, found, true, room)).child(divider).child(changes_side(state, shell, look, held, found, false, room))
+}
+
+fn changes_body(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, held: ChangesState) -> ui.Element {
+    match held.load {
+        Loading => islands.empty_state(look, "git-compare-arrows", changes_loading_title, changes_loading_detail)
+        Failed(problem) => islands.empty_state(look, "circle-exclamation-point", changes_failed_title, problem)
+        Ready(found) => changes_compared(state, shell, look, held, found)
+    }
+}
+
+fn changes_stepped_in(state: ui.Signal[Shell], forward: bool) {
+    ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, changes_stepped(shell.tabs, forward)) })
+    let shell = ui.get(state)
+    let cx = shell.host.context ?? return
+    let held = shell.tabs.changes.open ?? return
+    let at = held.current ?? return
+    let found = match held.load {
+        Ready(found) => found
+        _ => return
+    }
+    let line = found.hunks[at] - changes_context
+    let top = ChangesScroll { line: if line < 0 { 0 } else { line } }
+    changes_follow(cx, held.scroll, changes_left_id, top)
+    changes_follow(cx, held.scroll, changes_right_id, top)
+}
+
+fn changes_step_button(state: ui.Signal[Shell], look: islands.Theme, id: str, glyph: str, tip: str, forward: bool) -> ui.Element {
+    islands.tooltip(look, islands.icon_button(look, id, glyph, fn() { changes_stepped_in(state, forward) }), tip)
+}
+
+fn changes_toolbar(state: ui.Signal[Shell], look: islands.Theme, held: ChangesState) -> ui.Element {
+    let summary = ui.row(ui.div()).grow(1.0).min_width(0.0).overflow_hidden().padding_xy(islands.step(2.0), 0.0).text_size(islands.small_size).text_color(look.muted).child(ui.text(changes_summary(held.load)).nowrap().ellipsis())
+    let previous = changes_step_button(state, look, changes_previous_id, "chevron-up", "Previous change (Shift+F7)", false)
+    let next = changes_step_button(state, look, changes_next_id, "chevron-down", "Next change (F7)", true)
+    let fold = islands.tooltip(look, islands.toggle_button(look, changes_fold_id, "chevrons-down-up", held.collapsed, islands.control_height, fn() { changes_collapse_toggled_in(state) }), "Collapse unchanged lines")
+    ui.row(ui.div()).height(islands.control_height + 8.0).shrink(0.0).items_center().gap(islands.step(1.0)).padding_xy(islands.step(2.0), 0.0).child(previous).child(next).child(summary).child(fold)
+}
+
+fn changes_collapse_toggled_in(state: ui.Signal[Shell]) {
+    ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, changes_collapse_toggled(shell.tabs)) })
+}
+
+fn changes_opened(state: ui.Signal[Shell], path: str) -> fn() {
+    fn() { open_in_tab(state, path) }
+}
+
+fn changes_heading(state: ui.Signal[Shell], look: islands.Theme, id: str, side: ChangeSide) -> ui.Element {
+    var items: ui.Element[] = [ui.row(ui.div()).min_width(80.0).overflow_hidden().font_weight(islands.medium).text_size(islands.body_size).child(ui.text(side.title).nowrap().ellipsis())]
+    match side.note {
+        some(note) => items.push(islands.pill(note, look.muted))
+        none => {}
+    }
+    match side.path {
+        some(path) => {
+            items.push(ui.row(ui.div()).grow(1.0).min_width(0.0).overflow_hidden().text_size(islands.small_size).text_color(look.faint).child(ui.text(filepath.dir(path)).nowrap().ellipsis_start()))
+            items.push(islands.tooltip(look, islands.icon_button(look, id, "external-link", changes_opened(state, path)), "Open in a tab"))
+        }
+        none => items.push(ui.div().grow(1.0))
+    }
+    ui.row(ui.div()).grow(1.0).basis(0.0).min_width(0.0).height(islands.control_height + 8.0).items_center().gap(islands.step(2.0)).padding_xy(islands.step(3.0), 0.0).children(items)
+}
+
+fn changes_headings(state: ui.Signal[Shell], look: islands.Theme, held: ChangesState) -> ui.Element {
+    let divider = ui.div().width(1.0).shrink(0.0).background(look.border)
+    ui.row(ui.div()).shrink(0.0).child(changes_heading(state, look, "compare-open-left", held.left)).child(divider).child(changes_heading(state, look, "compare-open-right", held.right))
+}
+
+fn changes_key(state: ui.Signal[Shell]) -> fn(platform.KeyEvent) -> bool {
+    fn(event: platform.KeyEvent) -> bool {
+        if !event.pressed {
+            return false
+        }
+        match event.key {
+            Named(named) => match named {
+                Escape => {
+                    changes_closed_in(state)
+                    true
+                }
+                Function(number) => {
+                    if number != 7 {
+                        return false
+                    }
+                    changes_stepped_in(state, !event.modifiers.shift)
+                    true
+                }
+                _ => false
+            }
+            Character(_) => false
+        }
+    }
+}
+
+/// The side-by-side view of the Changes tab: buttons to step between changes, a summary, a toggle that folds unchanged runs behind a separator a click opens, a heading for each side and the aligned lines, each side a read-only text area in the editor's font and size that scrolls with the other.
+pub fn changes_view(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, held: ChangesState) -> ui.Element {
+    ui.column(ui.div()).id(changes_view_id).focusable().grow(1.0).overflow_hidden().on_key(changes_key(state)).child(changes_toolbar(state, look, held)).child(islands.line(look)).child(changes_headings(state, look, held)).child(islands.line(look)).child(ui.column(ui.div()).grow(1.0).min_height(0.0).overflow_hidden().child(changes_body(state, shell, look, held)))
+}

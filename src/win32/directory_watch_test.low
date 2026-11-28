@@ -1,0 +1,97 @@
+import std/file
+import std/filepath
+import std/testing
+
+const watch_patience_ms: i64 = 5000
+
+struct Watching {
+    watch: *DirectoryWatch
+    batches: chan[DirectoryChanges]
+    ended: chan[bool]
+}
+
+fn watching_scratch(t: *testing.T) -> str {
+    file.temp_dir("datum-watch-") catch { e => t.unexpected(e, "") }
+}
+
+fn watching_run(w: *DirectoryWatch, batches: chan[DirectoryChanges], ended: chan[bool]) {
+    watch_changes(w, fn(read: DirectoryChanges) { batches <- read }) or {}
+    ended <- true
+}
+
+fn watching_started(t: *testing.T, path: str, recursive: bool) -> Watching {
+    let w = watch_directory(path, recursive) catch { e => t.unexpected(describe_watch(e), new(DirectoryWatch { path, recursive, handle: no_handle, event: 0, buffer: [], data: null, kept: null, released: true })) }
+    let batches = chan[DirectoryChanges](64)
+    let ended = chan[bool](1)
+    spawn watching_run(w, batches, ended)
+    Watching { watch: w, batches, ended }
+}
+
+fn watching_stopped(t: *testing.T, watching: Watching) {
+    watch_stop(watching.watch)
+    select {
+        _ = <-watching.ended => {}
+        after(watch_patience_ms) => t.fatal("the watch did not end")
+    }
+}
+
+fn watching_saw(watching: Watching, path: str) -> bool {
+    for {
+        let read = select {
+            v = <-watching.batches => v ?? return false
+            after(watch_patience_ms) => return false
+        }
+        for change in read.changes {
+            if change.path == path {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn watching_written(t: *testing.T, path: str) {
+    file.write_text(path, "select 1") catch { e => t.fatal("{path} was not written") }
+}
+
+fn test_a_file_written_in_a_watched_folder_is_reported_by_its_path(t: *testing.T) {
+    let folder = watching_scratch(t)
+    defer file.remove_all(folder) or {}
+    let watching = watching_started(t, folder, false)
+    let target = filepath.join([folder, "query.sql"])
+    watching_written(t, target)
+    t.is_true(watching_saw(watching, target))
+    watching_stopped(t, watching)
+}
+
+fn test_a_recursive_watch_reports_a_file_in_a_subfolder(t: *testing.T) {
+    let folder = watching_scratch(t)
+    defer file.remove_all(folder) or {}
+    let inner = filepath.join([folder, "inner"])
+    file.mkdir(inner) catch { e => t.fatal("{inner} was not made") }
+    let watching = watching_started(t, folder, true)
+    let target = filepath.join([inner, "query.sql"])
+    watching_written(t, target)
+    t.is_true(watching_saw(watching, target))
+    watching_stopped(t, watching)
+}
+
+fn test_a_stopped_watch_lets_its_folder_be_removed(t: *testing.T) {
+    let folder = watching_scratch(t)
+    let watching = watching_started(t, folder, true)
+    watching_stopped(t, watching)
+    file.remove_all(folder) catch { e => t.fatal("{folder} was not removed after the watch stopped") }
+    t.is_false(file.exists(folder))
+}
+
+fn test_a_folder_below_a_recursive_watch_can_be_renamed(t: *testing.T) {
+    let folder = watching_scratch(t)
+    defer file.remove_all(folder) or {}
+    let inner = filepath.join([folder, "inner"])
+    file.mkdir(inner) catch { e => t.fatal("{inner} was not made") }
+    let watching = watching_started(t, folder, true)
+    let moved = filepath.join([folder, "moved"])
+    file.rename(inner, moved) or {}
+    watching_stopped(t, watching)
+    t.is_true(file.exists(moved))
+}

@@ -1,0 +1,546 @@
+import app
+import editor
+import islands = std/ui/islands
+import std/testing
+import std/text
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+const find_body: str = "select id from t\r\nwhere ID = 1 and idea = 2\r\nand café_id = id -- id"
+
+fn finding_rig(body: str) -> Rig {
+    commands_open(body)
+}
+
+fn find_bar_of(r: Rig) -> FindBar {
+    ui.get(r.state).find
+}
+
+fn find_settled(r: Rig) -> bool {
+    engine_eventually(r, fn() -> bool { find_bar_of(r).complete })
+}
+
+fn find_ctrl_f(r: Rig) {
+    ed_ctrl(r, "f")
+}
+
+fn find_ctrl_h(r: Rig) {
+    ed_ctrl(r, "h")
+}
+
+fn find_function(r: Rig, number: i64, shift: bool) {
+    ed_modified(r, platform.NamedKey.Function(number), shift, false)
+}
+
+fn find_query(r: Rig, query: str) {
+    ed_type(r, query)
+    find_settled(r)
+}
+
+fn find_selected(r: Rig) -> str {
+    let chosen = ui.text_area_selection(r.cx, editor_key(1))
+    if chosen.anchor.line != chosen.caret.line {
+        return "{chosen.anchor.line}:{chosen.anchor.column}-{chosen.caret.line}:{chosen.caret.column}"
+    }
+    let content = tab_line_text(ed_tab(r), chosen.anchor.line)
+    let from = if chosen.anchor.column < chosen.caret.column { chosen.anchor.column } else { chosen.caret.column }
+    let to = if chosen.anchor.column < chosen.caret.column { chosen.caret.column } else { chosen.anchor.column }
+    "{chosen.anchor.line}:{content[from..to]}"
+}
+
+fn find_summary_is(r: Rig, prefix: str) -> bool {
+    text.starts_with(find_summary(find_bar_of(r)), prefix)
+}
+
+fn find_pressed(r: Rig, id: str) {
+    press(r, id)
+    shot(r)
+}
+
+fn find_toggled(r: Rig, id: str) {
+    press(r, id)
+    ui.set_focus(r.cx, find_field_id)
+    find_settled(r)
+    shot(r)
+}
+
+fn test_ctrl_f_opens_the_bar_on_the_tab_and_focuses_the_find_field(t: *testing.T) {
+    let r = finding_rig(find_body)
+    t.is_none(ui.bounds_of(r.cx, find_field_id))
+    find_ctrl_f(r)
+    t.equal(find_bar_of(r).tab, 1)
+    t.equal(ui.focused(r.cx), find_field_id)
+    t.is_true(ui.bounds_of(r.cx, find_field_id) != none)
+    t.is_none(ui.bounds_of(r.cx, replace_field_id))
+}
+
+fn test_ctrl_h_opens_the_bar_with_the_replace_row_and_still_focuses_the_find_field(t: *testing.T) {
+    let r = finding_rig(find_body)
+    find_ctrl_h(r)
+    t.equal(ui.focused(r.cx), find_field_id)
+    t.is_true(ui.bounds_of(r.cx, replace_field_id) != none)
+    t.is_true(ui.bounds_of(r.cx, replace_one_id) != none)
+    t.is_true(ui.bounds_of(r.cx, replace_all_id) != none)
+}
+
+fn test_the_expander_shows_and_hides_the_replace_row(t: *testing.T) {
+    let r = finding_rig(find_body)
+    find_ctrl_f(r)
+    find_pressed(r, find_toggle_id)
+    t.is_true(ui.bounds_of(r.cx, replace_field_id) != none)
+    find_pressed(r, find_toggle_id)
+    t.is_none(ui.bounds_of(r.cx, replace_field_id))
+}
+
+fn test_escape_closes_the_find_bar_and_returns_focus_to_the_editor(t: *testing.T) {
+    let r = finding_rig(find_body)
+    find_ctrl_f(r)
+    ed_press(r, platform.NamedKey.Escape)
+    t.equal(find_bar_of(r).tab, 0)
+    t.is_none(ui.bounds_of(r.cx, find_field_id))
+    t.equal(ui.focused(r.cx), editor_key(1))
+}
+
+fn test_the_close_button_closes_the_bar(t: *testing.T) {
+    let r = finding_rig(find_body)
+    find_ctrl_f(r)
+    find_pressed(r, find_close_id)
+    t.equal(find_bar_of(r).tab, 0)
+}
+
+fn test_typing_finds_every_match_selects_the_first_from_the_caret_and_counts_them(t: *testing.T) {
+    let r = finding_rig(find_body)
+    find_ctrl_f(r)
+    find_query(r, "id")
+    t.equal(find_bar_of(r).matches.len, 6)
+    t.equal(find_selected(r), "0:id")
+    t.is_true(find_summary_is(r, "1 of 6 · "))
+    t.equal(ui.focused(r.cx), find_field_id)
+}
+
+fn test_the_search_starts_from_the_caret(t: *testing.T) {
+    let r = finding_rig(find_body)
+    ed_put(r, 1, 0)
+    find_ctrl_f(r)
+    find_query(r, "id")
+    t.equal(find_selected(r), "1:ID")
+    t.is_true(find_summary_is(r, "2 of 6 · "))
+}
+
+fn test_a_query_with_no_match_says_so(t: *testing.T) {
+    let r = finding_rig(find_body)
+    find_ctrl_f(r)
+    find_query(r, "zzz")
+    t.is_true(find_summary_is(r, "No matches"))
+    t.equal(find_bar_of(r).matches.len, 0)
+}
+
+fn test_an_empty_query_has_no_matches_and_a_progress_of_nothing_found(t: *testing.T) {
+    let r = finding_rig(find_body)
+    find_ctrl_f(r)
+    t.is_true(find_bar_of(r).complete)
+    t.equal(find_bar_of(r).matches.len, 0)
+    t.equal(find_summary(find_bar_of(r)), "No matches")
+}
+
+fn test_f3_and_shift_f3_step_through_the_matches_and_wrap(t: *testing.T) {
+    let r = finding_rig(find_body)
+    find_ctrl_f(r)
+    find_query(r, "id")
+    find_function(r, 3, false)
+    t.is_true(find_summary_is(r, "2 of 6"))
+    find_function(r, 3, true)
+    t.is_true(find_summary_is(r, "1 of 6"))
+    find_function(r, 3, true)
+    t.is_true(find_summary_is(r, "6 of 6"))
+    find_function(r, 3, false)
+    t.is_true(find_summary_is(r, "1 of 6"))
+}
+
+fn test_enter_in_the_find_field_steps_forward_and_shift_enter_steps_back(t: *testing.T) {
+    let r = finding_rig(find_body)
+    find_ctrl_f(r)
+    find_query(r, "id")
+    ed_press(r, platform.NamedKey.Enter)
+    t.is_true(find_summary_is(r, "2 of 6"))
+    ed_press(r, platform.NamedKey.Enter)
+    t.is_true(find_summary_is(r, "3 of 6"))
+    ed_modified(r, platform.NamedKey.Enter, true, false)
+    t.is_true(find_summary_is(r, "2 of 6"))
+    t.equal(ui.focused(r.cx), find_field_id)
+}
+
+fn test_the_next_and_previous_buttons_step(t: *testing.T) {
+    let r = finding_rig(find_body)
+    find_ctrl_f(r)
+    find_query(r, "id")
+    find_pressed(r, find_next_id)
+    t.is_true(find_summary_is(r, "2 of 6"))
+    find_pressed(r, find_previous_id)
+    find_pressed(r, find_previous_id)
+    t.is_true(find_summary_is(r, "6 of 6"))
+}
+
+fn test_f3_does_nothing_while_the_bar_is_closed(t: *testing.T) {
+    let r = finding_rig(find_body)
+    ed_put(r, 0, 3)
+    find_function(r, 3, false)
+    t.equal(find_bar_of(r).tab, 0)
+    t.equal(ed_caret(r).column, 3)
+}
+
+fn test_case_whole_word_and_regex_narrow_the_matches(t: *testing.T) {
+    let r = finding_rig(find_body)
+    find_ctrl_f(r)
+    find_query(r, "id")
+    find_toggled(r, find_case_id)
+    t.equal(find_bar_of(r).matches.len, 5)
+    find_toggled(r, find_word_id)
+    t.equal(find_bar_of(r).matches.len, 3)
+    find_toggled(r, find_case_id)
+    t.equal(find_bar_of(r).matches.len, 4)
+    find_toggled(r, find_word_id)
+    find_toggled(r, find_regex_id)
+    t.equal(find_bar_of(r).matches.len, 6)
+}
+
+fn test_a_regular_expression_finds_by_pattern(t: *testing.T) {
+    let r = finding_rig(find_body)
+    find_ctrl_f(r)
+    find_toggled(r, find_regex_id)
+    find_query(r, "\\bi\\w+")
+    t.equal(find_bar_of(r).matches.len, 5)
+}
+
+fn test_a_bad_regular_expression_shows_its_problem_in_place_of_the_count(t: *testing.T) {
+    let r = finding_rig(find_body)
+    find_ctrl_f(r)
+    find_toggled(r, find_regex_id)
+    find_query(r, "(")
+    t.is_true(find_bar_of(r).problem != none)
+    t.equal(find_summary(find_bar_of(r)), find_bar_of(r).problem ?? "")
+    t.equal(find_bar_of(r).matches.len, 0)
+    ed_type(r, ")")
+    t.is_none(find_bar_of(r).problem)
+}
+
+fn test_the_options_are_kept_while_the_bar_is_open_and_start_clear_when_it_opens(t: *testing.T) {
+    let r = finding_rig(find_body)
+    find_ctrl_f(r)
+    find_toggled(r, find_case_id)
+    find_ctrl_f(r)
+    t.is_true(find_bar_of(r).options.case)
+    ed_press(r, platform.NamedKey.Escape)
+    find_ctrl_f(r)
+    t.is_true(!find_bar_of(r).options.case)
+}
+
+fn test_a_selection_on_one_line_seeds_the_query_and_one_across_lines_does_not(t: *testing.T) {
+    let r = finding_rig(find_body)
+    commands_select(r, ui.TextPosition { line: 0, column: 7 }, ui.TextPosition { line: 0, column: 9 })
+    find_ctrl_f(r)
+    t.equal(find_bar_of(r).query, "id")
+    t.is_true(find_settled(r))
+    t.equal(find_bar_of(r).matches.len, 6)
+    ed_press(r, platform.NamedKey.Escape)
+    commands_select(r, ui.TextPosition { line: 0, column: 0 }, ui.TextPosition { line: 1, column: 3 })
+    find_ctrl_f(r)
+    t.equal(find_bar_of(r).query, "")
+}
+
+fn test_the_find_bar_stays_with_its_tab(t: *testing.T) {
+    let r = finding_rig(find_body)
+    find_ctrl_f(r)
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, tabs_new_query(s.tabs)) })
+    shot(r)
+    t.is_none(ui.bounds_of(r.cx, find_field_id))
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, tabs_selected(s.tabs, 0)) })
+    shot(r)
+    t.is_true(ui.bounds_of(r.cx, find_field_id) != none)
+}
+
+fn test_an_edit_while_the_bar_is_open_finds_again_without_moving_the_selection(t: *testing.T) {
+    let r = finding_rig("one two one")
+    find_ctrl_f(r)
+    find_query(r, "one")
+    t.is_true(find_summary_is(r, "1 of 2"))
+    ed_put(r, 0, 11)
+    ui.set_focus(r.cx, editor_key(1))
+    ed_type(r, " one")
+    t.is_true(engine_eventually(r, fn() -> bool { find_bar_of(r).matches.len == 3 && find_bar_of(r).complete }))
+    t.is_none(find_bar_of(r).current)
+    t.is_true(find_summary_is(r, "3 matches"))
+}
+
+fn test_characters_are_counted_not_bytes_when_a_line_has_non_ascii_text(t: *testing.T) {
+    let r = finding_rig("café é café")
+    find_ctrl_f(r)
+    find_query(r, "café")
+    t.equal(find_bar_of(r).matches.len, 2)
+    find_function(r, 3, false)
+    t.equal(find_selected(r), "0:café")
+    t.equal(ui.text_area_selection(r.cx, editor_key(1)).anchor.column, 9)
+}
+
+fn test_replace_swaps_the_selected_match_and_moves_to_the_next(t: *testing.T) {
+    let r = finding_rig("a1 a2 a3")
+    find_ctrl_h(r)
+    find_query(r, "a")
+    ui.set_focus(r.cx, replace_field_id)
+    ed_type(r, "bb")
+    find_pressed(r, replace_one_id)
+    t.equal(ed_body(r), "bb1 a2 a3")
+    t.is_true(find_settled(r))
+    t.equal(find_selected(r), "0:a")
+    t.equal(ui.text_area_selection(r.cx, editor_key(1)).anchor.column, 4)
+    t.is_true(find_summary_is(r, "1 of 2"))
+    t.equal(ui.focused(r.cx), replace_field_id)
+}
+
+fn test_enter_in_the_replace_field_replaces_the_current_match(t: *testing.T) {
+    let r = finding_rig("a1 a2")
+    find_ctrl_h(r)
+    find_query(r, "a")
+    ui.set_focus(r.cx, replace_field_id)
+    ed_type(r, "x")
+    ed_press(r, platform.NamedKey.Enter)
+    t.equal(ed_body(r), "x1 a2")
+}
+
+fn test_replace_steps_to_the_next_match_when_the_selection_is_not_the_current_one(t: *testing.T) {
+    let r = finding_rig("a1 a2 a3")
+    find_ctrl_h(r)
+    find_query(r, "a")
+    ui.set_focus(r.cx, replace_field_id)
+    ed_type(r, "x")
+    commands_select(r, ui.TextPosition { line: 0, column: 4 }, ui.TextPosition { line: 0, column: 4 })
+    find_pressed(r, replace_one_id)
+    t.equal(ed_body(r), "a1 a2 a3")
+    t.is_true(find_summary_is(r, "3 of 3"))
+}
+
+fn test_replace_expands_the_captures_of_a_regular_expression(t: *testing.T) {
+    let r = finding_rig("a1 b2")
+    find_ctrl_h(r)
+    find_toggled(r, find_regex_id)
+    find_query(r, "([a-z])(\\d)")
+    ui.set_focus(r.cx, replace_field_id)
+    ed_type(r, "$2$1")
+    find_pressed(r, replace_one_id)
+    t.equal(ed_body(r), "1a b2")
+    find_pressed(r, replace_one_id)
+    t.equal(ed_body(r), "1a 2b")
+}
+
+fn test_replace_does_nothing_until_the_replace_row_is_open(t: *testing.T) {
+    let r = finding_rig("a1 a2")
+    find_ctrl_f(r)
+    find_query(r, "a")
+    t.is_none(ui.bounds_of(r.cx, replace_one_id))
+}
+
+fn test_replace_all_swaps_every_match_in_one_undo_step_and_counts_them(t: *testing.T) {
+    let r = finding_rig("a1 a2\r\na3")
+    find_ctrl_h(r)
+    find_query(r, "a")
+    ui.set_focus(r.cx, replace_field_id)
+    ed_type(r, "bb")
+    find_pressed(r, replace_all_id)
+    t.is_true(engine_eventually(r, fn() -> bool { ed_body(r) == "bb1 bb2\r\nbb3" }))
+    t.equal(commands_notice(r), "Replaced 3 matches")
+    t.equal(ed_caret(r).line, 0)
+    t.equal(ed_caret(r).column, 2)
+    ui.set_focus(r.cx, editor_key(1))
+    ed_ctrl(r, "z")
+    t.equal(ed_body(r), "a1 a2\r\na3")
+    ed_ctrl(r, "y")
+    t.equal(ed_body(r), "bb1 bb2\r\nbb3")
+}
+
+fn test_replace_all_of_one_match_says_match(t: *testing.T) {
+    let r = finding_rig("a1 b2")
+    find_ctrl_h(r)
+    find_query(r, "b2")
+    ui.set_focus(r.cx, replace_field_id)
+    ed_type(r, "c")
+    find_pressed(r, replace_all_id)
+    t.is_true(engine_eventually(r, fn() -> bool { ed_body(r) == "a1 c" }))
+    t.equal(commands_notice(r), "Replaced 1 match")
+}
+
+fn test_replace_all_with_a_pattern_expands_captures_on_every_line(t: *testing.T) {
+    let r = finding_rig("a1 b2\r\nc3")
+    find_ctrl_h(r)
+    find_toggled(r, find_regex_id)
+    find_query(r, "([a-z])(\\d)")
+    ui.set_focus(r.cx, replace_field_id)
+    ed_type(r, "${{2}}${{1}}")
+    find_pressed(r, replace_all_id)
+    t.is_true(engine_eventually(r, fn() -> bool { ed_body(r) == "1a 2b\r\n3c" }))
+}
+
+fn test_replace_all_without_matches_reports_none_replaced(t: *testing.T) {
+    let r = finding_rig("a1")
+    find_ctrl_h(r)
+    find_query(r, "zzz")
+    find_pressed(r, replace_all_id)
+    t.is_true(engine_eventually(r, fn() -> bool { commands_notice(r) == "Replaced 0 matches" }))
+    t.equal(ed_body(r), "a1")
+}
+
+fn test_replace_all_leaves_the_search_counting_the_new_text(t: *testing.T) {
+    let r = finding_rig("a1 a2")
+    find_ctrl_h(r)
+    find_query(r, "a")
+    ui.set_focus(r.cx, replace_field_id)
+    ed_type(r, "aa")
+    find_pressed(r, replace_all_id)
+    t.is_true(engine_eventually(r, fn() -> bool { ed_body(r) == "aa1 aa2" && find_bar_of(r).matches.len == 4 && find_bar_of(r).complete }))
+}
+
+fn find_marked(r: Rig, line: i64) -> str {
+    let look = islands.default_theme()
+    var said: str[] = []
+    for mark in find_marks(find_bar_of(r), look, ed_tab(r), line) {
+        let strength = if mark.color.a == look.find_current.a { "current" } else { "match" }
+        said.push("{mark.start}-{mark.end} {strength}")
+    }
+    text.join(said, ", ")
+}
+
+fn find_painted(r: Rig, colour: geometry.Color) -> i64 {
+    var found = 0
+    for q in shot(r).quads {
+        if q.background.a == colour.a && q.background.r == colour.r && q.background.g == colour.g {
+            found += 1
+        }
+    }
+    found
+}
+
+fn test_the_editor_paints_a_fill_behind_each_match_and_a_stronger_one_behind_the_current(t: *testing.T) {
+    let look = islands.default_theme()
+    let r = finding_rig(find_body)
+    t.equal(find_painted(r, look.find_match), 0)
+    find_ctrl_f(r)
+    find_query(r, "id")
+    t.equal(find_painted(r, look.find_match), 5)
+    t.equal(find_painted(r, look.find_current), 1)
+    ui.set_focus(r.cx, editor_key(1))
+    find_function(r, 3, false)
+    t.equal(find_painted(r, look.find_match), 5)
+    t.equal(find_painted(r, look.find_current), 1)
+}
+
+fn test_every_match_is_marked_in_bytes_of_its_line_and_the_current_one_more_strongly(t: *testing.T) {
+    let r = finding_rig(find_body)
+    find_ctrl_f(r)
+    find_query(r, "id")
+    t.equal(find_marked(r, 0), "7-9 current")
+    t.equal(find_marked(r, 1), "6-8 match, 17-19 match")
+    t.equal(find_marked(r, 2), "10-12 match, 15-17 match, 21-23 match")
+    find_function(r, 3, false)
+    t.equal(find_marked(r, 0), "7-9 match")
+    t.equal(find_marked(r, 1), "6-8 current, 17-19 match")
+}
+
+fn test_no_match_is_marked_while_the_matches_are_of_an_earlier_text(t: *testing.T) {
+    let r = finding_rig(find_body)
+    find_ctrl_f(r)
+    find_query(r, "id")
+    var stale = find_bar_of(r)
+    stale.revision += 1
+    t.equal(find_marks(stale, islands.default_theme(), ed_tab(r), 0).len, 0)
+}
+
+fn find_far_body() -> str {
+    var lines: str[] = []
+    for n in 0..300 {
+        lines.push(if n == 0 || n == 100 || n == 103 || n == 190 { "foo" } else { "x" })
+    }
+    text.join(lines, "\r\n")
+}
+
+fn find_top(r: Rig) -> i64 {
+    shot(r)
+    shot(r)
+    ui.text_area_top_line(r.cx, editor_key(1))
+}
+
+fn test_stepping_to_a_match_out_of_view_puts_it_in_the_middle_of_the_page(t: *testing.T) {
+    let r = finding_rig(find_far_body())
+    find_ctrl_f(r)
+    find_query(r, "foo")
+    t.equal(find_top(r), 0)
+    let half = editor_page_lines(ui.get(r.state)) / 2
+    find_function(r, 3, false)
+    t.equal(find_selected(r), "100:foo")
+    t.equal(find_top(r), 100 - half)
+    find_function(r, 3, false)
+    t.equal(find_selected(r), "103:foo")
+    t.equal(find_top(r), 100 - half)
+    find_function(r, 3, false)
+    t.equal(find_top(r), 190 - half)
+    find_function(r, 3, true)
+    t.equal(find_top(r), 103 - half)
+}
+
+fn test_the_palette_lists_find_and_replace_with_rusts_chords(t: *testing.T) {
+    let r = finding_rig("select 1")
+    let commands = palette_commands(r.state, ui.get(r.state))
+    t.equal(palette_chord_for(commands, "Edit: Find"), "Ctrl+F")
+    t.equal(palette_chord_for(commands, "Edit: Replace"), "Ctrl+H")
+    t.equal(palette_chord_for(commands, "Edit: Find next"), "F3")
+    t.equal(palette_chord_for(commands, "Edit: Find previous"), "Shift+F3")
+}
+
+fn test_the_palette_find_opens_the_bar(t: *testing.T) {
+    let r = finding_rig(find_body)
+    commands_invoked(r, "Edit: Find")
+    t.equal(find_bar_of(r).tab, 1)
+    t.equal(ui.focused(r.cx), find_field_id)
+    commands_invoked(r, "Edit: Replace")
+    t.is_true(ui.bounds_of(r.cx, replace_field_id) != none)
+}
+
+const applied_body: str = "select 1\r\nselect 2 /* note */\r\nselect 3\r\ngo\r\nselect 4 -- tail\r\nselect 5\r\nselect 6"
+
+fn applied_tab() -> Tab {
+    tab_new(1, app.untitled_document("q.sql", applied_body).document, applied_body, none)
+}
+
+fn same_index_as_whole(t: *testing.T, tab: Tab) {
+    let whole = tab_indexed(tab.text, tab_dialect(tab))
+    t.equal(tab.lines.len, whole.len)
+    for i, info in whole {
+        t.equal(tab.lines[i].separator, info.separator)
+        t.is_true(tab.lines[i].start == info.start)
+    }
+    t.equal(tab.batches, batches_in(whole))
+}
+
+fn edit_of_text(tab: Tab, found: str, inserted: str) -> editor.Edit {
+    let from = text.index(tab_body(tab), found)
+    tab_edit_of(tab, from, from + found.len, inserted)
+}
+
+fn test_edits_within_lines_reindex_to_what_a_whole_reindex_gives(t: *testing.T) {
+    let tab = applied_tab()
+    let opened = tab_applied(tab, [edit_of_text(tab, "*/", "")])
+    same_index_as_whole(t, opened)
+    let closed = tab_applied(opened, [edit_of_text(opened, "select 3", "select 3 */")])
+    same_index_as_whole(t, closed)
+    let many = tab_applied(tab, [edit_of_text(tab, "select 6", "xx"), edit_of_text(tab, "select 4", "select"), edit_of_text(tab, "select 1", "SELECT")])
+    same_index_as_whole(t, many)
+    let separated = tab_applied(tab, [edit_of_text(tab, "go", "-- go")])
+    same_index_as_whole(t, separated)
+    t.equal(separated.revision, tab.revision + 1)
+}
+
+fn test_an_edit_across_a_line_break_still_reindexes_whole_lines(t: *testing.T) {
+    let tab = applied_tab()
+    let joined = tab_applied(tab, [edit_of_text(tab, "2 /*", "2 /*\r\n")])
+    same_index_as_whole(t, joined)
+    t.equal(joined.lines.len, tab.lines.len + 1)
+}

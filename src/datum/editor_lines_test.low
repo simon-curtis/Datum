@@ -1,0 +1,165 @@
+import rope
+import std/testing
+
+fn spliced(body: str, planned: Splice[]) -> str {
+    var document = rope.from_str(body)
+    var at = planned.len - 1
+    for at >= 0 {
+        rope.remove(mut document, planned[at].start, planned[at].end)
+        rope.insert(mut document, planned[at].start, planned[at].text)
+        at -= 1
+    }
+    rope.to_string(document)
+}
+
+fn span(first: i64, end: i64) -> LineSpan {
+    LineSpan { first, end }
+}
+
+fn commented(body: str, first: i64, end: i64) -> str {
+    spliced(body, lines_commented(rope.from_str(body), span(first, end)))
+}
+
+fn indented(body: str, first: i64, end: i64, outdent: bool) -> str {
+    spliced(body, lines_indented(rope.from_str(body), span(first, end), outdent, 5))
+}
+
+fn caret_spaces(body: str, at: i64, size: i64) -> i64 {
+    caret_tab_spaces(rope.from_str(body), at, size).len
+}
+
+fn moved_text(body: str, first: i64, end: i64, down: bool) -> str? {
+    let shift = lines_moving(rope.from_str(body), span(first, end), down) ?? return none
+    some(spliced(body, [shift.splice]))
+}
+
+fn moved_by(body: str, first: i64, end: i64, down: bool) -> i64 {
+    let shift = lines_moving(rope.from_str(body), span(first, end), down) ?? return 0
+    shift.by
+}
+
+fn copied(body: str, first: i64, end: i64, down: bool) -> str {
+    let shift = lines_copying(rope.from_str(body), span(first, end), down, "\r\n")
+    spliced(body, [shift.splice])
+}
+
+fn test_comments_toggle_at_the_shallowest_indent(t: *testing.T) {
+    let body = "SELECT 1\n    FROM t\n\nWHERE x\n"
+    let on = commented(body, 0, 4)
+    t.equal(on, "-- SELECT 1\n--     FROM t\n\n-- WHERE x\n")
+    t.equal(commented(on, 0, 4), body)
+}
+
+fn test_a_comment_marker_without_its_space_comes_off_whole(t: *testing.T) {
+    t.equal(commented("--a\n  -- b", 0, 2), "a\n  b")
+}
+
+fn test_blank_lines_plan_no_comment(t: *testing.T) {
+    t.equal(lines_commented(rope.from_str("\n   \n"), span(0, 3)).len, 0)
+}
+
+fn test_one_uncommented_line_makes_the_block_comment_on(t: *testing.T) {
+    t.equal(commented("-- a\nb", 0, 2), "-- -- a\n-- b")
+}
+
+fn test_indenting_snaps_every_filled_line_to_its_own_next_stop_and_outdenting_to_its_previous(t: *testing.T) {
+    let body = "SELECT 1\n\n  FROM t\n\tWHERE x\n"
+    let on = indented(body, 0, 4, false)
+    t.equal(on, "     SELECT 1\n\n     FROM t\n          WHERE x\n")
+    t.equal(indented(on, 0, 4, true), "SELECT 1\n\nFROM t\n     WHERE x\n")
+    t.equal(indented(body, 0, 4, true), "SELECT 1\n\nFROM t\nWHERE x\n")
+}
+
+fn test_lines_at_different_depths_each_land_on_a_stop(t: *testing.T) {
+    t.equal(indented("  a\n       b", 0, 2, false), "     a\n          b")
+    t.equal(indented("       a\n     b", 0, 2, true), "     a\nb")
+    t.equal(indented("     a\n  b\n       c", 0, 3, true), "a\nb\n     c")
+}
+
+fn test_a_leading_tab_is_rewritten_as_spaces_of_the_target_width(t: *testing.T) {
+    t.equal(indented("\ta", 0, 1, true), "a")
+    t.equal(indented("\t\ta", 0, 1, true), "     a")
+    t.equal(indented("  \ta", 0, 1, true), "a")
+    t.equal(indented("\ta", 0, 1, false), "          a")
+    t.equal(indented("  \tb", 0, 1, false), "          b")
+}
+
+fn test_empty_lines_and_lines_at_a_stop_plan_nothing(t: *testing.T) {
+    let document = rope.from_str("\n\nx\n")
+    t.equal(lines_indented(document, span(0, 2), false, 5).len, 0)
+    t.equal(lines_indented(document, span(0, 2), true, 5).len, 0)
+    t.equal(lines_indented(document, span(2, 3), true, 5).len, 0)
+}
+
+fn test_a_caret_tab_runs_to_the_next_stop_counting_characters_and_tabs(t: *testing.T) {
+    t.equal(caret_spaces("  select", 2, 5), 3)
+    t.equal(caret_spaces("       select", 7, 5), 3)
+    t.equal(caret_spaces("     select", 5, 5), 5)
+    t.equal(caret_spaces("select", 0, 5), 5)
+    t.equal(caret_spaces("\tselect", 1, 5), 5)
+    t.equal(caret_spaces("a\tb", 3, 5), 4)
+    t.equal(caret_spaces("é", 1, 5), 4)
+    t.equal(caret_spaces("x\ny", 3, 5), 4)
+    t.equal(caret_spaces("  select", 2, 4), 2)
+}
+
+fn test_a_selection_follows_its_text_through_an_indent(t: *testing.T) {
+    let document = rope.from_str("SELECT a\n  FROM t\n")
+    let on = lines_indented(document, span(0, 2), false, 5)
+    t.equal(splices_moved(on, 0), 0)
+    t.equal(splices_moved(on, 7), 12)
+    t.equal(splices_moved(on, 9), 14)
+    t.equal(splices_moved(on, 12), 20)
+    let off = lines_indented(document, span(0, 2), true, 5)
+    t.equal(splices_moved(off, 7), 7)
+    t.equal(splices_moved(off, 10), 9)
+    t.equal(splices_moved(off, 12), 10)
+}
+
+fn test_lines_move_past_their_neighbour_keeping_each_line_ending(t: *testing.T) {
+    t.equal(moved_text("a\r\nbb\nccc", 1, 2, false) ?? "none", "bb\r\na\nccc")
+    t.equal(moved_by("a\r\nbb\nccc", 1, 2, false), -3)
+    t.equal(moved_text("a\r\nbb\nccc", 0, 2, true) ?? "none", "ccc\na\r\nbb")
+    t.equal(moved_by("a\r\nbb\nccc", 0, 2, true), 4)
+    t.equal(moved_text("a\nbb\nccc", 1, 3, false) ?? "none", "bb\nccc\na")
+    t.equal(moved_by("a\nbb\nccc", 1, 3, false), -2)
+    t.equal(moved_text("a\nbb\n", 1, 2, true) ?? "none", "a\n\nbb")
+    t.equal(moved_by("a\nbb\n", 1, 2, true), 1)
+}
+
+fn test_the_first_line_cannot_move_up_nor_the_last_down(t: *testing.T) {
+    t.is_true(moved_text("a\nbb", 0, 1, false) == none)
+    t.is_true(moved_text("a\nbb", 1, 2, true) == none)
+}
+
+fn test_copies_land_above_or_below(t: *testing.T) {
+    t.equal(copied("a\r\nbb\r\nccc", 1, 2, true), "a\r\nbb\r\nbb\r\nccc")
+    t.equal(copied("a\r\nbb\r\nccc", 0, 2, false), "a\r\nbb\r\na\r\nbb\r\nccc")
+    t.equal(copied("a\r\nbb", 1, 2, true), "a\r\nbb\r\nbb")
+    let below = lines_copying(rope.from_str("a\r\nbb\r\nccc"), span(1, 2), true, "\r\n")
+    t.equal(below.by, 4)
+    let above = lines_copying(rope.from_str("a\r\nbb\r\nccc"), span(0, 2), false, "\r\n")
+    t.equal(above.by, 0)
+}
+
+fn test_a_selection_ending_at_a_line_start_leaves_that_line_out(t: *testing.T) {
+    let document = rope.from_str("ab\ncd\nef")
+    let whole = lines_selected(document, 0, 3)
+    t.equal(whole.first, 0)
+    t.equal(whole.end, 1)
+    let across = lines_selected(document, 1, 4)
+    t.equal(across.end, 2)
+    let caret = lines_selected(document, 3, 3)
+    t.equal(caret.first, 1)
+    t.equal(caret.end, 2)
+}
+
+fn test_words_are_found_either_side_of_a_caret(t: *testing.T) {
+    let document = rope.from_str("select  from_t, x")
+    t.equal(word_before(document, 3), 0)
+    t.equal(word_after(document, 3), 8)
+    t.equal(word_before(document, 8), 0)
+    t.equal(word_after(document, 8), 14)
+    t.equal(word_before(document, 14), 8)
+    t.equal(word_after(document, 17), 17)
+}

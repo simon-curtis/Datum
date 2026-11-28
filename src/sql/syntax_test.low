@@ -1,0 +1,163 @@
+import std/testing
+import std/text
+
+struct Edit {
+    at: i64
+    length: i64
+    inserted: str
+}
+
+fn installed(body: str) -> *Syntax {
+    let syntax = pending(Dialect.TSql)
+    let source = source_of(body)
+    syntax.install(0, index_lines(source, Dialect.TSql))
+    syntax
+}
+
+fn check_lines_match_full_index(t: *testing.T, syntax: *Syntax, body: str) {
+    t.equal_slice(syntax.lines, index_lines(source_of(body), Dialect.TSql))
+}
+
+fn splice(body: str, at: i64, length: i64, inserted: str) -> str {
+    body[..at] + inserted + body[at + length..]
+}
+
+fn long_text() -> str {
+    text.repeat("x", long_line + 10)
+}
+
+fn owed_or_fail(t: *testing.T, syntax: *Syntax, message: str) -> OwedLine {
+    match syntax.next_owed() {
+        some(owed) => owed
+        none => {
+            t.fatal(message)
+            OwedLine { line: -1, start: State.Code, token: 0 }
+        }
+    }
+}
+
+fn test_edits_relex_until_line_states_agree_with_a_full_index(t: *testing.T) {
+    let before = "SELECT 1\r\nGO\r\nSELECT 2\r\nGO\r\nSELECT 3\r\n"
+    let syntax = installed(before)
+    let after = "/*\r\n" + before
+    syntax.edited(source_of(after), 0, 0, 1)
+    check_lines_match_full_index(t, syntax, after)
+    t.equal(syntax.batch_count() ?? -1, 1)
+}
+
+fn test_a_batch_of_edits_leaves_the_same_line_states_as_a_full_index(t: *testing.T) {
+    let original = "SELECT 1\r\nGO\r\n/* note\r\nstill */ SELECT 'a\r\nb' AS x\r\nGO\r\nPRINT 2\r\nPRINT 3\r\n"
+    let syntax = installed(original)
+    let planned = [
+        Edit { at: text.index(original, "PRINT 3"), length: 0, inserted: "/*\r\n" },
+        Edit { at: text.index(original, "2\r\nPRINT 3"), length: 0, inserted: "/*" },
+        Edit { at: text.index(original, "PRINT 2"), length: 0, inserted: "x */ " },
+        Edit { at: text.index(original, "b' AS"), length: 0, inserted: "\r\n\r\n" },
+        Edit { at: text.index(original, "\r\nGO\r\n/*"), length: 4, inserted: "" },
+        Edit { at: text.index(original, "SELECT 1"), length: 0, inserted: "x\r\n" },
+    ]
+    var body = original
+    var changes: Change[] = []
+    for edit in planned {
+        let first = line_at(source_of(body), edit.at)
+        let removed = line_at(source_of(body), edit.at + edit.length) - first
+        body = splice(body, edit.at, edit.length, edit.inserted)
+        let inserted = line_at(source_of(body), edit.at + edit.inserted.len) - first
+        changes.push(Change { first, removed, inserted })
+    }
+    syntax.edited_many(source_of(body), changes)
+    check_lines_match_full_index(t, syntax, body)
+}
+
+fn test_a_batch_that_keeps_every_line_leaves_the_same_line_states_as_a_full_index(t: *testing.T) {
+    var body = "SELECT 1\nSELECT 2\nSELECT 3\nSELECT 4\nSELECT 5\n"
+    let syntax = installed(body)
+    var changes: Change[] = []
+    for edit in [Edit { at: 3, length: 0, inserted: "*/ " }, Edit { at: 1, length: 0, inserted: "/* " }, Edit { at: 1, length: 0, inserted: "x" }] {
+        body = splice(body, line_start(source_of(body), edit.at), 0, edit.inserted)
+        changes.push(Change { first: edit.at, removed: 0, inserted: 0 })
+    }
+    syntax.edited_many(source_of(body), changes)
+    check_lines_match_full_index(t, syntax, body)
+}
+
+fn test_lines_pasted_after_a_long_line_are_lexed_when_it_settles(t: *testing.T) {
+    var body = "SELECT 0\n"
+    let syntax = installed(body)
+    body += long_text() + "\nSELECT 1\nGO\nSELECT 2\n"
+    let source = source_of(body)
+    syntax.edited(source, 1, 0, 4)
+    let owed = owed_or_fail(t, syntax, "the pasted long line is owed")
+    let result = settled(source, owed.line, owed.start, Dialect.TSql)
+    t.is_true(syntax.settle(owed.token, source, result.separator, result.end))
+    check_lines_match_full_index(t, syntax, body)
+    t.equal(syntax.batch_count() ?? -1, 2)
+}
+
+fn test_typing_on_a_pasted_long_line_before_it_settles_keeps_the_lines_after_it_owed(t: *testing.T) {
+    var body = "SELECT 0\n"
+    let syntax = installed(body)
+    body += long_text() + "\nSELECT 1\nGO\nSELECT 2\n"
+    syntax.edited(source_of(body), 1, 0, 4)
+    let stale = owed_or_fail(t, syntax, "the pasted long line is owed").token
+    body = splice(body, line_start(source_of(body), 1), 0, "y")
+    let source = source_of(body)
+    syntax.edited(source, 1, 0, 0)
+    let owed = owed_or_fail(t, syntax, "the long line is still owed")
+    t.not_equal(owed.token, stale)
+    let result = settled(source, owed.line, owed.start, Dialect.TSql)
+    t.is_false(syntax.settle(stale, source, result.separator, result.end))
+    t.is_true(syntax.settle(owed.token, source, result.separator, result.end))
+    check_lines_match_full_index(t, syntax, body)
+    t.equal(syntax.batch_count() ?? -1, 2)
+}
+
+fn test_a_long_line_is_owed_through_later_edits_and_settles_to_the_full_index(t: *testing.T) {
+    var body = "SELECT 1\nSELECT '" + long_text() + "\nstill a string' AS y\nSELECT 2\n"
+    let syntax = installed(body)
+    let quote = line_start(source_of(body), 1) + "SELECT ".len
+    body = splice(body, quote, 1, "")
+    syntax.edited(source_of(body), 1, 0, 0)
+    let owed = owed_or_fail(t, syntax, "the edited long line is owed")
+    t.equal(owed.line, 1)
+    body = "\n" + body
+    let source = source_of(body)
+    syntax.edited(source, 0, 0, 1)
+    let moved_owed = owed_or_fail(t, syntax, "the long line is still owed")
+    t.equal(moved_owed.line, 2)
+    t.equal(moved_owed.token, owed.token)
+    let result = settled(source, 2, owed.start, Dialect.TSql)
+    t.is_true(syntax.settle(owed.token, source, result.separator, result.end))
+    t.is_true(syntax.next_owed() == none)
+    check_lines_match_full_index(t, syntax, body)
+}
+
+fn test_an_unindexed_syntax_reports_nothing_until_a_matching_install(t: *testing.T) {
+    let syntax = pending(Dialect.Postgres)
+    t.is_true(syntax.start_state(0) == none)
+    t.is_true(syntax.is_separator(0) == none)
+    t.is_true(syntax.batch_count() == none)
+    t.equal(syntax.dialect_of(), Dialect.Postgres)
+    let lines = index_lines(source_of("SELECT 1\nGO\n"), Dialect.TSql)
+    syntax.change_dialect(Dialect.TSql)
+    t.equal(syntax.version(), 1)
+    t.is_false(syntax.install(0, lines))
+    t.is_true(syntax.install(1, lines))
+    t.equal(syntax.start_state(1) ?? State.String, State.Code)
+    t.equal(syntax.is_separator(1) ?? false, true)
+    t.equal(syntax.is_separator(0) ?? true, false)
+    t.is_true(syntax.start_state(3) == none)
+}
+
+fn test_line_states_of_a_full_index_carry_across_lines_and_dialects(t: *testing.T) {
+    let infos = index_lines(source_of("/* a\nGO\n*/\nGO\r\nx"), Dialect.TSql)
+    t.equal_slice(infos, [
+        LineInfo { start: State.Code, separator: false },
+        LineInfo { start: State.Comment(1), separator: false },
+        LineInfo { start: State.Comment(1), separator: false },
+        LineInfo { start: State.Code, separator: true },
+        LineInfo { start: State.Code, separator: false },
+    ])
+    let postgres = index_lines(source_of("GO\nGO"), Dialect.Postgres)
+    t.equal_slice(postgres, [LineInfo {}, LineInfo {}])
+}

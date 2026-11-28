@@ -1,0 +1,189 @@
+import app
+import islands = std/ui/islands
+import std/text
+import std/ui/geometry
+import std/unicode
+
+pub const history_id: str = "query-history"
+pub const history_width: f32 = 560.0
+pub const history_visible_rows: i64 = 12
+pub const history_summary_chars: i64 = 240
+pub const history_placeholder: str = "Search this connection's history"
+pub const history_none_yet: str = "Nothing has run on this connection yet"
+pub const history_no_match: str = "No matching queries"
+pub const history_needs_connection: str = "Choose a connection to see its history"
+
+pub struct HistoryEntry {
+    pub record: app.HistoryRecord
+    pub lower: str
+    pub choice: islands.PickerChoice
+}
+
+pub struct HistoryList {
+    pub entries: HistoryEntry[] = []
+    pub problem: str? = none
+}
+
+pub struct HistoryState {
+    pub open: bool = false
+    pub list: *HistoryList? = none
+    pub shown: i64[] = []
+    pub choices: islands.PickerChoice[] = []
+    pub query: str = ""
+    pub selected: i64 = -1
+    pub generation: i64 = 0
+    pub at: geometry.Point = geometry.Point {}
+    pub tab: i64 = -1
+}
+
+pub fn history_with(shell: Shell, history: HistoryState) -> Shell {
+    var next = shell
+    next.history = history
+    next
+}
+
+fn history_clipped(content: str, chars: i64) -> str {
+    var at = 0
+    var seen = 0
+    for code in content {
+        if seen >= chars {
+            break
+        }
+        at += text.char_len(code)
+        seen += 1
+    }
+    content[..at]
+}
+
+pub fn history_summary(content: str) -> str {
+    history_clipped(text.join(text.fields(content), " "), history_summary_chars)
+}
+
+pub fn history_failed(record: app.HistoryRecord) -> bool {
+    record.errors > 0 || record.outcome != "completed"
+}
+
+pub fn history_facts(record: app.HistoryRecord, now: u64) -> str {
+    let age = app.history_age(record.at, now)
+    let base = "{age} · {record.millis} ms · {record.rows} rows"
+    if record.errors > 0 {
+        return "{base} · {record.errors} errors"
+    }
+    base
+}
+
+fn history_choice(index: i64, record: app.HistoryRecord, now: u64) -> islands.PickerChoice {
+    let failed = history_failed(record)
+    let glyph = if failed { "circle-exclamation-point" } else { "check" }
+    let tone = if failed { islands.PickerTone.Danger } else { islands.PickerTone.Ok }
+    islands.PickerChoice { key: "{index}", name: history_summary(record.text), detail: history_facts(record, now), glyph, tone, code: true }
+}
+
+pub fn history_list_of(records: app.HistoryRecord[], problem: str?, now: u64) -> HistoryList {
+    var entries: HistoryEntry[] = []
+    for index, record in records {
+        entries.push(HistoryEntry { record, lower: unicode.lower(record.text), choice: history_choice(index, record, now) })
+    }
+    HistoryList { entries, problem }
+}
+
+pub fn history_words(query: str) -> str[] {
+    text.fields(unicode.lower(query))
+}
+
+fn history_has_all(entry: HistoryEntry, words: str[]) -> bool {
+    for word in words {
+        if !text.contains(entry.lower, word) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn history_matching(list: *HistoryList, words: str[]) -> i64[] {
+    var shown: i64[] = []
+    for index, entry in list.entries {
+        if history_has_all(entry, words) {
+            shown.push(index)
+        }
+    }
+    shown
+}
+
+pub fn history_choices_of(list: *HistoryList, shown: i64[]) -> islands.PickerChoice[] {
+    var choices: islands.PickerChoice[] = []
+    for index in shown {
+        choices.push(list.entries[index].choice)
+    }
+    choices
+}
+
+pub fn history_empty_text(history: HistoryState) -> str {
+    let list = history.list ?? return history_none_yet
+    match list.problem {
+        some(problem) => problem
+        none => {
+            if list.entries.len == 0 {
+                return history_none_yet
+            }
+            history_no_match
+        }
+    }
+}
+
+pub fn history_loaded(history: HistoryState, list: *HistoryList, at: geometry.Point, tab: i64) -> HistoryState {
+    var next = history
+    next.open = true
+    next.list = some(list)
+    next.shown = history_matching(list, [])
+    next.choices = history_choices_of(list, next.shown)
+    next.query = ""
+    next.selected = -1
+    next.at = at
+    next.tab = tab
+    next
+}
+
+pub fn history_typed(history: HistoryState, query: str, generation: i64) -> HistoryState {
+    var next = history
+    next.query = query
+    next.selected = -1
+    next.generation = generation
+    next
+}
+
+pub fn history_filtered(history: HistoryState, generation: i64, shown: i64[], choices: islands.PickerChoice[]) -> HistoryState {
+    if generation != history.generation {
+        return history
+    }
+    var next = history
+    next.shown = shown
+    next.choices = choices
+    next.selected = -1
+    next
+}
+
+pub fn history_moved(history: HistoryState, index: i64) -> HistoryState {
+    var next = history
+    next.selected = index
+    next
+}
+
+pub fn history_closed(history: HistoryState) -> HistoryState {
+    var next = history
+    next.open = false
+    next.list = none
+    next.shown = []
+    next.choices = []
+    next.query = ""
+    next.selected = -1
+    next
+}
+
+pub fn history_text_at(history: HistoryState, position: i64) -> str? {
+    let list = history.list ?? return none
+    if position < 0 || position >= history.shown.len {
+        return none
+    }
+    some(list.entries[history.shown[position]].record.text)
+}

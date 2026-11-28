@@ -1,0 +1,305 @@
+import app
+import std/file
+import std/json
+import std/slices
+import std/text
+
+const pgadmin_default_group = "Servers"
+const pgadmin_default_port = 5432
+const pgadmin_default_ssh_port = 22
+
+fn pgadmin_text(entry: json.Value, keys: str[]) -> str? {
+    let parameters = json.get(entry, "ConnectionParameters") ?? json.Value.Null
+    for key in keys {
+        let value = json.get(entry, key) ?? json.get(parameters, key) ?? json.Value.Null
+        match value {
+            Str(found) => {
+                if found.len == 0 {
+                    return none
+                }
+                return found
+            }
+            _ => {}
+        }
+    }
+    none
+}
+
+fn pgadmin_number_value(value: json.Value) -> i64? {
+    match value {
+        Int(number) => {
+            if number >= 0 {
+                return number
+            }
+            none
+        }
+        Str(digits) => text.parse_uint(digits, 10) or none
+        _ => none
+    }
+}
+
+fn pgadmin_number(entry: json.Value, keys: str[]) -> i64? {
+    let parameters = json.get(entry, "ConnectionParameters") ?? json.Value.Null
+    for key in keys {
+        let value = json.get(entry, key) ?? json.get(parameters, key) ?? json.Value.Null
+        let number = pgadmin_number_value(value)
+        if number != none {
+            return number
+        }
+    }
+    none
+}
+
+fn pgadmin_port(entry: json.Value, keys: str[]) -> i64? {
+    let number = pgadmin_number(entry, keys) ?? return none
+    if number > 65535 {
+        return none
+    }
+    number
+}
+
+fn pgadmin_flag(entry: json.Value, key: str) -> i64 {
+    let value = json.get(entry, key) ?? return -1
+    match value {
+        Int(number) => number
+        _ => -1
+    }
+}
+
+fn pgadmin_tls(mode: str?) -> Tls {
+    match mode ?? "" {
+        "disable" => Tls.Disable
+        "require" => Tls.Require
+        "verify-ca" => Tls.VerifyFull
+        "verify-full" => Tls.VerifyFull
+        _ => Tls.Prefer
+    }
+}
+
+fn pgadmin_databases(list: str?) -> str[] {
+    let joined = list ?? return []
+    var names: str[] = []
+    for part in text.split(text.replace(joined, " ", ","), ',') {
+        if part.len > 0 {
+            names.push(part)
+        }
+    }
+    names
+}
+
+fn pgadmin_colour(entry: json.Value) -> str {
+    let colour = text.lower(pgadmin_text(entry, ["BGColor"]) ?? "")
+    if text.starts_with(colour, "#") && colour.len == 7 {
+        return colour
+    }
+    ""
+}
+
+fn pgadmin_tunnel(entry: json.Value) -> Ssh? {
+    if pgadmin_flag(entry, "UseSSHTunnel") != 1 {
+        return none
+    }
+    var method = SshMethod.Password
+    if pgadmin_flag(entry, "TunnelAuthentication") == 1 {
+        method = SshMethod.Key
+    }
+    Ssh {
+        host: pgadmin_text(entry, ["TunnelHost"]) ?? ""
+        port: pgadmin_port(entry, ["TunnelPort"])
+        user: pgadmin_text(entry, ["TunnelUsername"]) ?? ""
+        method
+        key: pgadmin_text(entry, ["TunnelIdentityFile"]) ?? ""
+    }
+}
+
+fn pgadmin_server(entry: json.Value) -> Profile? {
+    let host = pgadmin_text(entry, ["Host", "host", "HostAddr", "hostaddr"]) ?? ""
+    let service = pgadmin_text(entry, ["Service", "service"]) ?? ""
+    if host.len == 0 && service.len == 0 {
+        return none
+    }
+    let user = pgadmin_text(entry, ["Username", "user"]) ?? ""
+    let port = pgadmin_port(entry, ["Port", "port"])
+    let database = pgadmin_text(entry, ["MaintenanceDB", "dbname"]) ?? "postgres"
+    let name = pgadmin_text(entry, ["Name"]) ?? "{user}@{host}"
+    let options = Options {
+        ssh: pgadmin_tunnel(entry)
+        service
+        role: pgadmin_text(entry, ["Role"]) ?? ""
+        root_certificate: pgadmin_text(entry, ["SSLRootCert", "sslrootcert"]) ?? ""
+        revocation_list: pgadmin_text(entry, ["SSLCrl", "sslcrl"]) ?? ""
+        client_certificate: pgadmin_text(entry, ["SSLCert", "sslcert"]) ?? ""
+        client_key: pgadmin_text(entry, ["SSLKey", "sslkey"]) ?? ""
+        passfile: pgadmin_text(entry, ["PassFile", "passfile"]) ?? ""
+        timeout: pgadmin_port(entry, ["connect_timeout"])
+        databases: pgadmin_databases(pgadmin_text(entry, ["DBRestriction"]))
+        colour: pgadmin_colour(entry)
+    }
+    var group = pgadmin_text(entry, ["Group"]) ?? ""
+    if group == pgadmin_default_group {
+        group = ""
+    }
+    let tls = pgadmin_tls(pgadmin_text(entry, ["SSLMode", "sslmode"]))
+    let created = profile_new(name, Kind.Postgres, host, port, database, user, tls)
+    profile_with_options(profile_in_group(created, group), options)
+}
+
+fn pgadmin_members(value: json.Value) -> json.Member[]? {
+    match value {
+        Object(members) => members
+        _ => none
+    }
+}
+
+fn pgadmin_is_object(value: json.Value) -> bool {
+    pgadmin_members(value) != none
+}
+
+/// Reads the connections of a pgAdmin Servers JSON document: Postgres servers with their groups, tunnels and certificate files, and no passwords.
+pub fn pgadmin_import_text(source: str, path: str) -> Import ! app.SettingsError {
+    let document = json.parse(bytes(source)) catch {
+        error => fail app.SettingsError.Message("{path} is not pgAdmin's servers JSON: {app.describe_serde(error)}")
+    }
+    let servers = json.get(document, "Servers") ?? fail app.SettingsError.Message("{path} holds no Servers")
+    var connections: Imported[] = []
+    var groups: str[] = []
+    var unsupported = 0
+    let members = pgadmin_members(servers) ?? fail app.SettingsError.Message("{path} holds no Servers")
+    for member in members {
+        if !pgadmin_is_object(member.value) {
+            continue
+        }
+        match pgadmin_server(member.value) {
+            some(profile) => {
+                if profile.group.len > 0 && !slices.contains(groups, profile.group) {
+                    groups.push(profile.group)
+                }
+                connections.push(Imported { profile, password: none })
+            }
+            none => {
+                unsupported += 1
+            }
+        }
+    }
+    Import { connections, groups, unsupported }
+}
+
+/// Reads a pgAdmin Servers JSON file.
+pub fn pgadmin_import_file(path: str) -> Import ! app.SettingsError {
+    let source = file.read_text(path) catch {
+        error => fail app.SettingsError.Message("{path} could not be read: {app.describe_io(error)}")
+    }
+    pgadmin_import_text(source, path)?
+}
+
+fn pgadmin_present(name: str, value: str) -> json.Member? {
+    if value.len == 0 {
+        return none
+    }
+    json.text_member(name, value)
+}
+
+fn pgadmin_parameters(profile: Profile) -> json.Value {
+    let options = profile.options
+    var members: json.Member[] = [json.text_member("sslmode", tls_mode(profile.tls))]
+    let files = [
+        pgadmin_present("sslrootcert", options.root_certificate)
+        pgadmin_present("sslcrl", options.revocation_list)
+        pgadmin_present("sslcert", options.client_certificate)
+        pgadmin_present("sslkey", options.client_key)
+        pgadmin_present("passfile", options.passfile)
+    ]
+    for entry in files {
+        match entry {
+            some(member) => members.push(member)
+            none => {}
+        }
+    }
+    match options.timeout {
+        some(seconds) => members.push(json.int_member("connect_timeout", seconds))
+        none => {}
+    }
+    json.object_value(members)
+}
+
+fn pgadmin_tunnel_members(ssh: Ssh) -> json.Member[] {
+    let port = ssh.port ?? pgadmin_default_ssh_port
+    var members: json.Member[] = [
+        json.int_member("UseSSHTunnel", 1)
+        json.text_member("TunnelHost", ssh.host)
+        json.text_member("TunnelPort", "{port}")
+        json.text_member("TunnelUsername", ssh.user)
+    ]
+    var key = 0
+    if ssh.method == SshMethod.Key {
+        key = 1
+    }
+    members.push(json.int_member("TunnelAuthentication", key))
+    match pgadmin_present("TunnelIdentityFile", ssh.key) {
+        some(member) => members.push(member)
+        none => {}
+    }
+    members
+}
+
+fn pgadmin_entry(profile: Profile) -> json.Value {
+    let options = profile.options
+    var group = pgadmin_default_group
+    if profile.group.len > 0 {
+        group = profile.group
+    }
+    var members: json.Member[] = [
+        json.text_member("Name", profile.name)
+        json.text_member("Group", group)
+        json.text_member("Host", profile.server)
+        json.int_member("Port", profile.port ?? pgadmin_default_port)
+        json.text_member("MaintenanceDB", profile.database)
+        json.text_member("Username", profile.user)
+    ]
+    let extras = [pgadmin_present("Role", options.role), pgadmin_present("Service", options.service), pgadmin_present("BGColor", options.colour)]
+    for entry in extras {
+        match entry {
+            some(member) => members.push(member)
+            none => {}
+        }
+    }
+    if options.databases.len > 0 {
+        members.push(json.text_member("DBRestriction", text.join(options.databases, ",")))
+    }
+    match options.ssh {
+        some(ssh) => {
+            for member in pgadmin_tunnel_members(ssh) {
+                members.push(member)
+            }
+        }
+        none => {}
+    }
+    members.push(json.member("ConnectionParameters", pgadmin_parameters(profile)))
+    json.object_value(members)
+}
+
+/// The Postgres profiles as a pgAdmin Servers JSON document, and how many it holds. Passwords stay out of it.
+pub struct PgAdminExport {
+    pub text: str
+    pub count: i64
+}
+
+pub fn pgadmin_export_text(items: Profile[]) -> PgAdminExport {
+    var servers: json.Member[] = []
+    for profile in items {
+        if profile.kind == Kind.Postgres {
+            servers.push(json.member("{servers.len + 1}", pgadmin_entry(profile)))
+        }
+    }
+    let document = json.object_value([json.member("Servers", json.object_value(servers))])
+    PgAdminExport { text: json.stringify(document, 2), count: servers.len }
+}
+
+/// Writes the Postgres profiles to `path` as a pgAdmin Servers JSON file and returns how many were written.
+pub fn pgadmin_export_file(items: Profile[], path: str) -> i64 ! app.SettingsError {
+    let exported = pgadmin_export_text(items)
+    file.write_text(path, exported.text) catch {
+        error => fail app.SettingsError.Message("{path} could not be written: {app.describe_io(error)}")
+    }
+    exported.count
+}

@@ -1,0 +1,361 @@
+import core
+import std/slices
+import std/text
+
+const masked_secret: str = "********"
+const max_connection_limit: i64 = 2147483647
+const connection_limit_reason: str = "The connection limit is a whole number, -1 or more"
+
+pub enum FormError {
+    Message(reason: str)
+}
+
+pub struct Place {
+    pub schema: str?
+    pub table: str?
+    pub parent: str?
+    pub foreign: bool
+}
+
+pub struct Pair {
+    pub key: str
+    pub value: str
+}
+
+pub struct ObjectForm {
+    pub kind: core.Kind
+    pub place: Place
+    pub editing: str?
+    pub initial: Pair[]
+    pub schemas: str[]
+}
+
+pub enum Input {
+    Line
+    Code
+    Check
+    Choice(options: str[])
+    Secret
+}
+
+pub struct Field {
+    pub key: str
+    pub label: str
+    pub input: Input
+    pub default: str
+    pub hint: str = ""
+}
+
+pub struct Values {
+    pub entries: [str: str]
+}
+
+struct Created {
+    statement: str
+    commented: str?
+}
+
+fn line_field(key: str, label: str, default: str) -> Field {
+    Field { key, label, input: Input.Line, default }
+}
+
+fn code_field(key: str, label: str, default: str) -> Field {
+    Field { key, label, input: Input.Code, default }
+}
+
+fn check_field(key: str, label: str, on: bool) -> Field {
+    Field { key, label, input: Input.Check, default: if on { "true" } else { "false" } }
+}
+
+fn choice_field(key: str, label: str, options: str[]) -> Field {
+    Field { key, label, input: Input.Choice(options), default: options[0] }
+}
+
+fn name_field() -> Field {
+    line_field("name", "Name", "")
+}
+
+fn schema_field() -> Field {
+    line_field("schema", "Schema", "")
+}
+
+fn comment_field() -> Field {
+    line_field("comment", "Comment (optional)", "")
+}
+
+fn languages() -> str[] {
+    ["plpgsql", "sql"]
+}
+
+fn volatility() -> str[] {
+    ["VOLATILE", "STABLE", "IMMUTABLE"]
+}
+
+fn space_options() -> str[] {
+    ["seq_page_cost", "random_page_cost", "effective_io_concurrency", "maintenance_io_concurrency"]
+}
+
+fn identifier(name: str) -> str {
+    let doubled = text.replace(name, "\"", "\"\"")
+    "\"{doubled}\""
+}
+
+fn literal(source: str) -> str {
+    let doubled = text.replace(source, "'", "''")
+    "'{doubled}'"
+}
+
+fn trim_all_suffix(source: str, suffix: str) -> str {
+    var rest = source
+    for suffix.len > 0 && text.ends_with(rest, suffix) {
+        rest = rest[..rest.len - suffix.len]
+    }
+    rest
+}
+
+fn trim_quotes(source: str) -> str {
+    var start = 0
+    var end = source.len
+    for start < end && source[start] == '\'' {
+        start += 1
+    }
+    for end > start && source[end - 1] == '\'' {
+        end -= 1
+    }
+    source[start..end]
+}
+
+fn listed(source: str) -> str[] {
+    var items: str[] = []
+    for piece in text.split(source, ',') {
+        let item = text.trim(piece)
+        if item.len > 0 {
+            items.push(item)
+        }
+    }
+    items
+}
+
+fn option_pairs(source: str) -> Pair[] {
+    var pairs: Pair[] = []
+    for pair in listed(source) {
+        let cut = text.cut(pair, "=")
+        if cut.found {
+            pairs.push(Pair { key: text.trim(cut.before), value: trim_quotes(text.trim(cut.after)) })
+        }
+    }
+    pairs
+}
+
+fn pair_value(pairs: Pair[], key: str) -> str? {
+    for pair in pairs {
+        if pair.key == key {
+            return pair.value
+        }
+    }
+    none
+}
+
+fn secret_option(key: str) -> bool {
+    let lowered = text.lower(key)
+    lowered == "password" || lowered == "sslpassword"
+}
+
+fn option_literal(pair: Pair, reveal: bool) -> str {
+    if !reveal && secret_option(pair.key) {
+        return "'{masked_secret}'"
+    }
+    literal(pair.value)
+}
+
+fn holds_password(source: str) -> bool {
+    let lowered = text.lower(source)
+    text.contains(lowered, "password") || (text.contains(lowered, "://") && text.contains(lowered, "@"))
+}
+
+fn connection_literal(source: str, reveal: bool) -> str {
+    if reveal || !holds_password(source) {
+        return literal(source)
+    }
+    "'{masked_secret}'"
+}
+
+/// The connection limit `source` writes: a whole number of -1 or more, as the text to put in a statement.
+pub fn connection_limit(source: str) -> str ! FormError {
+    let number = text.parse_int(text.trim(source)) catch {
+        error => fail FormError.Message(connection_limit_reason)
+    }
+    if number < -1 || number > max_connection_limit {
+        fail FormError.Message(connection_limit_reason)
+    }
+    "{number}"
+}
+
+fn options_clause(source: str, reveal: bool) -> str {
+    var pairs: str[] = []
+    for pair in option_pairs(source) {
+        pairs.push("{pair.key} {option_literal(pair, reveal)}")
+    }
+    if pairs.len == 0 {
+        return ""
+    }
+    let joined = text.join(pairs, ", ")
+    " OPTIONS ({joined})"
+}
+
+fn options_change(before: str, after: str, reveal: bool) -> str? {
+    let old = option_pairs(before)
+    let new = option_pairs(after)
+    var changes: str[] = []
+    for pair in new {
+        match pair_value(old, pair.key) {
+            some(previous) => {
+                if previous != pair.value {
+                    changes.push("SET {pair.key} {option_literal(pair, reveal)}")
+                }
+            }
+            none => changes.push("ADD {pair.key} {option_literal(pair, reveal)}")
+        }
+    }
+    for pair in old {
+        if pair_value(new, pair.key) == none {
+            changes.push("DROP {pair.key}")
+        }
+    }
+    if changes.len == 0 {
+        return none
+    }
+    let joined = text.join(changes, ", ")
+    "OPTIONS ({joined})"
+}
+
+fn body(source: str) -> str {
+    var tag = "$body$"
+    for text.contains(source, tag) {
+        tag = "$x{tag[1..]}"
+    }
+    let trimmed = text.trim_end(source)
+    "{tag}\n{trimmed}\n{tag}"
+}
+
+pub fn creatable(kind: core.Kind) -> bool {
+    match kind {
+        Role => false
+        Schema => false
+        Table => false
+        PartitionedTable => false
+        Partition => false
+        _ => true
+    }
+}
+
+pub fn editable(kind: core.Kind) -> bool {
+    match kind {
+        View => true
+        MaterializedView => true
+        Function => true
+        Procedure => true
+        TriggerFunction => true
+        Sequence => true
+        Domain => true
+        Type => true
+        Extension => true
+        Policy => true
+        Publication => true
+        Subscription => true
+        EventTrigger => true
+        ForeignServer => true
+        ForeignDataWrapper => true
+        UserMapping => true
+        Column => true
+        Rule => true
+        Trigger => true
+        Index => true
+        Constraint => true
+        Tablespace => true
+        FtsConfiguration => true
+        Operator => true
+        Collation => true
+        FtsDictionary => true
+        ForeignTable => true
+        Table => true
+        PartitionedTable => true
+        _ => false
+    }
+}
+
+fn value_text(values: Values, key: str) -> str {
+    text.trim(values.entries[key] ?? "")
+}
+
+fn value_on(values: Values, key: str) -> bool {
+    value_text(values, key) == "true"
+}
+
+fn needed(values: Values, key: str, label: str) -> str ! FormError {
+    let value = value_text(values, key)
+    if value.len == 0 {
+        fail FormError.Message("{label} is needed")
+    }
+    value
+}
+
+pub fn form_title(form: ObjectForm) -> str {
+    let kind = text.lower(core.kind_singular(form.kind))
+    match form.editing {
+        some(name) => return "Edit {kind} {name}"
+        none => {}
+    }
+    match form.place.table {
+        some(table) => "Create {kind} on {table}"
+        none => "Create {kind}"
+    }
+}
+
+fn initial_of(form: ObjectForm, key: str) -> str? {
+    pair_value(form.initial, key)
+}
+
+pub fn form_value(form: ObjectForm, field: Field) -> str {
+    match initial_of(form, field.key) {
+        some(value) => return value
+        none => {}
+    }
+    if field.key == "schema" {
+        return form.place.schema ?? ""
+    }
+    field.default
+}
+
+fn qualified(values: Values) -> str ! FormError {
+    let name = needed(values, "name", "A name")?
+    let schema = value_text(values, "schema")
+    if schema.len == 0 {
+        return identifier(name)
+    }
+    "{identifier(schema)}.{identifier(name)}"
+}
+
+fn table_of(form: ObjectForm) -> str ! FormError {
+    form.place.table ?? fail FormError.Message("The table is not known")
+}
+
+fn alter_table(form: ObjectForm) -> str ! FormError {
+    let table = table_of(form)?
+    if form.place.foreign {
+        return "ALTER FOREIGN TABLE {table}"
+    }
+    "ALTER TABLE {table}"
+}
+
+/// The statements the form makes from its fields, one per entry. A password inside a connection string or an option is written as asterisks unless `reveal` is set, so the text can be shown; only the text that runs reveals it.
+pub fn form_statements(form: ObjectForm, values: Values, reveal: bool) -> str[] ! FormError {
+    match form.editing {
+        some(target) => alterations(form, target, values, reveal)?
+        none => creation(form, values, reveal)?
+    }
+}
+
+fn is_listed(items: str[], item: str) -> bool {
+    slices.contains(items, item)
+}

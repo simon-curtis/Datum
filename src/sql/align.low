@@ -1,0 +1,369 @@
+import std/builder
+import std/math
+import std/slices
+import std/text
+import std/unicode
+
+struct Cell {
+    text: str
+    lead: i64
+    value: i64
+}
+
+struct Row {
+    cells: Cell[]
+    commas: i64[]
+}
+
+struct Cuts {
+    at: i64[]
+    opening: i64
+}
+
+/// The side the numbers of a column line up on.
+pub enum Side {
+    Left
+    Right
+}
+
+/// A side chosen for one column, used in place of the side `columns_aligned` would detect.
+pub struct Forced {
+    pub column: i64
+    pub side: Side
+}
+
+struct Spot {
+    row: i64
+    start: i64
+    width: i64
+    least: i64
+}
+
+struct Usual {
+    value: i64
+    count: i64
+}
+
+struct Table {
+    rows: Row?[]
+    size: i64
+}
+
+fn display_end(content: str, from: i64, size: i64) -> i64 {
+    var column = from
+    var at = 0
+    for at < content.len {
+        let rune = unicode.decode_rune(content, at)
+        column = if rune.code == '\t' { column + size - column % size } else { column + 1 }
+        at += if rune.size > 0 { rune.size } else { 1 }
+    }
+    column
+}
+
+fn next_stop(column: i64, size: i64) -> i64 {
+    (column + size - 1) / size * size
+}
+
+fn is_byte(content: str, span: Span, byte: u8) -> bool {
+    span.token == Token.Punctuation && content[span.start] == byte
+}
+
+fn row_bracket(content: str, spans: Span[]) -> i64 {
+    var opening = -1
+    var depth = 0
+    var closed = false
+    for span in spans {
+        if span.token == Token.Comment {
+            continue
+        }
+        if closed {
+            if !is_byte(content, span, ',') && !is_byte(content, span, ';') {
+                return -1
+            }
+        } else if opening < 0 {
+            if is_byte(content, span, '(') {
+                opening = span.start
+                depth = 1
+            } else if span.token != Token.Keyword {
+                return -1
+            }
+        } else if is_byte(content, span, '(') {
+            depth += 1
+        } else if is_byte(content, span, ')') {
+            depth -= 1
+            closed = depth == 0
+        }
+    }
+    if closed { opening } else { -1 }
+}
+
+fn row_cuts(content: str, spans: Span[]) -> Cuts {
+    var cuts = Cuts { at: [], opening: row_bracket(content, spans) }
+    var depth = 0
+    var last_code = -1
+    for span in spans {
+        if span.token == Token.Comment {
+            continue
+        }
+        last_code = span.start
+        if span.start == cuts.opening {
+            continue
+        }
+        if is_byte(content, span, '(') {
+            depth += 1
+        } else if is_byte(content, span, ')') && depth > 0 {
+            depth -= 1
+        } else if is_byte(content, span, ',') && depth == 0 {
+            cuts.at.push(span.start)
+        }
+    }
+    if cuts.at.len > 0 && cuts.at[cuts.at.len - 1] == last_code {
+        cuts.at.pop()
+    }
+    cuts
+}
+
+fn cell_of(content: str, spans: Span[], from: i64, to: i64, opening: i64, trimmed: bool) -> Cell {
+    let whole = content[from..to]
+    let cell_text = if trimmed { text.trim_end(whole) } else { whole }
+    let skip = if from > 0 { from + 1 } else { from }
+    for at in 0..spans.len {
+        let span = spans[at]
+        if span.start < skip || span.token == Token.Keyword || span.start == opening {
+            continue
+        }
+        if span.start >= to || span.token == Token.Comment {
+            break
+        }
+        if span.token == Token.Number {
+            return Cell { text: cell_text, lead: span.start - from, value: span.end - span.start }
+        }
+        let signed = is_byte(content, span, '-') || is_byte(content, span, '+')
+        if signed && at + 1 < spans.len && spans[at + 1].token == Token.Number && spans[at + 1].start == span.end && spans[at + 1].end <= to {
+            return Cell { text: cell_text, lead: span.start - from, value: spans[at + 1].end - span.start }
+        }
+        break
+    }
+    Cell { text: cell_text, lead: 0, value: 0 }
+}
+
+fn row_of(content: str, lexed: Lexed, size: i64) -> Row? {
+    let cuts = row_cuts(content, lexed.spans)
+    if cuts.at.len == 0 {
+        return none
+    }
+    var row = Row { cells: [], commas: [0] }
+    var from = 0
+    for at in 0..cuts.at.len + 1 {
+        let last = at == cuts.at.len
+        let to = if last { content.len } else { cuts.at[at] }
+        row.cells.push(cell_of(content, lexed.spans, from, to, cuts.opening, !last || lexed.end == State.Code))
+        if !last {
+            row.commas.push(display_end(content[0..to], 0, size))
+        }
+        from = to
+    }
+    row
+}
+
+fn column_count(table: Table) -> i64 {
+    var count = 0
+    for found in table.rows {
+        let row = found ?? continue
+        if row.cells.len > count {
+            count = row.cells.len
+        }
+    }
+    count
+}
+
+fn usual_of(mut values: i64[]) -> Usual {
+    slices.sort(mut values)
+    var usual = Usual { value: 0, count: 0 }
+    var run = 0
+    for at in 0..values.len {
+        run = if at > 0 && values[at] == values[at - 1] { run + 1 } else { 1 }
+        if run >= usual.count {
+            usual = Usual { value: values[at], count: run }
+        }
+    }
+    usual
+}
+
+fn lead_least(lead: str, size: i64) -> i64 {
+    let trimmed = text.trim_end(lead)
+    let width = display_end(trimmed, 0, size)
+    if trimmed.len == 0 || trimmed[trimmed.len - 1] == ',' || trimmed[trimmed.len - 1] == '(' { width } else { width + 1 }
+}
+
+fn number_spots(table: Table, column: i64) -> Spot[] {
+    var spots: Spot[] = []
+    for at in 0..table.rows.len {
+        let row = table.rows[at] ?? continue
+        if column >= row.cells.len || row.cells[column].value == 0 {
+            continue
+        }
+        let cell = row.cells[column]
+        let start = display_end(cell.text[0..cell.lead], 0, table.size)
+        let width = display_end(cell.text[0..cell.lead + cell.value], 0, table.size) - start
+        spots.push(Spot { row: at, start, width, least: lead_least(cell.text[0..cell.lead], table.size) })
+    }
+    spots
+}
+
+fn detected_side(spots: Spot[]) -> Side {
+    var starts: i64[] = []
+    var ends: i64[] = []
+    for spot in spots {
+        starts.push(spot.start)
+        ends.push(spot.start + spot.width)
+    }
+    if ends.usual_of().count > starts.usual_of().count { Side.Right } else { Side.Left }
+}
+
+fn spots_edge(spots: Spot[], side: Side, forced: bool) -> i64 {
+    var edges: i64[] = []
+    var least = 0
+    for spot in spots {
+        let left = side == Side.Left
+        edges.push(if left { spot.start } else { spot.start + spot.width })
+        least = math.max(least, if left { spot.least } else { spot.least + spot.width })
+    }
+    let usual = edges.usual_of()
+    let edge = if !forced { usual.value } else if side == Side.Left { edges[0] } else { edges[edges.len - 1] }
+    math.max(edge, least)
+}
+
+fn forced_side(forced: Forced?, column: i64) -> Side? {
+    let choice = forced ?? return none
+    if choice.column != column {
+        return none
+    }
+    choice.side
+}
+
+fn numbers_aligned(mut table: Table, column: i64, forced: Forced?) {
+    let spots = number_spots(table, column)
+    if spots.len == 0 {
+        return
+    }
+    let chosen = forced_side(forced, column)
+    let side = chosen ?? detected_side(spots)
+    let edge = spots_edge(spots, side, chosen != none)
+    for spot in spots {
+        let start = if side == Side.Left { edge } else { edge - spot.width }
+        if start == spot.start {
+            continue
+        }
+        let row = table.rows[spot.row] ?? continue
+        let cell = row.cells[column]
+        let trimmed = text.trim_end(cell.text[0..cell.lead])
+        row.cells[column].text = "{trimmed}{text.repeat(" ", start - display_end(trimmed, 0, table.size))}{cell.text[cell.lead..cell.text.len]}"
+        table.rows[spot.row] = row
+    }
+}
+
+fn usual_comma(table: Table, column: i64) -> i64 {
+    var commas: i64[] = []
+    for found in table.rows {
+        let row = found ?? continue
+        if column < row.commas.len {
+            commas.push(row.commas[column])
+        }
+    }
+    commas.usual_of().value
+}
+
+fn column_stops(table: Table, count: i64) -> i64[] {
+    var stops: i64[] = [0]
+    for at in 1..count {
+        var need = 0
+        for found in table.rows {
+            let row = found ?? continue
+            if at < row.cells.len {
+                let end = display_end(row.cells[at - 1].text, stops[at - 1], table.size) + 1
+                if end > need {
+                    need = end
+                }
+            }
+        }
+        let kept = next_stop(usual_comma(table, at), table.size)
+        let fitted = next_stop(need, table.size)
+        stops.push(if kept > fitted { kept } else { fitted })
+    }
+    stops
+}
+
+fn row_written(row: Row, stops: i64[], size: i64) -> str {
+    var out = builder.builder()
+    var column = 0
+    for at in 0..row.cells.len {
+        out.write_repeat(" ", stops[at] - column)
+        out.write(row.cells[at].text)
+        column = display_end(row.cells[at].text, stops[at], size)
+    }
+    out.to_str()
+}
+
+/// Moves the commas outside brackets and strings of each line onto the tab stops of `size` columns, so the values between them line up across the lines. A column keeps the stop most of its lines use while every value before it ends at least one space short of it, and moves to the first stop that leaves that space otherwise. The numbers of a column line up on the side most of them already share: they start together unless more of them end together, where most of them already start or end, so a stray number joins the others. The side `forced` chooses for its column pulls its numbers as far toward that side as they go. Neither side moves a number against the word or comma before it. A bracket that opens a line after nothing but keywords and closes at its end is looked through, so a list of tuples aligns its values; a comma that ends a line stays where it is, and lines without commas come back as they are. `start` is the lexer state the first line begins in.
+pub fn columns_aligned(lines: str[], start: State, dialect: Dialect, size: i64, forced: Forced?) -> str[] {
+    var table = Table { rows: [], size }
+    var state = start
+    for line in lines {
+        let lexed = spans(line, state, dialect)
+        table.rows.push(row_of(line, lexed, size))
+        state = lexed.end
+    }
+    let count = column_count(table)
+    for at in 0..count {
+        table.numbers_aligned(at, forced)
+    }
+    let stops = column_stops(table, count)
+    var out: str[] = []
+    for at in 0..lines.len {
+        match table.rows[at] {
+            some(row) => out.push(row_written(row, stops, size))
+            none => out.push(lines[at])
+        }
+    }
+    out
+}
+
+/// The number of values a line splits into at the commas `columns_aligned` moves, or 0 when it has none.
+pub fn columns_in(line: str, state: State, dialect: Dialect) -> i64 {
+    let cuts = row_cuts(line, spans(line, state, dialect).spans)
+    if cuts.at.len == 0 { 0 } else { cuts.at.len + 1 }
+}
+
+/// Whether a line holds anything besides blanks and comments.
+pub fn holds_code(line: str, state: State, dialect: Dialect) -> bool {
+    for span in spans(line, state, dialect).spans {
+        if span.token != Token.Comment {
+            return true
+        }
+    }
+    false
+}
+
+/// The index from 0 of the value that holds the character at `column` of a line, or -1 when the line has no commas `columns_aligned` moves.
+pub fn column_at(line: str, state: State, dialect: Dialect, column: i64) -> i64 {
+    let cuts = row_cuts(line, spans(line, state, dialect).spans)
+    if cuts.at.len == 0 {
+        return -1
+    }
+    var byte = 0
+    for chars in 0..column {
+        if byte >= line.len {
+            break
+        }
+        let rune = unicode.decode_rune(line, byte)
+        byte += if rune.size > 0 { rune.size } else { 1 }
+    }
+    var index = 0
+    for cut in cuts.at {
+        if cut < byte {
+            index += 1
+        }
+    }
+    index
+}

@@ -1,0 +1,356 @@
+import core
+import islands = std/ui/islands
+import mssql
+import std/testing
+import std/text
+import std/ui
+
+fn mp_options() -> mssql.PropertiesOptions {
+    mssql.PropertiesOptions { owner: "sa", recovery: "FULL", compatibility: "150", containment: "NONE", access: "MULTI_USER", page_verify: "CHECKSUM", target_recovery_time: "60", auto_create_statistics: true, auto_update_statistics: true }
+}
+
+fn mp_files() -> mssql.PropertiesFile[] {
+    [
+        mssql.PropertiesFile { name: "Sales", kind: "ROWS", filegroup: "PRIMARY", size: "100", growth: "64", percent: false, max_size: "UNLIMITED" },
+        mssql.PropertiesFile { name: "Sales_log", kind: "LOG", filegroup: "", size: "50", growth: "10", percent: true, max_size: "2048" },
+    ]
+}
+
+fn mp_facts() -> mssql.PropertiesFacts {
+    mssql.PropertiesFacts {
+        name: "Sales"
+        collation: "Latin1_General_CI_AS"
+        created: "2024-01-02 03:04:05"
+        state: "ONLINE"
+        size: "150 MB"
+        free: "40 MB"
+        values: mssql.PropertiesValues { options: mp_options(), files: mp_files() }
+        levels: [140, 150]
+        query_store: true
+        data_folder: "D:\\data"
+        log_folder: "E:\\log"
+    }
+}
+
+fn mp_sales() -> core.Path {
+    core.Path.Database("Sales")
+}
+
+fn mp_answer(rows: i64) -> core.Answer[core.Table] {
+    if rows == 0 {
+        return core.Answer[core.Table] { value: some(core.Table { columns: [], rows: [], truncated: false }), failure: none }
+    }
+    tf_answer(["name"], [some("Sales")])
+}
+
+fn mp_opened(id: str, facts: mssql.PropertiesFacts) -> TreeRig {
+    let tr = tree_sql_rig(id)
+    tree_connected(tr)
+    tree_mssql_properties_shown(tr.r.state, admin_subject(id), mp_sales(), facts)
+    shot(tr.r)
+    tr
+}
+
+fn mp_open(r: Rig) -> bool {
+    ui.overlay_open(r.cx, tree_mssql_properties_dialog_id)
+}
+
+fn test_a_database_offers_maintenance_then_properties_before_its_state_items(t: *testing.T) {
+    t.equal_slice(menu_labels(tree_mssql_database_entries(mp_sales())), ["Maintenance…", "Properties…"])
+    t.equal_slice(menu_labels(tree_mssql_database_entries(core.Path.Server)), [])
+    t.equal_slice(menu_labels(tree_mssql_database_entries(core.Path.Object("Sales", core.Folder.Tables, "dbo", "Orders"))), [])
+}
+
+fn test_an_unchanged_form_makes_no_statement_and_a_changed_one_makes_only_the_changes(t: *testing.T) {
+    let facts = mp_facts()
+    t.equal_slice(tree_mssql_properties_plan(facts, facts.values, false).statements, [])
+    var now = facts.values
+    now.options.recovery = "SIMPLE"
+    now.options.auto_shrink = true
+    let plan = tree_mssql_properties_plan(facts, now, false)
+    t.equal(plan.problem, "")
+    t.equal_slice(plan.statements, ["ALTER DATABASE [Sales] SET RECOVERY SIMPLE;", "ALTER DATABASE [Sales] SET AUTO_SHRINK ON;"])
+}
+
+fn test_a_value_the_server_would_refuse_is_given_back_as_the_reason_and_no_statement(t: *testing.T) {
+    let facts = mp_facts()
+    var now = facts.values
+    now.files = mp_files()
+    now.files[0].size = "10"
+    let plan = tree_mssql_properties_plan(facts, now, false)
+    t.equal_slice(plan.statements, [])
+    t.is_true(plan.problem != "")
+}
+
+fn test_a_change_that_needs_the_database_to_itself_waits_for_no_one_unless_the_rollback_is_asked_for(t: *testing.T) {
+    let facts = mp_facts()
+    var now = facts.values
+    now.options.access = "SINGLE_USER"
+    t.equal_slice(tree_mssql_properties_plan(facts, now, false).statements, ["ALTER DATABASE [Sales] SET SINGLE_USER WITH NO_WAIT;"])
+    t.equal_slice(tree_mssql_properties_plan(facts, now, true).statements, ["ALTER DATABASE [Sales] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;"])
+}
+
+fn test_the_form_opens_on_general_with_the_read_only_facts_and_each_page_has_its_own_controls(t: *testing.T) {
+    let id = "mp1"
+    defer tree_sql_forgotten(id)
+    let tr = mp_opened(id, mp_facts())
+    t.is_true(mp_open(tr.r))
+    t.is_true(admin_drawn(tr.r, "mssql-properties-owner"))
+    t.is_false(admin_drawn(tr.r, "mssql-properties-recovery-full"))
+    click_centre(tr.r, "mssql-properties-page-options")
+    t.is_true(admin_drawn(tr.r, "mssql-properties-recovery-full"))
+    t.is_false(admin_drawn(tr.r, "mssql-properties-owner"))
+    click_centre(tr.r, "mssql-properties-page-files")
+    t.is_true(admin_drawn(tr.r, "mssql-properties-file-0-size"))
+    t.is_true(admin_drawn(tr.r, "mssql-properties-file-1-max"))
+    t.is_true(admin_drawn(tr.r, "mssql-properties-added-name"))
+}
+
+fn test_the_options_page_offers_only_the_levels_containment_and_query_store_the_server_supports(t: *testing.T) {
+    let id = "mp2"
+    defer tree_sql_forgotten(id)
+    let tr = mp_opened(id, mp_facts())
+    click_centre(tr.r, "mssql-properties-page-options")
+    t.is_true(admin_drawn(tr.r, "mssql-properties-compat-140"))
+    t.is_true(admin_drawn(tr.r, "mssql-properties-compat-150"))
+    t.is_false(admin_drawn(tr.r, "mssql-properties-compat-160"))
+    t.is_false(admin_drawn(tr.r, "mssql-properties-containment-none"))
+    t.is_true(admin_drawn(tr.r, "mssql-properties-query-store"))
+    ui.close_overlay(tr.r.cx, tree_mssql_properties_dialog_id)
+    shot(tr.r)
+
+    var old = mp_facts()
+    old.contained = true
+    old.query_store = false
+    tree_mssql_properties_shown(tr.r.state, admin_subject(id), mp_sales(), old)
+    shot(tr.r)
+    click_centre(tr.r, "mssql-properties-page-options")
+    t.is_true(admin_drawn(tr.r, "mssql-properties-containment-none"))
+    t.is_false(admin_drawn(tr.r, "mssql-properties-query-store"))
+}
+
+fn test_the_rollback_choice_appears_only_once_a_change_needs_the_database_to_itself(t: *testing.T) {
+    let id = "mp3"
+    defer tree_sql_forgotten(id)
+    let tr = mp_opened(id, mp_facts())
+    click_centre(tr.r, "mssql-properties-page-options")
+    t.is_false(admin_drawn(tr.r, "mssql-properties-rollback"))
+    click_centre(tr.r, "mssql-properties-access-restricted_user")
+    t.is_true(admin_drawn(tr.r, "mssql-properties-rollback"))
+    click_centre(tr.r, "mssql-properties-access-multi_user")
+    t.is_false(admin_drawn(tr.r, "mssql-properties-rollback"))
+}
+
+fn test_a_data_file_asks_for_a_filegroup_and_a_log_file_does_not(t: *testing.T) {
+    let id = "mp4"
+    defer tree_sql_forgotten(id)
+    let tr = mp_opened(id, mp_facts())
+    click_centre(tr.r, "mssql-properties-page-files")
+    t.is_true(admin_drawn(tr.r, "mssql-properties-added-group"))
+    click_centre(tr.r, "mssql-properties-added-log")
+    t.is_false(admin_drawn(tr.r, "mssql-properties-added-group"))
+}
+
+fn test_save_waits_for_a_change_then_closes_the_form_and_runs_it(t: *testing.T) {
+    let id = "mp5"
+    defer tree_sql_forgotten(id)
+    let tr = mp_opened(id, mp_facts())
+    click_centre(tr.r, "dialog-save")
+    t.is_true(mp_open(tr.r))
+    click_centre(tr.r, "mssql-properties-page-options")
+    click_centre(tr.r, "mssql-properties-recovery-simple")
+    click_centre(tr.r, "dialog-save")
+    t.is_false(mp_open(tr.r))
+}
+
+fn test_a_run_that_stops_says_how_many_statements_were_applied(t: *testing.T) {
+    let id = "mp6"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    tree_connected(tr)
+    let parts = ["ALTER DATABASE [Sales] SET RECOVERY SIMPLE;", "ALTER DATABASE [Sales] SET AUTO_SHRINK ON;"]
+    tree_mssql_statements_run(tr.r.state, TreeStatement { server: id, path: mp_sales(), sql: text.join(parts, "\n"), after: TreeAfter.Changed, parts })
+    t.is_true(engine_eventually(tr.r, fn() -> bool { pg_reported(tr.r) }))
+    t.is_true(pg_status(tr.r).failed)
+    t.is_true(text.starts_with(pg_status(tr.r).text, "0 of 2 applied: "))
+}
+
+fn test_a_properties_answer_is_reported_when_it_failed_or_the_database_is_gone_and_dropped_when_overtaken(t: *testing.T) {
+    let id = "mp7"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    tree_connected(tr)
+    let subject = admin_subject(id)
+    let failed = TreeMssqlPropertiesReply { general: core.Answer[core.Table] { value: none, failure: some("timeout") }, files: mp_answer(0) }
+    tree_mssql_properties_loaded(tr.r.state, subject, mp_sales(), "Sales", tree_form_asked(tr.r.state), failed)
+    shot(tr.r)
+    t.is_false(mp_open(tr.r))
+    t.equal(pg_status(tr.r).text, "timeout")
+    tree_status_dismissed(tr.r.state)
+
+    let gone = TreeMssqlPropertiesReply { general: mp_answer(0), files: mp_answer(0) }
+    tree_mssql_properties_loaded(tr.r.state, subject, mp_sales(), "Sales", tree_form_asked(tr.r.state), gone)
+    shot(tr.r)
+    t.is_false(mp_open(tr.r))
+    t.equal(pg_status(tr.r).text, "Sales no longer exists")
+    tree_status_dismissed(tr.r.state)
+
+    let overtaken = tree_form_asked(tr.r.state)
+    tree_form_asked(tr.r.state)
+    tree_mssql_properties_loaded(tr.r.state, subject, mp_sales(), "Sales", overtaken, failed)
+    shot(tr.r)
+    t.is_true(ui.get(tr.r.state).servers.tree.status == none)
+}
+
+fn mp_fields() -> TreeMssqlPropertiesFields {
+    let r = rig(initial())
+    tree_mssql_properties_fields(r.cx, mp_facts())
+}
+
+fn mp_turned(flags: ui.Signal[bool[]], at: i64) {
+    ui.update(flags, fn(on: bool[]) -> bool[] { tree_admin_flipped(on, at) })
+}
+
+fn mp_one(t: *testing.T, f: TreeMssqlPropertiesFields, word: str) {
+    let statements = tree_mssql_properties_planned(f).statements
+    t.equal(statements.len, 1)
+    t.is_true(text.starts_with(statements[0], "ALTER DATABASE [Sales] SET {word} "))
+}
+
+fn test_each_checkbox_of_the_options_page_changes_the_option_it_is_named_for(t: *testing.T) {
+    let automatic = ["AUTO_CLOSE", "AUTO_SHRINK", "AUTO_CREATE_STATISTICS", "AUTO_UPDATE_STATISTICS", "AUTO_UPDATE_STATISTICS_ASYNC"]
+    for at, word in automatic {
+        let f = mp_fields()
+        mp_turned(f.automatic, at)
+        mp_one(t, f, word)
+    }
+    let concurrency = ["READ_ONLY", "ALLOW_SNAPSHOT_ISOLATION", "READ_COMMITTED_SNAPSHOT"]
+    for at, word in concurrency {
+        let f = mp_fields()
+        mp_turned(f.concurrency, at)
+        mp_one(t, f, word)
+    }
+    let ansi = ["ANSI_NULL_DEFAULT", "ANSI_NULLS", "ANSI_PADDING", "ANSI_WARNINGS", "ARITHABORT", "CONCAT_NULL_YIELDS_NULL", "NUMERIC_ROUNDABORT", "QUOTED_IDENTIFIER"]
+    for at, word in ansi {
+        let f = mp_fields()
+        mp_turned(f.ansi, at)
+        mp_one(t, f, word)
+    }
+}
+
+fn test_each_text_field_and_choice_of_the_form_changes_the_value_it_is_named_for(t: *testing.T) {
+    let f = mp_fields()
+    ui.set(f.recovery, "SIMPLE")
+    ui.set(f.compatibility, "140")
+    ui.set(f.page_verify, "NONE")
+    ui.set(f.target, "90")
+    ui.set(f.owner, "app")
+    ui.set(f.files[0].size, "200")
+    ui.set(f.files[1].growth, "20")
+    ui.set(f.files[1].max_size, "4096")
+    t.equal_slice(tree_mssql_properties_planned(f).statements, [
+        "ALTER AUTHORIZATION ON DATABASE::[Sales] TO [app];",
+        "ALTER DATABASE [Sales] SET RECOVERY SIMPLE;",
+        "ALTER DATABASE [Sales] SET COMPATIBILITY_LEVEL = 140;",
+        "ALTER DATABASE [Sales] SET PAGE_VERIFY NONE;",
+        "ALTER DATABASE [Sales] SET TARGET_RECOVERY_TIME = 90 SECONDS;",
+        "ALTER DATABASE [Sales] MODIFY FILE (NAME = N'Sales', SIZE = 200MB);",
+        "ALTER DATABASE [Sales] MODIFY FILE (NAME = N'Sales_log', MAXSIZE = 4096MB);",
+        "ALTER DATABASE [Sales] MODIFY FILE (NAME = N'Sales_log', FILEGROWTH = 20%);",
+    ])
+}
+
+fn mp_system(name: str) -> mssql.PropertiesFacts {
+    var facts = mp_facts()
+    facts.name = name
+    facts
+}
+
+fn mp_form(tr: TreeRig, facts: mssql.PropertiesFacts) -> TreeMssqlPropertiesFields {
+    tree_connected(tr)
+    let fields = tree_mssql_properties_fields(tr.r.cx, facts)
+    let save = fn() {}
+    tree_admin_shown(tr.r.state, tree_mssql_properties_dialog_id, "", fn(host: ui.Context, look: islands.Theme) -> ui.Element { tree_mssql_properties_card(host, look, fields, save) })
+    shot(tr.r)
+    click_centre(tr.r, "mssql-properties-page-options")
+    fields
+}
+
+fn test_master_hides_the_options_the_server_refuses_and_a_user_database_shows_all_of_them(t: *testing.T) {
+    let id = "mp8"
+    defer tree_sql_forgotten(id)
+    let tr = mp_opened(id, mp_system("master"))
+    t.is_false(admin_drawn(tr.r, "mssql-properties-owner"))
+    click_centre(tr.r, "mssql-properties-page-options")
+    t.is_true(admin_drawn(tr.r, "mssql-properties-recovery-full"))
+    t.is_false(admin_drawn(tr.r, "mssql-properties-access-multi_user"))
+    t.is_false(admin_drawn(tr.r, "mssql-properties-automatic-0"))
+    t.is_false(admin_drawn(tr.r, "mssql-properties-automatic-1"))
+    t.is_true(admin_drawn(tr.r, "mssql-properties-automatic-2"))
+    t.is_false(admin_drawn(tr.r, "mssql-properties-concurrency-0"))
+    t.is_true(admin_drawn(tr.r, "mssql-properties-concurrency-1"))
+    t.is_false(admin_drawn(tr.r, "mssql-properties-concurrency-2"))
+    t.is_false(admin_drawn(tr.r, "mssql-properties-query-store"))
+    click_centre(tr.r, "mssql-properties-page-files")
+    t.is_true(admin_drawn(tr.r, "mssql-properties-file-0-size"))
+    t.is_false(admin_drawn(tr.r, "mssql-properties-added-name"))
+}
+
+fn test_tempdb_hides_the_recovery_model_and_a_user_database_keeps_every_option_visible(t: *testing.T) {
+    let id = "mp9"
+    defer tree_sql_forgotten(id)
+    let tr = mp_opened(id, mp_system("tempdb"))
+    click_centre(tr.r, "mssql-properties-page-options")
+    t.is_false(admin_drawn(tr.r, "mssql-properties-recovery-full"))
+    t.is_false(admin_drawn(tr.r, "mssql-properties-automatic-0"))
+    t.is_true(admin_drawn(tr.r, "mssql-properties-automatic-3"))
+    t.is_true(admin_drawn(tr.r, "mssql-properties-compat-150"))
+    click_centre(tr.r, "mssql-properties-page-files")
+    t.is_true(admin_drawn(tr.r, "mssql-properties-added-name"))
+    ui.close_overlay(tr.r.cx, tree_mssql_properties_dialog_id)
+    shot(tr.r)
+    tree_mssql_properties_shown(tr.r.state, admin_subject(id), mp_sales(), mp_facts())
+    shot(tr.r)
+    click_centre(tr.r, "mssql-properties-page-options")
+    for shown in ["mssql-properties-recovery-full", "mssql-properties-access-multi_user", "mssql-properties-automatic-0", "mssql-properties-automatic-1", "mssql-properties-concurrency-0", "mssql-properties-concurrency-2", "mssql-properties-query-store"] {
+        t.is_true(admin_drawn(tr.r, shown))
+    }
+}
+
+fn test_a_box_still_shown_beside_hidden_ones_changes_the_option_it_is_named_for(t: *testing.T) {
+    let id = "mp10"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    let f = mp_form(tr, mp_system("master"))
+    click_centre(tr.r, "mssql-properties-automatic-2")
+    t.equal_slice(tree_mssql_properties_planned(f).statements, ["ALTER DATABASE [master] SET AUTO_CREATE_STATISTICS OFF;"])
+    click_centre(tr.r, "mssql-properties-concurrency-1")
+    t.equal_slice(tree_mssql_properties_planned(f).statements, ["ALTER DATABASE [master] SET AUTO_CREATE_STATISTICS OFF;", "ALTER DATABASE [master] SET ALLOW_SNAPSHOT_ISOLATION ON;"])
+}
+
+fn test_the_form_says_snapshot_isolation_waits_for_open_transactions_only_while_that_option_is_changed(t: *testing.T) {
+    let id = "mp11"
+    defer tree_sql_forgotten(id)
+    let tr = tree_sql_rig(id)
+    let f = mp_form(tr, mp_system("master"))
+    t.is_false(admin_drawn(tr.r, "mssql-properties-snapshot-waits"))
+    click_centre(tr.r, "mssql-properties-concurrency-1")
+    t.equal(tree_mssql_properties_planned(f).statements.len, 1)
+    t.is_true(admin_drawn(tr.r, "mssql-properties-snapshot-waits"))
+    t.is_false(admin_drawn(tr.r, "mssql-properties-rollback"))
+    click_centre(tr.r, "mssql-properties-concurrency-1")
+    t.is_false(admin_drawn(tr.r, "mssql-properties-snapshot-waits"))
+}
+
+fn test_the_added_file_fields_make_an_add_file_statement_only_once_it_has_a_name(t: *testing.T) {
+    let f = mp_fields()
+    t.equal_slice(tree_mssql_properties_planned(f).statements, [])
+    ui.set(f.added.name, "Sales_2")
+    t.is_true(tree_mssql_properties_planned(f).problem != "")
+    ui.set(f.added.path, "D:\\data\\Sales_2.ndf")
+    ui.set(f.added.filegroup, "FG2")
+    ui.set(f.added.size, "16")
+    t.equal_slice(tree_mssql_properties_planned(f).statements, ["ALTER DATABASE [Sales] ADD FILE (NAME = N'Sales_2', FILENAME = N'D:\\data\\Sales_2.ndf', SIZE = 16MB, FILEGROWTH = 64MB, MAXSIZE = UNLIMITED) TO FILEGROUP [FG2];"])
+    ui.set(f.added.log, true)
+    t.equal_slice(tree_mssql_properties_planned(f).statements, ["ALTER DATABASE [Sales] ADD LOG FILE (NAME = N'Sales_2', FILENAME = N'D:\\data\\Sales_2.ndf', SIZE = 16MB, FILEGROWTH = 64MB, MAXSIZE = UNLIMITED);"])
+}

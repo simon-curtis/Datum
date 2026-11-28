@@ -1,0 +1,134 @@
+import core
+import islands = std/ui/islands
+import std/ui
+
+fn msagent_tables_of(statements: str[], polled: bool) -> fn(*EngineLink) -> core.Answer[core.Table][] {
+    fn(link: *EngineLink) -> core.Answer[core.Table][] {
+        var answers: core.Answer[core.Table][] = []
+        for sql in statements {
+            answers.push(if polled { engine_poll(link, "", sql) } else { engine_table(link, "", sql) })
+        }
+        answers
+    }
+}
+
+fn msagent_scalar_of(sql: str) -> fn(*EngineLink) -> core.Answer[EngineScalar] {
+    fn(link: *EngineLink) -> core.Answer[EngineScalar] { engine_execute(link, "", sql) }
+}
+
+/// The line to the connection under `server`: statements read in order on one connection, the same read on the lane for queries that repeat, or one statement run, each away from the window thread.
+pub fn msagent_line(state: ui.Signal[Shell], server: str) -> MsAgentLine {
+    MsAgentLine {
+        read: fn(statements: str[], done: fn(core.Answer[core.Table][])) -> bool {
+            let work = msagent_tables_of(statements, false)
+            tree_sql(state, server, work, done)
+        }
+        poll: fn(statements: str[], done: fn(core.Answer[core.Table][])) -> bool {
+            let work = msagent_tables_of(statements, true)
+            tree_sql(state, server, work, done)
+        }
+        execute: fn(sql: str, done: fn(core.Answer[EngineScalar])) -> bool {
+            let work = msagent_scalar_of(sql)
+            tree_sql(state, server, work, done)
+        }
+    }
+}
+
+/// The name a connection's windows carry: the name of its profile.
+pub fn msagent_server_name(shell: Shell, server: str) -> str {
+    let profile = profile_keyed(shell.servers, connection_key(server)) ?? return server
+    profile.name
+}
+
+fn msagent_window_dropped(state: ui.Signal[Shell], key: str) -> fn() {
+    fn() {
+        ui.update(state, fn(shell: Shell) -> Shell {
+            var next = shell
+            next.agents.delete(key)
+            next
+        })
+    }
+}
+
+fn msagent_waited() -> bool {
+    sleep(msagent_tick_ms)
+    true
+}
+
+/// Reads the jobs of the window `w` every five seconds until the window closes. A read still out when the clock ticks is left to finish.
+pub fn msagent_looped(pane: MsAgentPane, window: ui.Window) {
+    let cx = ui.window_context(window)
+    ui.background_spawn(cx, msagent_waited, fn(waited: bool) {
+        if !ui.is_open(window) {
+            return
+        }
+        msagent_ticked(pane)
+        msagent_looped(pane, window)
+    })
+}
+
+/// Opens a window of its own for `pane` under `key`, with its body focused. Returns none when the window could not open.
+pub fn msagent_window_opened(state: ui.Signal[Shell], key: str, pane: MsAgentPane) -> ui.Window? {
+    let opening = islands.ToolWindow { title: pane.title, width: msagent_width, height: msagent_height }
+    let window = tool_opened_closing(state, key, opening, msagent_view(state, pane), msagent_window_dropped(state, key)) ?? return none
+    ui.update(state, fn(shell: Shell) -> Shell {
+        let next = shell
+        next.agents[key] = pane
+        next
+    })
+    ui.set_focus(ui.window_context(window), msagent_body_id)
+    some(window)
+}
+
+/// Opens the Agent window of the connection under `subject`, or brings the one that is open forward, and asks it to do `want` once it has the jobs.
+pub fn msagent_requested(state: ui.Signal[Shell], subject: TreeSubject, want: MsAgentWant?) {
+    let shell = ui.get(state)
+    let name = msagent_server_name(shell, subject.server)
+    let key = msagent_window_key(name)
+    match tool_shown(shell, key) {
+        some(window) => {
+            ui.activate_window(window)
+            let pane = shell.agents[key] ?? return
+            ui.set(pane.want, want)
+            msagent_reload(pane)
+            return
+        }
+        none => {}
+    }
+    let cx = shell.host.context ?? return
+    let pane = msagent_pane_made(cx, subject.server, msagent_window_title(name), msagent_line(state, subject.server))
+    ui.set(pane.want, want)
+    let window = msagent_window_opened(state, key, pane) ?? return
+    msagent_reload(pane)
+    msagent_looped(pane, window)
+}
+
+/// Opens the Agent window of the connection under `subject`.
+pub fn msagent_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    msagent_requested(state, subject, none)
+}
+
+/// Opens the Agent window with a new job in its editor.
+pub fn msagent_new_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    msagent_requested(state, subject, some(MsAgentWant { name: "", then: MsAgentThen.New }))
+}
+
+fn msagent_job_requested(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path, then: MsAgentThen) {
+    let name = core.path_name(path)
+    msagent_requested(state, subject, some(MsAgentWant { name, then }))
+}
+
+/// Opens the Agent window with the job at `path` chosen.
+pub fn msagent_job_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    msagent_job_requested(state, subject, path, MsAgentThen.Select)
+}
+
+/// Opens the Agent window with the job at `path` in its editor.
+pub fn msagent_job_edit_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    msagent_job_requested(state, subject, path, MsAgentThen.Edit)
+}
+
+/// Opens the Agent window with the history of the job at `path`.
+pub fn msagent_job_history_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    msagent_job_requested(state, subject, path, MsAgentThen.History)
+}

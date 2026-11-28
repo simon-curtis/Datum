@@ -1,0 +1,427 @@
+import app
+import core
+import islands = std/ui/islands
+import std/file
+import std/testing
+import std/text
+import std/time
+import std/time/duration
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+import std/ui/scene
+
+fn history_anchor() -> geometry.Point {
+    geometry.point(300.0, 120.0)
+}
+
+fn history_target() -> Target {
+    engine_target()
+}
+
+fn history_ints(values: i64[]) -> str[] {
+    var found: str[] = []
+    for value in values {
+        found.push("{value}")
+    }
+    found
+}
+
+fn history_made(at: u64, text: str, errors: u64, outcome: str) -> app.HistoryRecord {
+    let target = history_target()
+    app.HistoryRecord { at, connection: target.label, database: target.database, text, millis: 12, rows: 3, errors, outcome }
+}
+
+fn history_stored(t: *testing.T, directory: str, record: app.HistoryRecord) {
+    app.append_history(directory, record) catch { e => t.fatal(failure_message(e)) }
+}
+
+fn history_scratch(t: *testing.T) -> str {
+    file.temp_dir("datum-history-") catch { e => t.unexpected(e, "") }
+}
+
+fn history_rig(directory: str, targeted: bool) -> Rig {
+    history_rig_over(directory, "select 1", targeted)
+}
+
+fn history_rig_over(directory: str, body: str, targeted: bool) -> Rig {
+    var s = editing(body)
+    if targeted {
+        s.tabs = tabs_targeted(s.tabs, history_target())
+    }
+    let cx = ui.headless(islands.default_theme().canvas)
+    keys_install(cx)
+    let state = ui.signal(cx, with_host(s, Host { post: some(ui.handle(cx)), context: some(cx), directory }))
+    let r = Rig { cx, state, paint: render(cx, state) }
+    shot(r)
+    ui.set_focus(r.cx, editor_key(1))
+    shot(r)
+    r
+}
+
+fn history_waited(r: Rig, ready: fn(Shell) -> bool) -> bool {
+    for _ in 0..600 {
+        shot(r)
+        if ready(ui.get(r.state)) {
+            return true
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    false
+}
+
+fn history_open_of(r: Rig) -> bool {
+    history_opened(r.state, history_anchor())
+    history_waited(r, fn(s: Shell) -> bool { s.history.open })
+}
+
+fn history_row_count(r: Rig) -> i64 {
+    var found = 0
+    for index in 0..40 {
+        if ui.bounds_of(r.cx, "{history_id}-{index}") != none {
+            found += 1
+        }
+    }
+    found
+}
+
+fn history_texts(r: Rig) -> str[] {
+    let s = ui.get(r.state)
+    var found: str[] = []
+    let list = s.history.list ?? return found
+    for index in s.history.shown {
+        found.push(list.entries[index].record.text)
+    }
+    found
+}
+
+fn history_named(r: Rig, key: platform.NamedKey) {
+    shot(r)
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(key) }))
+    shot(r)
+}
+
+fn history_typed_text(r: Rig, content: str) {
+    shot(r)
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Character(content), text: content }))
+    shot(r)
+}
+
+fn history_glyphs_in(sc: scene.Scene, colour: geometry.Color, row: geometry.Rect) -> i64 {
+    var found = 0
+    for sprite in sc.sprites {
+        let inside = sprite.bounds.x >= row.x && sprite.bounds.x + sprite.bounds.width <= row.x + row.width && sprite.bounds.y >= row.y && sprite.bounds.y + sprite.bounds.height <= row.y + row.height
+        if inside && is_colour(sprite.color, colour) {
+            found += 1
+        }
+    }
+    found
+}
+
+fn test_a_history_summary_collapses_whitespace_and_keeps_the_first_240_characters(t: *testing.T) {
+    t.equal(history_summary("select  1\r\n\tfrom   t\n"), "select 1 from t")
+    let long = text.join(["é", "é", "é", "é", "é", "é", "é", "é", "é", "é"], "")
+    var script = ""
+    for _ in 0..30 {
+        script = "{script}{long}"
+    }
+    t.equal(text.char_count(history_summary(script)), 240)
+}
+
+fn test_a_history_row_reads_its_age_time_rows_and_errors_as_rust_words_them(t: *testing.T) {
+    let clean = history_made(1000, "select 1", 0, "completed")
+    t.equal(history_facts(clean, 1030), "just now · 12 ms · 3 rows")
+    let failing = history_made(1000, "select 1", 2, "completed")
+    t.equal(history_facts(failing, 1000 + 7200), "2 h ago · 12 ms · 3 rows · 2 errors")
+    t.is_false(history_failed(clean))
+    t.is_true(history_failed(failing))
+    t.is_true(history_failed(history_made(1000, "select 1", 0, "cancelled")))
+}
+
+fn test_every_history_word_must_appear_in_the_whole_script_whatever_its_case(t: *testing.T) {
+    var padded = "select 1"
+    for _ in 0..200 {
+        padded = "{padded} aaaa"
+    }
+    padded = "{padded} from Orders"
+    let list = new(history_list_of([history_made(1, padded, 0, "completed"), history_made(2, "select 2", 0, "completed")], none, 0))
+    same_texts(t, history_ints(history_matching(list, history_words("ORDERS select"))), ["0"])
+    same_texts(t, history_ints(history_matching(list, history_words("select"))), ["0", "1"])
+    same_texts(t, history_ints(history_matching(list, history_words("orders payments"))), [])
+    same_texts(t, history_ints(history_matching(list, history_words("   "))), ["0", "1"])
+}
+
+fn test_an_empty_history_list_says_what_is_missing(t: *testing.T) {
+    var h = history_loaded(HistoryState {}, new(history_list_of([], none, 0)), history_anchor(), 1)
+    t.equal(history_empty_text(h), history_none_yet)
+    h = history_loaded(HistoryState {}, new(history_list_of([history_made(1, "select 1", 0, "completed")], none, 0)), history_anchor(), 1)
+    h = history_filtered(history_typed(h, "zzz", 7), 7, [], [])
+    t.equal(history_empty_text(h), history_no_match)
+    h = history_loaded(HistoryState {}, new(history_list_of([], some("the query history could not be read"), 0)), history_anchor(), 1)
+    t.equal(history_empty_text(h), "the query history could not be read")
+}
+
+fn test_a_history_filter_that_finished_for_an_older_query_is_dropped(t: *testing.T) {
+    let list = new(history_list_of([history_made(1, "a", 0, "completed"), history_made(2, "b", 0, "completed")], none, 0))
+    var h = history_loaded(HistoryState {}, list, history_anchor(), 1)
+    h = history_typed(h, "b", 9)
+    h = history_filtered(h, 8, [0], history_choices_of(list, [0]))
+    same_texts(t, history_ints(h.shown), ["0", "1"])
+    h = history_filtered(h, 9, [1], history_choices_of(list, [1]))
+    same_texts(t, history_ints(h.shown), ["1"])
+}
+
+fn test_a_finished_run_becomes_a_history_record_of_its_connection_script_and_outcome(t: *testing.T) {
+    let remembered = Remembered { directory: "d", script: "select 1", target: history_target(), began: 1000000000 }
+    var summary = core.Summary { rows: 5, errors: 1 }
+    summary.outcome = some(core.Outcome.Cancelled(4))
+    let record = history_record_of(remembered, summary, 1250000000, 77) ?? panic("no record")
+    t.equal(record, app.HistoryRecord { at: 77, connection: history_target().label, database: history_target().database, text: "select 1", millis: 250, rows: 5, errors: 1, outcome: "cancelled" })
+    summary.outcome = some(core.Outcome.Lost("gone"))
+    t.equal((history_record_of(remembered, summary, 2000000000, 77) ?? panic("no record")).outcome, "stopped")
+    summary.outcome = some(core.Outcome.Completed)
+    t.equal((history_record_of(remembered, summary, 2000000000, 77) ?? panic("no record")).outcome, "completed")
+}
+
+fn test_a_history_script_over_the_limit_or_a_run_with_no_data_folder_is_not_remembered(t: *testing.T) {
+    let summary = core.Summary {}
+    var remembered = Remembered { directory: "d", script: "select 1", target: history_target(), began: 0 }
+    var long = "x"
+    for _ in 0..18 {
+        long = "{long}{long}"
+    }
+    remembered.script = "{long}x"
+    t.is_none(history_record_of(remembered, summary, 1, 1))
+    remembered.script = "select 1"
+    remembered.directory = ""
+    t.is_none(history_record_of(remembered, summary, 1, 1))
+}
+
+fn test_a_finished_run_is_appended_to_the_history_of_its_connection_and_database(t: *testing.T) {
+    let directory = history_scratch(t)
+    defer file.remove_all(directory) or {}
+    let done = chan[bool](1)
+    var s = editing("select 1")
+    s.tabs = tabs_targeted(s.tabs, history_target())
+    let r = rig(s)
+    ui.update(r.state, fn(current: Shell) -> Shell { with_host(current, Host { post: ui.handle(r.cx), runner: recording_runner(done), directory }) })
+    press(r, "run")
+    <-done
+    t.is_true(settled(r))
+    var saved: app.HistoryRecord[] = []
+    for _ in 0..600 {
+        saved = app.load_history(directory, history_target().label, history_target().database) catch { e => t.unexpected(failure_message(e), saved) }
+        if saved.len > 0 {
+            break
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    t.equal(saved.len, 1)
+    t.equal(saved[0].text, "select 1")
+    t.equal(saved[0].rows, 2)
+    t.equal(saved[0].outcome, "completed")
+    core.release_output(active_tab(r).output)
+}
+
+fn test_a_history_that_cannot_be_written_is_named_in_the_tab_notice(t: *testing.T) {
+    let directory = history_scratch(t)
+    defer file.remove_all(directory) or {}
+    let blocked = file.child_path(directory, "history.jsonl")
+    file.mkdir_all(blocked) catch { e => t.fatal(app.describe_io(e)) }
+    let done = chan[bool](1)
+    var s = editing("select 1")
+    s.tabs = tabs_targeted(s.tabs, history_target())
+    let r = rig(s)
+    ui.update(r.state, fn(current: Shell) -> Shell { with_host(current, Host { post: ui.handle(r.cx), runner: recording_runner(done), directory }) })
+    press(r, "run")
+    <-done
+    t.is_true(settled(r))
+    var shown = ""
+    for _ in 0..600 {
+        shot(r)
+        shown = active_tab(r).notice ?? ""
+        if shown != "" {
+            break
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    t.is_true(text.starts_with(shown, "the query history could not be"))
+    core.release_output(active_tab(r).output)
+}
+
+fn test_the_history_lists_this_connection_and_database_newest_first_with_the_query_field_focused(t: *testing.T) {
+    let directory = history_scratch(t)
+    defer file.remove_all(directory) or {}
+    let now = app.now_seconds()
+    history_stored(t, directory, history_made(now - 100, "select 1", 0, "completed"))
+    history_stored(t, directory, app.HistoryRecord { at: now - 50, connection: "other@host", database: none, text: "select elsewhere", millis: 1, rows: 1, errors: 0, outcome: "completed" })
+    history_stored(t, directory, history_made(now - 10, "select 2", 1, "completed"))
+    let r = history_rig(directory, true)
+    t.is_true(history_open_of(r))
+    same_texts(t, history_texts(r), ["select 2", "select 1"])
+    t.equal(history_row_count(r), 2)
+    t.equal(ui.focused(r.cx), islands.picker_field_of(history_id))
+    let panel = ui.bounds_of(r.cx, history_id) ?? geometry.Rect {}
+    same_number(t, panel.width, history_width)
+    same_number(t, panel.x, history_anchor().x)
+    same_number(t, panel.y, history_anchor().y)
+}
+
+fn test_history_typing_narrows_the_list_and_enter_inserts_the_chosen_script_as_one_undo_step(t: *testing.T) {
+    let directory = history_scratch(t)
+    defer file.remove_all(directory) or {}
+    let now = app.now_seconds()
+    history_stored(t, directory, history_made(now - 100, "top 5\n* from x", 0, "completed"))
+    history_stored(t, directory, history_made(now - 90, "update t set a = 1", 0, "completed"))
+    history_stored(t, directory, history_made(now - 80, "count(*) from y", 0, "completed"))
+    let r = history_rig_over(directory, "select 1 from t", true)
+    ui.set_text_area_selection(r.cx, editor_key(1), ui.TextPosition { line: 0, column: 7 }, ui.TextPosition { line: 0, column: 8 })
+    shot(r)
+    t.is_true(history_open_of(r))
+    history_typed_text(r, "from")
+    t.is_true(history_waited(r, fn(s: Shell) -> bool { s.history.shown.len == 2 }))
+    same_texts(t, history_texts(r), ["count(*) from y", "top 5\n* from x"])
+    history_named(r, platform.NamedKey.Down)
+    history_named(r, platform.NamedKey.Enter)
+    t.equal(tab_body(active_tab(r)), "select top 5\n* from x from t")
+    t.is_false(ui.get(r.state).history.open)
+    t.equal(ui.focused(r.cx), editor_key(1))
+    let caret = ui.text_area_selection(r.cx, editor_key(1))
+    t.equal(caret.anchor.line, 1)
+    t.equal(caret.anchor.column, 8)
+    t.equal(caret.caret.line, 1)
+    t.equal(caret.caret.column, 8)
+    t.equal(transform_steps(r), 1)
+}
+
+fn test_history_clicking_a_row_inserts_its_script_and_closes_the_list(t: *testing.T) {
+    let directory = history_scratch(t)
+    defer file.remove_all(directory) or {}
+    let now = app.now_seconds()
+    history_stored(t, directory, history_made(now - 100, "select 1", 0, "completed"))
+    history_stored(t, directory, history_made(now - 50, "select 2 from t", 0, "completed"))
+    let r = history_rig_over(directory, "", true)
+    t.is_true(history_open_of(r))
+    let row = ui.bounds_of(r.cx, "{history_id}-1") ?? geometry.Rect {}
+    click(r, row.x + row.width / 2.0, row.y + row.height / 2.0)
+    shot(r)
+    t.equal(tab_body(active_tab(r)), "select 1")
+    t.is_false(ui.get(r.state).history.open)
+    t.equal(ui.focused(r.cx), editor_key(1))
+}
+
+fn test_history_the_toolbar_chevron_opens_the_list_of_the_active_connection(t: *testing.T) {
+    let directory = history_scratch(t)
+    defer file.remove_all(directory) or {}
+    history_stored(t, directory, history_made(app.now_seconds(), "select 1", 0, "completed"))
+    let r = history_rig(directory, true)
+    let chevron = ui.bounds_of(r.cx, "toolbar-history") ?? geometry.Rect {}
+    t.is_true(chevron.width > 0.0)
+    click(r, chevron.x + chevron.width / 2.0, chevron.y + chevron.height / 2.0)
+    t.is_true(history_waited(r, fn(s: Shell) -> bool { s.history.open }))
+    same_texts(t, history_texts(r), ["select 1"])
+    t.is_true(ui.bounds_of(r.cx, history_id) != none)
+}
+
+fn test_history_a_failed_row_wears_the_danger_glyph_and_a_clean_row_the_ok_one(t: *testing.T) {
+    let directory = history_scratch(t)
+    defer file.remove_all(directory) or {}
+    let now = app.now_seconds()
+    history_stored(t, directory, history_made(now - 100, "select 1", 0, "completed"))
+    history_stored(t, directory, history_made(now - 10, "select oops", 2, "completed"))
+    let r = history_rig(directory, true)
+    t.is_true(history_open_of(r))
+    let choices = ui.get(r.state).history.choices
+    t.equal(choices.len, 2)
+    t.equal(choices[0].glyph, "circle-exclamation-point")
+    t.is_true(choices[0].tone == islands.PickerTone.Danger)
+    t.equal(choices[1].glyph, "check")
+    t.is_true(choices[1].tone == islands.PickerTone.Ok)
+    let look = islands.default_theme()
+    let sc = shot(r)
+    let failed = ui.bounds_of(r.cx, "{history_id}-0") ?? geometry.Rect {}
+    let clean = ui.bounds_of(r.cx, "{history_id}-1") ?? geometry.Rect {}
+    t.equal(history_glyphs_in(sc, look.danger, failed), 1)
+    t.equal(history_glyphs_in(sc, look.danger, clean), 0)
+    t.equal(history_glyphs_in(sc, look.ok, clean), 1)
+    t.equal(history_glyphs_in(sc, look.ok, failed), 0)
+}
+
+fn test_history_the_list_closes_when_the_active_tab_changes_and_inserts_nothing(t: *testing.T) {
+    let directory = history_scratch(t)
+    defer file.remove_all(directory) or {}
+    history_stored(t, directory, history_made(app.now_seconds(), "select 1", 0, "completed"))
+    let r = history_rig_over(directory, "select 7", true)
+    t.is_true(history_open_of(r))
+    ui.update(r.state, fn(s: Shell) -> Shell { with_tabs(s, tabs_new_query(s.tabs)) })
+    shot(r)
+    shot(r)
+    t.is_false(ui.get(r.state).history.open)
+    t.equal(ui.get(r.state).tabs.items.len, 2)
+    t.equal(tab_body(ui.get(r.state).tabs.items[0]), "select 7")
+    t.equal(tab_body(active_tab(r)), "")
+}
+
+fn test_history_a_failed_append_names_itself_only_on_the_run_that_made_it(t: *testing.T) {
+    let r = rig(editing("select 1"))
+    let tab = active_tab(r)
+    history_unwritten(r.state, tab.id, core.new_output(), "stale")
+    t.is_none(active_tab(r).notice)
+    history_unwritten(r.state, tab.id, tab.output, "current")
+    t.equal(active_tab(r).notice ?? "", "current")
+    core.release_output(tab.output)
+}
+
+fn test_history_enter_on_a_list_with_no_match_does_nothing_and_escape_closes_it(t: *testing.T) {
+    let directory = history_scratch(t)
+    defer file.remove_all(directory) or {}
+    history_stored(t, directory, history_made(app.now_seconds(), "select 1", 0, "completed"))
+    let r = history_rig(directory, true)
+    t.is_true(history_open_of(r))
+    history_typed_text(r, "zzz")
+    t.is_true(history_waited(r, fn(s: Shell) -> bool { s.history.shown.len == 0 }))
+    history_named(r, platform.NamedKey.Enter)
+    t.is_true(ui.get(r.state).history.open)
+    t.equal(tab_body(active_tab(r)), "select 1")
+    history_named(r, platform.NamedKey.Escape)
+    t.is_false(ui.get(r.state).history.open)
+    t.equal(ui.focused(r.cx), editor_key(1))
+}
+
+fn test_a_tab_with_no_connection_asks_for_one_instead_of_opening_the_history(t: *testing.T) {
+    let r = history_rig("", false)
+    history_opened(r.state, history_anchor())
+    t.equal(active_tab(r).notice ?? "", history_needs_connection)
+    t.is_false(ui.get(r.state).history.open)
+}
+
+fn test_a_history_file_that_cannot_be_read_opens_the_list_with_the_reason(t: *testing.T) {
+    let directory = history_scratch(t)
+    defer file.remove_all(directory) or {}
+    file.mkdir_all(file.child_path(directory, "history.jsonl")) catch { e => t.fatal(app.describe_io(e)) }
+    let r = history_rig(directory, true)
+    t.is_true(history_open_of(r))
+    t.is_true(text.starts_with(history_empty_text(ui.get(r.state).history), "the query history could not be read"))
+}
+
+fn test_a_full_history_of_two_thousand_scripts_opens_in_one_cheap_frame_of_only_the_rows_in_view(t: *testing.T) {
+    let directory = history_scratch(t)
+    defer file.remove_all(directory) or {}
+    let now = app.now_seconds()
+    for index in 0..2000 {
+        history_stored(t, directory, history_made(now - u64(index), "select {index} from orders where customer = {index}", 0, "completed"))
+    }
+    let r = history_rig(directory, true)
+    t.is_true(history_open_of(r))
+    var best = 1000000000
+    for _ in 0..8 {
+        let began = time.monotonic()
+        shot(r)
+        let spent = time.monotonic() - began
+        if spent < best {
+            best = spent
+        }
+    }
+    t.is_true(best < 16000000)
+    t.is_true(history_row_count(r) <= history_visible_rows + 1)
+}

@@ -1,0 +1,205 @@
+import std/crypto
+import std/file
+import std/image
+import std/json
+import std/os
+import std/rand
+import std/text
+import std/unicode
+import mesh
+import win32
+
+const profile_file = "profile.json"
+const picture_file = "picture.png"
+const picture_side = 128
+const account_pictures = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AccountPicture\\Users"
+const device_id_bytes = 16
+const colour_length = 7
+
+pub struct Identity {
+    pub device_id: str
+    pub name: str
+    pub colour: str
+    pub picture: u8[]
+}
+
+struct StoredIdentity {
+    device_id: str
+    name: str
+    colour: str
+}
+
+pub fn palette() -> str[] {
+    ["#e5484d", "#f76b15", "#ffc53d", "#46a758", "#12a594", "#0090ff", "#6e56cf", "#d6409f"]
+}
+
+fn account_picture_sizes() -> str[] {
+    ["Image448", "Image240", "Image208", "Image192", "Image96", "Image64"]
+}
+
+fn is_hex_digit(byte: u8) -> bool {
+    (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F')
+}
+
+pub fn is_colour(candidate: str) -> bool {
+    if candidate.len != colour_length || candidate[0] != '#' {
+        return false
+    }
+    for at in 1..candidate.len {
+        if !is_hex_digit(candidate[at]) {
+            return false
+        }
+    }
+    true
+}
+
+fn trim_spaces(content: str) -> str {
+    var starts: i64[] = []
+    var spaces: bool[] = []
+    for at, code in content {
+        starts.push(at)
+        spaces.push(unicode.is_space(code))
+    }
+    var first = 0
+    for first < starts.len && spaces[first] {
+        first += 1
+    }
+    var last = starts.len
+    for last > first && spaces[last - 1] {
+        last -= 1
+    }
+    if first == last {
+        return ""
+    }
+    var end = content.len
+    if last < starts.len {
+        end = starts[last]
+    }
+    content[starts[first]..end]
+}
+
+pub fn windows_name() -> str {
+    let named = win32.display_name() or ""
+    if named.len > 0 {
+        return named
+    }
+    let account = os.env("USERNAME") ?? ""
+    if trim_spaces(account).len > 0 {
+        return account
+    }
+    "Me"
+}
+
+pub fn account_picture() -> str? {
+    let sid = win32.user_sid() or return none
+    let key = "{account_pictures}\\{sid}"
+    for size in account_picture_sizes() {
+        let found = win32.local_machine_text(key, size) ?? continue
+        if file.exists(found) {
+            let info = file.stat(found) or continue
+            if info.regular {
+                return found
+            }
+        }
+    }
+    none
+}
+
+pub fn windows_picture() -> u8[] ! SettingsError {
+    let path = account_picture() ?? fail SettingsError.Message("Windows holds no account picture for you.")
+    prepare_picture(path)?
+}
+
+pub fn prepare_picture(path: str) -> u8[] ! SettingsError {
+    let data = file.read_file(path) catch {
+        error => fail SettingsError.Message("{path} cannot be read: {describe_io(error)}")
+    }
+    let picture = image.decode(data) catch {
+        error => fail SettingsError.Message("{path} is not a PNG or JPEG picture.")
+    }
+    let side = if picture.width < picture.height { picture.width } else { picture.height }
+    let square = image.crop(picture, (picture.width - side) / 2, (picture.height - side) / 2, side, side)
+    let small = image.resize(square, picture_side, picture_side, image.Filter.Lanczos3)
+    image.encode_png(small)
+}
+
+fn hex_of(data: u8[]) -> str {
+    var digits: u8[] = []
+    for byte in data {
+        text.append_hex(mut digits, i64(byte), 2, false)
+    }
+    str(digits)
+}
+
+fn fresh_identity() -> Identity {
+    var generator = rand.rng()
+    let colours = palette()
+    let colour = colours[rand.below(mut generator, colours.len)]
+    let picture = windows_picture() or []
+    Identity { device_id: hex_of(crypto.random(device_id_bytes)), name: windows_name(), colour, picture }
+}
+
+fn identity_options() -> json.Options {
+    json.Options { indent: 2, naming: json.Naming.CamelCase }
+}
+
+fn create_identity(directory: str) -> Identity ! SettingsError {
+    let fresh = fresh_identity()
+    save_identity(fresh, directory)?
+    fresh
+}
+
+pub fn load_identity(directory: str) -> Identity ! SettingsError {
+    let location = file.child_path(directory, profile_file)
+    let content = read_if_present(location) catch {
+        error => fail SettingsError.Message("{location} cannot be read: {describe_io(error)}")
+    }
+    let data = content ?? return create_identity(directory)
+    let stored = json.deserialize_with[StoredIdentity](bytes(data), identity_options()) catch {
+        error => fail SettingsError.Message("{location} is not a valid profile: {describe_serde(error)}")
+    }
+    let picture_location = file.child_path(directory, picture_file)
+    let picture = file.read_file(picture_location) catch {
+        NotFound => []
+        error => fail SettingsError.Message("{picture_location} cannot be read: {describe_io(error)}")
+    }
+    Identity { device_id: stored.device_id, name: stored.name, colour: stored.colour, picture }
+}
+
+pub fn save_identity(identity: Identity, directory: str) ! SettingsError {
+    let stored = StoredIdentity { device_id: identity.device_id, name: identity.name, colour: identity.colour }
+    let profile_location = file.child_path(directory, profile_file)
+    let profile_content = json.serialize_with(stored, identity_options())
+    write_json_file(profile_location, profile_content)?
+    let picture_location = file.child_path(directory, picture_file)
+    if identity.picture.len == 0 {
+        file.remove(picture_location) catch {
+            NotFound => {}
+            error => fail SettingsError.Message("{picture_location} cannot be saved: {describe_io(error)}")
+        }
+        return
+    }
+    file.write_file(picture_location, identity.picture) catch {
+        error => fail SettingsError.Message("{picture_location} cannot be saved: {describe_io(error)}")
+    }
+}
+
+pub fn identity_with(identity: Identity, name: str, colour: str) -> Identity ! SettingsError {
+    let named = trim_spaces(name)
+    if named.len == 0 {
+        fail SettingsError.Message("Enter a name for others to see.")
+    }
+    let coloured = unicode.lower(trim_spaces(colour))
+    if !is_colour(coloured) {
+        fail SettingsError.Message("The colour must look like #0090ff.")
+    }
+    Identity { device_id: identity.device_id, name: named, colour: coloured, picture: identity.picture }
+}
+
+pub fn identity_with_picture(identity: Identity, picture: u8[]) -> Identity {
+    Identity { device_id: identity.device_id, name: identity.name, colour: identity.colour, picture }
+}
+
+pub fn identity_profile(identity: Identity) -> mesh.Profile {
+    mesh.Profile { name: identity.name, colour: identity.colour, seed: identity.device_id, picture: identity.picture }
+}

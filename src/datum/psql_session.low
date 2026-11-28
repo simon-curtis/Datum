@@ -1,0 +1,347 @@
+import app
+import core
+import pg
+import std/io
+import std/os
+import std/process
+import std/os/signal
+import std/sync
+import std/ui
+
+const psql_read_chunk: i64 = 16384
+const psql_commands_capacity: i64 = 1024
+const psql_not_listening_text: str = "psql is not listening"
+
+/// A started psql: its three streams and the two ways to end it. `kill` ends the process by its handle and `reap` waits for it to be gone.
+pub struct PsqlProcess {
+    pub stdin: io.Stream
+    pub stdout: io.Stream
+    pub stderr: io.Stream
+    pub kill: fn()
+    pub reap: fn()
+}
+
+/// What starting psql came to: the process, or why there is none.
+pub struct PsqlStarted {
+    pub process: PsqlProcess?
+    pub failure: str?
+}
+
+/// One console: the lines kept for it, whether psql is still running, the link it holds open until psql ends, and what its window shows. It is used through a pointer. The reader threads write only to `log` and ask the window to repaint through `post`; they never wait on it.
+pub struct PsqlSession {
+    pub database: str
+    pub read_only: bool
+    pub log: *pg.PsqlLog
+    pub lock: sync.Mutex
+    pub running: bool
+    pub open: i64
+    pub scheduled: bool
+    pub commands: chan[str]
+    pub process: PsqlProcess?
+    pub hold: *EngineLink?
+    pub post: ui.Handle
+    pub changed: ui.Signal[i64]
+    pub input: ui.Signal[str]
+    pub scroll: ui.UniformListScrollHandle?
+}
+
+/// Every console that is open, and how a new one starts psql, so quitting can end them all.
+pub struct PsqlRegistry {
+    pub lock: sync.Mutex
+    pub sessions: *PsqlSession[]
+    pub start: fn(pg.PsqlCommand) -> PsqlStarted
+}
+
+/// A registry with no console open whose consoles start psql through `start`.
+pub fn psql_registry_new(start: fn(pg.PsqlCommand) -> PsqlStarted) -> *PsqlRegistry {
+    new(PsqlRegistry { lock: sync.mutex(), sessions: [], start })
+}
+
+fn psql_reaped(process: PsqlProcess) {
+    process.reap()
+}
+
+fn psql_failed(started: str) -> PsqlStarted {
+    PsqlStarted { process: none, failure: some(started) }
+}
+
+/// Starts the psql program `program` with `command`'s arguments and its password in the child's environment only, over piped standard streams with no console window.
+pub fn psql_spawned(program: str, command: pg.PsqlCommand) -> PsqlStarted {
+    var launch = process.command(program, command.args)
+    launch.env = some(pg.psql_environment(os.environment(), command.password))
+    launch.stdin = process.Stdio.Piped
+    launch.stdout = process.Stdio.Piped
+    launch.stderr = process.Stdio.Piped
+    launch.windowless = true
+    launch.group = true
+    let handle = process.start_handle(launch) catch {
+        error => return psql_failed("psql could not be started: {error}")
+    }
+    let stdin = handle.stdin ?? return psql_failed("psql has no standard input")
+    let stdout = handle.stdout ?? return psql_failed("psql has no standard output")
+    let stderr = handle.stderr ?? return psql_failed("psql has no standard error")
+    let kill = fn() { process.kill_on(handle, signal.Signal.Kill) or {} }
+    let reap = fn() {
+        process.wait_on(handle) catch {
+            error => process.Exit.Exited(-1)
+        }
+    }
+    let started = PsqlProcess { stdin, stdout, stderr, kill, reap }
+    PsqlStarted { process: some(started), failure: none }
+}
+
+/// Starts the psql the tools settings or the installation name, found under `directory`.
+pub fn psql_native(directory: str) -> fn(pg.PsqlCommand) -> PsqlStarted {
+    fn(command: pg.PsqlCommand) -> PsqlStarted {
+        let program = app.tools_binary("psql", directory) catch {
+            Message(reason) => return psql_failed(reason)
+        }
+        psql_spawned(program, command)
+    }
+}
+
+fn psql_scheduled(session: *PsqlSession) -> bool {
+    sync.lock(session.lock)
+    defer sync.unlock(session.lock)
+    let already = session.scheduled
+    session.scheduled = true
+    already
+}
+
+fn psql_refreshed(session: *PsqlSession) {
+    sync.lock(session.lock)
+    session.scheduled = false
+    sync.unlock(session.lock)
+    ui.update(session.changed, fn(previous: i64) -> i64 { previous + 1 })
+    let handle = session.scroll ?? return
+    let count = pg.psql_log_count(session.log)
+    ui.scroll_to_item(handle, count - 1, ui.ScrollStrategy.Bottom)
+}
+
+fn psql_notified(session: *PsqlSession) {
+    if session.psql_scheduled() {
+        return
+    }
+    ui.post(session.post, fn() { session.psql_refreshed() })
+}
+
+fn psql_appended(session: *PsqlSession, lines: pg.PsqlLine[]) {
+    var start = 0
+    for start < lines.len {
+        let stop = if start + pg.psql_batch_lines > lines.len { lines.len } else { start + pg.psql_batch_lines }
+        pg.psql_log_push(session.log, lines[start..stop])
+        session.psql_notified()
+        start = stop
+    }
+}
+
+fn psql_released(session: *PsqlSession) {
+    sync.lock(session.lock)
+    let held = session.hold
+    session.hold = none
+    sync.unlock(session.lock)
+    match held {
+        some(link) => link.engine_link_unhold()
+        none => {}
+    }
+}
+
+fn psql_ended(session: *PsqlSession) {
+    sync.lock(session.lock)
+    session.open -= 1
+    let finished = session.open == 0
+    var held: PsqlProcess? = none
+    if finished {
+        if session.running {
+            session.running = false
+            close(session.commands)
+        }
+        held = session.process
+        session.process = none
+    }
+    sync.unlock(session.lock)
+    if !finished {
+        return
+    }
+    session.psql_released()
+    pg.psql_log_push(session.log, [pg.psql_line(pg.psql_ended_text, pg.PsqlKind.Input)])
+    match held {
+        some(process) => {
+            spawn psql_reaped(process)
+        }
+        none => {}
+    }
+    session.psql_notified()
+}
+
+fn psql_read(session: *PsqlSession, stream: io.Stream, kind: pg.PsqlKind) {
+    let splitter = pg.psql_splitter_new()
+    let buffer = io.buffer(psql_read_chunk)
+    for {
+        let count = stream.read(buffer) catch {
+            error => 0
+        }
+        if count == 0 {
+            break
+        }
+        session.psql_appended(pg.psql_splitter_feed(splitter, buffer, count, kind))
+    }
+    session.psql_appended(pg.psql_splitter_flush(splitter, kind))
+    session.psql_ended()
+}
+
+fn psql_written(stdin: io.Stream, commands: chan[str]) {
+    for {
+        let typed = select {
+            value = <-commands => value ?? break
+        }
+        io.write_str(stdin, "{typed}\n") catch {
+            error => break
+        }
+    }
+    stdin.close()
+}
+
+fn psql_session_failed(session: *PsqlSession, reason: str) {
+    pg.psql_log_push(session.log, [pg.psql_line(reason, pg.PsqlKind.Error)])
+    session.psql_notified()
+}
+
+fn psql_session_started(registry: *PsqlRegistry, session: *PsqlSession, command: pg.PsqlCommand) {
+    let started = registry.start(command)
+    let process = started.process ?? {
+        session.psql_session_failed(started.failure ?? "psql could not be started")
+        session.psql_released()
+        return
+    }
+    sync.lock(session.lock)
+    session.process = some(process)
+    session.running = true
+    session.open = 2
+    sync.unlock(session.lock)
+    spawn psql_written(process.stdin, session.commands)
+    spawn psql_read(session, process.stdout, pg.PsqlKind.Output)
+    spawn psql_read(session, process.stderr, pg.PsqlKind.Error)
+}
+
+/// Opens a console on `database` that starts psql with `command`, or shows `failure` when there is no command. The console is kept in `registry` until it is closed. `hold` is a link the caller has held for the console, which the console gives back when psql ends, when the console closes or when the application quits.
+pub fn psql_session_opened(registry: *PsqlRegistry, cx: ui.Context, database: str, read_only: bool, command: pg.PsqlCommand?, failure: str, hold: *EngineLink?) -> *PsqlSession {
+    let no_scroll: ui.UniformListScrollHandle? = none
+    let no_process: PsqlProcess? = none
+    let session = new(PsqlSession {
+        database
+        read_only
+        log: pg.psql_log_new(pg.psql_scrollback)
+        lock: sync.mutex()
+        running: false
+        open: 0
+        scheduled: false
+        commands: chan[str](psql_commands_capacity)
+        process: no_process
+        hold
+        post: ui.handle(cx)
+        changed: ui.signal(cx, 0)
+        input: ui.signal(cx, "")
+        scroll: no_scroll
+    })
+    sync.lock(registry.lock)
+    registry.sessions.push(session)
+    sync.unlock(registry.lock)
+    match command {
+        some(held) => psql_session_started(registry, session, held)
+        none => {
+            session.psql_session_failed(failure)
+            session.psql_released()
+        }
+    }
+    session
+}
+
+/// Whether psql is still running for the console.
+pub fn psql_session_running(session: *PsqlSession) -> bool {
+    sync.lock(session.lock)
+    defer sync.unlock(session.lock)
+    session.running
+}
+
+fn psql_sent(session: *PsqlSession, typed: str) -> str? {
+    sync.lock(session.lock)
+    defer sync.unlock(session.lock)
+    if !session.running {
+        return some(psql_not_listening_text)
+    }
+    select {
+        session.commands <- typed => return none
+        else => return some(pg.psql_busy_text)
+    }
+}
+
+/// Sends what the console's entry holds to psql after echoing it behind the prompt, then empties the entry. A read-only connection refuses a statement that writes and sends nothing. Does nothing once psql has ended.
+pub fn psql_submitted(session: *PsqlSession) {
+    if !psql_session_running(session) {
+        return
+    }
+    let typed = ui.get(session.input)
+    var lines: pg.PsqlLine[] = [pg.psql_echo(session.database, typed)]
+    var refused: core.Refusal? = none
+    if session.read_only {
+        refused = pg.refusal(typed)
+    }
+    match refused {
+        some(refusal) => lines.push(pg.psql_line(refusal.reason, pg.PsqlKind.Error))
+        none => {
+            match psql_sent(session, typed) {
+                some(reason) => lines.push(pg.psql_line(reason, pg.PsqlKind.Error))
+                none => {}
+            }
+        }
+    }
+    pg.psql_log_push(session.log, lines)
+    ui.set(session.input, "")
+    session.psql_notified()
+}
+
+/// Ends psql for the console by its process handle and lets its streams run dry. Safe to call more than once.
+pub fn psql_session_killed(session: *PsqlSession) {
+    sync.lock(session.lock)
+    let held = session.process
+    session.process = none
+    if session.running {
+        session.running = false
+        close(session.commands)
+    }
+    sync.unlock(session.lock)
+    session.psql_released()
+    match held {
+        some(process) => {
+            process.kill()
+            spawn psql_reaped(process)
+        }
+        none => {}
+    }
+}
+
+/// Ends the console's psql and forgets the console.
+pub fn psql_registry_closed(registry: *PsqlRegistry, session: *PsqlSession) {
+    session.psql_session_killed()
+    sync.lock(registry.lock)
+    var kept: *PsqlSession[] = []
+    for held in registry.sessions {
+        if held != session {
+            kept.push(held)
+        }
+    }
+    registry.sessions = kept
+    sync.unlock(registry.lock)
+}
+
+/// Ends the psql of every console that is open, for when the application quits.
+pub fn psql_registry_quit(registry: *PsqlRegistry) {
+    sync.lock(registry.lock)
+    let open = registry.sessions
+    registry.sessions = []
+    sync.unlock(registry.lock)
+    for session in open {
+        session.psql_session_killed()
+    }
+}

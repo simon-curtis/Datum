@@ -1,0 +1,275 @@
+import std/sync
+
+extern "ole32" {
+    fn CoInitializeEx(reserved: ptr, flags: u32) -> i32
+    fn CoUninitialize()
+    fn CoCreateInstance(clsid: ptr, outer: ptr, context: u32, iid: ptr, object: ptr) -> i32
+    fn CoTaskMemFree(memory: ptr)
+}
+
+extern "shell32" {
+    fn SHCreateItemFromParsingName(path: ptr, bind: ptr, iid: ptr, object: ptr) -> i32
+}
+
+const coinit_apartment: u32 = 2
+const clsctx_all: u32 = 23
+const hresult_cancelled: i32 = -2147023673
+const rpc_changed_mode: i32 = -2147417850
+const path_name: i32 = -2147123200
+const option_pick_folders: i64 = 0x20
+const option_force_file_system: i64 = 0x40
+const option_allow_multiple: i64 = 0x200
+const option_file_must_exist: i64 = 0x1000
+const dialog_show = 3
+const dialog_set_file_types = 4
+const dialog_set_options = 9
+const dialog_get_options = 10
+const dialog_set_folder = 12
+const dialog_set_file_name = 15
+const dialog_set_ok_label = 18
+const dialog_get_result = 20
+const dialog_get_results = 27
+const item_get_display_name = 5
+const items_get_count = 7
+const items_get_item_at = 8
+const all_files_label = "All files"
+const all_files_pattern = "*.*"
+
+/// What an open dialog asks for. `owner` is the title of the window the dialog is modal to, `label` the text of its accept button, `folders` picks folders instead of files and `multiple` allows more than one.
+pub struct OpenOptions {
+    pub owner: str
+    pub label: str
+    pub folders: bool
+    pub multiple: bool
+}
+
+fn clsid_open() -> u8[] {
+    [0x9c, 0x5a, 0x1c, 0xdc, 0x8a, 0xe8, 0xde, 0x4d, 0xa5, 0xa1, 0x60, 0xf8, 0x2a, 0x20, 0xae, 0xf7]
+}
+
+fn clsid_save() -> u8[] {
+    [0xf3, 0xe2, 0xb4, 0xc0, 0x21, 0xba, 0x73, 0x47, 0x8d, 0xba, 0x33, 0x5e, 0xc9, 0x46, 0xeb, 0x8b]
+}
+
+fn iid_open() -> u8[] {
+    [0x88, 0x72, 0x7c, 0xd5, 0xad, 0xd4, 0x68, 0x47, 0xbe, 0x02, 0x9d, 0x96, 0x95, 0x32, 0xd9, 0x60]
+}
+
+fn iid_save() -> u8[] {
+    [0x23, 0xcd, 0xbc, 0x84, 0xde, 0x5f, 0xdb, 0x4c, 0xae, 0xa4, 0xaf, 0x64, 0xb8, 0x3d, 0x78, 0xab]
+}
+
+fn iid_item() -> u8[] {
+    [0x1e, 0x6d, 0x82, 0x43, 0x18, 0xe7, 0xee, 0x42, 0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe]
+}
+
+fn dialog_check(call: str, result: i32) ! DialogError {
+    if result < 0 {
+        fail Failed(call, com_code(result))
+    }
+}
+
+fn apartment_entered() -> bool ! DialogError {
+    let result = CoInitializeEx(null, coinit_apartment)
+    if result == rpc_changed_mode {
+        return false
+    }
+    dialog_check("CoInitializeEx", result)?
+    true
+}
+
+fn apartment_left(entered: bool) {
+    if entered {
+        CoUninitialize()
+    }
+}
+
+fn dialog_made(clsid: u8[], iid: u8[]) -> ptr ! DialogError {
+    let cell = [i64(0)]
+    let clsid_at = pin(clsid)
+    defer unpin(clsid_at)
+    let iid_at = pin(iid)
+    defer unpin(iid_at)
+    let cell_at = pin(cell)
+    defer unpin(cell_at)
+    dialog_check("CoCreateInstance", CoCreateInstance(clsid_at, null, clsctx_all, iid_at, cell_at))?
+    ptr(cell[0])
+}
+
+fn options_added(dialog: ptr, added: i64) ! DialogError {
+    let cell = [i64(0)]
+    let cell_at = pin(cell)
+    defer unpin(cell_at)
+    let get = com_method[extern fn(ptr, ptr) -> i32](dialog, dialog_get_options)
+    dialog_check("GetOptions", get(dialog, cell_at))?
+    let set = com_method[extern fn(ptr, u32) -> i32](dialog, dialog_set_options)
+    dialog_check("SetOptions", set(dialog, u32(cell[0] | added)))?
+}
+
+fn text_set(dialog: ptr, slot: i64, call: str, value: str) ! DialogError {
+    let units = wide(value)
+    let at = pin(units)
+    defer unpin(at)
+    let set = com_method[extern fn(ptr, ptr) -> i32](dialog, slot)
+    dialog_check(call, set(dialog, at))?
+}
+
+fn folder_set(dialog: ptr, directory: str) {
+    let units = wide(directory)
+    let at = pin(units)
+    defer unpin(at)
+    let iid = iid_item()
+    let iid_at = pin(iid)
+    defer unpin(iid_at)
+    let cell = [i64(0)]
+    let cell_at = pin(cell)
+    defer unpin(cell_at)
+    if SHCreateItemFromParsingName(at, null, iid_at, cell_at) < 0 {
+        return
+    }
+    let item = ptr(cell[0])
+    defer com_release(item)
+    let set = com_method[extern fn(ptr, ptr) -> i32](dialog, dialog_set_folder)
+    set(dialog, item)
+}
+
+fn all_files_set(dialog: ptr) ! DialogError {
+    let label = wide(all_files_label)
+    let label_at = pin(label)
+    defer unpin(label_at)
+    let pattern = wide(all_files_pattern)
+    let pattern_at = pin(pattern)
+    defer unpin(pattern_at)
+    let spec = [i64(label_at), i64(pattern_at)]
+    let spec_at = pin(spec)
+    defer unpin(spec_at)
+    let set = com_method[extern fn(ptr, u32, ptr) -> i32](dialog, dialog_set_file_types)
+    dialog_check("SetFileTypes", set(dialog, 1, spec_at))?
+}
+
+fn owner_window(title: str) -> ptr {
+    ptr(own_window(title) ?? 0)
+}
+
+fn dialog_shown(dialog: ptr, owner: ptr) -> bool ! DialogError {
+    let show = com_method[extern fn(ptr, ptr) -> i32](dialog, dialog_show)
+    let result = show(dialog, owner)
+    if result == hresult_cancelled {
+        return false
+    }
+    dialog_check("Show", result)?
+    true
+}
+
+fn item_path(item: ptr) -> str ! DialogError {
+    let cell = [i64(0)]
+    let cell_at = pin(cell)
+    defer unpin(cell_at)
+    let name_of = com_method[extern fn(ptr, i32, ptr) -> i32](item, item_get_display_name)
+    dialog_check("GetDisplayName", name_of(item, path_name, cell_at))?
+    let name = ptr(cell[0])
+    let path = narrow(name)
+    CoTaskMemFree(name)
+    path
+}
+
+fn result_path(dialog: ptr) -> str ! DialogError {
+    let cell = [i64(0)]
+    let cell_at = pin(cell)
+    defer unpin(cell_at)
+    let get = com_method[extern fn(ptr, ptr) -> i32](dialog, dialog_get_result)
+    dialog_check("GetResult", get(dialog, cell_at))?
+    let item = ptr(cell[0])
+    defer com_release(item)
+    item_path(item)?
+}
+
+fn items_count(items: ptr) -> i64 ! DialogError {
+    let cell = [i64(0)]
+    let cell_at = pin(cell)
+    defer unpin(cell_at)
+    let count = com_method[extern fn(ptr, ptr) -> i32](items, items_get_count)
+    dialog_check("GetCount", count(items, cell_at))?
+    cell[0] & 0xFFFFFFFF
+}
+
+fn item_at_path(items: ptr, index: i64) -> str ! DialogError {
+    let cell = [i64(0)]
+    let cell_at = pin(cell)
+    defer unpin(cell_at)
+    let at = com_method[extern fn(ptr, u32, ptr) -> i32](items, items_get_item_at)
+    dialog_check("GetItemAt", at(items, u32(index), cell_at))?
+    let item = ptr(cell[0])
+    defer com_release(item)
+    item_path(item)?
+}
+
+fn result_paths(dialog: ptr) -> str[] ! DialogError {
+    let cell = [i64(0)]
+    let cell_at = pin(cell)
+    defer unpin(cell_at)
+    let get = com_method[extern fn(ptr, ptr) -> i32](dialog, dialog_get_results)
+    dialog_check("GetResults", get(dialog, cell_at))?
+    let items = ptr(cell[0])
+    defer com_release(items)
+    let count = items_count(items)?
+    var paths: str[] = []
+    for index in 0..count {
+        let path = item_at_path(items, index)?
+        paths.push(path)
+    }
+    paths
+}
+
+fn open_flags(options: OpenOptions) -> i64 {
+    var flags = option_file_must_exist | option_force_file_system
+    if options.multiple {
+        flags = flags | option_allow_multiple
+    }
+    if options.folders {
+        flags = flags | option_pick_folders
+    }
+    flags
+}
+
+/// Shows the common open dialog modal to the window titled `options.owner` and returns the chosen paths, which are empty when it was cancelled. It blocks the calling green thread until the dialog closes, so call it from one spawned for the purpose.
+pub fn open_paths(options: OpenOptions) -> str[] ! DialogError {
+    sync.lock_thread()
+    defer sync.unlock_thread()
+    let entered = apartment_entered()?
+    defer apartment_left(entered)
+    let dialog = dialog_made(clsid_open(), iid_open())?
+    defer com_release(dialog)
+    options_added(dialog, open_flags(options))?
+    if options.label.len > 0 {
+        text_set(dialog, dialog_set_ok_label, "SetOkButtonLabel", options.label)?
+    }
+    let answered = dialog_shown(dialog, owner_window(options.owner))?
+    if !answered {
+        return []
+    }
+    result_paths(dialog)?
+}
+
+/// Shows the common save dialog modal to the window titled `owner`, starting in `directory` with `name` filled in and an All files filter, and returns the chosen path, or none when it was cancelled. It blocks the calling green thread until the dialog closes, so call it from one spawned for the purpose.
+pub fn save_path(owner: str, directory: str, name: str) -> str? ! DialogError {
+    sync.lock_thread()
+    defer sync.unlock_thread()
+    let entered = apartment_entered()?
+    defer apartment_left(entered)
+    let dialog = dialog_made(clsid_save(), iid_save())?
+    defer com_release(dialog)
+    if directory.len > 0 {
+        folder_set(dialog, directory)
+    }
+    if name.len > 0 {
+        text_set(dialog, dialog_set_file_name, "SetFileName", name)?
+    }
+    all_files_set(dialog)?
+    let answered = dialog_shown(dialog, owner_window(owner))?
+    if !answered {
+        return none
+    }
+    let path = result_path(dialog)?
+    some(path)
+}

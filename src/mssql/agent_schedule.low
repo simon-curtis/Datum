@@ -1,0 +1,423 @@
+import core
+import std/text
+import std/time/calendar
+
+/// The statement that lists a job's schedules with how many other jobs share each.
+pub fn agent_schedules_sql(id: str) -> str ! AgentError {
+    let job = agent_job_ref(id)?
+    "SELECT s.schedule_id, s.name, s.enabled, s.freq_type, s.freq_interval, s.freq_subday_type, s.freq_subday_interval, s.freq_relative_interval, s.freq_recurrence_factor, s.active_start_date, s.active_end_date, s.active_start_time, s.active_end_time, (SELECT COUNT(*) FROM msdb.dbo.sysjobschedules x WHERE x.schedule_id = s.schedule_id AND x.job_id <> js.job_id) FROM msdb.dbo.sysschedules s JOIN msdb.dbo.sysjobschedules js ON js.schedule_id = s.schedule_id WHERE js.job_id = {job} ORDER BY s.name, s.schedule_id"
+}
+
+/// The statement that lists the schedules a job does not use yet, each with how many jobs use it.
+pub fn agent_free_schedules_sql(id: str) -> str ! AgentError {
+    let job = agent_job_ref(id)?
+    "SELECT s.schedule_id, s.name, s.enabled, s.freq_type, s.freq_interval, s.freq_subday_type, s.freq_subday_interval, s.freq_relative_interval, s.freq_recurrence_factor, s.active_start_date, s.active_end_date, s.active_start_time, s.active_end_time, (SELECT COUNT(*) FROM msdb.dbo.sysjobschedules x WHERE x.schedule_id = s.schedule_id) FROM msdb.dbo.sysschedules s WHERE NOT EXISTS (SELECT 1 FROM msdb.dbo.sysjobschedules js WHERE js.schedule_id = s.schedule_id AND js.job_id = {job}) ORDER BY s.name, s.schedule_id"
+}
+
+pub const agent_once: i64 = 1
+pub const agent_daily: i64 = 4
+pub const agent_weekly: i64 = 8
+pub const agent_monthly: i64 = 16
+pub const agent_relative: i64 = 32
+pub const agent_autostart: i64 = 64
+pub const agent_idle: i64 = 128
+pub const agent_subday_once: i64 = 1
+pub const agent_subday_seconds: i64 = 2
+pub const agent_subday_minutes: i64 = 4
+pub const agent_subday_hours: i64 = 8
+pub const agent_weekday_count: i64 = 7
+pub const agent_no_end_date: i64 = 99991231
+pub const agent_end_of_day: i64 = 235959
+const agent_first_year: i64 = 1990
+const agent_last_year: i64 = 9999
+
+/// A schedule of a job as the form edits it. The fields hold what a person types; `freq` is Agent's own code, and a schedule Agent starts itself (64 or 128) is kept as it is. A schedule that is not yet attached has no id.
+pub struct AgentSchedule {
+    pub id: i64?
+    pub name: str
+    pub enabled: bool
+    pub freq: i64
+    pub interval: str
+    pub recurrence: str
+    pub weekdays: bool[]
+    pub relative: i64
+    pub relative_day: i64
+    pub subday: i64
+    pub subday_interval: str
+    pub start_date: str
+    pub end_date: str
+    pub start_time: str
+    pub end_time: str
+    pub shared: i64
+}
+
+/// A schedule checked and turned into the numbers Agent stores.
+pub struct AgentScheduleValues {
+    pub freq: i64
+    pub interval: i64
+    pub subday: i64
+    pub subday_interval: i64
+    pub relative: i64
+    pub recurrence: i64
+    pub start_date: i64
+    pub end_date: i64
+    pub start_time: i64
+    pub end_time: i64
+}
+
+fn agent_two(number: i64) -> str {
+    text.pad_left("{number}", 2, 48)
+}
+
+/// The date Agent stores as yyyymmdd, written as yyyy-mm-dd.
+pub fn agent_date_text(value: i64) -> str {
+    let year = value / 10000
+    let month = (value / 100) % 100
+    let day = value % 100
+    "{text.pad_left("{year}", 4, 48)}-{agent_two(month)}-{agent_two(day)}"
+}
+
+/// The time Agent stores as hhmmss, written as hh:mm:ss.
+pub fn agent_time_text(value: i64) -> str {
+    let hours = value / 10000
+    let minutes = (value / 100) % 100
+    let seconds = value % 100
+    "{agent_two(hours)}:{agent_two(minutes)}:{agent_two(seconds)}"
+}
+
+/// The yyyymmdd number of a date written as yyyy-mm-dd, or none when it is not a real date in the years 1990 to 9999.
+pub fn agent_date_number(value: str) -> i64? {
+    let parts = text.split(text.trim(value), '-')
+    if parts.len != 3 || parts[0].len != 4 {
+        return none
+    }
+    let year = agent_whole(parts[0]) ?? return none
+    let month = agent_whole(parts[1]) ?? return none
+    let day = agent_whole(parts[2]) ?? return none
+    if year < agent_first_year || year > agent_last_year || month < 1 || month > 12 {
+        return none
+    }
+    if day < 1 || day > calendar.days_in_month(year, month) {
+        return none
+    }
+    some(year * 10000 + month * 100 + day)
+}
+
+/// The hhmmss number of a time written as h:mm or hh:mm:ss, or none when it is not a time of day.
+pub fn agent_time_number(value: str) -> i64? {
+    let parts = text.split(text.trim(value), ':')
+    if parts.len < 2 || parts.len > 3 {
+        return none
+    }
+    let hours = agent_whole(parts[0]) ?? return none
+    let minutes = agent_whole(parts[1]) ?? return none
+    var seconds = 0
+    if parts.len == 3 {
+        seconds = agent_whole(parts[2]) ?? return none
+    }
+    if hours > 23 || minutes > 59 || seconds > 59 {
+        return none
+    }
+    some(hours * 10000 + minutes * 100 + seconds)
+}
+
+pub fn agent_weekdays_none() -> bool[] {
+    var days: bool[] = []
+    for _ in 0..agent_weekday_count {
+        days.push(false)
+    }
+    days
+}
+
+/// The weekdays of a mask Agent stores, Sunday first, with the lowest bit for Sunday.
+pub fn agent_weekdays_of(mask: i64) -> bool[] {
+    var days: bool[] = []
+    var rest = mask
+    for _ in 0..agent_weekday_count {
+        days.push(rest % 2 == 1)
+        rest = rest / 2
+    }
+    days
+}
+
+/// The mask Agent stores for a list of weekdays, Sunday first.
+pub fn agent_weekday_mask(days: bool[]) -> i64 {
+    var mask = 0
+    var bit = 1
+    for at in 0..agent_weekday_count {
+        if at < days.len && days[at] {
+            mask += bit
+        }
+        bit = bit * 2
+    }
+    mask
+}
+
+/// A schedule a person adds: daily at midnight from `today`, with no end.
+pub fn agent_new_schedule(today: str) -> AgentSchedule {
+    AgentSchedule {
+        id: none,
+        name: "Daily",
+        enabled: true,
+        freq: agent_daily,
+        interval: "1",
+        recurrence: "1",
+        weekdays: agent_weekdays_none(),
+        relative: 1,
+        relative_day: 1,
+        subday: agent_subday_once,
+        subday_interval: "1",
+        start_date: today,
+        end_date: "",
+        start_time: "00:00:00",
+        end_time: "23:59:59",
+        shared: 0,
+    }
+}
+
+fn agent_recurrence_text(factor: i64) -> str {
+    if factor < 1 {
+        return "1"
+    }
+    "{factor}"
+}
+
+fn agent_schedule_of(row: core.Cell[]) -> AgentSchedule {
+    let freq = agent_number(agent_cell(row, 3))
+    let interval = agent_number(agent_cell(row, 4))
+    let subday_type = agent_number(agent_cell(row, 5))
+    let subday = if subday_type == agent_subday_seconds || subday_type == agent_subday_minutes || subday_type == agent_subday_hours { subday_type } else { agent_subday_once }
+    let subday_interval = agent_number(agent_cell(row, 6))
+    let end_date = agent_number(agent_cell(row, 10))
+    let id = agent_whole(agent_cell(row, 0))
+    AgentSchedule {
+        id,
+        name: agent_cell(row, 1),
+        enabled: agent_truth(agent_cell(row, 2)),
+        freq,
+        interval: if freq == agent_daily || freq == agent_monthly { "{interval}" } else { "1" },
+        recurrence: agent_recurrence_text(agent_number(agent_cell(row, 8))),
+        weekdays: if freq == agent_weekly { agent_weekdays_of(interval) } else { agent_weekdays_none() },
+        relative: if agent_number(agent_cell(row, 7)) > 0 { agent_number(agent_cell(row, 7)) } else { 1 },
+        relative_day: if freq == agent_relative && interval > 0 { interval } else { 1 },
+        subday,
+        subday_interval: if subday == agent_subday_once { "1" } else { "{subday_interval}" },
+        start_date: agent_date_text(agent_number(agent_cell(row, 9))),
+        end_date: if end_date == agent_no_end_date || end_date == 0 { "" } else { agent_date_text(end_date) },
+        start_time: agent_time_text(agent_number(agent_cell(row, 11))),
+        end_time: agent_time_text(agent_number(agent_cell(row, 12))),
+        shared: agent_number(agent_cell(row, 13)),
+    }
+}
+
+/// The schedules a schedule statement returned.
+pub fn agent_schedules_of(table: core.Table) -> AgentSchedule[] {
+    var schedules: AgentSchedule[] = []
+    for row in table.rows {
+        schedules.push(agent_schedule_of(row))
+    }
+    schedules
+}
+
+/// Whether Agent starts the schedule itself, when the Agent service starts or the server is idle, so the form leaves it alone.
+pub fn agent_schedule_fixed(schedule: AgentSchedule) -> bool {
+    schedule.freq == agent_autostart || schedule.freq == agent_idle
+}
+
+fn agent_schedule_error(schedule: AgentSchedule, reason: str) -> AgentError {
+    let name = text.trim(schedule.name)
+    AgentError.Invalid("Schedule {name}: {reason}")
+}
+
+fn agent_schedule_count(schedule: AgentSchedule, label: str, value: str, least: i64) -> i64 ! AgentError {
+    let held = agent_whole(value) ?? {
+        fail agent_schedule_error(schedule, "{label} must be a whole number")
+    }
+    if held < least {
+        fail agent_schedule_error(schedule, "{label} must be at least {least}")
+    }
+    held
+}
+
+fn agent_schedule_start(schedule: AgentSchedule) -> i64 ! AgentError {
+    if text.trim(schedule.start_date) == "" {
+        fail agent_schedule_error(schedule, "it needs a start date")
+    }
+    agent_date_number(schedule.start_date) ?? {
+        fail agent_schedule_error(schedule, "{text.trim(schedule.start_date)} is not a date from 1990-01-01, written yyyy-mm-dd")
+    }
+}
+
+fn agent_schedule_end(schedule: AgentSchedule, start: i64) -> i64 ! AgentError {
+    if text.trim(schedule.end_date) == "" {
+        return agent_no_end_date
+    }
+    let end = agent_date_number(schedule.end_date) ?? {
+        fail agent_schedule_error(schedule, "{text.trim(schedule.end_date)} is not a date, written yyyy-mm-dd")
+    }
+    if end < start {
+        fail agent_schedule_error(schedule, "the end date is before the start date")
+    }
+    end
+}
+
+fn agent_schedule_start_time(schedule: AgentSchedule) -> i64 ! AgentError {
+    if text.trim(schedule.start_time) == "" {
+        return 0
+    }
+    agent_time_number(schedule.start_time) ?? {
+        fail agent_schedule_error(schedule, "{text.trim(schedule.start_time)} is not a time, written hh:mm:ss")
+    }
+}
+
+fn agent_schedule_end_time(schedule: AgentSchedule) -> i64 ! AgentError {
+    if text.trim(schedule.end_time) == "" {
+        return agent_end_of_day
+    }
+    agent_time_number(schedule.end_time) ?? {
+        fail agent_schedule_error(schedule, "{text.trim(schedule.end_time)} is not a time, written hh:mm:ss")
+    }
+}
+
+fn agent_schedule_subday(schedule: AgentSchedule, values: AgentScheduleValues) -> AgentScheduleValues ! AgentError {
+    var next = values
+    if schedule.subday != agent_subday_once && schedule.subday != agent_subday_seconds && schedule.subday != agent_subday_minutes && schedule.subday != agent_subday_hours {
+        fail agent_schedule_error(schedule, "choose once, or every some seconds, minutes or hours")
+    }
+    next.subday = schedule.subday
+    if schedule.subday == agent_subday_once {
+        return next
+    }
+    let least = if schedule.subday == agent_subday_seconds { 10 } else { 1 }
+    next.subday_interval = agent_schedule_count(schedule, "the repeat interval", schedule.subday_interval, least)?
+    if values.start_time == values.end_time {
+        fail agent_schedule_error(schedule, "a schedule that repeats within a day needs an end time other than its start time")
+    }
+    next
+}
+
+fn agent_schedule_frequency(schedule: AgentSchedule, values: AgentScheduleValues) -> AgentScheduleValues ! AgentError {
+    var next = values
+    next.freq = schedule.freq
+    if schedule.freq == agent_once {
+        return next
+    }
+    match schedule.freq {
+        agent_daily => {
+            next.interval = agent_schedule_count(schedule, "the number of days", schedule.interval, 1)?
+        }
+        agent_weekly => {
+            next.interval = agent_weekday_mask(schedule.weekdays)
+            if next.interval == 0 {
+                fail agent_schedule_error(schedule, "choose at least one weekday")
+            }
+            next.recurrence = agent_schedule_count(schedule, "the number of weeks", schedule.recurrence, 1)?
+        }
+        agent_monthly => {
+            let day = agent_schedule_count(schedule, "the day of the month", schedule.interval, 1)?
+            if day > 31 {
+                fail agent_schedule_error(schedule, "the day of the month is 1 to 31")
+            }
+            next.interval = day
+            next.recurrence = agent_schedule_count(schedule, "the number of months", schedule.recurrence, 1)?
+        }
+        agent_relative => {
+            if schedule.relative != 1 && schedule.relative != 2 && schedule.relative != 4 && schedule.relative != 8 && schedule.relative != 16 {
+                fail agent_schedule_error(schedule, "choose first, second, third, fourth or last")
+            }
+            if schedule.relative_day < 1 || schedule.relative_day > 10 {
+                fail agent_schedule_error(schedule, "choose a day of the week, day, weekday or weekend day")
+            }
+            next.relative = schedule.relative
+            next.interval = schedule.relative_day
+            next.recurrence = agent_schedule_count(schedule, "the number of months", schedule.recurrence, 1)?
+        }
+        _ => {
+            fail agent_schedule_error(schedule, "choose one time, daily, weekly, monthly or monthly relative")
+        }
+    }
+    agent_schedule_subday(schedule, next)?
+}
+
+/// The numbers Agent stores for a schedule, or the first thing a person must put right: a name, a number that is not a whole one in range, no weekday chosen, a date that is not real, an end before the start. An end time before the start time is a window that runs past midnight and is kept.
+pub fn agent_schedule_values(schedule: AgentSchedule) -> AgentScheduleValues ! AgentError {
+    let name = text.trim(schedule.name)
+    if name == "" {
+        fail AgentError.Invalid("Every schedule needs a name")
+    }
+    if text.char_count(name) > agent_name_limit {
+        fail AgentError.Invalid("A schedule's name is at most {agent_name_limit} characters")
+    }
+    if text.equal_fold(name, "ALL") {
+        fail AgentError.Invalid("A schedule cannot be named ALL")
+    }
+    let start = agent_schedule_start(schedule)?
+    let end = agent_schedule_end(schedule, start)?
+    let start_time = agent_schedule_start_time(schedule)?
+    let end_time = agent_schedule_end_time(schedule)?
+    let base = AgentScheduleValues { freq: schedule.freq, interval: 0, subday: 0, subday_interval: 0, relative: 0, recurrence: 0, start_date: start, end_date: end, start_time, end_time }
+    agent_schedule_frequency(schedule, base)?
+}
+
+/// Whether two sets of numbers describe the same schedule.
+pub fn agent_values_same(agent_schedule_values: AgentScheduleValues, values: AgentScheduleValues) -> bool {
+    agent_schedule_values.freq == values.freq && agent_schedule_values.interval == values.interval && agent_schedule_values.subday == values.subday && agent_schedule_values.subday_interval == values.subday_interval && agent_schedule_values.relative == values.relative && agent_schedule_values.recurrence == values.recurrence && agent_schedule_values.start_date == values.start_date && agent_schedule_values.end_date == values.end_date && agent_schedule_values.start_time == values.start_time && agent_schedule_values.end_time == values.end_time
+}
+
+/// Whether two schedules would be stored the same, whatever way their fields are written. A schedule that cannot be checked is not the same.
+pub fn agent_schedule_same(agent_schedule: AgentSchedule, schedule: AgentSchedule) -> bool {
+    if agent_schedule_fixed(agent_schedule) || agent_schedule_fixed(schedule) {
+        return agent_schedule.freq == schedule.freq
+    }
+    if text.trim(agent_schedule.name) != text.trim(schedule.name) || agent_schedule.enabled != schedule.enabled {
+        return false
+    }
+    let first = agent_schedule_values(agent_schedule) catch {
+        Invalid(reason) => return false
+    }
+    let second = agent_schedule_values(schedule) catch {
+        Invalid(reason) => return false
+    }
+    agent_values_same(first, second)
+}
+
+fn agent_schedule_params(values: AgentScheduleValues) -> str {
+    var parts: str[] = []
+    parts.push("@freq_type = {values.freq}")
+    parts.push("@freq_interval = {values.interval}")
+    parts.push("@freq_subday_type = {values.subday}")
+    parts.push("@freq_subday_interval = {values.subday_interval}")
+    parts.push("@freq_relative_interval = {values.relative}")
+    parts.push("@freq_recurrence_factor = {values.recurrence}")
+    parts.push("@active_start_date = {values.start_date}")
+    parts.push("@active_end_date = {values.end_date}")
+    parts.push("@active_start_time = {values.start_time}")
+    parts.push("@active_end_time = {values.end_time}")
+    text.join(parts, ", ")
+}
+
+/// The call that creates a schedule and attaches it to the job held in `@job_id`.
+pub fn agent_schedule_add_call(schedule: AgentSchedule) -> str ! AgentError {
+    let values = agent_schedule_values(schedule)?
+    let flag = if schedule.enabled { 1 } else { 0 }
+    "EXEC @rc = msdb.dbo.sp_add_jobschedule @job_id = @job_id, @name = {literal(text.trim(schedule.name))}, @enabled = {flag}, {agent_schedule_params(values)};"
+}
+
+/// The call that rewrites a schedule by its id, whatever jobs use it. `held` is the name it carries now.
+pub fn agent_schedule_update_call(id: i64, held: str, schedule: AgentSchedule) -> str ! AgentError {
+    let values = agent_schedule_values(schedule)?
+    let flag = if schedule.enabled { 1 } else { 0 }
+    let name = text.trim(schedule.name)
+    let rename = if name == held { "" } else { ", @new_name = {literal(name)}" }
+    "EXEC @rc = msdb.dbo.sp_update_schedule @schedule_id = {id}{rename}, @enabled = {flag}, {agent_schedule_params(values)};"
+}
+
+/// The call that attaches a schedule that already exists to the job held in `@job_id`.
+pub fn agent_schedule_attach_call(id: i64) -> str {
+    "EXEC @rc = msdb.dbo.sp_attach_schedule @job_id = @job_id, @schedule_id = {id};"
+}
+
+/// The call that takes a schedule off the job held in `@job_id`, deleting it when no other job uses it.
+pub fn agent_schedule_detach_call(id: i64) -> str {
+    "EXEC @rc = msdb.dbo.sp_detach_schedule @job_id = @job_id, @schedule_id = {id}, @delete_unused_schedule = 1;"
+}

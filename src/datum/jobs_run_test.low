@@ -1,0 +1,291 @@
+import std/file
+import std/os
+import std/text
+import std/testing
+import std/time
+
+struct FakeProcess {
+    out: str = ""
+    err: str = ""
+    ok: bool = true
+    text: str = "status 0"
+    makes: str? = none
+    hangs: bool = false
+    survives: bool = false
+    listing: str = ""
+    missing: str? = none
+}
+
+struct FakeListed {
+    path: str
+    text: str
+}
+
+struct FakeMachine {
+    tools: JobTools
+    seen: chan[JobProcess]
+    started: chan[bool]
+    located: chan[bool]
+    listed: chan[FakeListed]
+}
+
+fn fake_machine(plan: FakeProcess) -> FakeMachine {
+    let seen = chan[JobProcess](8)
+    let started = chan[bool](8)
+    let located = chan[bool](32)
+    let listed = chan[FakeListed](8)
+    let release = chan[bool](2)
+    let start = fn(request: JobProcess) -> JobStarted {
+        seen <- request
+        for argument in request.arguments {
+            if text.starts_with(argument, "--use-list=") {
+                let path = argument["--use-list=".len..]
+                let contents = file.read_text(path) catch { e => "unreadable" }
+                listed <- FakeListed { path, text: contents }
+            }
+        }
+        match plan.makes {
+            some(path) => file.write_text(path, "12345") or {}
+            none => {}
+        }
+        started <- true
+        let wait = fn() -> JobExit {
+            if plan.hangs {
+                <-release
+                if plan.survives {
+                    return JobExit { ok: true, text: "status 0" }
+                }
+                return JobExit { ok: false, text: "a signal" }
+            }
+            JobExit { ok: plan.ok, text: plan.text }
+        }
+        let kill = fn() {
+            release <- true
+        }
+        JobStarted {
+            child: some(JobChild {
+                stdout: headless_stream_of(plan.out),
+                stderr: headless_stream_of(plan.err),
+                wait,
+                kill
+            }),
+            failure: none
+        }
+    }
+    let tools = JobTools {
+        locate: fn(directory: str, program: str) -> JobFound {
+            located <- true
+            JobFound { path: program, failure: plan.missing }
+        },
+        version: fn(path: str) -> JobVersion { JobVersion { major: 18 } },
+        list: fn(path: str, archive: str) -> JobListing { JobListing { text: plan.listing } },
+        start
+    }
+    FakeMachine { tools, seen, started, located, listed }
+}
+
+fn fake_started_count(machine: FakeMachine) -> i64 {
+    var count = 0
+    for {
+        select {
+            <-machine.seen => {
+                count += 1
+            }
+            else => {
+                break
+            }
+        }
+    }
+    count
+}
+
+fn job_output_path(name: str) -> str {
+    file.child_path(os.temp_dir_path(), "datum-jobs-test-{name}-{time.now_nanos()}.dump")
+}
+
+fn job_one_step(output: str?, password: str?) -> JobWork {
+    JobWork { steps: [JobStep { program: "pg_dump", arguments: ["--file=out.dump", "--dbname=host=db"], list: none }], password, output }
+}
+
+fn job_detail(state: JobState) -> str {
+    match state {
+        Running => "running"
+        Finished(detail) => "finished {detail}"
+        Failed(reason) => "failed {reason}"
+    }
+}
+
+fn job_runs(work: JobWork, tools: JobTools, feed: *JobFeed, answer: chan[JobState]) {
+    answer <- jobs_run(work, tools, feed)
+}
+
+fn job_log(feed: *JobFeed) -> str {
+    text_joined(jobs_feed_lines(feed))
+}
+
+fn text_joined(lines: str[]) -> str {
+    var all = ""
+    for line in lines {
+        all = "{all}{line}\n"
+    }
+    all
+}
+
+fn test_job_a_finished_backup_reports_the_size_of_its_file_and_logs_both_streams(t: *testing.T) {
+    let path = job_output_path("ok")
+    defer file.remove_all(path) or {}
+    let machine = fake_machine(FakeProcess { out: "dumping\n", err: "pg_dump: warning\n", makes: some(path) })
+    let feed = jobs_feed_new()
+    let state = jobs_run(job_one_step(some(path), none), machine.tools, feed)
+    t.equal(job_detail(state), "finished 5 bytes")
+    let log = job_log(feed)
+    t.is_true(text.contains(log, "dumping"))
+    t.is_true(text.contains(log, "pg_dump: warning"))
+}
+
+fn test_job_a_failed_backup_deletes_the_partial_file_it_made(t: *testing.T) {
+    let path = job_output_path("failed")
+    defer file.remove_all(path) or {}
+    let machine = fake_machine(FakeProcess { ok: false, text: "status 1", makes: some(path) })
+    let feed = jobs_feed_new()
+    let state = jobs_run(job_one_step(some(path), none), machine.tools, feed)
+    t.equal(job_detail(state), "failed it exited with status 1")
+    t.is_false(file.exists(path))
+    t.is_true(text.contains(job_log(feed), "The partial backup at {path} was deleted"))
+}
+
+fn test_job_a_failed_backup_keeps_a_file_that_was_there_before_it_started(t: *testing.T) {
+    let path = job_output_path("kept")
+    file.write_text(path, "older") or {}
+    defer file.remove_all(path) or {}
+    let machine = fake_machine(FakeProcess { ok: false, text: "status 1" })
+    let feed = jobs_feed_new()
+    let state = jobs_run(job_one_step(some(path), none), machine.tools, feed)
+    t.equal(job_detail(state), "failed it exited with status 1")
+    t.is_true(file.exists(path))
+    t.is_false(text.contains(job_log(feed), "partial backup"))
+}
+
+fn test_job_cancelling_a_running_process_kills_it_and_deletes_the_partial_file(t: *testing.T) {
+    let path = job_output_path("cancelled")
+    defer file.remove_all(path) or {}
+    let machine = fake_machine(FakeProcess { hangs: true, makes: some(path) })
+    let feed = jobs_feed_new()
+    let answer = chan[JobState](1)
+    spawn job_runs(job_one_step(some(path), none), machine.tools, feed, answer)
+    <-machine.started
+    jobs_feed_cancel(feed)
+    let state = (<-answer) ?? JobState.Running
+    t.equal(job_detail(state), "failed it was cancelled")
+    t.is_false(file.exists(path))
+}
+
+fn test_job_a_job_cancelled_before_it_starts_never_starts_a_process(t: *testing.T) {
+    let machine = fake_machine(FakeProcess {})
+    let feed = jobs_feed_new()
+    jobs_feed_cancel(feed)
+    let state = jobs_run(job_one_step(none, none), machine.tools, feed)
+    t.equal(job_detail(state), "failed it was cancelled")
+    t.equal(fake_started_count(machine), 0)
+}
+
+fn test_job_a_restore_that_ignores_errors_fails_with_the_count_the_log_lists(t: *testing.T) {
+    let machine = fake_machine(FakeProcess { err: "pg_restore: warning: errors ignored on restore: 3\n", ok: false, text: "status 1" })
+    let feed = jobs_feed_new()
+    let state = jobs_run(job_one_step(none, none), machine.tools, feed)
+    t.equal(job_detail(state), "failed 3 errors were ignored; the log lists them")
+    t.is_true(text.contains(job_log(feed), "errors ignored on restore: 3"))
+}
+
+fn test_job_the_use_list_file_holds_the_entries_while_the_step_runs_and_is_gone_afterwards(t: *testing.T) {
+    let machine = fake_machine(FakeProcess {})
+    let feed = jobs_feed_new()
+    let entries = "1; 0 0 TABLE public t\n"
+    let work = JobWork { steps: [JobStep { program: "pg_restore", arguments: ["--dbname=host=db"], list: some(entries) }], password: none, output: none }
+    let state = jobs_run(work, machine.tools, feed)
+    t.equal(job_detail(state), "finished ")
+    let during = select {
+        v = <-machine.listed => v ?? FakeListed { path: "", text: "" }
+        else => FakeListed { path: "", text: "" }
+    }
+    t.equal(during.text, entries)
+    t.is_false(file.exists(during.path))
+}
+
+fn test_job_a_step_that_exited_successfully_is_a_success_even_when_cancel_lands_as_it_ends(t: *testing.T) {
+    let path = job_output_path("survived")
+    defer file.remove_all(path) or {}
+    let machine = fake_machine(FakeProcess { hangs: true, survives: true, makes: some(path) })
+    let feed = jobs_feed_new()
+    let answer = chan[JobState](1)
+    spawn job_runs(job_one_step(some(path), none), machine.tools, feed, answer)
+    <-machine.started
+    jobs_feed_cancel(feed)
+    let state = (<-answer) ?? JobState.Running
+    t.equal(job_detail(state), "finished 5 bytes")
+    t.is_true(file.exists(path))
+}
+
+fn test_job_every_step_of_a_job_runs_in_order_and_the_first_failure_stops_the_rest(t: *testing.T) {
+    let machine = fake_machine(FakeProcess { ok: false, text: "status 2" })
+    let feed = jobs_feed_new()
+    let work = JobWork {
+        steps: [
+            JobStep { program: "pg_dump", arguments: ["--first"], list: none },
+            JobStep { program: "pg_dump", arguments: ["--second"], list: none }
+        ],
+        password: none,
+        output: none
+    }
+    let state = jobs_run(work, machine.tools, feed)
+    t.equal(job_detail(state), "failed it exited with status 2")
+    t.equal(fake_started_count(machine), 1)
+    t.is_true(text.contains(job_log(feed), "» pg_dump --first"))
+    t.is_false(text.contains(job_log(feed), "--second"))
+}
+
+fn test_job_the_password_goes_to_every_step_as_its_environment_and_never_into_its_arguments(t: *testing.T) {
+    let secret = "s3cret-pw"
+    let machine = fake_machine(FakeProcess {})
+    let feed = jobs_feed_new()
+    let work = JobWork {
+        steps: [
+            JobStep { program: "pg_dump", arguments: ["--first"], list: none },
+            JobStep { program: "pg_dump", arguments: ["--second"], list: none }
+        ],
+        password: some(secret),
+        output: none
+    }
+    jobs_run(work, machine.tools, feed)
+    for _ in 0..2 {
+        let request = (<-machine.seen) ?? JobProcess { program: "", arguments: [], password: none }
+        t.equal(request.password ?? "", secret)
+        for argument in request.arguments {
+            t.is_false(text.contains(argument, secret))
+        }
+    }
+}
+
+fn test_job_the_log_keeps_only_the_newest_lines(t: *testing.T) {
+    let feed = jobs_feed_new()
+    for index in 0..6500 {
+        jobs_feed_line(feed, "line {index}")
+    }
+    let lines = jobs_feed_lines(feed)
+    t.equal(lines.len, jobs_kept_lines)
+    t.equal(lines[lines.len - 1], "line 6499")
+}
+
+fn test_job_sizes_read_in_the_largest_whole_unit(t: *testing.T) {
+    t.equal(jobs_bytes(512), "512 bytes")
+    t.equal(jobs_bytes(8192), "8.0 KB")
+    t.equal(jobs_bytes(3670016), "3.5 MB")
+}
+
+fn test_job_a_native_process_runs_to_completion_with_its_output_piped(t: *testing.T) {
+    let feed = jobs_feed_new()
+    let work = JobWork { steps: [JobStep { program: "cmd.exe", arguments: ["/c", "echo", "piped-ok"], list: none }], password: none, output: none }
+    let state = jobs_run(work, jobs_native_tools(), feed)
+    t.equal(job_detail(state), "finished ")
+    t.is_true(text.contains(job_log(feed), "piped-ok"))
+}

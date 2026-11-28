@@ -1,0 +1,158 @@
+import core
+import islands = std/ui/islands
+import profiles
+import std/testing
+import std/text
+import std/ui
+
+fn tmb_seeds(restoring: str) -> TreeSeed[] {
+    let sales = core.Path.Database("Sales")
+    let tables = core.Path.Folder("Sales", core.Folder.Tables)
+    [
+        TreeSeed { path: core.Path.Server, nodes: [core.new_node(sales, some(restoring)), core.new_node(core.Path.Database("master"), some("online"))] }
+        TreeSeed { path: sales, nodes: core.path_fixed(sales) ?? [] }
+        TreeSeed { path: tables, nodes: [tree_test_table("dbo", "Orders")] }
+    ]
+}
+
+fn tmb_rig(id: str, restoring: str) -> TreeRig {
+    let tr = tree_sql_rig(id)
+    tree_connect_with(tr, tmb_seeds(restoring))
+    tr
+}
+
+fn tmb_labels(items: islands.MenuItem[]) -> str[] {
+    var labels: str[] = []
+    for item in items {
+        labels.push(item.label)
+    }
+    labels
+}
+
+fn tmb_item(items: islands.MenuItem[], label: str) -> islands.MenuItem {
+    for item in items {
+        if item.label == label {
+            return item
+        }
+    }
+    panic("no menu item called {label}")
+}
+
+fn test_tree_mssql_backup_a_database_offers_a_backup_and_two_restores_until_it_is_restoring(t: *testing.T) {
+    t.equal_slice(menu_labels(tree_mssql_backup_entries(false)), ["Back up…", "Restore…", "Restore files and filegroups…"])
+    t.equal_slice(menu_labels(tree_mssql_backup_entries(true)), ["Restore…", "Restore transaction log…", "Recover, ending the restore"])
+    let online = tree_mssql_backup_entries(false)
+    t.equal(online[0].icon, "download")
+    t.equal(online[1].icon, "upload")
+    t.equal(online[2].icon, "upload")
+    let restoring = tree_mssql_backup_entries(true)
+    t.equal(restoring[1].icon, "upload")
+    t.equal(restoring[2].icon, "play")
+}
+
+fn test_tree_mssql_backup_a_connection_and_the_databases_folder_offer_restore_database(t: *testing.T) {
+    t.equal_slice(menu_labels(tree_server_plan(profiles.Kind.SqlServer)), ["Dashboard", "Health check", "Agent jobs", "Restore database…"])
+    t.equal_slice(menu_labels(tree_mssql_server_entries()), ["Restore database…"])
+    t.equal(tree_mssql_server_entries()[0].icon, "upload")
+}
+
+fn test_tree_mssql_backup_only_a_database_has_backup_items(t: *testing.T) {
+    let tr = tmb_rig("tmb-only", "online")
+    defer tree_sql_forgotten("tmb-only")
+    let s = ui.get(tr.r.state)
+    t.equal(tree_mssql_entries(s, "tmb-only", core.Path.Database("Sales")).len, 3)
+    t.equal(tree_mssql_entries(s, "tmb-only", core.Path.Server).len, 0)
+    t.equal(tree_mssql_entries(s, "tmb-only", menu_object(core.Folder.Tables)).len, 0)
+    t.equal(tree_mssql_entries(s, "tmb-only", core.Path.Folder("Sales", core.Folder.Tables)).len, 0)
+}
+
+fn test_tree_mssql_backup_the_tree_says_which_databases_are_restoring(t: *testing.T) {
+    let tr = tmb_rig("tmb-state", "restoring")
+    defer tree_sql_forgotten("tmb-state")
+    let s = ui.get(tr.r.state)
+    t.is_true(tree_mssql_restoring(s, "tmb-state", "Sales"))
+    t.is_false(tree_mssql_restoring(s, "tmb-state", "master"))
+    t.is_false(tree_mssql_restoring(s, "tmb-state", "Missing"))
+    t.is_false(tree_mssql_restoring(s, "another", "Sales"))
+}
+
+fn test_tree_mssql_backup_the_connection_menu_ends_with_restore_database(t: *testing.T) {
+    let tr = tmb_rig("tmb-conn", "online")
+    defer tree_sql_forgotten("tmb-conn")
+    t.equal_slice(engine_labels(engine_menu(tr.r, "connection:tmb-conn")), ["Disconnect", "Edit", "Remove", "Dashboard", "Health check", "Agent jobs", "Restore database…"])
+}
+
+fn test_tree_mssql_backup_an_online_database_menu_adds_backup_and_restore_after_its_own_items(t: *testing.T) {
+    let tr = tmb_rig("tmb-online", "online")
+    defer tree_sql_forgotten("tmb-online")
+    t.equal_slice(tmb_labels(pg_menu(tr, "Sales")), ["New query", "Generate scripts", "Dashboard", "Index review", "Maintenance…", "Properties…", "Back up…", "Restore…", "Restore files and filegroups…", "Take offline…", "Detach…", "Refresh"])
+}
+
+fn test_tree_mssql_backup_a_restoring_database_menu_offers_the_log_and_recovery_instead(t: *testing.T) {
+    let tr = tmb_rig("tmb-restoring", "restoring")
+    defer tree_sql_forgotten("tmb-restoring")
+    t.equal_slice(tmb_labels(pg_menu(tr, "Sales")), ["New query", "Generate scripts", "Dashboard", "Index review", "Restore…", "Restore transaction log…", "Recover, ending the restore", "Refresh"])
+}
+
+fn test_tree_mssql_backup_the_databases_folder_offers_restore_database_and_a_tables_folder_offers_nothing_new(t: *testing.T) {
+    let tr = tmb_rig("tmb-folder", "online")
+    defer tree_sql_forgotten("tmb-folder")
+    t.equal_slice(tmb_labels(pg_menu(tr, "Databases")), ["Restore database…", "Refresh"])
+    tree_chevron(tr.r, "Sales")
+    t.is_true(engine_eventually(tr.r, fn() -> bool { tree_has(tr.r, "Tables") }))
+    for label in tmb_labels(pg_menu(tr, "Tables")) {
+        t.is_false(label == "Back up…" || label == "Restore…" || label == "Restore database…")
+    }
+}
+
+fn test_tree_mssql_backup_the_menu_items_open_the_backup_and_restore_windows_for_that_database(t: *testing.T) {
+    let id = "tmb-open"
+    let tr = tmb_rig(id, "online")
+    defer tree_sql_forgotten(id)
+    let items = pg_menu(tr, "Sales")
+    let backup = tmb_item(items, "Back up…").action
+    backup()
+    let window = tool_shown(ui.get(tr.r.state), mssql_backup_key(id, "Sales")) ?? panic("the Back up window did not open")
+    ui.close_window(window)
+    let restore = tmb_item(items, "Restore…").action
+    restore()
+    let restoring = tool_shown(ui.get(tr.r.state), mssql_restore_key(id, MssqlRestoreMode.Database, some("Sales"))) ?? panic("the Restore window did not open")
+    ui.close_window(restoring)
+    let files = tmb_item(items, "Restore files and filegroups…").action
+    files()
+    let filed = tool_shown(ui.get(tr.r.state), mssql_restore_key(id, MssqlRestoreMode.Files, some("Sales"))) ?? panic("the Restore files window did not open")
+    ui.close_window(filed)
+}
+
+fn test_tree_mssql_backup_the_log_restore_and_server_restore_items_open_their_windows(t: *testing.T) {
+    let id = "tmb-log"
+    let tr = tmb_rig(id, "restoring")
+    defer tree_sql_forgotten(id)
+    let log = tmb_item(pg_menu(tr, "Sales"), "Restore transaction log…").action
+    log()
+    let window = tool_shown(ui.get(tr.r.state), mssql_restore_key(id, MssqlRestoreMode.Log, some("Sales"))) ?? panic("the log restore window did not open")
+    ui.close_window(window)
+    let server = tmb_item(engine_menu(tr.r, "connection:{id}"), "Restore database…").action
+    server()
+    let whole = tool_shown(ui.get(tr.r.state), mssql_restore_key(id, MssqlRestoreMode.Database, none)) ?? panic("the server restore window did not open")
+    ui.close_window(whole)
+}
+
+fn test_tree_mssql_backup_recover_runs_with_recovery_as_a_job_that_refreshes_the_server(t: *testing.T) {
+    let id = "tmb-recover"
+    let tr = tmb_rig(id, "restoring")
+    defer tree_sql_forgotten(id)
+    let recover = tmb_item(pg_menu(tr, "Sales"), "Recover, ending the restore").action
+    recover()
+    t.is_true(engine_eventually(tr.r, fn() -> bool {
+        let entries = ui.get(tr.r.state).jobs.entries
+        entries.len > 0 && entries[0].settled
+    }))
+    let jobs = ui.get(tr.r.state).jobs.entries
+    t.equal(jobs.len, 1)
+    t.equal(jobs[0].title, "Recover Sales")
+    t.is_true(text.starts_with(jobs[0].shown, "RESTORE DATABASE [Sales] WITH RECOVERY"))
+    let refresh = jobs[0].refresh ?? panic("the job refreshes nothing")
+    t.equal(refresh.server, id)
+    t.is_true(core.paths_equal(refresh.path, core.Path.Server))
+}

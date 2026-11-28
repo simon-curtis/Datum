@@ -1,0 +1,144 @@
+import core
+import std/text
+
+/// A statement a menu item runs against the connection, with the confirmation verb it asks for first when it changes data for good.
+pub struct TreeCommand {
+    pub label: str
+    pub icon: str
+    pub sql: str
+    pub verb: str? = none
+}
+
+pub const tree_count_prefix: str = "SELECT count(*)"
+
+/// Every part of a name written between double quotes, as a PostgreSQL statement needs it.
+pub fn tree_qualified(path: core.Path) -> str {
+    let name = tree_quoted(core.path_name(path))
+    match core.path_schema(path) {
+        some(schema) => "{tree_quoted(schema)}.{name}"
+        none => name
+    }
+}
+
+/// The table a trigger, column, index or other item of a table hangs under.
+pub fn tree_table_of(path: core.Path) -> core.Path? {
+    match path {
+        Entry(parent, _, _, _, _) => {
+            match *parent {
+                Group(table, _) => some(*table)
+                _ => none
+            }
+        }
+        _ => none
+    }
+}
+
+/// The partitioned table a partition hangs under.
+pub fn tree_partition_parent(path: core.Path) -> core.Path? {
+    match path {
+        Entry(parent, _, _, _, _) => {
+            match *parent {
+                Group(table, kind) => if kind == core.Kind.Partition { some(*table) } else { none }
+                _ => none
+            }
+        }
+        _ => none
+    }
+}
+
+pub fn tree_count_statement(path: core.Path) -> TreeCommand {
+    TreeCommand { label: "Count rows", icon: "hash", sql: "{tree_count_prefix} FROM {tree_qualified(path)}" }
+}
+
+fn tree_truncated(label: str, name: str, tail: str) -> TreeCommand {
+    TreeCommand { label, icon: "eraser", sql: "TRUNCATE TABLE {name}{tail}", verb: some("Truncate") }
+}
+
+fn tree_trigger_statement(label: str, table: str, change: str, trigger: str) -> TreeCommand {
+    TreeCommand { label, icon: "zap", sql: "ALTER TABLE {table} {change} TRIGGER {trigger}" }
+}
+
+/// The statements a table, materialized view or trigger offers to run, in the order its menu lists them.
+pub fn tree_maintenance(kind: core.Kind, path: core.Path) -> TreeCommand[] {
+    let name = tree_qualified(path)
+    let oid = core.path_owner(path)
+    match kind {
+        Table => tree_table_maintenance(name, oid)
+        PartitionedTable => tree_table_maintenance(name, oid)
+        MaterializedView => [
+            TreeCommand { label: "Refresh data", icon: "refresh-cw", sql: "REFRESH MATERIALIZED VIEW {name}" },
+            TreeCommand { label: "Refresh data concurrently", icon: "refresh-cw", sql: "REFRESH MATERIALIZED VIEW CONCURRENTLY {name}" },
+            TreeCommand { label: "Empty the data", icon: "eraser", sql: "REFRESH MATERIALIZED VIEW {name} WITH NO DATA" },
+        ]
+        Trigger => {
+            let table = tree_table_of(path) ?? return []
+            let holder = tree_qualified(table)
+            let trigger = tree_quoted(core.path_name(path))
+            [
+                tree_trigger_statement("Enable trigger", holder, "ENABLE", trigger),
+                tree_trigger_statement("Disable trigger", holder, "DISABLE", trigger),
+            ]
+        }
+        _ => []
+    }
+}
+
+fn tree_table_maintenance(name: str, oid: u32) -> TreeCommand[] {
+    [
+        tree_truncated("Truncate…", name, ""),
+        tree_truncated("Truncate cascade…", name, " CASCADE"),
+        tree_truncated("Truncate and restart identity…", name, " RESTART IDENTITY"),
+        TreeCommand { label: "Reset statistics", icon: "rotate-ccw", sql: "SELECT pg_stat_reset_single_table_counters({oid})" },
+    ]
+}
+
+/// The statements that take a partition off its parent.
+pub fn tree_detachments(path: core.Path) -> TreeCommand[] {
+    let parent = tree_partition_parent(path) ?? return []
+    let holder = tree_qualified(parent)
+    let name = tree_qualified(path)
+    [
+        TreeCommand { label: "Detach partition…", icon: "unlink", sql: "ALTER TABLE {holder} DETACH PARTITION {name}", verb: some("Detach") },
+        TreeCommand { label: "Detach partition concurrently…", icon: "unlink", sql: "ALTER TABLE {holder} DETACH PARTITION {name} CONCURRENTLY", verb: some("Detach") },
+    ]
+}
+
+/// The statement that has a PostgreSQL server read its configuration files again.
+pub fn tree_reload_command() -> TreeCommand {
+    TreeCommand { label: "Reload configuration", icon: "rotate-ccw", sql: "SELECT pg_reload_conf()" }
+}
+
+/// The statements that pause and resume WAL replay on a PostgreSQL standby.
+pub fn tree_replay_commands() -> TreeCommand[] {
+    [
+        TreeCommand { label: "Pause WAL replay", icon: "pause", sql: "SELECT pg_wal_replay_pause()" },
+        TreeCommand { label: "Resume WAL replay", icon: "play", sql: "SELECT pg_wal_replay_resume()" },
+    ]
+}
+
+/// The query the filter form builds, with no clause for a field left blank.
+pub fn tree_filter_statement(table: str, filter: str, order: str) -> str {
+    let wanted = text.trim(filter)
+    let sorted = text.trim(order)
+    var sql = "SELECT *\nFROM {table}"
+    if wanted.len > 0 {
+        sql = "{sql}\nWHERE {wanted}"
+    }
+    if sorted.len > 0 {
+        sql = "{sql}\nORDER BY {sorted}"
+    }
+    "{sql};"
+}
+
+/// The text a statement's outcome is reported as in the status strip: a count read back, the statement's first line, or the failure.
+pub fn tree_outcome_text(path: core.Path, sql: str, value: str?) -> str {
+    if text.starts_with(sql, tree_count_prefix) {
+        match value {
+            some(count) => return "{core.path_name(path)} has {count} rows"
+            none => {}
+        }
+    }
+    let lines = text.lines(sql)
+    let first = if lines.len > 0 { lines[0] } else { "" }
+    "Done: {first}"
+}

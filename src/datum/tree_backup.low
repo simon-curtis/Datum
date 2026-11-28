@@ -1,0 +1,75 @@
+import backup
+import core
+import std/ui
+
+/// Where a backup or restore applies: the database it names, if any, and what it covers.
+pub struct BackupPlace {
+    pub database: str
+    pub target: backup.Target
+}
+
+fn tree_backup_opened_on(restoring: bool, place: BackupPlace) -> fn(ui.Signal[Shell], TreeSubject, core.Path) {
+    fn(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+        let connection = jobs_connection(ui.get(state), subject.server)
+        backup_opened(state, subject.server, backup.Request { restoring, database: place.database, target: place.target, read_only: connection.read_only })
+    }
+}
+
+fn tree_backup_entry(restoring: bool, place: BackupPlace) -> TreeMenuEntry {
+    let label = if restoring { "Restore…" } else { "Backup…" }
+    let icon = if restoring { "upload" } else { "download" }
+    tree_entry_tool(label, icon, tree_backup_opened_on(restoring, place))
+}
+
+/// The Backup… and Restore… items of a server, for the whole server or for its roles and tablespaces.
+pub fn tree_backup_server_entries() -> TreeMenuEntry[] {
+    let server = BackupPlace { database: "", target: backup.Target.Server }
+    let globals = BackupPlace { database: "", target: backup.Target.Globals }
+    [
+        tree_entry_tool("Backup server…", "download", tree_backup_opened_on(false, server)),
+        tree_entry_tool("Backup globals…", "download", tree_backup_opened_on(false, globals)),
+        tree_backup_entry(true, server),
+    ]
+}
+
+/// The Restore… item of the Databases folder: a backup of the whole server or of one database restores through it.
+pub fn tree_backup_folder_entries() -> TreeMenuEntry[] {
+    [tree_backup_entry(true, BackupPlace { database: "", target: backup.Target.Server })]
+}
+
+fn tree_backup_holds_objects(kind: core.Kind) -> bool {
+    kind == core.Kind.Table || kind == core.Kind.PartitionedTable || kind == core.Kind.MaterializedView || kind == core.Kind.View || kind == core.Kind.Sequence || kind == core.Kind.ForeignTable
+}
+
+/// What a backup of the object at `path` covers, or none for an object that has no backup of its own.
+pub fn tree_backup_place(path: core.Path) -> BackupPlace? {
+    let database = core.path_database(path) ?? return none
+    match path {
+        Database(name) => some(BackupPlace { database: name, target: backup.Target.Database })
+        Entry(_, kind, _, _, _) => {
+            if kind == core.Kind.Schema {
+                return some(BackupPlace { database, target: backup.Target.Schema(core.path_name(path)) })
+            }
+            if tree_backup_holds_objects(kind) {
+                let schema = core.path_schema(path) ?? return none
+                return some(BackupPlace { database, target: backup.Target.Table(schema, core.path_name(path)) })
+            }
+            none
+        }
+        _ => none
+    }
+}
+
+/// The Backup… and Restore… items of the object at `path`, or none when it has no backup of its own.
+pub fn tree_backup_entries(path: core.Path) -> TreeMenuEntry[] {
+    let place = tree_backup_place(path) ?? return []
+    [tree_backup_entry(false, place), tree_backup_entry(true, place)]
+}
+
+/// The Import/Export data… item of a table.
+pub fn tree_copy_entries(kind: core.Kind) -> TreeMenuEntry[] {
+    if kind == core.Kind.Table || kind == core.Kind.PartitionedTable || kind == core.Kind.ForeignTable {
+        return [tree_entry_tool("Import/Export data…", "arrow-up-down", tree_copy_opened)]
+    }
+    []
+}

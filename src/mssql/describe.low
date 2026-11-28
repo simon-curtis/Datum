@@ -1,0 +1,145 @@
+import core
+
+pub enum EditableError {
+    ReadOnly(reason: str)
+}
+
+struct Source {
+    database: str
+    schema: str
+    table: str
+}
+
+fn same(left: Source, source: Source) -> bool {
+    left.database == source.database && left.schema == source.schema && left.table == source.table
+}
+
+fn column_at(described: core.Table, name: str) -> i64? {
+    for index in 0..described.columns.len {
+        if described.columns[index] == name {
+            return index
+        }
+    }
+    none
+}
+
+fn field(described: core.Table, row: core.Cell[], name: str) -> str? {
+    let index = column_at(described, name) ?? return none
+    if index >= row.len {
+        return none
+    }
+    let value = row[index].value ?? return none
+    if value == "" {
+        return none
+    }
+    value
+}
+
+fn yes(described: core.Table, row: core.Cell[], name: str) -> bool {
+    match field(described, row, name) {
+        some(value) => value == "1" || value == "true"
+        none => false
+    }
+}
+
+fn source_of(described: core.Table, row: core.Cell[]) -> Source? {
+    let database = field(described, row, "source_database") ?? return none
+    let schema = field(described, row, "source_schema") ?? return none
+    let table = field(described, row, "source_table") ?? return none
+    Source { database, schema, table }
+}
+
+fn from_table(described: core.Table, row: core.Cell[], table: Source) -> bool {
+    match source_of(described, row) {
+        some(found) => same(found, table)
+        none => false
+    }
+}
+
+fn is_editable_column(described: core.Table, row: core.Cell[], table: Source) -> bool {
+    if !from_table(described, row, table) || yes(described, row, "is_computed_column") {
+        return false
+    }
+    field(described, row, "system_type_name") != "timestamp"
+}
+
+fn distinct_tables(described: core.Table, visible: core.Cell[][]) -> Source[] {
+    var tables: Source[] = []
+    for row in visible {
+        let found = source_of(described, row) ?? continue
+        var known = false
+        for table in tables {
+            if same(table, found) {
+                known = true
+            }
+        }
+        if !known {
+            tables.push(found)
+        }
+    }
+    tables
+}
+
+fn computed_key_reason(described: core.Table, row: core.Cell[]) -> str {
+    match field(described, row, "source_column") {
+        some(name) => "the key column {name} is computed, so rows cannot be found by it"
+        none => "a key column is computed, so rows cannot be found by it"
+    }
+}
+
+pub fn editable(described: core.Table) -> core.Editable ! EditableError {
+    var visible: core.Cell[][] = []
+    for row in described.rows {
+        if !yes(described, row, "is_hidden") {
+            visible.push(row)
+        }
+    }
+    let tables = distinct_tables(described, visible)
+    if tables.len == 0 {
+        fail EditableError.ReadOnly("the rows do not come from a table")
+    }
+    if tables.len > 1 {
+        fail EditableError.ReadOnly("the rows come from more than one table")
+    }
+    let table = tables[0]
+    for row in described.rows {
+        if yes(described, row, "is_hidden") && yes(described, row, "is_part_of_unique_key") && from_table(described, row, table) {
+            let key = field(described, row, "source_column") ?? ""
+            fail EditableError.ReadOnly("the query does not select the key column {key}")
+        }
+    }
+    var columns: str[] = []
+    var keys: i64[] = []
+    for index in 0..visible.len {
+        let row = visible[index]
+        let named = is_editable_column(described, row, table)
+        if named {
+            columns.push(field(described, row, "source_column") ?? "")
+        } else {
+            columns.push("")
+        }
+        if from_table(described, row, table) && yes(described, row, "is_part_of_unique_key") {
+            if !named {
+                fail EditableError.ReadOnly(computed_key_reason(described, row))
+            }
+            keys.push(index)
+        }
+    }
+    if keys.len == 0 {
+        fail EditableError.ReadOnly("the table has no primary key or unique key to find each row by")
+    }
+    let name = "{identifier(table.database)}.{identifier(table.schema)}.{identifier(table.table)}"
+    core.Editable { table: name, columns, keys }
+}
+
+/// Asks the server which table and columns the text selects from, and answers the table's editable form or why the rows cannot be edited. A server that refuses the question answers its reason.
+pub fn catalog_describe(catalog: *Catalog, database: str, sql_text: str) -> core.Editable ! EditableError {
+    var procedure = "sys.sp_describe_first_result_set"
+    if database != "" {
+        procedure = "{identifier(database)}.sys.sp_describe_first_result_set"
+    }
+    let described = catalog.catalog_table("EXEC {procedure} @tsql = {literal(sql_text)}, @params = NULL, @browse_information_mode = 1") catch {
+        error => fail EditableError.ReadOnly(describe_session_error(error))
+    }
+    editable(described)?
+}

@@ -1,0 +1,242 @@
+import core
+import forms
+import islands = std/ui/islands
+import pg
+import std/text
+import std/ui
+
+pub const tree_settings_dialog_id: str = "tree-settings-dialog"
+pub const tree_settings_limit_id: str = "tree-settings-limit"
+const tree_settings_gone: str = "The database does not exist"
+const tree_settings_hint: str = "Parameters, one per line as name = value"
+const tree_settings_query: str = "SELECT datconnlimit::text, datallowconn::text, datistemplate::text, coalesce((SELECT array_to_string(setconfig, E'\\n') FROM pg_db_role_setting WHERE setdatabase = d.oid AND setrole = 0), '') FROM pg_database d WHERE datname = current_database()"
+
+/// A database's connection limit, whether it takes connections and is a template, and its per-database parameters one `name = value` to a line.
+pub struct TreeSettings {
+    pub name: str = ""
+    pub limit: str = ""
+    pub allow: bool = false
+    pub template: bool = false
+    pub parameters: str = ""
+}
+
+struct TreeSetting {
+    name: str
+    value: str
+}
+
+fn tree_settings_parsed(lines: str) -> TreeSetting[] {
+    var settings: TreeSetting[] = []
+    for line in text.lines(lines) {
+        let cut = text.cut(line, "=")
+        let name = text.trim(cut.before)
+        if cut.found && name != "" {
+            settings.push(TreeSetting { name, value: text.trim(cut.after) })
+        }
+    }
+    settings
+}
+
+fn tree_settings_holds(settings: TreeSetting[], wanted: TreeSetting) -> bool {
+    for each in settings {
+        if each.name == wanted.name && each.value == wanted.value {
+            return true
+        }
+    }
+    false
+}
+
+fn tree_settings_names(settings: TreeSetting[], name: str) -> bool {
+    for each in settings {
+        if each.name == name {
+            return true
+        }
+    }
+    false
+}
+
+fn tree_settings_is_number(part: str) -> bool {
+    text.parse_float(part) catch {
+        error => return false
+    }
+    true
+}
+
+fn tree_settings_is_word(part: str) -> bool {
+    if part.len == 0 {
+        return false
+    }
+    let first = part[0]
+    let starts = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_'
+    if !starts {
+        return false
+    }
+    for at in 0..part.len {
+        let byte = part[at]
+        let word = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '_' || byte == '.' || byte == '$'
+        if !word {
+            return false
+        }
+    }
+    true
+}
+
+fn tree_settings_written(value: str) -> str {
+    for part in text.split_str(value, ",") {
+        let bare = text.trim(part)
+        if !tree_settings_is_number(bare) && !tree_settings_is_word(bare) {
+            return pg.literal(value)
+        }
+    }
+    value
+}
+
+fn tree_settings_limit(before: TreeSettings, now: TreeSettings) -> str ! forms.FormError {
+    let typed = text.trim(now.limit)
+    if typed == before.limit {
+        return ""
+    }
+    tree_admin_limit(typed)?
+}
+
+/// Why the connection limit typed in `now` cannot be used, as the comment the preview shows in place of a statement, or none.
+pub fn tree_settings_problem(before: TreeSettings, now: TreeSettings) -> str? {
+    tree_settings_limit(before, now) catch {
+        Message(reason) => return some("-- {reason}")
+    }
+    none
+}
+
+/// The statements that change a database from `before` to `now`: one ALTER DATABASE for the connection limit, when it is typed and differs, and each flag that was turned over, then a SET for each parameter line that is new or changed and a RESET for each parameter whose line is gone. None while the connection limit typed cannot be used.
+pub fn tree_settings_statements(before: TreeSettings, now: TreeSettings) -> str[] {
+    let target = tree_quoted(before.name)
+    var options: str[] = []
+    let limit = tree_settings_limit(before, now) catch {
+        Message(reason) => return []
+    }
+    if limit != "" {
+        options.push("CONNECTION LIMIT {limit}")
+    }
+    if now.allow != before.allow {
+        options.push("ALLOW_CONNECTIONS {now.allow}")
+    }
+    if now.template != before.template {
+        options.push("IS_TEMPLATE {now.template}")
+    }
+    var statements: str[] = []
+    if options.len > 0 {
+        statements.push("ALTER DATABASE {target} WITH {text.join(options, " ")};")
+    }
+    let old = tree_settings_parsed(before.parameters)
+    let wanted = tree_settings_parsed(now.parameters)
+    for each in wanted {
+        if !tree_settings_holds(old, each) {
+            statements.push("ALTER DATABASE {target} SET {each.name} = {tree_settings_written(each.value)};")
+        }
+    }
+    for each in old {
+        if !tree_settings_names(wanted, each.name) {
+            statements.push("ALTER DATABASE {target} RESET {each.name};")
+        }
+    }
+    statements
+}
+
+fn tree_settings_cell(row: core.Cell[], at: i64) -> str {
+    if at >= row.len {
+        return ""
+    }
+    row[at].value ?? ""
+}
+
+fn tree_settings_parameters(joined: str) -> str {
+    var lines: str[] = []
+    for line in text.lines(joined) {
+        let cut = text.cut(line, "=")
+        lines.push(if cut.found { "{cut.before} = {cut.after}" } else { line })
+    }
+    text.join(lines, "\n")
+}
+
+/// The settings a database row of `pg_database` holds: its connection limit, `true` or `false` for connections and template, and its parameters as `name=value` lines. None for a table with no row.
+pub fn tree_settings_read(name: str, table: core.Table) -> TreeSettings? {
+    if table.rows.len == 0 {
+        return none
+    }
+    let row = table.rows[0]
+    some(TreeSettings { name, limit: tree_settings_cell(row, 0), allow: tree_settings_cell(row, 1) == "true", template: tree_settings_cell(row, 2) == "true", parameters: tree_settings_parameters(tree_settings_cell(row, 3)) })
+}
+
+struct TreeSettingsFields {
+    before: TreeSettings
+    limit: ui.Signal[str]
+    allow: ui.Signal[bool]
+    template: ui.Signal[bool]
+    parameters: ui.Signal[str]
+}
+
+fn tree_settings_now(fields: TreeSettingsFields) -> TreeSettings {
+    TreeSettings { name: fields.before.name, limit: ui.get(fields.limit), allow: ui.get(fields.allow), template: ui.get(fields.template), parameters: ui.get(fields.parameters) }
+}
+
+fn tree_settings_saved(state: ui.Signal[Shell], server: str, path: core.Path, fields: TreeSettingsFields) -> fn() {
+    fn() {
+        let statements = tree_settings_statements(fields.before, tree_settings_now(fields))
+        if statements.len == 0 {
+            return
+        }
+        tree_admin_saved(state, tree_settings_dialog_id, server, path, statements, TreeAfter.Changed)
+    }
+}
+
+fn tree_settings_card(cx: ui.Context, look: islands.Theme, tree_settings_fields: TreeSettingsFields, save: fn()) -> ui.Element {
+    let now = tree_settings_now(tree_settings_fields)
+    let statements = tree_settings_statements(tree_settings_fields.before, now)
+    let empty = tree_settings_problem(tree_settings_fields.before, now) ?? tree_form_nothing
+    let flags = ui.row(ui.div()).gap(islands.step(3.0)).child(tree_admin_toggle(look, "tree-settings-allow", "Allow connections", tree_settings_fields.allow)).child(tree_admin_toggle(look, "tree-settings-template", "Template for new databases", tree_settings_fields.template))
+    let fields = [
+        tree_admin_input(look, tree_settings_limit_id, "Connection limit", "-1 for no limit", tree_settings_fields.limit),
+        flags,
+        tree_admin_area(look, "tree-settings-parameters", tree_settings_hint, "work_mem = 64MB", tree_settings_fields.parameters),
+    ]
+    tree_admin_card(cx, look, tree_settings_dialog_id, "Settings of {tree_settings_fields.before.name}", statements, empty, fields, save)
+}
+
+/// Opens the form that changes the connection limit, flags and parameters of the database at `path` from what they are in `before`, and reloads its server when saved.
+pub fn tree_settings_shown(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path, before: TreeSettings) {
+    let cx = ui.get(state).host.context ?? return
+    let fields = TreeSettingsFields { before, limit: ui.signal(cx, before.limit), allow: ui.signal(cx, before.allow), template: ui.signal(cx, before.template), parameters: ui.signal(cx, before.parameters) }
+    let save = tree_settings_saved(state, subject.server, path, fields)
+    tree_admin_shown(state, tree_settings_dialog_id, tree_settings_limit_id, fn(host: ui.Context, look: islands.Theme) -> ui.Element { tree_settings_card(host, look, fields, save) })
+}
+
+fn tree_settings_loaded(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path, name: str, answer: core.Answer[core.Table]) {
+    var reason = answer.failure
+    var found: TreeSettings? = none
+    match answer.value {
+        some(table) => {
+            found = tree_settings_read(name, table)
+            if found == none && reason == none {
+                reason = some(tree_settings_gone)
+            }
+        }
+        none => {}
+    }
+    match reason {
+        some(failed) => {
+            ui.update(state, fn(shell: Shell) -> Shell { tree_failure_reported(shell, failed) })
+            return
+        }
+        none => {}
+    }
+    let settings = found ?? return
+    tree_settings_shown(state, subject, path, settings)
+}
+
+/// Reads the settings of the database at `path` from the server off the window thread, then opens the form that changes them.
+pub fn tree_settings_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let name = core.path_name(path)
+    let work = fn(link: *EngineLink) -> core.Answer[core.Table] { engine_table(link, name, tree_settings_query) }
+    let done = fn(answer: core.Answer[core.Table]) { tree_settings_loaded(state, subject, path, name, answer) }
+    tree_sql(state, subject.server, work, done)
+}

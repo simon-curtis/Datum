@@ -1,0 +1,251 @@
+import std/math
+import std/text
+import std/unicode
+
+pub const long_line = 20000
+const block_size = 256
+
+pub struct Range {
+    pub start: i64
+    pub end: i64
+}
+
+pub enum Blank {
+    Space
+    Tab
+}
+
+pub struct BlankMark {
+    pub offset: i64
+    pub blank: Blank
+}
+
+struct TabStop {
+    character: i64
+    byte: i64
+    shown: i64
+    column: i64
+    width: i64
+    extra_before: i64
+}
+
+pub struct Display {
+    text: str
+    tabs: TabStop[]
+    blocks: i64[]
+    characters: i64
+    columns: i64
+}
+
+fn extra_through(tab: TabStop) -> i64 {
+    tab.extra_before + tab.width - 1
+}
+
+fn is_continuation(byte: u8) -> bool {
+    byte & 0xC0 == 0x80
+}
+
+fn leads(data: str) -> i64 {
+    var count = 0
+    for at in 0..data.len {
+        if !is_continuation(data[at]) {
+            count += 1
+        }
+    }
+    count
+}
+
+fn partition_point[T](items: T[], holds: fn(T) -> bool) -> i64 {
+    var low = 0
+    var high = items.len
+    for low < high {
+        let middle = low + (high - low) / 2
+        if holds(items[middle]) {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+fn extra_before_index(tabs: TabStop[], before: i64) -> i64 {
+    if before > 0 { extra_through(tabs[before - 1]) } else { 0 }
+}
+
+pub fn new_display(line: str, tab_size: i64) -> Display {
+    var out: u8[] = []
+    var tabs: TabStop[] = []
+    var copied = 0
+    var characters_copied = 0
+    var column = 0
+    for {
+        let skipped = text.index_byte(line[copied..], '\t')
+        if skipped < 0 {
+            break
+        }
+        let byte = copied + skipped
+        let run = line[copied..byte]
+        let run_characters = if text.is_ascii(run) { run.len } else { leads(run) }
+        text.append(mut out, run)
+        column += run_characters
+        let character = characters_copied + run_characters
+        let width = tab_size - column % tab_size
+        let extra_before = if tabs.len > 0 { extra_through(tabs[tabs.len - 1]) } else { 0 }
+        tabs.push(TabStop { character, byte, shown: out.len, column, width, extra_before })
+        for _ in 0..width {
+            out.push(' ')
+        }
+        column += width
+        characters_copied = character + 1
+        copied = byte + 1
+    }
+    text.append(mut out, line[copied..])
+    indexed_display(str(out), tabs)
+}
+
+pub fn owned_display(line: str, tab_size: i64) -> Display {
+    if text.index_byte(line, '\t') >= 0 { new_display(line, tab_size) } else { indexed_display(line, []) }
+}
+
+fn indexed_display(shown: str, tabs: TabStop[]) -> Display {
+    var blocks: i64[] = []
+    if !text.is_ascii(shown) {
+        blocks.push(0)
+        var counted = 0
+        var from = 0
+        for from < shown.len {
+            let end = math.min(from + block_size, shown.len)
+            counted += leads(shown[from..end])
+            blocks.push(counted)
+            from = end
+        }
+    }
+    let columns = if blocks.len > 0 { blocks[blocks.len - 1] } else { shown.len }
+    let extra = if tabs.len > 0 { extra_through(tabs[tabs.len - 1]) } else { 0 }
+    Display { text: shown, tabs, blocks, characters: columns - extra, columns }
+}
+
+fn shown_characters_before(display: Display, byte: i64) -> i64 {
+    if display.blocks.len == 0 {
+        return byte
+    }
+    let block = byte / block_size
+    display.blocks[block] + leads(display.text[block * block_size..byte])
+}
+
+fn shown_character_byte(display: Display, wanted: i64) -> i64 {
+    if display.blocks.len == 0 {
+        return math.min(wanted, display.text.len)
+    }
+    let block = math.max(partition_point(display.blocks, fn(counted) counted <= wanted) - 1, 0)
+    let from = math.min(block * block_size, display.text.len)
+    var counted = display.blocks[block]
+    for offset in 0..display.text.len - from {
+        if !is_continuation(display.text[from + offset]) {
+            if counted == wanted {
+                return from + offset
+            }
+            counted += 1
+        }
+    }
+    display.text.len
+}
+
+fn is_char_boundary(shown: str, at: i64) -> bool {
+    at == 0 || at >= shown.len || !is_continuation(shown[at])
+}
+
+fn character_start(display: Display, byte: i64) -> i64 {
+    var at = byte
+    for at > 0 && !is_char_boundary(display.text, at) {
+        at -= 1
+    }
+    at
+}
+
+pub fn display_text(display: Display) -> str {
+    display.text
+}
+
+pub fn display_width(display: Display) -> i64 {
+    display.columns
+}
+
+pub fn byte_at_column(display: Display, column: i64) -> i64 {
+    shown_character_byte(display, column)
+}
+
+pub fn columns_before(display: Display, byte: i64) -> i64 {
+    let limited = math.min(byte, display.text.len)
+    shown_characters_before(display, character_start(display, limited))
+}
+
+pub fn byte_at_character(display: Display, character: i64) -> i64 {
+    if character >= display.characters {
+        return display.text.len
+    }
+    let before = partition_point(display.tabs, fn(tab) tab.character < character)
+    shown_character_byte(display, character + extra_before_index(display.tabs, before))
+}
+
+pub fn column_at_byte(display: Display, position: i64) -> i64 {
+    let byte = math.min(position, display.text.len)
+    let reached = partition_point(display.tabs, fn(tab) tab.shown <= byte)
+    if reached > 0 {
+        let tab = display.tabs[reached - 1]
+        if byte < tab.shown + tab.width {
+            let offset = byte - tab.shown
+            let nearer = offset > 0 && tab.width - offset <= offset
+            return tab.character + if nearer { 1 } else { 0 }
+        }
+    }
+    let start = character_start(display, byte)
+    var shown = shown_characters_before(display, start)
+    if start < byte {
+        let end = start + text.lead_len(display.text[start])
+        if end - byte <= byte - start {
+            shown += 1
+        }
+    }
+    let before = partition_point(display.tabs, fn(tab) tab.column + tab.width <= shown)
+    math.min(shown - extra_before_index(display.tabs, before), display.characters)
+}
+
+fn shown_byte(display: Display, source: i64) -> i64 {
+    let before = partition_point(display.tabs, fn(tab) tab.byte < source)
+    var shown = math.min(source + extra_before_index(display.tabs, before), display.text.len)
+    for !is_char_boundary(display.text, shown) {
+        shown += 1
+    }
+    shown
+}
+
+pub fn display_span(display: Display, source: Range) -> Range {
+    Range { start: shown_byte(display, source.start), end: shown_byte(display, source.end) }
+}
+
+pub fn display_blanks(display: Display, shown: Range) -> BlankMark[] {
+    var marks: BlankMark[] = []
+    var next = partition_point(display.tabs, fn(tab) tab.shown + tab.width <= shown.start)
+    for offset, character in display.text[shown.start..shown.end] {
+        let at = shown.start + offset
+        for next < display.tabs.len && display.tabs[next].shown + display.tabs[next].width <= at {
+            next += 1
+        }
+        if next < display.tabs.len {
+            let tab = display.tabs[next]
+            if tab.shown == at {
+                marks.push(BlankMark { offset, blank: Blank.Tab })
+                continue
+            }
+            if tab.shown < at {
+                continue
+            }
+        }
+        if unicode.is_space(character) {
+            marks.push(BlankMark { offset, blank: Blank.Space })
+        }
+    }
+    marks
+}

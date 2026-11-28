@@ -1,0 +1,226 @@
+import std/text
+import std/unicode
+
+pub enum Area {
+    Merge
+    Staged
+    Changes
+}
+
+pub enum Status {
+    Modified
+    Added
+    Deleted
+    Renamed
+    Copied
+    TypeChanged
+    Untracked
+    Conflicted
+}
+
+pub struct Change {
+    pub area: Area
+    pub status: Status
+    pub path: str
+    pub original: str? = none
+}
+
+pub struct Branch {
+    pub head: str? = none
+    pub commit: str? = none
+    pub upstream: str? = none
+    pub ahead: u32 = 0
+    pub behind: u32 = 0
+}
+
+pub struct Snapshot {
+    pub branch: Branch = Branch {}
+    pub changes: Change[] = []
+}
+
+const unborn_commit = "(initial)"
+const detached_head = "(detached)"
+const commit_digits = 7
+
+pub fn all_areas() -> Area[] {
+    [Area.Merge, Area.Staged, Area.Changes]
+}
+
+pub fn area_title(area: Area) -> str {
+    match area {
+        Merge => "Merge changes"
+        Staged => "Staged changes"
+        Changes => "Changes"
+    }
+}
+
+pub fn area_name(area: Area) -> str {
+    match area {
+        Merge => "merge"
+        Staged => "staged"
+        Changes => "changes"
+    }
+}
+
+fn status_from_code(code: u8) -> Status? {
+    match code {
+        'M' => Status.Modified
+        'A' => Status.Added
+        'D' => Status.Deleted
+        'R' => Status.Renamed
+        'C' => Status.Copied
+        'T' => Status.TypeChanged
+        _ => none
+    }
+}
+
+pub fn status_letter(status: Status) -> str {
+    match status {
+        Modified => "M"
+        Added => "A"
+        Deleted => "D"
+        Renamed => "R"
+        Copied => "C"
+        TypeChanged => "T"
+        Untracked => "U"
+        Conflicted => "!"
+    }
+}
+
+fn short_commit(value: str) -> str {
+    if value.len < commit_digits {
+        return value
+    }
+    value[..commit_digits]
+}
+
+fn count_of(digits: str) -> u32 {
+    u32(text.parse_uint(digits, 10) or 0)
+}
+
+fn read_header(mut branch: Branch, header: str) {
+    let split = text.cut(header, " ")
+    if !split.found {
+        return
+    }
+    let value = split.after
+    match split.before {
+        "branch.oid" => {
+            branch.commit = if value == unborn_commit { none } else { some(short_commit(value)) }
+        }
+        "branch.head" => {
+            branch.head = if value == detached_head { none } else { some(value) }
+        }
+        "branch.upstream" => {
+            branch.upstream = some(value)
+        }
+        "branch.ab" => {
+            for item in text.split(value, ' ') {
+                match text.strip_prefix(item, "+") {
+                    some(ahead) => {
+                        branch.ahead = count_of(ahead)
+                    }
+                    none => {
+                        match text.strip_prefix(item, "-") {
+                            some(behind) => {
+                                branch.behind = count_of(behind)
+                            }
+                            none => {}
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn branch_label(branch: Branch) -> str {
+    var result = match branch.head {
+        some(head) => head
+        none => match branch.commit {
+            some(commit) => "detached at {commit}"
+            none => "no commits"
+        }
+    }
+    if branch.ahead > 0 {
+        result = "{result} \u2191{branch.ahead}"
+    }
+    if branch.behind > 0 {
+        result = "{result} \u2193{branch.behind}"
+    }
+    result
+}
+
+fn record_fields(record: str) -> str[]? {
+    match record[0] {
+        '1' => text.split_n(record, " ", 9)
+        '2' => text.split_n(record, " ", 10)
+        'u' => text.split_n(record, " ", 11)
+        '?' => [if record.len >= 2 { record[2..] } else { "" }]
+        _ => none
+    }
+}
+
+fn add_pair(mut snapshot: Snapshot, codes: str, path: str, original: str?) {
+    if codes.len > 0 {
+        let staged = status_from_code(codes[0])
+        match staged {
+            some(status) => {
+                let renamed = status == Status.Renamed || status == Status.Copied
+                snapshot.changes.push(Change { area: Area.Staged, status, path, original: if renamed { original } else { none } })
+            }
+            none => {}
+        }
+    }
+    if codes.len > 1 {
+        match status_from_code(codes[1]) {
+            some(status) => snapshot.changes.push(Change { area: Area.Changes, status, path })
+            none => {}
+        }
+    }
+}
+
+pub fn parse_status(output: u8[]) -> Snapshot {
+    let content = unicode.utf8_to_valid(str(output))
+    let records = text.split(content, '\0')
+    var snapshot = Snapshot {}
+    var index = 0
+    for index < records.len {
+        let record = records[index]
+        index += 1
+        match text.strip_prefix(record, "# ") {
+            some(header) => {
+                snapshot.branch.read_header(header)
+                continue
+            }
+            none => {}
+        }
+        if record.len == 0 {
+            continue
+        }
+        let fields = record_fields(record) ?? continue
+        let path = fields[fields.len - 1]
+        match record[0] {
+            '1' => {
+                if fields.len >= 3 {
+                    snapshot.add_pair(fields[1], path, none)
+                }
+            }
+            '2' => {
+                if fields.len >= 3 {
+                    var original: str? = none
+                    if index < records.len {
+                        original = some(records[index])
+                        index += 1
+                    }
+                    snapshot.add_pair(fields[1], path, original)
+                }
+            }
+            'u' => snapshot.changes.push(Change { area: Area.Merge, status: Status.Conflicted, path })
+            '?' => snapshot.changes.push(Change { area: Area.Changes, status: Status.Untracked, path })
+            _ => {}
+        }
+    }
+    snapshot
+}

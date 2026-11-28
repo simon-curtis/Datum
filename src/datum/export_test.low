@@ -1,0 +1,346 @@
+import app
+import islands = std/ui/islands
+import std/archive/zip
+import std/builder
+import std/file
+import std/filepath
+import std/json
+import std/testing
+import std/text
+import std/unicode
+
+struct Stored {
+    columns: str[]
+    widths: i64[]
+    rows: str?[][]
+    failing: bool = false
+}
+
+fn export_stored_source(stored: Stored) -> islands.SheetSource {
+    var numeric: bool[] = []
+    for _ in stored.columns {
+        numeric.push(false)
+    }
+    islands.SheetSource {
+        columns: stored.columns
+        widths: stored.widths
+        numeric
+        total: stored.rows.len
+        read: fn(first: i64, end: i64, first_column: i64, end_column: i64) -> islands.SheetPage {
+            if stored.failing {
+                return islands.SheetPage { first, first_column, rows: [], failure: some("the rows could not be read back") }
+            }
+            var rows: str?[][] = []
+            for index in first..end {
+                var cells: str?[] = []
+                for column in first_column..end_column {
+                    cells.push(stored.rows[index][column])
+                }
+                rows.push(cells)
+            }
+            islands.SheetPage { first, first_column, rows }
+        }
+    }
+}
+
+fn export_fixture() -> Stored {
+    let awkward = "says \"hi\", twice\r\nthen stops"
+    Stored {
+        columns: ["id", "note", "amount"]
+        widths: [2, 40, 6]
+        rows: [
+            ["1", "plain", "10.50"]
+            ["2", awkward, none]
+            ["3", none, "007"]
+        ]
+    }
+}
+
+fn export_scratch(t: *testing.T) -> str {
+    file.temp_dir("datum-export-") catch { e => t.unexpected(e, "") }
+}
+
+fn export_saved(t: *testing.T, stored: Stored, block: islands.SheetBlock, format: ExportFormat, name: str) -> str {
+    let top = export_scratch(t)
+    let path = filepath.join([top, name])
+    let outcome = export_save(export_stored_source(stored), block, format, path)
+    t.is_none(outcome.failure)
+    path
+}
+
+fn export_text_of(t: *testing.T, path: str) -> str {
+    let data = file.read_file(path) catch { e => t.unexpected(e, bytes("")) }
+    str(data)
+}
+
+fn export_rune(code: u32) -> str {
+    unicode.encode_rune(code)
+}
+
+fn export_bom() -> str {
+    export_rune(65279)
+}
+
+fn export_built(write: fn(mut builder.Builder)) -> str {
+    var out = builder.builder()
+    write(mut out)
+    builder.to_str(out)
+}
+
+fn test_csv_quotes_what_needs_it_and_leaves_nulls_empty(t: *testing.T) {
+    let path = export_saved(t, export_fixture(), islands.sheet_whole(3, 3), ExportFormat.Csv, "out.csv")
+    defer file.remove_all(filepath.dir(path)) or {}
+    t.equal(export_text_of(t, path), "{export_bom()}id,note,amount\r\n1,plain,10.50\r\n2,\"says \"\"hi\"\", twice\r\nthen stops\",\r\n3,,007\r\n")
+}
+
+fn test_csv_quotes_a_space_at_either_end_but_not_a_tab(t: *testing.T) {
+    let line = export_built(fn(mut out: builder.Builder) { export_csv_line(mut out, [" a", "b ", "c\td", "e f", "", none, "x,y", "q\"q"]) })
+    t.equal(line, "\" a\",\"b \",c\td,e f,,,\"x,y\",\"q\"\"q\"\r\n")
+    let header = export_built(fn(mut out: builder.Builder) { export_csv_header(mut out, ["id", " padded", "a,b"]) })
+    t.equal(header, "id,\" padded\",\"a,b\"\r\n")
+}
+
+fn test_a_block_exports_only_its_rows_and_columns(t: *testing.T) {
+    let block = islands.SheetBlock { first_row: 1, end_row: 3, first_column: 1, end_column: 3 }
+    let path = export_saved(t, export_fixture(), block, ExportFormat.Csv, "part.csv")
+    defer file.remove_all(filepath.dir(path)) or {}
+    t.equal(export_text_of(t, path), "{export_bom()}note,amount\r\n\"says \"\"hi\"\", twice\r\nthen stops\",\r\n,007\r\n")
+}
+
+fn test_json_keeps_nulls_numbers_and_awkward_text(t: *testing.T) {
+    let block = islands.SheetBlock { first_row: 1, end_row: 3, first_column: 0, end_column: 3 }
+    let path = export_saved(t, export_fixture(), block, ExportFormat.Json, "out.json")
+    defer file.remove_all(filepath.dir(path)) or {}
+    let written = export_text_of(t, path)
+    t.equal(written, "[\r\n  {{\"id\": 2, \"note\": \"says \\\"hi\\\", twice\\r\\nthen stops\", \"amount\": null}},\r\n  {{\"id\": 3, \"note\": null, \"amount\": \"007\"}}\r\n]\r\n")
+    json.parse(bytes(written)) catch {
+        e => {
+            t.fatal("the file is not JSON")
+            return
+        }
+    }
+}
+
+fn test_json_writes_a_plain_number_as_it_was_read(t: *testing.T) {
+    let path = export_saved(t, export_fixture(), islands.sheet_whole(1, 3), ExportFormat.Json, "one.json")
+    defer file.remove_all(filepath.dir(path)) or {}
+    t.equal(export_text_of(t, path), "[\r\n  {{\"id\": 1, \"note\": \"plain\", \"amount\": 10.50}}\r\n]\r\n")
+}
+
+fn test_json_strings_escape_what_serde_escapes(t: *testing.T) {
+    let escaped = export_built(fn(mut out: builder.Builder) { export_json_string(mut out, "a\\b\"c{export_rune(1)}\n\r\t{export_rune(8)}{export_rune(12)} é€{export_rune(127)}/") })
+    t.equal(escaped, "\"a\\\\b\\\"c\\u0001\\n\\r\\t\\b\\f é€{export_rune(127)}/\"")
+}
+
+fn test_xml_keeps_nulls_numbers_and_awkward_text(t: *testing.T) {
+    let path = export_saved(t, export_fixture(), islands.SheetBlock { first_row: 1, end_row: 2, first_column: 0, end_column: 3 }, ExportFormat.Xml, "out.xml")
+    defer file.remove_all(filepath.dir(path)) or {}
+    t.equal(export_text_of(t, path), "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<data>\r\n  <row>\r\n    <field name=\"id\">2</field>\r\n    <field name=\"note\">says &quot;hi&quot;, twice\r\nthen stops</field>\r\n    <field name=\"amount\" null=\"true\" />\r\n  </row>\r\n</data>\r\n")
+}
+
+fn test_xml_text_drops_control_characters_and_escapes_markup(t: *testing.T) {
+    let escaped = export_built(fn(mut out: builder.Builder) { export_xml_text(mut out, "a&b<c>d\"e'f\tg\nh\ri{export_rune(1)}j{export_rune(127)}k{export_rune(133)}l") })
+    t.equal(escaped, "a&amp;b&lt;c&gt;d&quot;e&apos;f\tg\nh\rijkl")
+}
+
+fn test_an_empty_string_is_a_field_and_only_a_null_is_marked(t: *testing.T) {
+    let stored = Stored { columns: ["a", "b"], widths: [1, 1], rows: [["", none]] }
+    let path = export_saved(t, stored, islands.sheet_whole(1, 2), ExportFormat.Xml, "empty.xml")
+    defer file.remove_all(filepath.dir(path)) or {}
+    t.equal(export_text_of(t, path), "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<data>\r\n  <row>\r\n    <field name=\"a\"></field>\r\n    <field name=\"b\" null=\"true\" />\r\n  </row>\r\n</data>\r\n")
+}
+
+fn test_repeated_or_empty_column_names_become_distinct_keys(t: *testing.T) {
+    t.equal_slice(export_unique(["id", "id", "", "id_2"]), ["id", "id_2", "column3", "id_2_2"])
+}
+
+fn test_distinct_names_count_columns_from_the_block(t: *testing.T) {
+    let stored = Stored { columns: ["a", "", ""], widths: [1, 1, 1], rows: [["1", "2", "3"]] }
+    let block = islands.SheetBlock { first_row: 0, end_row: 1, first_column: 1, end_column: 3 }
+    let path = export_saved(t, stored, block, ExportFormat.Json, "names.json")
+    defer file.remove_all(filepath.dir(path)) or {}
+    t.equal(export_text_of(t, path), "[\r\n  {{\"column1\": 2, \"column2\": 3}}\r\n]\r\n")
+}
+
+fn test_a_result_without_rows_is_an_empty_array(t: *testing.T) {
+    let stored = Stored { columns: ["a"], widths: [1], rows: [] }
+    let path = export_saved(t, stored, islands.sheet_whole(0, 1), ExportFormat.Json, "none.json")
+    defer file.remove_all(filepath.dir(path)) or {}
+    t.equal(export_text_of(t, path), "[]\r\n")
+}
+
+fn test_only_canonical_numbers_become_numbers(t: *testing.T) {
+    t.equal(export_number("-12.5") ?? "", "-12.5")
+    t.equal(export_number("0.25") ?? "", "0.25")
+    t.equal(export_number("10.50") ?? "", "10.5")
+    t.equal(export_number("100") ?? "", "100")
+    t.equal(export_number("-0") ?? "", "-0")
+    t.equal(export_number("123456789012345") ?? "", "123456789012345")
+    for sample in ["007", "1.", "1e5", "12345678901234567", "", "-", "1,000", "2026-10-28", "+1", "1.2.3", ".5", "0.1234567890123456"] {
+        t.is_none(export_number(sample))
+    }
+}
+
+const export_expected_sheet: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><dimension ref=\"A1:C4\"/><sheetViews><sheetView tabSelected=\"1\" workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/><selection pane=\"bottomLeft\"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight=\"15\"/><cols><col min=\"1\" max=\"1\" width=\"4.7109375\" customWidth=\"1\"/><col min=\"2\" max=\"2\" width=\"42.7109375\" customWidth=\"1\"/><col min=\"3\" max=\"3\" width=\"8.7109375\" customWidth=\"1\"/></cols><sheetData><row r=\"1\"><c r=\"A1\" s=\"1\" t=\"inlineStr\"><is><t>id</t></is></c><c r=\"B1\" s=\"1\" t=\"inlineStr\"><is><t>note</t></is></c><c r=\"C1\" s=\"1\" t=\"inlineStr\"><is><t>amount</t></is></c></row><row r=\"2\"><c r=\"A2\"><v>1</v></c><c r=\"B2\" t=\"inlineStr\"><is><t>plain</t></is></c><c r=\"C2\"><v>10.5</v></c></row><row r=\"3\"><c r=\"A3\"><v>2</v></c><c r=\"B3\" t=\"inlineStr\"><is><t>says \"hi\", twice_x000D_\nthen stops &amp; &lt;more&gt; _x005F_x0041_</t></is></c></row><row r=\"4\"><c r=\"A4\"><v>3</v></c><c r=\"C4\" t=\"inlineStr\"><is><t>007</t></is></c></row></sheetData><pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/></worksheet>"
+
+fn export_part(t: *testing.T, archive: zip.Archive, name: str) -> str {
+    str(archive.read_entry(name) catch { e => t.unexpected(e, bytes("")) })
+}
+
+fn test_excel_files_are_zip_archives_holding_the_sheet_a_spreadsheet_writer_would_write(t: *testing.T) {
+    var stored = export_fixture()
+    stored.rows[1][1] = "says \"hi\", twice\r\nthen stops & <more> _x0041_"
+    let path = export_saved(t, stored, islands.sheet_whole(3, 3), ExportFormat.Excel, "out.xlsx")
+    defer file.remove_all(filepath.dir(path)) or {}
+    let data = file.read_file(path) catch { e => t.unexpected(e, bytes("")) }
+    t.is_true(data.len > 2 && data[0] == 'P' && data[1] == 'K')
+    let archive = zip.open(data) catch {
+        e => {
+            t.fatal("the workbook is not a zip archive")
+            return
+        }
+    }
+    t.equal(archive.entries.len, 6)
+    t.equal(export_part(t, archive, "xl/worksheets/sheet1.xml"), export_expected_sheet)
+    t.contains(export_part(t, archive, "xl/workbook.xml"), "<sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/>")
+    t.contains(export_part(t, archive, "xl/styles.xml"), "<b/>")
+}
+
+fn test_excel_columns_are_named_like_a_spreadsheet(t: *testing.T) {
+    t.equal(xlsx_column_name(0), "A")
+    t.equal(xlsx_column_name(25), "Z")
+    t.equal(xlsx_column_name(26), "AA")
+    t.equal(xlsx_column_name(701), "ZZ")
+    t.equal(xlsx_column_name(702), "AAA")
+    t.equal(xlsx_column_name(16383), "XFD")
+}
+
+fn test_excel_widths_are_stored_in_256ths_of_a_character(t: *testing.T) {
+    t.equal(xlsx_width(4), "4.7109375")
+    t.equal(xlsx_width(12), "12.7109375")
+    t.equal(xlsx_width(60), "60.7109375")
+}
+
+fn test_excel_cell_text_escapes_control_characters_and_literal_escapes(t: *testing.T) {
+    let escaped = export_built(fn(mut out: builder.Builder) { export_sheet_text(mut out, "a{export_rune(1)}b_x000D_c_xZZZZ_d{export_rune(65534)}e\t\n") })
+    t.equal(escaped, "a_x0001_b_x005F_x000D_c_xZZZZ_d_xFFFE_e\t\n")
+}
+
+fn test_excel_keeps_the_space_at_either_end_of_a_string(t: *testing.T) {
+    let stored = Stored { columns: ["a"], widths: [1], rows: [[" x"], ["y\n"], ["z"], [""]] }
+    let path = export_saved(t, stored, islands.sheet_whole(4, 1), ExportFormat.Excel, "space.xlsx")
+    defer file.remove_all(filepath.dir(path)) or {}
+    let data = file.read_file(path) catch { e => t.unexpected(e, bytes("")) }
+    let archive = zip.open(data) catch {
+        e => {
+            t.fatal("the workbook is not a zip archive")
+            return
+        }
+    }
+    let sheet = export_part(t, archive, "xl/worksheets/sheet1.xml")
+    t.contains(sheet, "<c r=\"A2\" t=\"inlineStr\"><is><t xml:space=\"preserve\"> x</t></is></c>")
+    t.contains(sheet, "<c r=\"A3\" t=\"inlineStr\"><is><t xml:space=\"preserve\">y\n</t></is></c>")
+    t.contains(sheet, "<c r=\"A4\" t=\"inlineStr\"><is><t>z</t></is></c>")
+    t.is_false(text.contains(sheet, "r=\"A5\""))
+}
+
+fn test_excel_cuts_a_string_at_32767_characters(t: *testing.T) {
+    let long = text.repeat("é", 40000)
+    let stored = Stored { columns: ["a"], widths: [1], rows: [[long]] }
+    let path = export_saved(t, stored, islands.sheet_whole(1, 1), ExportFormat.Excel, "long.xlsx")
+    defer file.remove_all(filepath.dir(path)) or {}
+    let data = file.read_file(path) catch { e => t.unexpected(e, bytes("")) }
+    let archive = zip.open(data) catch {
+        e => {
+            t.fatal("the workbook is not a zip archive")
+            return
+        }
+    }
+    let sheet = export_part(t, archive, "xl/worksheets/sheet1.xml")
+    t.is_true(text.contains(sheet, "<t>{text.repeat("é", 32767)}</t>"))
+    t.is_false(text.contains(sheet, text.repeat("é", 32768)))
+}
+
+fn test_excel_refuses_more_rows_than_it_holds_and_leaves_an_existing_file_alone(t: *testing.T) {
+    let top = export_scratch(t)
+    defer file.remove_all(top) or {}
+    let path = filepath.join([top, "big.xlsx"])
+    file.write_text(path, "kept") catch { e => t.fatal(app.describe_io(e)) }
+    let source = islands.SheetSource {
+        columns: ["a"]
+        widths: [1]
+        numeric: [false]
+        total: 1048576
+        read: fn(first: i64, end: i64, first_column: i64, end_column: i64) -> islands.SheetPage { islands.SheetPage { first, first_column, rows: [] } }
+    }
+    let outcome = export_save(source, islands.sheet_whole(1048576, 1), ExportFormat.Excel, path)
+    t.equal(outcome.failure ?? "", "Excel holds 1048575 rows below the header and this has 1048576; export to CSV instead.")
+    t.equal(export_text_of(t, path), "kept")
+}
+
+fn test_a_failed_export_removes_the_file(t: *testing.T) {
+    let top = export_scratch(t)
+    defer file.remove_all(top) or {}
+    for format in export_formats() {
+        let path = filepath.join([top, "failed.{export_extension(format)}"])
+        var stored = export_fixture()
+        stored.failing = true
+        let outcome = export_save(export_stored_source(stored), islands.sheet_whole(3, 3), format, path)
+        t.equal(outcome.failure ?? "", "the rows could not be read back")
+        t.is_false(file.exists(path))
+    }
+}
+
+fn test_an_unwritable_path_is_reported_with_the_path(t: *testing.T) {
+    let top = export_scratch(t)
+    defer file.remove_all(top) or {}
+    let path = filepath.join([top, "missing", "out.csv"])
+    let outcome = export_save(export_stored_source(export_fixture()), islands.sheet_whole(3, 3), ExportFormat.Csv, path)
+    t.is_true(text.starts_with(outcome.failure ?? "", "{path} could not be written: "))
+}
+
+fn export_counting_source(rows: i64, columns: i64) -> islands.SheetSource {
+    var names: str[] = []
+    var widths: i64[] = []
+    var numeric: bool[] = []
+    for column in 0..columns {
+        names.push("c{column}")
+        widths.push(8)
+        numeric.push(false)
+    }
+    islands.SheetSource {
+        columns: names
+        widths
+        numeric
+        total: rows
+        read: fn(first: i64, end: i64, first_column: i64, end_column: i64) -> islands.SheetPage {
+            var page: str?[][] = []
+            for row in first..end {
+                var cells: str?[] = []
+                for column in first_column..end_column {
+                    if (row + column) % 7 == 0 {
+                        cells.push(none)
+                    } else {
+                        cells.push("{row}-{column}")
+                    }
+                }
+                page.push(cells)
+            }
+            islands.SheetPage { first, first_column, rows: page }
+        }
+    }
+}
+
+fn test_a_large_result_streams_to_every_format(t: *testing.T) {
+    let top = export_scratch(t)
+    defer file.remove_all(top) or {}
+    let source = export_counting_source(60000, 6)
+    for format in export_formats() {
+        let path = filepath.join([top, "large.{export_extension(format)}"])
+        let outcome = export_save(source, islands.sheet_whole(60000, 6), format, path)
+        t.is_none(outcome.failure)
+        t.equal(outcome.rows, 60000)
+        let data = file.read_file(path) catch { e => t.unexpected(e, bytes("")) }
+        t.is_true(data.len > 600000)
+    }
+}
