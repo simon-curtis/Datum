@@ -1,0 +1,128 @@
+import app
+import diff
+import islands = std/ui/islands
+import std/ui
+import std/ui/geometry
+
+pub const changes_whitespace_anchor: str = "changes-whitespace"
+const changes_whitespace_menu_id: str = "changes-whitespace-menu"
+
+struct WhitespaceLevel {
+    stored: str
+    level: diff.Whitespace
+    label: str
+}
+
+fn changes_whitespace_levels() -> WhitespaceLevel[] {
+    [
+        WhitespaceLevel { stored: "shown", level: diff.Whitespace.Shown, label: "Show all whitespace" }
+        WhitespaceLevel { stored: "end", level: diff.Whitespace.EndIgnored, label: "Ignore whitespace at line end" }
+        WhitespaceLevel { stored: "changes", level: diff.Whitespace.ChangesIgnored, label: "Ignore whitespace changes" }
+        WhitespaceLevel { stored: "all", level: diff.Whitespace.AllIgnored, label: "Ignore all whitespace" }
+    ]
+}
+
+fn changes_whitespace_level(appearance: app.Appearance) -> WhitespaceLevel {
+    let levels = changes_whitespace_levels()
+    for level in levels {
+        if level.stored == appearance.changes_whitespace {
+            return level
+        }
+    }
+    levels[0]
+}
+
+/// The whitespace the Changes tab's comparisons see, as last chosen.
+pub fn changes_whitespace_of(appearance: app.Appearance) -> diff.Whitespace {
+    changes_whitespace_level(appearance).level
+}
+
+fn changes_realigning(tabs: Tabs) -> Tabs {
+    var held = tabs.changes.open ?? return tabs
+    var next = tabs
+    next.changes.serial += 1
+    held.serial = next.changes.serial
+    held.opened = []
+    held.current = none
+    next.changes.open = some(held)
+    next
+}
+
+fn changes_realign_job(post: ui.Handle, state: ui.Signal[Shell], serial: i64, found: ChangesDiff, whitespace: diff.Whitespace) {
+    let load = ChangesLoad.Ready(changes_realigned(found, whitespace))
+    ui.post(post, fn() {
+        ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, changes_settled(shell.tabs, serial, load)) })
+    })
+}
+
+/// Compares the Changes tab's sides again under the whitespace now chosen, off the interface thread, from the lines it holds once they are read.
+pub fn changes_whitespace_applied(state: ui.Signal[Shell]) {
+    ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, changes_realigning(shell.tabs)) })
+    let shell = ui.get(state)
+    let held = shell.tabs.changes.open ?? return
+    let post = shell.host.post ?? return
+    let whitespace = changes_whitespace_of(shell.appearance)
+    match held.load {
+        Ready(found) => {
+            spawn changes_realign_job(post, state, held.serial, found, whitespace)
+        }
+        _ => {
+            spawn changes_job(post, state, held, whitespace)
+        }
+    }
+}
+
+fn changes_whitespace_chosen(state: ui.Signal[Shell], stored: str) -> fn() {
+    let saved = settings_appearance_changed(state, fn(appearance: app.Appearance) -> app.Appearance {
+        var next = appearance
+        next.changes_whitespace = stored
+        next
+    })
+    fn() {
+        saved()
+        changes_whitespace_applied(state)
+    }
+}
+
+fn changes_whitespace_items(state: ui.Signal[Shell], appearance: app.Appearance) -> islands.MenuItem[] {
+    let chosen = changes_whitespace_level(appearance).stored
+    var items: islands.MenuItem[] = []
+    for level in changes_whitespace_levels() {
+        let otherwise = if level.level == diff.Whitespace.Shown { "eye" } else { "eye-off" }
+        items.push(islands.plain(level.label, if level.stored == chosen { "check" } else { otherwise }, changes_whitespace_chosen(state, level.stored)))
+    }
+    items
+}
+
+pub fn changes_whitespace_menu_prepared(cx: ui.Context, state: ui.Signal[Shell]) {
+    let menu = islands.open_menu_below(cx, changes_whitespace_menu_id, changes_whitespace_anchor)
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var next = shell
+        next.changes_whitespace_menu = some(menu)
+        next
+    })
+}
+
+fn changes_whitespace_pressed(state: ui.Signal[Shell]) -> fn() {
+    fn() {
+        let menu = ui.get(state).changes_whitespace_menu ?? return
+        if islands.menu_is_open(menu) {
+            islands.dismiss_menu(menu)
+            return
+        }
+        islands.show_menu(menu, geometry.Point {})
+    }
+}
+
+pub fn changes_whitespace_menu_view(state: ui.Signal[Shell], shell: Shell, look: islands.Theme) -> ui.Element {
+    let menu = shell.changes_whitespace_menu ?? return ui.div().absolute()
+    islands.menu_element(look, menu, changes_whitespace_items(state, shell.appearance))
+}
+
+/// The Changes toolbar's button that opens the whitespace levels, its tooltip naming the one chosen.
+pub fn changes_whitespace_button(state: ui.Signal[Shell], look: islands.Theme) -> ui.Element {
+    let level = changes_whitespace_level(ui.get(state).appearance)
+    let glyph = if level.level == diff.Whitespace.Shown { "eye" } else { "eye-off" }
+    let button = islands.tool_button(look, changes_whitespace_anchor, glyph, look.muted, "Whitespace", changes_whitespace_pressed(state))
+    islands.tooltip(look, button.child(islands.small_icon_in("chevron-down", look.faint)), level.label)
+}

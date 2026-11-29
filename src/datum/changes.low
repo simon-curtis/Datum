@@ -11,6 +11,8 @@ import std/ui
 const changes_title_place: i64 = 32
 const changes_loading_summary: str = "Comparing…"
 const changes_identical_summary: str = "The files are identical"
+const changes_whitespace_summary: str = "Only whitespace differs"
+const changes_endings_summary: str = "Only line endings differ"
 const changes_staged_note: str = "Index"
 const changes_head_note: str = "HEAD"
 const changes_working_note: str = "Working tree"
@@ -73,6 +75,10 @@ pub struct ChangesDiff {
     pub rows: ChangeRow[]
     pub hunks: i64[]
     pub folds: ChangesSpan[] = []
+    pub whitespace_only: bool = false
+    pub endings_only: bool = false
+    pub left_text: str = ""
+    pub right_text: str = ""
 }
 
 pub enum ChangesLoad {
@@ -203,9 +209,9 @@ fn changes_hunk_rows(hunk: diff.Hunk) -> ChangeRow[] {
     rows
 }
 
-/// Lines the two sides up into rows: lines both sides share, lines changed in place, and lines only one side has.
-pub fn changes_align(left: str[], right: str[]) -> ChangeRow[] {
-    let tokens = diff.input(left, right)
+/// Lines the two sides up into rows: lines both sides share, lines changed in place, and lines only one side has, two lines matching when they differ only in the whitespace `whitespace` ignores.
+pub fn changes_align(left: str[], right: str[], whitespace: diff.Whitespace) -> ChangeRow[] {
+    let tokens = diff.input(diff.keys(left, whitespace), diff.keys(right, whitespace))
     let found = diff.compute(diff.Algorithm.Histogram, tokens, some(diff.Text { before: left, after: right }))
     var rows: ChangeRow[] = []
     var before = 0
@@ -261,11 +267,36 @@ fn changes_states(lines: str[], dialect: sql.Dialect) -> sql.State[] {
 }
 
 /// Aligns two texts line by line and lexes each line for its colours.
-pub fn changes_diffed(left: str, right: str, dialect: sql.Dialect) -> ChangesDiff {
+pub fn changes_diffed(left: str, right: str, dialect: sql.Dialect, whitespace: diff.Whitespace) -> ChangesDiff {
     let left_lines = text.lines(left)
     let right_lines = text.lines(right)
-    let rows = changes_align(left_lines, right_lines)
-    ChangesDiff { left: left_lines, right: right_lines, left_starts: changes_states(left_lines, dialect), right_starts: changes_states(right_lines, dialect), rows, hunks: changes_hunks(rows), folds: changes_folds(rows) }
+    changes_realigned(ChangesDiff { left: left_lines, right: right_lines, left_starts: changes_states(left_lines, dialect), right_starts: changes_states(right_lines, dialect), rows: [], hunks: [], left_text: left, right_text: right }, whitespace)
+}
+
+fn changes_rows_read_alike(found: ChangesDiff, rows: ChangeRow[]) -> bool {
+    for row in rows {
+        match row.kind {
+            Same => {}
+            Changed => {
+                if found.left[row.left ?? 0] != found.right[row.right ?? 0] {
+                    return false
+                }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+/// `found`'s lines aligned again under `whitespace`.
+pub fn changes_realigned(found: ChangesDiff, whitespace: diff.Whitespace) -> ChangesDiff {
+    var next = found
+    next.rows = changes_align(diff.lines(found.left_text), diff.lines(found.right_text), whitespace)
+    next.hunks = changes_hunks(next.rows)
+    next.folds = changes_folds(next.rows)
+    next.whitespace_only = next.hunks.len == 0 && found.left_text != found.right_text
+    next.endings_only = next.hunks.len > 0 && changes_rows_read_alike(found, next.rows)
+    next
 }
 
 fn changes_run_fold(start: i64, stop: i64, total: i64) -> ChangesSpan? {
@@ -428,7 +459,7 @@ fn changes_read(source: ChangeSource) -> ChangesRead {
 }
 
 /// Reads both sides and lines them up, or names the side that could not be read.
-pub fn changes_loaded(left: ChangeSource, right: ChangeSource, dialect: sql.Dialect) -> ChangesLoad {
+pub fn changes_loaded(left: ChangeSource, right: ChangeSource, dialect: sql.Dialect, whitespace: diff.Whitespace) -> ChangesLoad {
     let before = changes_read(left)
     match before.problem {
         some(reason) => return ChangesLoad.Failed(reason)
@@ -437,7 +468,7 @@ pub fn changes_loaded(left: ChangeSource, right: ChangeSource, dialect: sql.Dial
     let after = changes_read(right)
     match after.problem {
         some(reason) => ChangesLoad.Failed(reason)
-        none => ChangesLoad.Ready(changes_diffed(before.body, after.body, dialect))
+        none => ChangesLoad.Ready(changes_diffed(before.body, after.body, dialect, whitespace))
     }
 }
 
@@ -452,7 +483,10 @@ pub fn changes_summary(load: ChangesLoad) -> str {
         Failed(problem) => problem
         Ready(found) => {
             if found.hunks.len == 0 {
-                return changes_identical_summary
+                return if found.whitespace_only { changes_whitespace_summary } else { changes_identical_summary }
+            }
+            if found.endings_only {
+                return changes_endings_summary
             }
             let noun = if found.hunks.len == 1 { "change" } else { "changes" }
             let changed = changes_lines_text(changes_count(found.rows, ChangeKind.Changed))
@@ -531,8 +565,8 @@ pub fn changes_dialect(tabs: Tabs) -> sql.Dialect {
     tab_dialect(tabs.items[tabs.active])
 }
 
-fn changes_job(post: ui.Handle, state: ui.Signal[Shell], held: ChangesState) {
-    let load = changes_loaded(held.left.source, held.right.source, held.dialect)
+fn changes_job(post: ui.Handle, state: ui.Signal[Shell], held: ChangesState, whitespace: diff.Whitespace) {
+    let load = changes_loaded(held.left.source, held.right.source, held.dialect, whitespace)
     ui.post(post, fn() {
         ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, changes_settled(shell.tabs, held.serial, load)) })
     })
@@ -543,7 +577,7 @@ pub fn changes_show(state: ui.Signal[Shell], left: ChangeSide, right: ChangeSide
     ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, changes_shown(shell.tabs, left, right, changes_dialect(shell.tabs))) })
     let held = ui.get(state).tabs.changes.open ?? return
     let post = ui.get(state).host.post ?? return
-    spawn changes_job(post, state, held)
+    spawn changes_job(post, state, held, changes_whitespace_of(ui.get(state).appearance))
 }
 
 /// Opens the Changes tab on the versions of `change` that its area compares.

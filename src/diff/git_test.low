@@ -253,6 +253,83 @@ fn test_hunks_match_git_on_edge_cases(t: *testing.T) {
     }
 }
 
+fn ignoring(w: Whitespace) -> str {
+    match w {
+        Shown => ""
+        EndIgnored => "--ignore-space-at-eol"
+        ChangesIgnored => "--ignore-space-change"
+        AllIgnored => "--ignore-all-space"
+    }
+}
+
+fn whitespace_args(w: Whitespace) -> str[] {
+    if w == Whitespace.Shown {
+        return ["--no-index"]
+    }
+    ["--no-index", ignoring(w)]
+}
+
+fn whitespace_cases() -> Case[] {
+    [
+        Case { name: "trailing whitespace added", before: "SELECT 1\nFROM dbo.Orders\n", after: "SELECT 1   \nFROM dbo.Orders\t\n" },
+        Case { name: "line endings changed", before: "a\r\nb\r\nc\r\n", after: "a\nb\r\nc\n" },
+        Case { name: "final newline added", before: "a\nb", after: "a\nb\n" },
+        Case { name: "final newline removed", before: "SELECT 1\r\nGO\r\n", after: "SELECT 1\r\nGO" },
+        Case { name: "line endings changed to CRLF", before: "SELECT 1\nFROM dbo.Orders\nGO\n", after: "SELECT 1\r\nFROM dbo.Orders\r\nGO\r\n" },
+        Case { name: "carriage return without a newline", before: "a\rb\nc\n", after: "a\nb\nc\n" },
+        Case { name: "indentation changed", before: "BEGIN\n    SELECT 1\nEND\n", after: "BEGIN\n\tSELECT 1\nEND\n" },
+        Case { name: "indentation added", before: "BEGIN\nSELECT 1\nEND\n", after: "BEGIN\n    SELECT 1\nEND\n" },
+        Case { name: "spaces inside a line", before: "SELECT a,b\nSELECT  c\n", after: "SELECT a, b\nSELECT c\n" },
+        Case { name: "blank line holds spaces", before: "a\n   \nb\n", after: "a\n\nb\n" },
+        Case { name: "vertical tab and form feed", before: "a\x0b b\nc\n", after: "a b\x0c\nc\n" },
+        Case {
+            name: "real changes among whitespace changes",
+            before: "IF 1 = 1\nBEGIN\n    SELECT 1\n    SELECT 2\nEND\nGO\n",
+            after: "IF 1 = 1\nBEGIN\n\tSELECT 1  \n    SELECT 3\n  SELECT  2\nEND \nGO\n",
+        },
+        Case { name: "block reindented", before: text.repeat("BEGIN\n    SELECT 1\nEND\n\n", 5), after: text.repeat("BEGIN\n        SELECT 1\nEND\n\n", 5) },
+    ]
+}
+
+fn spaced_between(algorithm: Algorithm, before: str, after: str, w: Whitespace) -> Diff {
+    let before_lines = lines(before)
+    let after_lines = lines(after)
+    compute(algorithm, input(keys(before_lines, w), keys(after_lines, w)), some(Text { before: before_lines, after: after_lines }))
+}
+
+fn compare_whitespace(t: *testing.T) ! io.Error {
+    let folder = file.temp_dir("datum-diff")?
+    defer file.remove_all(folder) or {}
+    let g = scratch_git(folder)?
+    let old_path = filepath.join([folder, "old"])
+    let new_path = filepath.join([folder, "new"])
+    var cases = whitespace_cases()
+    for c in edge_cases() {
+        cases.push(c)
+    }
+    var failures: str[] = []
+    for c in cases {
+        file.write_text(old_path, c.before)?
+        file.write_text(new_path, c.after)?
+        for w in [Whitespace.Shown, Whitespace.EndIgnored, Whitespace.ChangesIgnored, Whitespace.AllIgnored] {
+            for algorithm in algorithms() {
+                let expected = git_changes(g, whitespace_args(w), algorithm, [old_path, new_path])?
+                let ours = changes_of(spaced_between(algorithm, c.before, c.after, w))
+                if !same(ours, expected) {
+                    failures.push("{c.name} ({ignoring(w)}, {flag(algorithm)}): {difference(ours, expected)}")
+                }
+            }
+        }
+    }
+    t.error_if(failures.len > 0, text.join(failures, "\n"))
+}
+
+fn test_hunks_match_git_ignoring_whitespace(t: *testing.T) {
+    compare_whitespace(t) catch {
+        e => t.fatal("io: {e}")
+    }
+}
+
 fn changed_pairs(g: Git, wanted: i64) -> str[][] ! io.Error {
     let log = git_output(g, ["log", "--no-merges", "--diff-filter=M", "--no-renames", "--raw", "--no-abbrev", "--format=tformat:@", "--max-count={wanted}"], "")?
     var pairs: str[][] = []
