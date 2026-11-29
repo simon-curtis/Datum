@@ -1,0 +1,212 @@
+import islands = std/ui/islands
+import std/file
+import std/filepath
+import std/os
+import std/testing
+import std/text
+import std/time
+import std/time/duration
+import std/ui
+import std/ui/platform
+
+fn files_drag(r: FilesRig, from: i64, to: i64, control: bool) {
+    files_frame(r)
+    let x: f32 = 150.0
+    let from_y = files_row_y(from)
+    let to_y = files_row_y(to)
+    ui.dispatch(r.cx, platform.Event.PointerMoved(x, from_y))
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Left, x, y: from_y }))
+    ui.dispatch(r.cx, platform.Event.PointerMoved(x + 5.0, from_y))
+    files_frame(r)
+    ui.dispatch(r.cx, platform.Event.PointerMoved(x, to_y))
+    files_frame(r)
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Left, x, y: to_y, modifiers: platform.Modifiers { control } }))
+    files_frame(r)
+}
+
+fn files_drag_await_selected(t: *testing.T, r: FilesRig, path: str) {
+    for _ in 0..1000 {
+        files_frame(r)
+        let tree = ui.get(r.state).files.tree
+        if (tree.selected ?? "") == path && !files_reading(tree) {
+            return
+        }
+        time.sleep_for(duration.milliseconds(5))
+    }
+    let tree = ui.get(r.state).files.tree
+    let selected = tree.selected ?? "nothing"
+    let status = tree.status ?? "none"
+    let rows = text.join(files_texts(tree), "|")
+    t.fatal("{path} was not selected; selected {selected}, status {status}, rows {rows}")
+}
+
+fn test_dragging_a_file_onto_a_folder_moves_it_there_and_its_tab_follows(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    files_click(r, 150.0, files_row_y(3))
+    files_await_tabs(t, r, 1)
+    files_drag(r, 3, 0, false)
+    let moved = files_at(files_at(top, "Apple"), "beta.txt")
+    files_drag_await_selected(t, r, moved)
+    t.is_true(file.is_file(moved))
+    t.is_false(file.exists(files_at(top, "beta.txt")))
+    t.equal_slice(files_texts_of(r), ["0 Apple/*", "1 beta.txt", "0 zeta/", "0 Alpha.SQL", "0 readme.md"])
+    t.equal_slice(files_tab_paths(r), [moved])
+}
+
+fn test_holding_ctrl_at_the_drop_copies_and_leaves_the_original(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    files_drag(r, 2, 1, true)
+    let copy = files_at(files_at(top, "zeta"), "Alpha.SQL")
+    files_drag_await_selected(t, r, copy)
+    t.equal(files_edit_content(t, copy), "-- Alpha.SQL")
+    t.is_true(file.is_file(files_at(top, "Alpha.SQL")))
+    t.equal_slice(files_texts_of(r)[0..6], ["0 Apple/", "0 zeta/*", "1 deep/", "1 Alpha.SQL", "1 inner.sql", "0 Alpha.SQL"])
+}
+
+fn test_dragging_a_folder_moves_its_contents_and_keeps_it_open(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    files_click(r, 150.0, files_row_y(1))
+    files_settle(t, r)
+    files_drag(r, 1, 0, false)
+    let moved = files_at(files_at(top, "Apple"), "zeta")
+    files_drag_await_selected(t, r, moved)
+    t.is_true(file.is_file(files_at(moved, "inner.sql")))
+    t.is_false(file.exists(files_at(top, "zeta")))
+    t.equal_slice(files_texts_of(r)[0..5], ["0 Apple/*", "1 zeta/*", "2 deep/", "2 inner.sql", "0 Alpha.SQL"])
+}
+
+fn test_a_drop_on_a_file_row_lands_in_that_files_folder(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    files_click(r, 150.0, files_row_y(1))
+    files_settle(t, r)
+    files_drag(r, 5, 3, false)
+    let moved = files_at(files_at(top, "zeta"), "beta.txt")
+    files_drag_await_selected(t, r, moved)
+    t.is_true(file.is_file(moved))
+}
+
+fn test_a_folder_dropped_into_its_own_subfolder_is_refused_and_nothing_moves(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    files_click(r, 150.0, files_row_y(1))
+    files_settle(t, r)
+    files_drag(r, 1, 2, false)
+    t.equal(files_edit_status(r), "zeta cannot be moved into itself.")
+    t.is_true(file.is_dir(files_at(files_at(top, "zeta"), "deep")))
+    t.equal(files_edit_count(t, files_at(files_at(top, "zeta"), "deep")), 0)
+}
+
+fn test_a_name_already_in_the_target_folder_is_refused(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    files_put(t, files_at(files_at(top, "Apple"), "beta.txt"), "kept")
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    files_drag(r, 3, 0, false)
+    t.equal(files_edit_status(r), "beta.txt already exists in Apple.")
+    t.equal(files_edit_content(t, files_at(files_at(top, "Apple"), "beta.txt")), "kept")
+    t.is_true(file.is_file(files_at(top, "beta.txt")))
+}
+
+fn test_a_move_into_the_folder_it_is_in_does_nothing(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    let before = files_edit_count(t, top)
+    files_drag(r, 3, 4, false)
+    files_settle(t, r)
+    t.equal(files_edit_status(r), "")
+    t.equal(files_edit_count(t, top), before)
+    t.is_true(file.is_file(files_at(top, "beta.txt")))
+}
+
+fn test_a_copy_into_the_folder_it_is_in_takes_the_duplicate_name(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    files_drag(r, 3, 4, true)
+    let copy = files_at(top, "beta copy.txt")
+    files_drag_await_selected(t, r, copy)
+    t.equal(files_edit_content(t, copy), "-- beta.txt")
+}
+
+fn test_a_file_moves_into_another_workspace_root_but_a_root_does_not_drag(t: *testing.T) {
+    let top = files_scratch(t)
+    defer file.remove_all(top) or {}
+    files_folder(t, files_at(top, "Orders"))
+    files_folder(t, files_at(top, "Billing"))
+    files_put(t, files_at(files_at(top, "Orders"), "a.sql"), "select 1")
+    let location = files_at(top, "shop.code-workspace")
+    files_put(t, location, "{{\"folders\": [{{\"path\": \"Orders\"}}, {{\"path\": \"Billing\"}}]}}")
+    let r = files_edit_rig(["datum", location])
+    files_settle(t, r)
+    t.equal_slice(files_texts_of(r), ["0 root Orders*", "1 a.sql", "0 root Billing*", "1 note Empty"])
+    files_drag(r, 1, 2, false)
+    let moved = files_at(files_at(top, "Billing"), "a.sql")
+    files_drag_await_selected(t, r, moved)
+    t.equal_slice(files_texts_of(r), ["0 root Orders*", "1 note Empty", "0 root Billing*", "1 a.sql"])
+    files_drag(r, 2, 0, false)
+    files_settle(t, r)
+    t.is_true(file.is_dir(files_at(top, "Billing")))
+    t.equal(files_edit_status(r), "")
+}
+
+fn files_drag_other_drive(t: *testing.T) -> str {
+    let here = os.getcwd() catch { e => t.unexpected(e, "") }
+    let folder = filepath.join([here, "datum-drag-target"])
+    files_folder(t, folder)
+    folder
+}
+
+fn test_a_move_to_a_folder_on_another_drive_copies_then_removes_the_original(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let other = files_drag_other_drive(t)
+    defer file.remove_all(other) or {}
+    let path = filepath.join([top, "shop.code-workspace"])
+    files_put(t, path, "{{\"folders\": [{{\"path\": \".\"}}, {{\"path\": \"{text.replace(other, "\\", "/")}\"}}]}}")
+    let r = files_edit_rig(["datum", path])
+    files_settle(t, r)
+    let rows = files_texts_of(r)
+    let target = rows.len - 2
+    files_drag(r, 2, target, false)
+    let moved = files_at(other, "zeta")
+    files_drag_await_selected(t, r, moved)
+    t.equal(files_edit_content(t, files_at(moved, "inner.sql")), "select 1")
+    t.is_false(file.exists(files_at(top, "zeta")))
+}
+
+fn test_a_folder_row_is_lit_while_an_entry_is_dragged_over_it(t: *testing.T) {
+    let top = files_sample(t)
+    defer file.remove_all(top) or {}
+    let look = islands.default_theme()
+    let r = files_edit_rig(["datum", top])
+    files_settle(t, r)
+    let resting = files_count_with(files_frame(r), look.accent_soft)
+    let x: f32 = 150.0
+    ui.dispatch(r.cx, platform.Event.PointerMoved(x, files_row_y(3)))
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Left, x, y: files_row_y(3) }))
+    ui.dispatch(r.cx, platform.Event.PointerMoved(x + 5.0, files_row_y(3)))
+    files_frame(r)
+    ui.dispatch(r.cx, platform.Event.PointerMoved(x, files_row_y(0)))
+    t.is_true(files_count_with(files_frame(r), look.accent_soft) > resting)
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Left, x, y: files_row_y(0) }))
+    files_drag_await_selected(t, r, files_at(files_at(top, "Apple"), "beta.txt"))
+    t.equal(files_count_with(files_frame(r), look.accent_soft), resting)
+}

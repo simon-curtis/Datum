@@ -2,6 +2,7 @@ import app
 import islands = std/ui/islands
 import std/file
 import std/filepath
+import std/text
 import std/ui
 
 pub const files_name_dialog_id: str = "files-name-dialog"
@@ -102,7 +103,7 @@ fn files_copied(state: ui.Signal[Shell], target: str) -> fn(str?) {
     fn(failure: str?) {
         match failure {
             some(message) => files_report(state, message)
-            none => files_apply(state, fn(tree: FilesTree) -> FilesTree { files_placed(tree, target) })
+            none => files_apply(state, fn(tree: FilesTree) -> FilesTree { files_created(tree, filepath.dir(target), target) })
         }
     }
 }
@@ -144,8 +145,12 @@ pub fn files_path_renamed(state: ui.Signal[Shell], path: str, name: str) -> str?
         }
     }
     files_apply(state, fn(tree: FilesTree) -> FilesTree { files_renamed_where_shown(tree, path, target) })
-    ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, files_retargeted(shell.tabs, path, target)) })
+    files_tabs_followed(state, path, target)
     none
+}
+
+fn files_tabs_followed(state: ui.Signal[Shell], old: str, new: str) {
+    ui.update(state, fn(shell: Shell) -> Shell { with_tabs(shell, files_retargeted(shell.tabs, old, new)) })
 }
 
 /// The menu action that asks for a new name for `entry` and renames it, taking the tabs that show it along.
@@ -184,5 +189,54 @@ pub fn files_delete(state: ui.Signal[Shell], entry: FileEntry) -> fn() {
         let confirmed = fn() { files_recycle(state, entry) }
         let dismissed = fn() {}
         islands.open_confirm_dialog(shown.cx, look, files_delete_dialog_id, "Delete {entry.name}?", detail, "Delete", confirmed, dismissed)
+    }
+}
+
+fn files_relocate(entry: FileEntry, target: str) -> str? {
+    if text.equal_fold(filepath.volume(entry.path), filepath.volume(target)) {
+        file.rename(entry.path, target) catch {
+            error => return "{entry.path} cannot be moved: {app.describe_io(error)}"
+        }
+        return none
+    }
+    let failure = files_copy(entry, target)
+    if failure != none {
+        file.remove_all(target) or {}
+        return failure
+    }
+    file.remove_all(entry.path) catch {
+        error => return "{entry.path} was copied to {target} but cannot be removed: {app.describe_io(error)}"
+    }
+    none
+}
+
+fn files_relocated(state: ui.Signal[Shell], entry: FileEntry, target: str) -> fn(str?) {
+    fn(failure: str?) {
+        match failure {
+            some(message) => {
+                files_report(state, message)
+                files_apply(state, fn(tree: FilesTree) -> FilesTree { files_reloaded(files_reloaded(tree, filepath.dir(entry.path)), filepath.dir(target)) })
+            }
+            none => {
+                files_apply(state, fn(tree: FilesTree) -> FilesTree { files_moved(tree, entry.path, target) })
+                files_tabs_followed(state, entry.path, target)
+            }
+        }
+    }
+}
+
+/// Moves the entry at `path` into `folder`, or copies it there when `copying`, refusing in the panel what cannot be placed.
+pub fn files_drop_into(state: ui.Signal[Shell], path: str, folder: str, copying: bool) {
+    let entry = files_entry_known(ui.get(state).files.tree, path) ?? return
+    match files_placement(entry, folder, copying) {
+        Stays => {}
+        Refused(message) => files_report(state, message)
+        At(target) => {
+            if copying {
+                files_offloaded(state, fn() -> str? { files_copy(entry, target) }, files_copied(state, target))
+                return
+            }
+            files_offloaded(state, fn() -> str? { files_relocate(entry, target) }, files_relocated(state, entry, target))
+        }
     }
 }
