@@ -404,3 +404,148 @@ fn test_a_failed_commit_keeps_the_message_and_shows_the_failure(t: *testing.T) {
     t.equal_slice(scm_panel_state(r).message, ["Will fail"])
     t.equal(msg_count(t, fixture.folder), "1")
 }
+
+fn msg_amend_state(message: str, changes: git.Change[], branch: git.Branch) -> ScmState {
+    var scm = scm_with([ScmTracked { repository: git.Repository { root: "C:/work/repo" }, load: ScmLoad.Ready(git.Snapshot { branch, changes }) }])
+    scm.message = [message]
+    scm_amend_toggled(scm)
+}
+
+fn msg_committed_branch() -> git.Branch {
+    git.Branch { head: some("main"), commit: some("abc1234") }
+}
+
+fn test_amend_is_offered_only_once_the_target_has_a_commit(t: *testing.T) {
+    var unborn = msg_state("m", [])
+    t.is_false(scm_amend_offered(unborn))
+    unborn = scm_amend_toggled(unborn)
+    t.is_false(scm_amending(unborn))
+    let born = msg_amend_state("m", [], msg_committed_branch())
+    t.is_true(scm_amend_offered(born))
+    t.is_true(scm_amending(born))
+    t.is_false(scm_amending(scm_amend_toggled(born)))
+}
+
+fn test_amending_needs_no_changes_and_names_itself_on_the_button_and_hint(t: *testing.T) {
+    let scm = msg_amend_state("Reworded", [], msg_committed_branch())
+    t.is_true(scm_commit_ready(scm))
+    t.equal(scm_commit_label(scm), "Amend")
+    t.equal(scm_message_hint(scm), "Empty keeps the last message")
+    let plan = scm_commit_plan(scm)
+    t.is_none(plan.failure)
+    t.is_none(plan.confirmation)
+    t.is_true(plan.amend)
+    t.is_false(plan.everything)
+    t.equal(plan.message, "Reworded")
+}
+
+fn test_amending_with_an_empty_message_folds_in_what_is_staged_or_asks_to_stage_everything(t: *testing.T) {
+    let staged = scm_change(git.Area.Staged, git.Status.Added, "a.sql")
+    let folded = scm_commit_plan(msg_amend_state("  ", [staged], msg_committed_branch()))
+    t.is_none(folded.failure)
+    t.is_none(folded.confirmation)
+    t.equal(folded.message, "")
+    let unstaged = scm_change(git.Area.Changes, git.Status.Modified, "a.sql")
+    let asked = scm_commit_plan(msg_amend_state("", [unstaged], msg_committed_branch()))
+    t.is_true(asked.everything)
+    let confirmation = asked.confirmation ?? ScmConfirmation { title: "", detail: "", verb: "" }
+    t.equal(confirmation.title, "Stage every change and amend?")
+    t.equal(confirmation.detail, "Nothing is staged in repo. Stage all 1 change and fold them into the last commit?")
+    t.equal(confirmation.verb, "Stage and amend")
+    t.equal(scm_commit_plan(msg_amend_state("", [], msg_committed_branch())).failure ?? "", "Stage a change or type a new message to amend with.")
+    let merge = scm_change(git.Area.Merge, git.Status.Modified, "a.sql")
+    t.equal(scm_commit_plan(msg_amend_state("m", [merge], msg_committed_branch())).failure ?? "", "Resolve the merge changes and stage them before amending.")
+}
+
+fn test_amending_a_commit_already_on_the_upstream_asks_first(t: *testing.T) {
+    var branch = msg_committed_branch()
+    branch.upstream = some("origin/main")
+    t.is_none(scm_commit_plan(msg_amend_state("m", [], branch)).confirmation)
+    branch.compared = true
+    let plan = scm_commit_plan(msg_amend_state("m", [], branch))
+    t.is_false(plan.everything)
+    let confirmation = plan.confirmation ?? ScmConfirmation { title: "", detail: "", verb: "" }
+    t.equal(confirmation.title, "Amend a pushed commit?")
+    t.equal(confirmation.detail, "The last commit is already on origin/main. Amending it leaves the branch diverged from origin/main, so a plain push is refused.")
+    t.equal(confirmation.verb, "Amend")
+    branch.ahead = 1
+    t.is_none(scm_commit_plan(msg_amend_state("m", [], branch)).confirmation)
+}
+
+fn test_amend_applies_only_to_the_repository_it_was_ticked_for(t: *testing.T) {
+    let commit = msg_committed_branch()
+    let alpha = ScmTracked { repository: git.Repository { root: "C:/work/alpha" }, load: ScmLoad.Ready(git.Snapshot { branch: commit }) }
+    let beta = ScmTracked { repository: git.Repository { root: "C:/work/beta" }, load: ScmLoad.Ready(git.Snapshot { branch: commit }) }
+    let ticked = scm_amend_toggled(scm_targeted(scm_with([alpha, beta]), 0))
+    t.equal(scm_commit_label(ticked), "Amend in alpha")
+    let moved = scm_targeted(ticked, 1)
+    t.is_false(scm_amending(moved))
+    t.equal(scm_commit_label(moved), "Commit to beta")
+}
+
+fn msg_committed_rig(t: *testing.T, staged: str[]) -> ScmRig {
+    let fixture = scm_fixture(t)
+    scm_write(t, fixture.repository, "a.sql", "select 1\n")
+    git.commit(fixture.repository, "Frist", true) catch { e => t.error(git.describe(e)) }
+    for relative in staged {
+        scm_write(t, fixture.repository, relative, "select 2\n")
+    }
+    git.stage(fixture.repository, staged) catch { e => t.error(git.describe(e)) }
+    let r = msg_rig(some(fixture.folder))
+    scm_settle(t, r)
+    r
+}
+
+fn test_ticking_amend_and_pressing_ctrl_enter_rewords_the_last_commit(t: *testing.T) {
+    let r = msg_committed_rig(t, [])
+    let folder = scm_panel_state(r).folders[0]
+    defer file.remove_all(folder) or {}
+    scm_press(r, scm_amend_id)
+    t.is_true(scm_amending(scm_panel_state(r)))
+    msg_focus(r)
+    msg_type(r, "First")
+    msg_commit_key(r)
+    scm_settle(t, r)
+    t.equal(msg_subject(t, folder), "First")
+    t.equal(msg_count(t, folder), "1")
+    t.is_false(scm_amending(scm_panel_state(r)))
+    t.equal_slice(scm_panel_state(r).message, [""])
+}
+
+fn test_amending_with_an_empty_message_folds_the_staged_file_into_the_last_commit(t: *testing.T) {
+    let r = msg_committed_rig(t, ["b.sql"])
+    let folder = scm_panel_state(r).folders[0]
+    defer file.remove_all(folder) or {}
+    scm_press(r, scm_amend_id)
+    scm_press(r, "git-commit")
+    scm_settle(t, r)
+    t.is_none(scm_panel_state(r).problem)
+    t.equal(msg_subject(t, folder), "Frist")
+    t.equal(msg_count(t, folder), "1")
+    t.equal(text.trim(scm_git(t, folder, ["show", "--name-only", "--format=", "HEAD"])), "a.sql\nb.sql")
+}
+
+fn test_confirming_the_amend_of_a_pushed_commit_rewords_it_and_leaves_unstaged_edits_alone(t: *testing.T) {
+    let remote = scm_temporary(t)
+    defer file.remove_all(remote) or {}
+    let _ = scm_git(t, remote, ["init", "--quiet", "--bare", "--initial-branch=main"])
+    let r = msg_committed_rig(t, [])
+    let folder = scm_panel_state(r).folders[0]
+    defer file.remove_all(folder) or {}
+    let _ = scm_git(t, folder, ["remote", "add", "origin", remote])
+    let _ = scm_git(t, folder, ["push", "--quiet", "--set-upstream", "origin", "main"])
+    file.write_text("{folder}/a.sql", "select 9\n") catch { e => t.error("a.sql was not written: {e}") }
+    scm_refresh(r.state)
+    scm_settle(t, r)
+    scm_press(r, scm_amend_id)
+    msg_focus(r)
+    msg_type(r, "First")
+    msg_commit_key(r)
+    scm_shot(r)
+    t.is_true(ui.overlay_open(r.cx, scm_commit_dialog_id))
+    scm_press(r, "dialog-confirm")
+    scm_settle(t, r)
+    t.equal(msg_subject(t, folder), "First")
+    t.equal(msg_count(t, folder), "1")
+    t.equal(text.trim(scm_git(t, folder, ["status", "--porcelain"])), "M a.sql")
+}
