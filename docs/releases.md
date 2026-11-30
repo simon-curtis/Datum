@@ -7,6 +7,9 @@ Pushing a tag `v<version>`, such as `v0.1.0`, runs `.github/workflows/release.ym
 
 `scripts/release.ps1 -Version <version> -Out <folder>` builds a release anywhere `DATUM_SIGNING_KEY` is set. It writes the version into `src/datum/release.json` for the build and puts the file back afterwards. It builds `datum.exe` and the `datum-release` signer, signs `latest.json` for `v<version>/datum.exe`, and checks the manifest against the release key built into `datum.exe`.
 
+## Proposals
+`.github/workflows/release-proposal.yml` runs every Monday at 07:00 UTC and on demand. It builds `datum.exe` with the Low release that `release.yml` pins, then runs `scripts/release-proposal.ps1`, which reads the commits since the latest tag without a pre-release part. A breaking commit, marked by `!` before the colon or a `BREAKING CHANGE:` line, raises the major version, or the minor one while the major is 0; otherwise a `feat` raises the minor version and a `fix` or `perf` the patch. The open issue labelled `release-proposal` then names that version, the build result, the breaking changes, features and fixes, and the command that tags it. When only other commits have landed, the script closes the issue. Tagging stays manual. `scripts/release-proposal.ps1 -DryRun` prints the proposal without touching issues.
+
 ## Keys
 `src/datum/release.json` holds the public release key. The secret signing key is the repository secret `DATUM_SIGNING_KEY`, with a copy in the release maintainer's Windows Credential Manager under `datum-release-signing-key`. Every installed copy trusts only manifests signed with that key, so losing it leaves them unable to update. `datum-release keygen`, from `low build -c release -o datum-release.exe --subsystem console ./src/release`, makes a new pair.
 
