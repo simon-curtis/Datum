@@ -3,6 +3,7 @@ import std/file
 import std/testing
 import std/text
 import std/ui
+import std/ui/platform
 
 fn live_rig() -> Rig {
     var s = initial()
@@ -179,11 +180,12 @@ fn test_each_side_has_blank_rows_facing_the_lines_only_the_other_side_has(t: *te
     t.equal(changes_blank_rows(runs, false, 7), 2)
     t.equal(changes_blank_rows(runs, true, 6), 0)
     t.equal(changes_blank_rows(runs, true, 7), 2)
-    t.equal(changes_row_start(runs, false, 2), 4)
-    t.equal(changes_row_start(runs, true, 8), 10)
-    t.equal(changes_line_from_row(runs, false, 2, 10), 1)
-    t.equal(changes_line_from_row(runs, false, 4, 10), 2)
-    t.equal(changes_line_from_row(runs, true, 9, 10), 7)
+    let layout = ChangesLayout { runs }
+    t.equal(changes_row_start(layout, false, 2), 4)
+    t.equal(changes_row_start(layout, true, 8), 10)
+    t.equal(changes_line_from_row(layout, false, 2, 10), 1)
+    t.equal(changes_line_from_row(layout, false, 4, 10), 2)
+    t.equal(changes_line_from_row(layout, true, 9, 10), 7)
 }
 
 fn live_numbered(from: i64, until: i64) -> str[] {
@@ -224,6 +226,7 @@ fn test_scrolling_the_right_side_past_a_removed_run_scrolls_the_left_to_the_same
     defer file.remove_all(fixture.folder) or {}
     let r = live_rig()
     let found = live_opened(t, r, fixture, "x.sql")
+    press(r, changes_fold_id)
     shot(r)
     ui.scroll_text_area_to(r.cx, editor_key(found.id), 50, 0.0)
     shot(r)
@@ -233,19 +236,193 @@ fn test_scrolling_the_right_side_past_a_removed_run_scrolls_the_left_to_the_same
     t.equal(ui.text_area_top_line(r.cx, changes_left_id), 60)
 }
 
-fn test_typing_in_the_change_of_a_script_of_180000_lines_stays_inside_the_budget(t: *testing.T) {
+fn live_budget(t: *testing.T, changed: fn(str) -> str, folded: bool, line: i64?) -> i64 {
     let body = budget_body()
-    let fixture = live_committed(t, body, "changed\r\n{body}")
+    let fixture = live_committed(t, body, changed(body))
     defer file.remove_all(fixture.folder) or {}
     let r = live_rig()
     let found = live_opened(t, r, fixture, "x.sql")
+    if !folded {
+        press(r, changes_fold_id)
+    }
     shot(r)
     let key = editor_key(found.id)
     ui.set_focus(r.cx, key)
-    let middle = ui.TextPosition { line: budget_lines / 2, column: 4 }
-    ui.set_text_area_selection(r.cx, key, middle, middle)
+    match line {
+        some(at) => ui.set_text_area_selection(r.cx, key, ui.TextPosition { line: at, column: 4 }, ui.TextPosition { line: at, column: 4 })
+        none => {}
+    }
     shot(r)
-    let typed = budget_worst(r, 20, fn(step: i64) { ed_type(r, "x") })
+    budget_worst(r, 20, fn(step: i64) { ed_type(r, "x") })
+}
+
+fn live_first_changed(body: str) -> str {
+    "changed\r\n{body}"
+}
+
+fn live_last_changed(body: str) -> str {
+    "{body}\r\nchanged"
+}
+
+fn test_typing_in_the_change_of_a_script_of_180000_lines_stays_inside_the_budget(t: *testing.T) {
+    let typed = live_budget(t, live_first_changed, false, some(budget_lines / 2))
     t.log("a keystroke in the Changes tab: worst {typed} ms")
     t.is_true(typed <= budget_ceiling_ms)
+}
+
+fn test_typing_above_a_fold_in_the_change_of_a_script_of_180000_lines_stays_inside_the_budget(t: *testing.T) {
+    let typed = live_budget(t, live_first_changed, true, some(2))
+    t.log("a keystroke above a fold in the Changes tab: worst {typed} ms")
+    t.is_true(typed <= budget_ceiling_ms)
+}
+
+fn test_typing_below_a_fold_in_the_change_of_a_script_of_180000_lines_stays_inside_the_budget(t: *testing.T) {
+    let typed = live_budget(t, live_last_changed, true, none)
+    t.log("a keystroke below a fold in the Changes tab: worst {typed} ms")
+    t.is_true(typed <= budget_ceiling_ms)
+}
+
+fn live_arrow_pressed(t: *testing.T, r: Rig, at: i64) {
+    shot(r)
+    let bounds = ui.bounds_of(r.cx, "{changes_arrow_id}-{at}") ?? return t.fatal("no arrow for run {at}")
+    let x = bounds.x + bounds.width / 2.0
+    let y = bounds.y + bounds.height / 2.0
+    ui.dispatch(r.cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Left, x, y }))
+    ui.dispatch(r.cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Left, x, y }))
+    shot(r)
+}
+
+fn test_an_arrow_puts_the_left_sides_lines_back_and_ctrl_z_undoes_it(t: *testing.T) {
+    let fixture = live_committed(t, "a\nb\nc\nd\ne\n", "a\nx\nc\nd\ny\nz\ne\n")
+    defer file.remove_all(fixture.folder) or {}
+    let r = live_rig()
+    let found = live_opened(t, r, fixture, "x.sql")
+    live_arrow_pressed(t, r, 1)
+    t.equal(live_body(r, found.id), "a\nx\nc\nd\ne\n")
+    ui.set_focus(r.cx, editor_key(found.id))
+    ed_ctrl(r, "z")
+    t.equal(live_body(r, found.id), "a\nx\nc\nd\ny\nz\ne\n")
+}
+
+fn test_a_new_file_has_no_arrows(t: *testing.T) {
+    let fixture = chg_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    scm_write(t, fixture.repository, "fresh.sql", "new\n")
+    let r = live_rig()
+    changes_open(r.state, fixture.repository, chg_change(git.Area.Changes, git.Status.Untracked, "fresh.sql"))
+    live_await(t, r)
+    shot(r)
+    t.is_true(ui.bounds_of(r.cx, "{changes_arrow_id}-0") == none)
+}
+
+fn live_marked(count: i64, from: i64, until: i64) -> str {
+    var lines: str[] = []
+    for at in 0..count {
+        lines.push(if at >= from && at < until { "select {at} as changed" } else { "select {at}" })
+    }
+    "{text.join(lines, "\n")}\n"
+}
+
+fn live_long(t: *testing.T) -> ScmFixture {
+    live_committed(t, live_marked(300, -1, -1), live_marked(300, 50, 200))
+}
+
+fn live_shown(t: *testing.T, r: Rig, fixture: ScmFixture) -> ChangesLive {
+    let found = live_opened(t, r, fixture, "x.sql")
+    shot(r)
+    shot(r)
+    found
+}
+
+fn test_an_editable_change_opens_folded_with_a_separator_for_each_unchanged_run(t: *testing.T) {
+    let fixture = live_long(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = live_rig()
+    let found = live_shown(t, r, fixture)
+    t.equal(ui.text_area_visible_row(r.cx, changes_left_id, 47) ?? -1, 1)
+    t.equal(ui.text_area_visible_row(r.cx, editor_key(found.id), 47) ?? -1, 1)
+    t.is_none(ui.text_area_visible_row(r.cx, changes_left_id, 20))
+    t.is_none(ui.text_area_visible_row(r.cx, editor_key(found.id), 20))
+    t.is_true(ui.bounds_of(r.cx, "{changes_separator_id}-0") != none)
+}
+
+fn test_a_click_on_a_separator_of_an_editable_change_opens_its_run_on_both_sides(t: *testing.T) {
+    let fixture = live_long(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = live_rig()
+    let found = live_shown(t, r, fixture)
+    press(r, "{changes_separator_id}-0")
+    shot(r)
+    shot(r)
+    t.equal(ui.text_area_visible_row(r.cx, changes_left_id, 20) ?? -1, 20)
+    t.equal(ui.text_area_visible_row(r.cx, editor_key(found.id), 20) ?? -1, 20)
+    t.is_true(ui.bounds_of(r.cx, "{changes_separator_id}-0") == none)
+}
+
+fn test_the_fold_toggle_shows_every_line_of_an_editable_change(t: *testing.T) {
+    let fixture = live_long(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = live_rig()
+    let found = live_shown(t, r, fixture)
+    press(r, changes_fold_id)
+    shot(r)
+    shot(r)
+    t.equal(ui.text_area_visible_row(r.cx, editor_key(found.id), 20) ?? -1, 20)
+    t.is_true(ui.bounds_of(r.cx, "{changes_separator_id}-0") == none)
+}
+
+fn test_typing_inside_an_editable_change_keeps_its_folds(t: *testing.T) {
+    let fixture = live_long(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = live_rig()
+    let found = live_shown(t, r, fixture)
+    let key = editor_key(found.id)
+    ui.set_focus(r.cx, key)
+    let at = ui.TextPosition { line: 50, column: 0 }
+    ui.set_text_area_selection(r.cx, key, at, at)
+    live_typed(r, found.id, "x")
+    live_await(t, r)
+    shot(r)
+    t.is_none(ui.text_area_visible_row(r.cx, key, 20))
+    t.is_true(ui.bounds_of(r.cx, "{changes_separator_id}-0") != none)
+}
+
+fn test_the_lines_after_a_fold_sit_level_on_both_sides(t: *testing.T) {
+    var before = live_numbered(0, 400)
+    var after = live_numbered(0, 5)
+    for line in live_numbered(15, 400) {
+        after.push(if line == "select 300" { "select 300 as changed" } else { line })
+    }
+    let fixture = live_committed(t, text.join(before, "\n"), text.join(after, "\n"))
+    defer file.remove_all(fixture.folder) or {}
+    let r = live_rig()
+    let found = live_shown(t, r, fixture)
+    let right = ui.text_area_visible_row(r.cx, editor_key(found.id), 288) ?? -1
+    t.is_true(right > 0)
+    t.equal(ui.text_area_visible_row(r.cx, changes_left_id, 298) ?? -2, right)
+    t.is_none(ui.text_area_visible_row(r.cx, editor_key(found.id), 100))
+}
+
+fn test_a_caret_folded_away_when_the_change_shows_moves_to_the_first_changed_line(t: *testing.T) {
+    let fixture = live_long(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = live_rig()
+    let found = live_shown(t, r, fixture)
+    t.equal(ui.text_area_selection(r.cx, editor_key(found.id)).caret.line, 50)
+    t.is_none(ui.text_area_visible_row(r.cx, editor_key(found.id), 20))
+}
+
+fn test_a_caret_put_inside_a_fold_opens_it(t: *testing.T) {
+    let fixture = live_long(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = live_rig()
+    let found = live_shown(t, r, fixture)
+    let key = editor_key(found.id)
+    let at = ui.TextPosition { line: 20, column: 0 }
+    ui.set_text_area_selection(r.cx, key, at, at)
+    shot(r)
+    shot(r)
+    shot(r)
+    t.is_true(ui.text_area_visible_row(r.cx, key, 20) != none)
+    t.is_true(ui.bounds_of(r.cx, "{changes_separator_id}-0") == none)
 }

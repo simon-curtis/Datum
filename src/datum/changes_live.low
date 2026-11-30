@@ -105,21 +105,152 @@ pub fn changes_run_at(runs: ChangesRuns, left: bool, line: i64) -> AnnotateHunk?
     none
 }
 
+/// A run of unchanged lines folded away on both sides: `count` lines from line `left_first` of the left side and `right_first` of the right, hidden behind one separator row above the line after them.
+pub struct ChangesLiveFold {
+    pub left_first: i64
+    pub right_first: i64
+    pub count: i64
+}
+
+/// What a layout is worked out from: the revision and state of the runs, the line count and the folds the user chose.
+pub struct ChangesLayoutKey {
+    pub revision: u64 = 0
+    pub carried: bool = false
+    pub checked: bool = false
+    pub count: i64 = -1
+    pub collapsed: bool = true
+    pub opened: i64 = 0
+}
+
+/// How the lines of an editable comparison are laid out in rows: its runs, the runs of unchanged lines folded away and the lines hidden before each fold, worked out for `key`.
+pub struct ChangesLayout {
+    pub key: ChangesLayoutKey = ChangesLayoutKey {}
+    pub runs: ChangesRuns = ChangesRuns {}
+    pub folds: ChangesLiveFold[] = []
+    pub hidden: i64[] = []
+}
+
+fn changes_live_fold_pushed(mut folds: ChangesLiveFold[], left: i64, right: i64, stop: i64, count: i64, opened: i64[]) {
+    let span = changes_run_fold(right, stop, count) ?? return
+    let first = left + span.start - right
+    if changes_has(opened, first) {
+        return
+    }
+    folds.push(ChangesLiveFold { left_first: first, right_first: span.start, count: span.stop - span.start })
+}
+
+/// The unchanged runs that fold, less the three lines next to each change, but for those opened by their first line on the left; none when nothing changed or the toggle shows every line.
+pub fn changes_live_folds(runs: ChangesRuns, count: i64, collapsed: bool, opened: i64[]) -> ChangesLiveFold[] {
+    var folds: ChangesLiveFold[] = []
+    if !collapsed || runs.hunks.len == 0 {
+        return folds
+    }
+    var left = 0
+    var right = 0
+    for hunk in runs.hunks {
+        folds.changes_live_fold_pushed(left, right, hunk.first, count, opened)
+        left = hunk.base_last
+        right = hunk.last
+    }
+    folds.changes_live_fold_pushed(left, right, count, count, opened)
+    folds
+}
+
+/// The layout of the comparison `held` makes of `tab`, worked out again only when the runs, the line count or the folds opened have changed since.
+pub fn changes_live_layout(held: ChangesState, tab: Tab) -> ChangesLayout {
+    let count = tab_line_count(tab)
+    let key = ChangesLayoutKey { revision: tab.compared.revision, carried: tab.compared.carried, checked: tab.compared.checked, count, collapsed: held.collapsed, opened: held.opened.len }
+    if held.layout.key == key {
+        return *held.layout
+    }
+    let folds = changes_live_folds(tab.compared, count, held.collapsed, held.opened)
+    var hidden: i64[] = []
+    var total = 0
+    for fold in folds {
+        hidden.push(total)
+        total += fold.count
+    }
+    held.layout.key = key
+    held.layout.runs = tab.compared
+    held.layout.folds = folds
+    held.layout.hidden = hidden
+    *held.layout
+}
+
+fn changes_fold_start(fold: ChangesLiveFold, left: bool) -> i64 {
+    if left { fold.left_first } else { fold.right_first }
+}
+
+fn changes_folds_from(layout: ChangesLayout, left: bool, line: i64) -> i64 {
+    var low = 0
+    var high = layout.folds.len
+    for low < high {
+        let middle = (low + high) / 2
+        if changes_fold_start(layout.folds[middle], left) < line {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+fn changes_folds_ended(layout: ChangesLayout, left: bool, line: i64) -> i64 {
+    var low = 0
+    var high = layout.folds.len
+    for low < high {
+        let middle = (low + high) / 2
+        let fold = layout.folds[middle]
+        if changes_fold_start(fold, left) + fold.count <= line {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+/// The fold line `line` of a side is hidden in, when it is hidden.
+pub fn changes_fold_hiding(layout: ChangesLayout, left: bool, line: i64) -> ChangesLiveFold? {
+    let before = changes_folds_from(layout, left, line + 1)
+    if before == 0 {
+        return none
+    }
+    let fold = layout.folds[before - 1]
+    if line < changes_fold_start(fold, left) + fold.count { some(fold) } else { none }
+}
+
+/// How many lines of a side before line `line` are folded away.
+pub fn changes_hidden_lines(layout: ChangesLayout, left: bool, line: i64) -> i64 {
+    let before = changes_folds_from(layout, left, line)
+    if before == 0 {
+        return 0
+    }
+    let fold = layout.folds[before - 1]
+    let inside = line - changes_fold_start(fold, left)
+    layout.hidden[before - 1] + if inside < fold.count { inside } else { fold.count }
+}
+
+/// The blank rows a side shows above line `line` in all, those facing the other side's lines and the separators of folds, and for the line count those below its last line too.
+pub fn changes_layout_blanks(layout: ChangesLayout, left: bool, line: i64) -> i64 {
+    changes_blank_rows(layout.runs, left, line) + changes_folds_ended(layout, left, line)
+}
+
 /// The row of the aligned sides that holds the first blank row directly above line `line`, or the line itself when it has none.
-pub fn changes_row_start(runs: ChangesRuns, left: bool, line: i64) -> i64 {
+pub fn changes_row_start(layout: ChangesLayout, left: bool, line: i64) -> i64 {
     if line <= 0 {
         return 0
     }
-    line + changes_blank_rows(runs, left, line - 1)
+    line - changes_hidden_lines(layout, left, line) + changes_layout_blanks(layout, left, line - 1)
 }
 
 /// The last of the first `count` lines of a side whose rows start at or above row `row`.
-pub fn changes_line_from_row(runs: ChangesRuns, left: bool, row: i64, count: i64) -> i64 {
+pub fn changes_line_from_row(layout: ChangesLayout, left: bool, row: i64, count: i64) -> i64 {
     var low = 0
     var high = count
     for low + 1 < high {
         let middle = (low + high) / 2
-        if changes_row_start(runs, left, middle) <= row {
+        if changes_row_start(layout, left, middle) <= row {
             low = middle
         } else {
             high = middle
