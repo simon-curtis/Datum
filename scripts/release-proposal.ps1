@@ -53,7 +53,7 @@ function Format-Proposal($Commits, [string]$Baseline, [string]$Version, [string]
     $head = git rev-parse --short HEAD
     $since = if ($Baseline) { "since ``$Baseline``" } else { 'in all' }
     if ($Build -eq 'failure') {
-        "Hold: ``datum.exe`` does not build with Low ``$Low`` at $head. Fix ``LOW_VERSION`` in ``.github/workflows/release.yml`` before tagging."
+        "Hold: ``datum.exe`` does not build with Low ``$Low`` at $head, as [the proposal run]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID) shows. Fix the build before tagging."
     } else {
         $count = @($Commits).Count
         "Release ``v$Version`` ($Bump): $count $(if ($count -eq 1) { 'commit' } else { 'commits' }) $since."
