@@ -1,0 +1,93 @@
+import git
+import islands = std/ui/islands
+import std/text
+import std/ui
+import std/ui/geometry
+
+pub const scm_recent_id: str = "git-message-recent"
+pub const scm_recent_menu_id: str = "git-message-recent-menu"
+const scm_recent_most: i64 = 20
+
+struct ScmRecentRead {
+    messages: str[] = []
+    failure: str? = none
+}
+
+/// Reads the last commit messages of the repository Commit goes to, off the UI thread, and lists their subjects in a menu under the history button.
+pub fn scm_recent_opened(state: ui.Signal[Shell]) {
+    let current = ui.get(state).source_control
+    let handle = current.handle ?? return
+    let index = scm_target(current) ?? return
+    let tracked = scm_tracked_at(current, index) ?? return
+    spawn scm_recent_job(handle, state, tracked.repository)
+}
+
+fn scm_recent_read(repository: git.Repository) -> ScmRecentRead {
+    let messages = git.messages(repository, scm_recent_most) catch {
+        error => return ScmRecentRead { failure: some(git.describe(error)) }
+    }
+    ScmRecentRead { messages }
+}
+
+fn scm_recent_job(handle: ui.Handle, state: ui.Signal[Shell], repository: git.Repository) {
+    let read = scm_recent_read(repository)
+    ui.post(handle, fn() { scm_recent_shown(state, read) })
+}
+
+fn scm_recent_shown(state: ui.Signal[Shell], read: ScmRecentRead) {
+    match read.failure {
+        some(reason) => {
+            scm_update(state, fn(scm: ScmState) -> ScmState { scm_troubled(scm, reason) })
+            return
+        }
+        none => {}
+    }
+    let chosen = ui.get(state).source_control.recent_menu ?? return
+    let button = ui.bounds_of(chosen.cx, scm_recent_id) ?? return
+    scm_update(state, fn(scm: ScmState) -> ScmState { scm_recent_listed(scm, read.messages) })
+    islands.show_menu_from(chosen.menu, geometry.point(button.x, button.y + button.height), scm_message_key(ui.get(state).source_control))
+}
+
+pub fn scm_recent_listed(scm: ScmState, messages: str[]) -> ScmState {
+    var next = scm
+    next.recent = messages
+    next
+}
+
+pub fn scm_recent_items(state: ui.Signal[Shell], scm: ScmState) -> islands.MenuItem[] {
+    var items: islands.MenuItem[] = []
+    for message in scm.recent {
+        items.push(islands.plain(text.cut(message, "\n").before, "git-commit-horizontal", fn() { scm_recent_chosen(state, message) }))
+    }
+    items
+}
+
+/// Puts `message` in the commit message box in place of what was typed, with the caret after it.
+pub fn scm_recent_chosen(state: ui.Signal[Shell], message: str) {
+    scm_update(state, fn(scm: ScmState) -> ScmState { scm_message_recalled(scm, message) })
+    let scm = ui.get(state).source_control
+    let chosen = scm.recent_menu ?? return
+    let last = scm.message.len - 1
+    let end = ui.TextPosition { line: last, column: scm.message[last].len }
+    let key = scm_message_key(scm)
+    ui.set_focus(chosen.cx, key)
+    ui.set_text_area_selections(chosen.cx, key, [ui.TextSelection { anchor: end, caret: end }])
+}
+
+pub fn scm_troubled(scm: ScmState, problem: str) -> ScmState {
+    var next = scm
+    next.problem = some(problem)
+    next
+}
+
+/// `scm` with `message` in a new message box, so the box's undo starts from it.
+pub fn scm_message_recalled(scm: ScmState, message: str) -> ScmState {
+    var next = scm_message_cleared(scm)
+    next.message = text.split_str(message, "\n")
+    next
+}
+
+pub fn scm_recent_button(state: ui.Signal[Shell], look: islands.Theme) -> ui.Element {
+    let button = islands.icon_button(look, scm_recent_id, "rotate-ccw-clock", fn() { scm_recent_opened(state) })
+    islands.tooltip(look, button, "Recent commit messages")
+}

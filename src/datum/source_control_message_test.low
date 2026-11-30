@@ -417,11 +417,11 @@ fn msg_committed_branch() -> git.Branch {
 
 fn test_amend_is_offered_only_once_the_target_has_a_commit(t: *testing.T) {
     var unborn = msg_state("m", [])
-    t.is_false(scm_amend_offered(unborn))
+    t.is_false(scm_head_committed(unborn))
     unborn = scm_amend_toggled(unborn)
     t.is_false(scm_amending(unborn))
     let born = msg_amend_state("m", [], msg_committed_branch())
-    t.is_true(scm_amend_offered(born))
+    t.is_true(scm_head_committed(born))
     t.is_true(scm_amending(born))
     t.is_false(scm_amending(scm_amend_toggled(born)))
 }
@@ -548,4 +548,92 @@ fn test_confirming_the_amend_of_a_pushed_commit_rewords_it_and_leaves_unstaged_e
     t.equal(msg_subject(t, folder), "First")
     t.equal(msg_count(t, folder), "1")
     t.equal(text.trim(scm_git(t, folder, ["status", "--porcelain"])), "M a.sql")
+}
+
+fn msg_history_rig(t: *testing.T) -> ScmRig {
+    let fixture = scm_fixture(t)
+    scm_write(t, fixture.repository, "a.sql", "select 1\n")
+    git.commit(fixture.repository, "feat(orders): add the table\n\nWhy: shipping needs it.", true) catch { e => t.error(git.describe(e)) }
+    scm_write(t, fixture.repository, "a.sql", "select 2\n")
+    git.commit(fixture.repository, "fix(orders): widen the total", true) catch { e => t.error(git.describe(e)) }
+    scm_write(t, fixture.repository, "a.sql", "select 3\n")
+    let r = msg_rig(some(fixture.folder))
+    scm_settle(t, r)
+    r
+}
+
+fn msg_recent_shown(r: ScmRig) -> bool {
+    match scm_panel_state(r).recent_menu {
+        some(chosen) => islands.menu_is_open(chosen.menu)
+        none => false
+    }
+}
+
+fn msg_recent_opened(t: *testing.T, r: ScmRig) {
+    scm_click_on(t, r, scm_recent_id)
+    for _ in 0..400 {
+        scm_shot(r)
+        if msg_recent_shown(r) {
+            return
+        }
+        sleep(20)
+    }
+    t.fatal("the recent messages menu did not open")
+}
+
+fn test_the_history_button_lists_recent_commit_subjects_newest_first(t: *testing.T) {
+    let r = msg_history_rig(t)
+    defer file.remove_all(scm_panel_state(r).folders[0]) or {}
+    msg_recent_opened(t, r)
+    t.is_true(msg_recent_shown(r))
+    var labels: str[] = []
+    for item in scm_recent_items(r.state, scm_panel_state(r)) {
+        labels.push(item.label)
+    }
+    t.equal_slice(labels, ["fix(orders): widen the total", "feat(orders): add the table"])
+}
+
+fn test_choosing_a_recent_message_replaces_the_typed_one_with_all_its_lines(t: *testing.T) {
+    let r = msg_history_rig(t)
+    defer file.remove_all(scm_panel_state(r).folders[0]) or {}
+    msg_focus(r)
+    msg_type(r, "draft")
+    msg_recent_opened(t, r)
+    scm_click_on(t, r, "{scm_recent_menu_id}-1")
+    scm_shot(r)
+    t.is_false(msg_recent_shown(r))
+    t.equal_slice(scm_panel_state(r).message, ["feat(orders): add the table", "", "Why: shipping needs it."])
+    t.equal(ui.focused(r.cx), msg_key(r))
+    let selections = ui.text_area_selections(r.cx, msg_key(r))
+    t.equal(selections.len, 1)
+    t.equal(selections[0].caret.line, 2)
+    t.equal(selections[0].caret.column, 23)
+}
+
+fn test_undo_after_choosing_a_recent_message_leaves_it_whole(t: *testing.T) {
+    let r = msg_history_rig(t)
+    defer file.remove_all(scm_panel_state(r).folders[0]) or {}
+    msg_focus(r)
+    msg_type(r, "one")
+    msg_named(r, platform.NamedKey.Enter)
+    msg_type(r, "two")
+    msg_named(r, platform.NamedKey.Enter)
+    msg_type(r, "three")
+    msg_recent_opened(t, r)
+    scm_click_on(t, r, "{scm_recent_menu_id}-0")
+    scm_shot(r)
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Character("z"), text: "z", modifiers: platform.Modifiers { control: true } }))
+    scm_shot(r)
+    t.equal_slice(scm_panel_state(r).message, ["fix(orders): widen the total"])
+}
+
+fn test_the_history_button_waits_for_the_first_commit(t: *testing.T) {
+    let fixture = scm_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    scm_write(t, fixture.repository, "a.sql", "select 1\n")
+    let r = msg_rig(some(fixture.folder))
+    scm_settle(t, r)
+    scm_shot(r)
+    t.is_some(ui.bounds_of(r.cx, "git-message"))
+    t.is_none(ui.bounds_of(r.cx, scm_recent_id))
 }
