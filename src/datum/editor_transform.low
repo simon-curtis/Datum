@@ -1,5 +1,6 @@
 import editor
 import rope
+import sql
 import std/text
 import std/ui
 import std/unicode
@@ -293,20 +294,63 @@ fn leading_blanks(document: rope.Rope, at: i64) -> str {
     blanks
 }
 
-/// Breaks the line at the selection with the line ending of the document and the blanks the line starts with.
+fn opener_keyword(content: str, span: sql.Span) -> str {
+    if span.token != sql.Token.Keyword {
+        return ""
+    }
+    unicode.upper(content[span.start..span.end])
+}
+
+fn block_opened_by(content: str, start: sql.State, dialect: sql.Dialect) -> bool {
+    let lexed = sql.spans(content, start, dialect)
+    if lexed.end != sql.State.Code {
+        return false
+    }
+    var code: sql.Span[] = []
+    for span in lexed.spans {
+        if span.token != sql.Token.Comment {
+            code.push(span)
+        }
+    }
+    if code.len == 0 {
+        return false
+    }
+    let last = code[code.len - 1]
+    if last.token == sql.Token.Punctuation && content[last.start..last.end] == "(" {
+        return true
+    }
+    let word = opener_keyword(content, last)
+    if word == "BEGIN" {
+        return true
+    }
+    (word == "TRY" || word == "CATCH") && code.len > 1 && opener_keyword(content, code[code.len - 2]) == "BEGIN"
+}
+
+fn block_opened(tab: Tab, at: i64) -> bool {
+    let line = rope.char_to_line(tab.text, at)
+    let before = rope.slice_to_string(rope.slice(tab.text, rope.line_to_char(tab.text, line), at))
+    block_opened_by(before, start_state(tab, line), tab_dialect(tab))
+}
+
+fn broken_line(tab: Tab, at: i64, size: i64) -> str {
+    let blanks = leading_blanks(tab.text, at)
+    let deeper = if block_opened(tab, at) { text.repeat(" ", size) } else { "" }
+    "{tab.document.line_ending}{blanks}{deeper}"
+}
+
+/// Breaks the line at the selection with the line ending of the document and the blanks the line starts with, one indent deeper after `BEGIN`, `BEGIN TRY`, `BEGIN CATCH` or an open bracket.
 pub fn newline_pressed(state: ui.Signal[Shell]) {
     if completion_accepted(state, none) {
         return
     }
     let site = editor_site(state) ?? return
-    let ending = site.tab.document.line_ending
+    let size = ui.get(state).tab_size
     let all = site_selections(site)
     if all.len > 1 {
-        site_edited_each(state, site, all, fn(each: editor.Selection) -> str { "{ending}{leading_blanks(site.tab.text, selection_start(each))}" })
+        site_edited_each(state, site, all, fn(each: editor.Selection) -> str { broken_line(site.tab, selection_start(each), size) })
         return
     }
-    let blanks = leading_blanks(site.tab.text, selection_start(all[0]))
-    site_typed(state, site, "{ending}{blanks}")
+    site_typed(state, site, broken_line(site.tab, selection_start(all[0]), size))
 }
 
 fn case_changed(state: ui.Signal[Shell], upper: bool) {
