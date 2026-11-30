@@ -12,7 +12,7 @@ Icons are Lucide's, drawn with `islands.icon` from `std/ui/islands`. An icon mis
 When a check or chore repeats, extend `scripts/` before doing it by hand again. `docs/icon.md` covers the app icon, and `docs/releases.md` covers releases, the signing key and updates.
 
 ## Worktrees
-Several agent sessions work on this repository at once, so every change is made in its own worktree through worktrunk, and the primary checkout stays untouched: `git wt switch -c <branch> -b main --no-cd -y` creates `..\datum.<branch>`, `git wt merge -y` run from inside it squashes the branch onto `main` and removes the worktree, and `git wt remove -y <branch>` drops an abandoned one.
+Several agent sessions work on this repository at once, so every change is made in its own worktree through worktrunk, and the primary checkout stays untouched: `git wt switch -c <branch> -b main --no-cd -y` creates `..\datum.<branch>`, `git wt merge -y --no-squash` run from inside it rebases the branch onto `main`, fast-forwards `main` to it with every commit kept and removes the worktree, and `git wt remove -y <branch>` drops an abandoned one.
 
 ## Commits
 Subjects are `<type>(<area>[:<id>]): <description>`, where `area` comes from `Home.md` and `id` names the vault note, for example `feat(editor:F001): ...`.
