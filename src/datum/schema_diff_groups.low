@@ -1,0 +1,133 @@
+import core
+import std/slices
+import std/text
+
+/// A row of the Schema diff's list: a schema with the number of its objects the filters show, or one object by its index.
+pub enum SchemaDiffRow {
+    Group(schema: str, count: i64)
+    Object(index: i64)
+}
+
+struct SchemaDiffPlaced {
+    schema: str
+    index: i64
+}
+
+/// The schema the object at `index` belongs to: a schema is its own, a qualified name gives its first part, and an object of a one-schema compare belongs to that schema.
+pub fn schema_diff_schema_of(diff: SchemaDiff, index: i64) -> str {
+    let difference = diff.differences[index]
+    if difference.kind == core.Kind.Schema {
+        return difference.name
+    }
+    let split = text.cut(difference.name, ".")
+    if split.found {
+        return split.before
+    }
+    diff.source.schema ?? ""
+}
+
+/// The name the object at `index` shows under its schema, without the schema in front.
+pub fn schema_diff_short_name(diff: SchemaDiff, index: i64) -> str {
+    let difference = diff.differences[index]
+    if difference.kind == core.Kind.Schema {
+        return difference.name
+    }
+    let split = text.cut(difference.name, ".")
+    if split.found { split.after } else { difference.name }
+}
+
+pub fn schema_diff_is_folded(diff: SchemaDiff, schema: str) -> bool {
+    slices.contains(diff.folded, schema)
+}
+
+fn schema_diff_placed(diff: SchemaDiff) -> SchemaDiffPlaced[] {
+    var placed: SchemaDiffPlaced[] = []
+    for index in schema_diff_rows(diff) {
+        placed.push(SchemaDiffPlaced { schema: schema_diff_schema_of(diff, index), index })
+    }
+    slices.sort_stable_by(mut placed, fn(a: SchemaDiffPlaced, b: SchemaDiffPlaced) -> bool { a.schema < b.schema })
+    placed
+}
+
+fn schema_diff_group_size(placed: SchemaDiffPlaced[], start: i64) -> i64 {
+    var stop = start
+    for stop < placed.len && placed[stop].schema == placed[start].schema {
+        stop += 1
+    }
+    stop - start
+}
+
+/// The diff with its list's rows made again: each schema in name order with the objects the filters show beneath it, in compare order, unless the schema is folded.
+pub fn schema_diff_listed(diff: SchemaDiff) -> SchemaDiff {
+    let placed = schema_diff_placed(diff)
+    var rows: SchemaDiffRow[] = []
+    var at = 0
+    for at < placed.len {
+        let schema = placed[at].schema
+        let count = schema_diff_group_size(placed, at)
+        rows.push(SchemaDiffRow.Group(schema, count))
+        if !schema_diff_is_folded(diff, schema) {
+            for offset in 0..count {
+                rows.push(SchemaDiffRow.Object(placed[at + offset].index))
+            }
+        }
+        at += count
+    }
+    var next = diff
+    next.rows = rows
+    next
+}
+
+/// The diff with `schema` folded when it was open, or opened when it was folded.
+pub fn schema_diff_fold_toggled(diff: SchemaDiff, schema: str) -> SchemaDiff {
+    var next = diff
+    next.folded = []
+    for name in diff.folded {
+        if name != schema {
+            next.folded.push(name)
+        }
+    }
+    if !schema_diff_is_folded(diff, schema) {
+        next.folded.push(schema)
+    }
+    schema_diff_listed(next)
+}
+
+fn schema_diff_changeable_in(diff: SchemaDiff, schema: str) -> i64[] {
+    var found: i64[] = []
+    for index in schema_diff_rows(diff) {
+        if diff.differences[index].status != core.DiffStatus.Identical && schema_diff_schema_of(diff, index) == schema {
+            found.push(index)
+        }
+    }
+    found
+}
+
+/// Whether `schema` has an object the filters show that can change, and every such object is chosen.
+pub fn schema_diff_group_chosen(diff: SchemaDiff, schema: str) -> bool {
+    let changeable = schema_diff_changeable_in(diff, schema)
+    if changeable.len == 0 {
+        return false
+    }
+    for index in changeable {
+        if !diff.chosen[index] {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `schema` has an object the filters show that can change.
+pub fn schema_diff_group_changes(diff: SchemaDiff, schema: str) -> bool {
+    schema_diff_changeable_in(diff, schema).len > 0
+}
+
+/// The diff with every changeable object of `schema` the filters show chosen, or none of them when all were.
+pub fn schema_diff_group_toggled(diff: SchemaDiff, schema: str) -> SchemaDiff {
+    let choose = !schema_diff_group_chosen(diff, schema)
+    let next = diff
+    for index in schema_diff_changeable_in(diff, schema) {
+        next.chosen[index] = choose
+    }
+    next
+}

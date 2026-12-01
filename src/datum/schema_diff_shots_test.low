@@ -1,0 +1,83 @@
+import core
+import islands = std/ui/islands
+import pg
+import profiles
+import std/file
+import std/os
+import std/testing
+import std/text
+import std/ui
+import std/ui/gpu
+
+fn shot_routine(lines: i64, changed: i64) -> str {
+    var parts = ["CREATE OR REPLACE FUNCTION shop.settle() RETURNS void LANGUAGE plpgsql AS $$", "BEGIN"]
+    for line in 0..lines {
+        let total = if line == changed { "total + 2" } else { "total + 1" }
+        parts.push("    UPDATE shop.orders SET total = {total} WHERE id = {line};")
+    }
+    parts.push("END $$;")
+    text.join(parts, "\n")
+}
+
+fn shot_snapshot(schemas: str[], views: i64, routine: str) -> pg.Snapshot {
+    var definitions: pg.Definition[] = []
+    for schema in schemas {
+        definitions.push(pg.Definition { kind: core.Kind.Schema, name: schema, qualified: schema, ddl: "CREATE SCHEMA {schema};", columns: [], constraints: [] })
+        for at in 0..views {
+            let name = "{schema}.view_{at}"
+            definitions.push(pg.Definition { kind: core.Kind.View, name, qualified: name, ddl: "CREATE OR REPLACE VIEW {name} AS\n SELECT {at % 7};", columns: [], constraints: [] })
+        }
+    }
+    definitions.push(pg.Definition { kind: core.Kind.Function, name: "shop.settle", qualified: "shop.settle", ddl: routine, columns: [], constraints: [] })
+    pg.Snapshot { schema: "", quoted: "", definitions }
+}
+
+fn shot_diff() -> SchemaDiff {
+    let source = shot_snapshot(["billing", "shop", "warehouse"], 120, shot_routine(400, 37))
+    let target = shot_snapshot(["shop", "warehouse"], 100, shot_routine(400, -1))
+    let pair = DiffPair { source: DiffSnapshot.Postgres(source), target: DiffSnapshot.Postgres(target) }
+    let source_side = DiffSide { server: "a", name: "Local", database: some("shop"), schema: none }
+    let target_side = DiffSide { server: "a", name: "Local", database: some("shop_copy"), schema: none }
+    let compared = schema_diff_compared(SchemaDiff { source: source_side, target: target_side }, pair)
+    var routine = -1
+    for index, difference in compared.differences {
+        if difference.name == "shop.settle" {
+            routine = index
+        }
+    }
+    schema_diff_selected(schema_diff_fold_toggled(compared, "billing"), routine)
+}
+
+fn test_the_schema_diff_window_renders_to_a_png_file(t: *testing.T) {
+    let folder = os.env("DATUM_SHOTS") ?? ""
+    if folder.len == 0 {
+        t.skip("needs DATUM_SHOTS, the folder the screenshots are written to")
+        return
+    }
+    file.mkdir_all(folder) or {}
+    using g = gpu.open() catch {
+        e => {
+            t.fatal("no GPU: {e}")
+            return
+        }
+    }
+    let cx = ui.headless(islands.default_theme().canvas)
+    let held = ui.signal(cx, art_prepared(cx, with_face(shell_with(sample_list()), some(sample_face()))))
+    render(cx, held)
+    let diff = shot_diff()
+    let pane = SchemaDiffPane {
+        title: "Schema diff · shop"
+        kind: profiles.Kind.Postgres
+        diff: ui.signal(cx, diff)
+        choices: ui.signal(cx, SchemaDiffChoices {})
+        menus: ui.signal(cx, schema_diff_no_menus())
+        ticket: ui.signal(cx, 0)
+    }
+    let key = schema_diff_key(diff.source)
+    let opening = islands.ToolWindow { title: pane.title, width: schema_diff_window_width, height: schema_diff_window_height }
+    let window = tool_opened(held, key, opening, schema_diff_view(held, pane)) ?? panic("the schema diff did not open")
+    let shot = Shot { name: "schema-diff", cx: ui.window_context(window), paint: tool_painter(held, key, schema_diff_view(held, pane)), width: i64(schema_diff_window_width), height: i64(schema_diff_window_height) }
+    capture(g, shot, folder) catch {
+        e => t.error("schema-diff: {e}")
+    }
+}

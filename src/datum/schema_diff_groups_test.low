@@ -1,0 +1,81 @@
+import core
+import pg
+import std/testing
+
+fn grouped_definition(kind: core.Kind, name: str, ddl: str) -> pg.Definition {
+    pg.Definition { kind, name, qualified: name, ddl, columns: [], constraints: [] }
+}
+
+fn grouped_made() -> SchemaDiff {
+    let source = pg.Snapshot { schema: "", quoted: "", definitions: [
+        grouped_definition(core.Kind.Schema, "shop", "CREATE SCHEMA shop;"),
+        grouped_definition(core.Kind.View, "shop.recent", "CREATE OR REPLACE VIEW shop.recent AS\n SELECT 2;"),
+        grouped_definition(core.Kind.View, "shop.same", "CREATE OR REPLACE VIEW shop.same AS\n SELECT 1;"),
+        grouped_definition(core.Kind.View, "billing.due", "CREATE OR REPLACE VIEW billing.due AS\n SELECT 1;")
+    ] }
+    let target = pg.Snapshot { schema: "", quoted: "", definitions: [
+        grouped_definition(core.Kind.Schema, "shop", "CREATE SCHEMA shop;"),
+        grouped_definition(core.Kind.View, "shop.recent", "CREATE OR REPLACE VIEW shop.recent AS\n SELECT 1;"),
+        grouped_definition(core.Kind.View, "shop.same", "CREATE OR REPLACE VIEW shop.same AS\n SELECT 1;")
+    ] }
+    let pair = DiffPair { source: DiffSnapshot.Postgres(source), target: DiffSnapshot.Postgres(target) }
+    let side = DiffSide { server: "a", name: "Local", database: some("shop"), schema: none }
+    schema_diff_compared(SchemaDiff { source: side, target: side }, pair)
+}
+
+fn grouped_labels(diff: SchemaDiff) -> str[] {
+    var labels: str[] = []
+    for row in diff.rows {
+        let label = match row {
+            Group(schema, count) => "{schema} ({count})"
+            Object(index) => "  {schema_diff_short_name(diff, index)}"
+        }
+        labels.push(label)
+    }
+    labels
+}
+
+fn test_each_schema_heads_its_objects_in_name_order(t: *testing.T) {
+    t.equal_slice(grouped_labels(grouped_made()), ["billing (1)", "  due", "shop (3)", "  shop", "  recent", "  same"])
+}
+
+fn test_a_folded_schema_keeps_its_heading_and_hides_its_objects(t: *testing.T) {
+    let folded = schema_diff_fold_toggled(grouped_made(), "shop")
+
+    t.equal_slice(grouped_labels(folded), ["billing (1)", "  due", "shop (3)"])
+    t.equal(schema_diff_fold_toggled(folded, "shop").rows.len, 6)
+}
+
+fn test_a_schema_the_filters_empty_has_no_heading(t: *testing.T) {
+    let hidden = schema_diff_filtered(grouped_made(), core.DiffStatus.SourceOnly)
+
+    t.equal_slice(grouped_labels(hidden), ["shop (3)", "  shop", "  recent", "  same"])
+}
+
+fn test_a_schema_checkbox_chooses_its_changed_objects_and_then_none(t: *testing.T) {
+    let made = grouped_made()
+    t.is_true(schema_diff_group_chosen(made, "shop"))
+    let cleared = schema_diff_group_toggled(made, "shop")
+
+    t.is_false(schema_diff_group_chosen(cleared, "shop"))
+    t.equal(schema_diff_chosen_count(cleared), 1)
+    t.is_true(schema_diff_group_chosen(schema_diff_group_toggled(cleared, "shop"), "shop"))
+    t.is_false(schema_diff_group_changes(schema_diff_filtered(made, core.DiffStatus.Different), "shop"))
+}
+
+fn test_selecting_an_object_marks_the_lines_the_other_side_lacks(t: *testing.T) {
+    let made = grouped_made()
+    var recent = -1
+    for index, difference in made.differences {
+        if difference.name == "shop.recent" {
+            recent = index
+        }
+    }
+    let shown = schema_diff_selected(made, recent).shown
+
+    t.equal_slice(shown.source ?? [], ["CREATE OR REPLACE VIEW shop.recent AS", " SELECT 2;"])
+    t.equal_slice(shown.source_marked, [false, true])
+    t.equal_slice(shown.target_marked, [false, true])
+    t.is_true(shown.script != none)
+    t.is_true(schema_diff_selected(made, -1).shown.source == none)
+}
