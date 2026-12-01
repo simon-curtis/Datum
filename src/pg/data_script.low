@@ -1,0 +1,128 @@
+import core
+import std/text
+
+fn data_value(cell: core.Cell) -> str {
+    let value = cell.value ?? return "NULL"
+    let escaped = text.replace(value, "'", "''")
+    "'{escaped}'"
+}
+
+fn data_where(table: core.DataTable, row: core.Cell[]) -> str {
+    var parts: str[] = []
+    for at in table.keys {
+        parts.push("{table.columns[at]} = {data_value(row[at])}")
+    }
+    text.join(parts, " AND ")
+}
+
+fn data_insert(table: core.DataTable, row: core.Cell[]) -> str {
+    var values: str[] = []
+    for cell in row {
+        values.push(data_value(cell))
+    }
+    let overriding = if table.identity.len > 0 { " OVERRIDING SYSTEM VALUE" } else { "" }
+    "INSERT INTO {table.target} ({text.join(table.columns, ", ")}){overriding} VALUES ({text.join(values, ", ")});"
+}
+
+fn data_settable(table: core.DataTable, at: i64) -> bool {
+    for place in table.identity {
+        if place == at {
+            return false
+        }
+    }
+    true
+}
+
+fn data_update(table: core.DataTable, change: core.DataChange) -> str {
+    var sets: str[] = []
+    for at, cell in change.source {
+        if cell.value != change.target[at].value && data_settable(table, at) {
+            sets.push("{table.columns[at]} = {data_value(cell)}")
+        }
+    }
+    let condition = data_where(table, change.source)
+    if sets.len == 0 {
+        return "-- {table.target}: the row where {condition} differs only in a column the target fills itself"
+    }
+    "UPDATE {table.target} SET {text.join(sets, ", ")} WHERE {condition};"
+}
+
+fn data_delete(table: core.DataTable, row: core.Cell[]) -> str {
+    "DELETE FROM {table.target} WHERE {data_where(table, row)};"
+}
+
+fn data_unquoted(name: str) -> str {
+    let inner = text.strip_suffix(text.strip_prefix(name, "\"") ?? return name, "\"") ?? return name
+    text.replace(inner, "\"\"", "\"")
+}
+
+fn data_resequenced(table: core.DataTable) -> str[] {
+    var statements: str[] = []
+    let relation = text.replace(table.target, "'", "''")
+    for at in table.identity {
+        let column = table.columns[at]
+        let named = text.replace(data_unquoted(column), "'", "''")
+        statements.push("SELECT setval(pg_get_serial_sequence('{relation}', '{named}'), max({column})) FROM {table.target};")
+    }
+    statements
+}
+
+fn data_inserts(scripted: core.DataScripted) -> bool {
+    for change in scripted.changes {
+        if change.status == core.DiffStatus.SourceOnly {
+            return true
+        }
+    }
+    false
+}
+
+fn data_statements(scripted: core.DataScripted, status: core.DiffStatus) -> str[] {
+    var statements: str[] = []
+    for change in scripted.changes {
+        if change.status != status {
+            continue
+        }
+        let statement = match status {
+            SourceOnly => data_insert(scripted.table, change.source)
+            Different => data_update(scripted.table, change)
+            _ => data_delete(scripted.table, change.target)
+        }
+        statements.push(statement)
+    }
+    statements
+}
+
+/// The statements that make the target's rows of `scripted` match the source's, in one transaction: inserts with each table after the tables it refers to, then updates, then each identity moved past the rows inserted, then, when `deletes` is on, deletes with each table before the tables it refers to.
+pub fn data_script(scripted: core.DataScripted[], deletes: bool) -> str {
+    var tables: core.DataTable[] = []
+    for held in scripted {
+        tables.push(held.table)
+    }
+    let order = core.data_parents_first(tables)
+    var lines = ["BEGIN;"]
+    for status in [core.DiffStatus.SourceOnly, core.DiffStatus.Different] {
+        for at in order {
+            for statement in data_statements(scripted[at], status) {
+                lines.push(statement)
+            }
+        }
+    }
+    for at in order {
+        if data_inserts(scripted[at]) {
+            for statement in data_resequenced(scripted[at].table) {
+                lines.push(statement)
+            }
+        }
+    }
+    if deletes {
+        var at = order.len - 1
+        for at >= 0 {
+            for statement in data_statements(scripted[order[at]], core.DiffStatus.TargetOnly) {
+                lines.push(statement)
+            }
+            at -= 1
+        }
+    }
+    lines.push("COMMIT;")
+    text.join(lines, "\n")
+}

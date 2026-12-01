@@ -1,0 +1,232 @@
+import core
+import std/text
+
+const data_no_key: str = "No primary key or unique index on columns that never hold NULL"
+const data_keys_differ: str = "The target's key differs"
+
+fn data_compared_kind(kind: core.Kind) -> bool {
+    match kind {
+        Table => true
+        PartitionedTable => true
+        _ => false
+    }
+}
+
+fn data_column_named(definition: Definition, name: str) -> Column? {
+    for column in definition.columns {
+        if column.name == name {
+            return some(column)
+        }
+    }
+    none
+}
+
+fn data_computed(column: Column) -> bool {
+    match column.generated {
+        some(generated) => text.starts_with(generated, "GENERATED ALWAYS AS (")
+        none => false
+    }
+}
+
+fn data_same_names(left: str[], right: str[]) -> bool {
+    if left.len != right.len {
+        return false
+    }
+    for name in left {
+        var found = false
+        for other in right {
+            if other == name {
+                found = true
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+fn data_target_keyed(target: Definition, key: str[]) -> bool {
+    for names in target.keys {
+        if data_same_names(names, key) {
+            return true
+        }
+    }
+    false
+}
+
+fn data_key_matches(source: Definition, target: Definition, key: str[]) -> bool {
+    if !data_target_keyed(target, key) {
+        return false
+    }
+    for name in key {
+        let from = data_column_named(source, name) ?? return false
+        let to = data_column_named(target, name) ?? return false
+        if from.data_type != to.data_type || from.collation != to.collation || data_computed(from) || data_computed(to) {
+            return false
+        }
+    }
+    true
+}
+
+fn data_table_of(source: Definition, target: Definition) -> core.DataTable {
+    var table = core.DataTable { name: source.name, source: source.qualified, target: target.qualified }
+    if source.keys.len == 0 {
+        table.skipped = some(data_no_key)
+        return table
+    }
+    let key = source.keys[0]
+    if !data_key_matches(source, target, key) {
+        table.skipped = some(data_keys_differ)
+        return table
+    }
+    for column in source.columns {
+        let other = data_column_named(target, column.name) ?? continue
+        if data_computed(column) || data_computed(other) {
+            continue
+        }
+        if text.ends_with(other.generated ?? "", " AS IDENTITY") {
+            table.identity.push(table.columns.len)
+        }
+        table.columns.push(column.name)
+        table.types.push(if other.data_type == column.data_type { column.data_type } else { "" })
+    }
+    table.references = source.references
+    for name in key {
+        for at, column in table.columns {
+            if column == name {
+                table.keys.push(at)
+            }
+        }
+    }
+    table
+}
+
+fn data_definition_named(snapshot: Snapshot, name: str) -> Definition? {
+    for definition in snapshot.definitions {
+        if data_compared_kind(definition.kind) && definition.name == name {
+            return some(definition)
+        }
+    }
+    none
+}
+
+/// The tables both snapshots hold, by name, in the source's order, each with the key and columns its rows compare by.
+pub fn data_tables(source: Snapshot, target: Snapshot) -> core.DataTable[] {
+    var tables: core.DataTable[] = []
+    for definition in source.definitions {
+        if !data_compared_kind(definition.kind) {
+            continue
+        }
+        let other = data_definition_named(target, definition.name) ?? continue
+        tables.push(data_table_of(definition, other))
+    }
+    tables
+}
+
+fn data_finite(column: str, shown: str) -> str {
+    "CASE WHEN isfinite({column}) THEN {shown} ELSE {column}::text END"
+}
+
+/// `column` as text that reads the same whatever the session's time zone and date, byte and money styles, and casts back to `data_type`.
+fn data_shown(column: str, data_type: str) -> str {
+    if text.starts_with(data_type, "timestamp") {
+        if text.ends_with(data_type, "with time zone") {
+            return data_finite(column, "to_char({column} AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00\"')")
+        }
+        return data_finite(column, "to_char({column}, 'YYYY-MM-DD\"T\"HH24:MI:SS.US')")
+    }
+    match data_type {
+        "date" => data_finite(column, "to_char({column}, 'YYYY-MM-DD')")
+        "bytea" => "'\\x' || encode({column}, 'hex')"
+        "money" => "{column}::numeric::text"
+        _ => column
+    }
+}
+
+fn data_literal(value: str, data_type: str) -> str {
+    let escaped = text.replace(value, "'", "''")
+    "'{escaped}'::{data_type}"
+}
+
+fn data_key_names(table: core.DataTable, alias: str) -> str[] {
+    var names: str[] = []
+    for at in table.keys {
+        names.push("{alias}{table.columns[at]}")
+    }
+    names
+}
+
+fn data_shown_columns(table: core.DataTable, places: i64[], alias: str) -> str {
+    var shown: str[] = []
+    for at in places {
+        shown.push(data_shown("{alias}{table.columns[at]}", table.types[at]))
+    }
+    text.join(shown, ", ")
+}
+
+fn data_every_column(table: core.DataTable) -> i64[] {
+    var places: i64[] = []
+    for at in 0..table.columns.len {
+        places.push(at)
+    }
+    places
+}
+
+fn data_key_literals(table: core.DataTable, key: str[]) -> str[] {
+    var literals: str[] = []
+    for at, value in key {
+        literals.push(data_literal(value, table.types[table.keys[at]]))
+    }
+    literals
+}
+
+fn data_after(table: core.DataTable, after: str[]?) -> str {
+    let key = after ?? return ""
+    " WHERE ({text.join(data_key_names(table, ""), ", ")}) > ({text.join(data_key_literals(table, key), ", ")})"
+}
+
+fn data_ordered(table: core.DataTable, selected: str, relation: str, after: str[]?, limit: i64) -> str {
+    "SELECT {selected} FROM {relation}{data_after(table, after)} ORDER BY {text.join(data_key_names(table, ""), ", ")} LIMIT {limit}"
+}
+
+/// The source's next `limit` rows of `table` in key order, after the key `after` when one is given.
+pub fn data_rows_query(table: core.DataTable, after: str[]?, limit: i64) -> str {
+    data_ordered(table, data_shown_columns(table, data_every_column(table), ""), table.source, after, limit)
+}
+
+/// The target's next `limit` rows of `table` in key order, after the key `after` when one is given.
+pub fn data_target_rows_query(table: core.DataTable, after: str[]?, limit: i64) -> str {
+    data_ordered(table, data_shown_columns(table, data_every_column(table), ""), table.target, after, limit)
+}
+
+fn data_probe(table: core.DataTable, keys: str[][], relation: str, selected: str, join: str) -> str {
+    var tuples: str[] = []
+    for place, key in keys {
+        var values = ["{place}"]
+        for literal in data_key_literals(table, key) {
+            values.push(literal)
+        }
+        tuples.push("({text.join(values, ", ")})")
+    }
+    var names = ["ord"]
+    var joins: str[] = []
+    for at, column in data_key_names(table, "t.") {
+        names.push("k{at}")
+        joins.push("{column} = p.k{at}")
+    }
+    "SELECT {selected} FROM (VALUES {text.join(tuples, ", ")}) AS p({text.join(names, ", ")}) {join} {relation} AS t ON {text.join(joins, " AND ")}"
+}
+
+/// The target's rows of `table` whose keys are among `keys`, each after the place of its key in `keys`.
+pub fn data_matched_query(table: core.DataTable, keys: str[][]) -> str {
+    let shown = data_shown_columns(table, data_every_column(table), "t.")
+    let probe = data_probe(table, keys, table.target, "p.ord, {shown}", "JOIN")
+    "{probe} ORDER BY p.ord"
+}
+
+/// The places in `keys` of the keys the source's `table` lacks.
+pub fn data_missing_query(table: core.DataTable, keys: str[][]) -> str {
+    let probe = data_probe(table, keys, table.source, "p.ord", "LEFT JOIN")
+    "{probe} WHERE t.{table.columns[table.keys[0]]} IS NULL ORDER BY p.ord"
+}

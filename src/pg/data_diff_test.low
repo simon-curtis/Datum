@@ -1,0 +1,79 @@
+import core
+import std/testing
+import std/text
+
+fn data_column(name: str, data_type: str, not_null: bool) -> Column {
+    Column { name, data_type, collation: none, default_value: none, generated: none, not_null }
+}
+
+fn data_orders(keys: str[][], placed: str) -> Definition {
+    var doubled = data_column("doubled", "numeric", false)
+    doubled.generated = some("GENERATED ALWAYS AS ((total * 2)) STORED")
+    let columns = [data_column("region", "text", true), data_column("id", "integer", true), data_column("total", "numeric(10,2)", false), data_column("placed", placed, false), doubled]
+    Definition { kind: core.Kind.Table, name: "orders", qualified: "shop.orders", ddl: "", columns, constraints: [], keys }
+}
+
+fn data_snapshot(definitions: Definition[]) -> Snapshot {
+    Snapshot { schema: "shop", quoted: "shop", definitions }
+}
+
+fn data_keyed() -> core.DataTable {
+    let orders = data_orders([["region", "id"]], "timestamp with time zone")
+    data_tables(data_snapshot([orders]), data_snapshot([orders]))[0]
+}
+
+fn test_a_table_compares_by_its_first_key_and_its_stored_columns(t: *testing.T) {
+    let tables = data_tables(data_snapshot([data_orders([["region", "id"], ["total"]], "date")]), data_snapshot([data_orders([["id", "region"]], "timestamp without time zone")]))
+
+    t.equal(tables.len, 1)
+    t.is_true(tables[0].skipped == none)
+    t.equal_slice(tables[0].columns, ["region", "id", "total", "placed"])
+    t.equal_slice(tables[0].keys, [0, 1])
+    t.equal_slice(tables[0].types, ["text", "integer", "numeric(10,2)", ""])
+}
+
+fn test_a_table_without_a_key_is_skipped(t: *testing.T) {
+    let tables = data_tables(data_snapshot([data_orders([], "date")]), data_snapshot([data_orders([], "date")]))
+
+    t.is_true(tables[0].skipped != none)
+}
+
+fn test_a_table_whose_target_key_differs_is_skipped(t: *testing.T) {
+    let tables = data_tables(data_snapshot([data_orders([["region", "id"]], "date")]), data_snapshot([data_orders([["id"]], "date")]))
+
+    t.is_true(tables[0].skipped != none)
+}
+
+fn test_the_source_pages_in_key_order_after_the_last_key(t: *testing.T) {
+    let table = data_keyed()
+
+    t.equal(data_rows_query(table, none, 500), "SELECT region, id, total, CASE WHEN isfinite(placed) THEN to_char(placed AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00\"') ELSE placed::text END FROM shop.orders ORDER BY region, id LIMIT 500")
+    t.is_true(text.ends_with(data_target_rows_query(table, some(["O'Hara", "7"]), 500), " FROM shop.orders WHERE (region, id) > ('O''Hara'::text, '7'::integer) ORDER BY region, id LIMIT 500"))
+}
+
+fn test_the_target_is_probed_with_the_keys_of_a_page_by_their_place(t: *testing.T) {
+    let table = data_keyed()
+
+    t.equal(data_missing_query(table, [["north", "1"], ["south", "2"]]), "SELECT p.ord FROM (VALUES (0, 'north'::text, '1'::integer), (1, 'south'::text, '2'::integer)) AS p(ord, k0, k1) LEFT JOIN shop.orders AS t ON t.region = p.k0 AND t.id = p.k1 WHERE t.region IS NULL ORDER BY p.ord")
+    t.is_true(text.ends_with(data_matched_query(table, [["north", "1"]]), "JOIN shop.orders AS t ON t.region = p.k0 AND t.id = p.k1 ORDER BY p.ord"))
+}
+
+fn data_cells(values: str?[]) -> core.Cell[] {
+    var cells: core.Cell[] = []
+    for value in values {
+        cells.push(core.Cell { value })
+    }
+    cells
+}
+
+fn test_a_script_inserts_parents_first_updates_and_deletes_children_first(t: *testing.T) {
+    let orders = core.DataTable { name: "orders", source: "shop.orders", target: "shop.orders", columns: ["id", "note"], keys: [0], types: ["integer", "text"], identity: [0] }
+    let lines = core.DataTable { name: "lines", source: "shop.lines", target: "shop.lines", columns: ["id", "order_id"], keys: [0], types: ["integer", "integer"], references: ["shop.orders"] }
+    let scripted = [
+        core.DataScripted { table: lines, changes: [core.DataChange { status: core.DiffStatus.SourceOnly, source: data_cells([some("9"), some("2")]) }, core.DataChange { status: core.DiffStatus.TargetOnly, target: data_cells([some("8"), some("1")]) }] }
+        core.DataScripted { table: orders, changes: [core.DataChange { status: core.DiffStatus.SourceOnly, source: data_cells([some("2"), some("O'Hara")]) }, core.DataChange { status: core.DiffStatus.Different, source: data_cells([some("3"), none]), target: data_cells([some("3"), some("old")]) }, core.DataChange { status: core.DiffStatus.TargetOnly, target: data_cells([some("1"), some("gone")]) }] }
+    ]
+
+    t.equal(data_script(scripted, true), "BEGIN;\nINSERT INTO shop.orders (id, note) OVERRIDING SYSTEM VALUE VALUES ('2', 'O''Hara');\nINSERT INTO shop.lines (id, order_id) VALUES ('9', '2');\nUPDATE shop.orders SET note = NULL WHERE id = '3';\nSELECT setval(pg_get_serial_sequence('shop.orders', 'id'), max(id)) FROM shop.orders;\nDELETE FROM shop.lines WHERE id = '8';\nDELETE FROM shop.orders WHERE id = '1';\nCOMMIT;")
+    t.is_false(text.contains(data_script(scripted, false), "DELETE"))
+}

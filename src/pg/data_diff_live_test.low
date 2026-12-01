@@ -1,0 +1,170 @@
+import core
+import std/testing
+import std/text
+
+fn data_live_seed(schema: str) -> str {
+    "CREATE TABLE {schema}.items (region text NOT NULL, id int NOT NULL, note text, placed timestamptz, PRIMARY KEY (region, id)); CREATE TABLE {schema}.indexed (code text NOT NULL, label text); CREATE UNIQUE INDEX ON {schema}.indexed (code); CREATE TABLE {schema}.loose (body text); CREATE TABLE {schema}.nullable (code text UNIQUE); CREATE TABLE {schema}.partial (code text NOT NULL); CREATE UNIQUE INDEX ON {schema}.partial (code) WHERE code <> ''; CREATE TABLE {schema}.tickets (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, title text, shout text GENERATED ALWAYS AS (upper(title)) STORED)"
+}
+
+fn data_live_table(t: *testing.T, seeded: Seeded, sql_text: str) -> core.Table {
+    catalog_table(seeded.catalog, seeded.database, sql_text) catch {
+        e => {
+            t.fatal("{describe_session_error(e)}\n{sql_text}")
+            core.Table { columns: [], rows: [], truncated: false }
+        }
+    }
+}
+
+fn data_live_seeded(t: *testing.T, seeded: Seeded, schema: str, rows: str, titles: str) {
+    let _ = data_live_table(t, seeded, data_live_seed(schema))
+    let _ = data_live_table(t, seeded, "INSERT INTO {schema}.items (region, id, note) VALUES {rows}; UPDATE {schema}.items SET placed = '2026-03-01 09:30:00.25+00'; INSERT INTO {schema}.tickets (title) VALUES {titles}; INSERT INTO {schema}.indexed VALUES ('a', 'same'), ('b', 'same')")
+}
+
+fn data_live_matched(table: core.Table) -> [i64: core.Cell[]] {
+    let matched: [i64: core.Cell[]] = [:]
+    for row in table.rows {
+        var cells: core.Cell[] = []
+        for at in 1..row.len {
+            cells.push(row[at])
+        }
+        matched[text.parse_int(row[0].value ?? "") or -1] = cells
+    }
+    matched
+}
+
+const data_live_source_zone: str = "SET TimeZone = 'UTC'; "
+const data_live_target_zone: str = "SET TimeZone = 'Asia/Kolkata'; "
+
+fn data_live_compared(t: *testing.T, seeded: Seeded, table: core.DataTable, limit: i64) -> core.DataScripted {
+    var changes: core.DataChange[] = []
+    var after: str[]? = none
+    var more = true
+    for more {
+        let page = data_live_table(t, seeded, "{data_live_source_zone}{data_rows_query(table, after, limit)}")
+        var keys: str[][] = []
+        for row in page.rows {
+            keys.push(core.data_key_of(table, row))
+        }
+        if keys.len > 0 {
+            let matched = data_live_table(t, seeded, "{data_live_target_zone}{data_matched_query(table, keys)}")
+            for change in core.data_page_changes(page.rows, data_live_matched(matched)) {
+                changes.push(change)
+            }
+            after = some(keys[keys.len - 1])
+        }
+        more = page.rows.len == limit
+    }
+    after = none
+    more = true
+    for more {
+        let page = data_live_table(t, seeded, "{data_live_target_zone}{data_target_rows_query(table, after, limit)}")
+        var keys: str[][] = []
+        for row in page.rows {
+            keys.push(core.data_key_of(table, row))
+        }
+        if keys.len > 0 {
+            let missing = data_live_table(t, seeded, "{data_live_source_zone}{data_missing_query(table, keys)}")
+            var places: i64[] = []
+            for row in missing.rows {
+                places.push(text.parse_int(row[0].value ?? "") or -1)
+            }
+            for change in core.data_target_only(page.rows, places) {
+                changes.push(change)
+            }
+            after = some(keys[keys.len - 1])
+        }
+        more = page.rows.len == limit
+    }
+    core.DataScripted { table, changes }
+}
+
+fn data_live_counted(scripted: core.DataScripted, status: core.DiffStatus) -> i64 {
+    var count = 0
+    for change in scripted.changes {
+        if change.status == status {
+            count += 1
+        }
+    }
+    count
+}
+
+fn data_live_named(tables: core.DataTable[], name: str) -> core.DataTable {
+    for table in tables {
+        if table.name == name {
+            return table
+        }
+    }
+    core.DataTable { name, source: "", target: "", skipped: some("missing") }
+}
+
+fn test_live_rows_compare_by_key_a_page_at_a_time(t: *testing.T) {
+    let seeded = seeded_open(t)
+    let source = "{seeded.schema}_from"
+    let target = "{seeded.schema}_to"
+    let _ = data_live_table(t, seeded, "CREATE SCHEMA {source}; CREATE SCHEMA {target}")
+    data_live_seeded(t, seeded, source, "('A', 1, 'x'), ('a', 1, 'y'), ('B', 2, NULL), ('C', 3, 'same'), ('D', 4, 'only here')", "('one'), ('two')")
+    data_live_seeded(t, seeded, target, "('A', 1, 'x'), ('a', 1, 'Y'), ('B', 2, ''), ('C', 3, 'same'), ('E', 5, 'only there')", "('one'), ('TWO'), ('three')")
+    let from = catalog_snapshot(seeded.catalog, seeded.database, source) or Snapshot { schema: source, quoted: source, definitions: [] }
+    let to = catalog_snapshot(seeded.catalog, seeded.database, target) or Snapshot { schema: target, quoted: target, definitions: [] }
+    let tables = data_tables(from, to)
+
+    t.is_true(data_live_named(tables, "loose").skipped != none)
+    t.is_true(data_live_named(tables, "nullable").skipped != none)
+    t.is_true(data_live_named(tables, "partial").skipped != none)
+    t.equal(data_live_compared(t, seeded, data_live_named(tables, "indexed"), 2).changes.len, 0)
+    let items = data_live_compared(t, seeded, data_live_named(tables, "items"), 2)
+    t.equal(data_live_counted(items, core.DiffStatus.Different), 2)
+    t.equal(data_live_counted(items, core.DiffStatus.SourceOnly), 1)
+    t.equal(data_live_counted(items, core.DiffStatus.TargetOnly), 1)
+    let tickets = data_live_named(tables, "tickets")
+    t.equal_slice(tickets.columns, ["id", "title"])
+    t.equal_slice(tickets.identity, [0])
+    let counted = data_live_compared(t, seeded, tickets, 2)
+    t.equal(data_live_counted(counted, core.DiffStatus.Different), 1)
+    t.equal(data_live_counted(counted, core.DiffStatus.TargetOnly), 1)
+
+    let _ = data_live_table(t, seeded, "DROP SCHEMA IF EXISTS {source} CASCADE; DROP SCHEMA IF EXISTS {target} CASCADE")
+    seeded_close(seeded)
+}
+
+fn data_live_family(schema: str, parents: str, children: str) -> str {
+    "CREATE TABLE {schema}.parents (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name text, born timestamptz, blob bytea); CREATE TABLE {schema}.children (id int PRIMARY KEY, parent_id int NOT NULL REFERENCES {schema}.parents (id), note text); INSERT INTO {schema}.parents (id, name, born, blob) OVERRIDING SYSTEM VALUE VALUES {parents}; INSERT INTO {schema}.children VALUES {children}"
+}
+
+fn data_live_family_compared(t: *testing.T, seeded: Seeded, source: str, target: str) -> core.DataScripted[] {
+    let from = catalog_snapshot(seeded.catalog, seeded.database, source) or Snapshot { schema: source, quoted: source, definitions: [] }
+    let to = catalog_snapshot(seeded.catalog, seeded.database, target) or Snapshot { schema: target, quoted: target, definitions: [] }
+    var scripted: core.DataScripted[] = []
+    for table in data_tables(from, to) {
+        scripted.push(data_live_compared(t, seeded, table, 2))
+    }
+    scripted
+}
+
+fn data_live_changed(scripted: core.DataScripted[]) -> i64 {
+    var count = 0
+    for held in scripted {
+        count += held.changes.len
+    }
+    count
+}
+
+fn test_live_a_data_script_makes_the_target_match_with_and_without_deletes(t: *testing.T) {
+    let seeded = seeded_open(t)
+    let source = "{seeded.schema}_from"
+    let target = "{seeded.schema}_to"
+    let _ = data_live_table(t, seeded, "CREATE SCHEMA {source}; CREATE SCHEMA {target}")
+    let _ = data_live_table(t, seeded, data_live_family(source, "(1, 'Ann', '2026-01-01 10:00+00', '\\x00ff'), (2, 'O''Hara', '2026-02-01 11:30:00.5+00', '\\x01'), (3, 'New', NULL, NULL)", "(1, 1, 'a'), (2, 3, 'moved'), (4, 2, 'x')"))
+    let _ = data_live_table(t, seeded, data_live_family(target, "(1, 'Ann', '2026-01-01 15:30+05:30', '\\x00ff'), (2, 'Ohara', '2026-02-01 11:30:00.5+00', '\\x02'), (4, 'Gone', NULL, NULL)", "(1, 1, 'a'), (2, 4, 'old'), (3, 4, 'gone')"))
+
+    let first = data_live_family_compared(t, seeded, source, target)
+    t.equal(data_live_changed(first), 6)
+    let _ = data_live_table(t, seeded, data_script(first, false))
+    t.equal(data_live_changed(data_live_family_compared(t, seeded, source, target)), 2)
+    let _ = data_live_table(t, seeded, data_script(data_live_family_compared(t, seeded, source, target), true))
+    t.equal(data_live_changed(data_live_family_compared(t, seeded, source, target)), 0)
+    let _ = data_live_table(t, seeded, "INSERT INTO {target}.parents (name) VALUES ('next')")
+
+    let _ = data_live_table(t, seeded, "DROP SCHEMA IF EXISTS {source} CASCADE; DROP SCHEMA IF EXISTS {target} CASCADE")
+    seeded_close(seeded)
+}

@@ -8,6 +8,10 @@ const snapshot_columns = "SELECT a.attrelid::text, quote_ident(a.attname), forma
 
 const snapshot_constraints = "SELECT conrelid::text, quote_ident(conname), pg_get_constraintdef(oid, true) FROM pg_constraint WHERE conrelid = ANY($1::oid[]) AND contype IN ('p', 'u', 'c', 'x', 'f') AND conislocal ORDER BY conrelid, conname"
 
+const snapshot_keys = "SELECT i.indrelid::text, string_agg(quote_ident(a.attname), chr(31) ORDER BY k.place) FROM pg_index i CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, place) JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum WHERE i.indrelid = ANY($1::oid[]) AND i.indisunique AND i.indisvalid AND i.indpred IS NULL AND i.indexprs IS NULL AND k.place <= i.indnkeyatts GROUP BY i.indrelid, i.indexrelid, i.indisprimary HAVING bool_and(a.attnotnull) ORDER BY i.indrelid, i.indisprimary DESC, i.indexrelid"
+
+const snapshot_references = "SELECT k.conrelid::text, format('%I.%I', n.nspname, c.relname) FROM pg_constraint k JOIN pg_class c ON c.oid = k.confrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE k.conrelid = ANY($1::oid[]) AND k.contype = 'f' ORDER BY 1, 2"
+
 const snapshot_schemas = "SELECT n.oid::text, n.nspname::text, quote_ident(n.nspname) FROM pg_namespace n WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' ORDER BY 2"
 
 /// The kinds a snapshot reads, each read in one batch.
@@ -91,6 +95,8 @@ fn schema_definitions(catalog: *Catalog, database: str, schema: str) -> Definiti
     let tables = tabular_oids(listed)
     let columns: [u32: Column[]] = [:]
     let constraints: [u32: Constraint[]] = [:]
+    let keys: [u32: str[][]] = [:]
+    let references: [u32: str[]] = [:]
     if tables.len > 0 {
         let column_rows = catalog.catalog_rows(database, snapshot_columns, [oid_array(tables)])?
         for row in column_rows.rows {
@@ -106,11 +112,25 @@ fn schema_definitions(catalog: *Catalog, database: str, schema: str) -> Definiti
             held.push(Constraint { name: cell_text(row, 1), definition: cell_text(row, 2) })
             constraints[oid] = held
         }
+        let key_rows = catalog.catalog_rows(database, snapshot_keys, [oid_array(tables)])?
+        for row in key_rows.rows {
+            let oid = cell_oid(row, 0)
+            var held = keys[oid] ?? []
+            held.push(text.split(cell_text(row, 1), 31))
+            keys[oid] = held
+        }
+        let reference_rows = catalog.catalog_rows(database, snapshot_references, [oid_array(tables)])?
+        for row in reference_rows.rows {
+            let oid = cell_oid(row, 0)
+            var held = references[oid] ?? []
+            held.push(cell_text(row, 1))
+            references[oid] = held
+        }
     }
     var definitions: Definition[] = []
     for at in 0..listed.len {
         let entry = listed[at]
-        definitions.push(Definition { kind: entry.kind, name: entry.name, qualified: entry.qualified, ddl: scripts[at], columns: columns[entry.oid] ?? [], constraints: constraints[entry.oid] ?? [] })
+        definitions.push(Definition { kind: entry.kind, name: entry.name, qualified: entry.qualified, ddl: scripts[at], columns: columns[entry.oid] ?? [], constraints: constraints[entry.oid] ?? [], keys: keys[entry.oid] ?? [], references: references[entry.oid] ?? [] })
     }
     definitions
 }
