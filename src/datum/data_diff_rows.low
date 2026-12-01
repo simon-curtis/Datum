@@ -1,0 +1,132 @@
+import core
+import islands = std/ui/islands
+import std/text
+
+const data_change_column: str = "Change"
+
+/// The selected table's changed rows as a sheet shows them, one row each: a Change column, the key columns once, then every other column twice, the source's value beside the target's, blank on the side that lacks the row; how each row stands out, and which of its cells differ from the other side's.
+pub struct DataShown {
+    pub table: islands.SheetTable = islands.SheetTable { columns: [], numeric: [], rows: [] }
+    pub marks: islands.SheetRowMark[] = []
+    pub changed: bool[][] = []
+    pub source: islands.SheetSource? = none
+}
+
+fn data_header(column: str) -> str {
+    match text.strip_prefix(column, "[") {
+        some(rest) => return text.replace(text.strip_suffix(rest, "]") ?? rest, "]]", "]")
+        none => {}
+    }
+    match text.strip_prefix(column, "\"") {
+        some(rest) => text.replace(text.strip_suffix(rest, "\"") ?? rest, "\"\"", "\"")
+        none => column
+    }
+}
+
+fn data_is_key(table: core.DataTable, at: i64) -> bool {
+    for place in table.keys {
+        if place == at {
+            return true
+        }
+    }
+    false
+}
+
+fn data_side_value(cells: core.Cell[], at: i64) -> str? {
+    if at < cells.len { cells[at].value } else { "" }
+}
+
+fn data_change_label(status: core.DiffStatus) -> str {
+    match status {
+        Different => "Different"
+        SourceOnly => "Source only"
+        _ => "Target only"
+    }
+}
+
+fn data_change_mark(status: core.DiffStatus) -> islands.SheetRowMark {
+    match status {
+        SourceOnly => islands.SheetRowMark.Added
+        TargetOnly => islands.SheetRowMark.Removed
+        _ => islands.SheetRowMark.Plain
+    }
+}
+
+fn data_shown_added(shown: DataShown, table: core.DataTable, change: core.DataChange) -> DataShown {
+    let keyed = if change.source.len > 0 { change.source } else { change.target }
+    let different = change.status == core.DiffStatus.Different
+    var row: str?[] = [data_change_label(change.status)]
+    var changed = [false]
+    for at in table.keys {
+        row.push(keyed[at].value)
+        changed.push(false)
+    }
+    for at in 0..table.columns.len {
+        if data_is_key(table, at) {
+            continue
+        }
+        let differs = different && change.source[at].value != change.target[at].value
+        row.push(data_side_value(change.source, at))
+        row.push(data_side_value(change.target, at))
+        changed.push(differs)
+        changed.push(differs)
+    }
+    var next = shown
+    next.table.rows.push(row)
+    next.marks.push(data_change_mark(change.status))
+    next.changed.push(changed)
+    next
+}
+
+fn data_shown_columns(table: core.DataTable) -> str[] {
+    var columns = [data_change_column]
+    for at in table.keys {
+        columns.push(data_header(table.columns[at]))
+    }
+    for at, column in table.columns {
+        if data_is_key(table, at) {
+            continue
+        }
+        let name = data_header(column)
+        columns.push("{name} · source")
+        columns.push("{name} · target")
+    }
+    columns
+}
+
+/// The sheet rows that show `entry`'s changed rows.
+pub fn data_shown_of(entry: DataEntry) -> DataShown {
+    var shown = DataShown { table: islands.SheetTable { columns: data_shown_columns(entry.table), numeric: [], rows: [] } }
+    for change in entry.changes {
+        shown = data_shown_added(shown, entry.table, change)
+    }
+    shown.source = some(data_shown_source(shown))
+    shown
+}
+
+fn data_shown_source(shown: DataShown) -> islands.SheetSource {
+    var order: i64[] = []
+    for at in 0..shown.table.rows.len {
+        order.push(at)
+    }
+    var source = islands.sheet_table_source(shown.table, order)
+    source.marks = some(islands.SheetMarks {
+        row: fn(at: i64) -> islands.SheetRowMark { if at < shown.marks.len { shown.marks[at] } else { islands.SheetRowMark.Plain } }
+        changed: fn(row: i64, column: i64) -> bool { row < shown.changed.len && column < shown.changed[row].len && shown.changed[row][column] }
+    })
+    source
+}
+
+/// `data` with the table at `index` selected and its changed rows ready for the sheet, or nothing selected when `index` names no table.
+pub fn data_selected(data: DataDiff, index: i64) -> DataDiff {
+    var next = data
+    next.sheet = islands.sheet_state()
+    if index < 0 || index >= data.entries.len {
+        next.selected = -1
+        next.shown = DataShown {}
+        return next
+    }
+    next.selected = index
+    next.shown = data_shown_of(data.entries[index])
+    next
+}

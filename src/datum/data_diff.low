@@ -1,0 +1,329 @@
+import core
+import islands = std/ui/islands
+import mssql
+import pg
+import std/slices
+import std/text
+
+/// What a Schema diff window compares: the objects' definitions, or the rows of the tables both sides hold.
+pub enum DiffMode {
+    Schema
+    Data
+}
+
+/// Where the compare of one table's rows stands.
+pub enum DataStatus {
+    Waiting
+    Comparing
+    Compared
+    Skipped(reason: str)
+    Failed(reason: str)
+}
+
+/// One table of a data compare: how its rows are read, how they compared so far, the rows that differ up to `data_change_cap` with whether there were more, where its compare stands and whether it is chosen, so the compare reads it and the script changes it.
+pub struct DataEntry {
+    pub table: core.DataTable
+    pub counts: core.DataCounts = core.DataCounts {}
+    pub changes: core.DataChange[] = []
+    pub overflow: bool = false
+    pub status: DataStatus = DataStatus.Waiting
+    pub chosen: bool = false
+}
+
+/// The state of a data compare: whether its tables are planned yet, the sides it compared, its tables, whether the script deletes the rows only the target holds, and the table selected with its rows' lines.
+pub struct DataDiff {
+    pub planned: bool = false
+    pub source: DiffSide? = none
+    pub target: DiffSide? = none
+    pub entries: DataEntry[] = []
+    pub deletes: bool = true
+    pub selected: i64 = -1
+    pub shown: DataShown = DataShown {}
+    pub sheet: islands.SheetState = islands.sheet_state()
+}
+
+/// The most changed rows a table keeps for its view and script.
+pub const data_change_cap: i64 = 10000
+
+/// The tables a data compare of `pair` between the databases of `source` and `target` reads, each waiting, or skipped with its reason.
+pub fn data_planned(pair: DiffPair, source: DiffSide, target: DiffSide) -> DataDiff {
+    let tables: core.DataTable[] = match pair.source {
+        Postgres(from) => match pair.target {
+            Postgres(to) => pg.data_tables(from, to)
+            SqlServer(_) => []
+        }
+        SqlServer(from) => match pair.target {
+            SqlServer(to) => mssql.data_tables(from, to, source.database ?? "", target.database ?? "")
+            Postgres(_) => []
+        }
+    }
+    var entries: DataEntry[] = []
+    for table in tables {
+        let status = match table.skipped {
+            some(reason) => DataStatus.Skipped(reason)
+            none => DataStatus.Waiting
+        }
+        entries.push(DataEntry { table, status })
+    }
+    DataDiff { planned: true, entries }
+}
+
+/// `data` with each table chosen that was chosen in `before` under the same name.
+pub fn data_rechosen(data: DataDiff, before: DataDiff) -> DataDiff {
+    let chosen: [str: bool] = [:]
+    for entry in before.entries {
+        if entry.chosen {
+            chosen[entry.table.name] = true
+        }
+    }
+    let next = data
+    for at, entry in data.entries {
+        next.entries[at].chosen = data_choosable(entry) && (chosen[entry.table.name] ?? false)
+    }
+    next
+}
+
+/// The place of the first chosen table still waiting for its compare, or -1 when none is.
+pub fn data_next_waiting(data: DataDiff) -> i64 {
+    for at, entry in data.entries {
+        if entry.chosen && entry.status == DataStatus.Waiting {
+            return at
+        }
+    }
+    -1
+}
+
+/// `data` with the entry at `index` changed by `change`.
+pub fn data_entry_changed(data: DataDiff, index: i64, change: fn(DataEntry) -> DataEntry) -> DataDiff {
+    let before = data.entries[index].changes.len
+    var next = data
+    next.entries[index] = change(data.entries[index])
+    if index == data.selected && next.entries[index].changes.len != before {
+        next.shown = data_shown_of(next.entries[index])
+    }
+    next
+}
+
+/// `data` with every chosen table still waiting, and the one comparing, marked as stopped, so a stopped compare leaves none waiting.
+pub fn data_stopped(data: DataDiff) -> DataDiff {
+    let next = data
+    for at, entry in data.entries {
+        let open = match entry.status {
+            Waiting => entry.chosen
+            Comparing => true
+            _ => false
+        }
+        if open {
+            next.entries[at].status = DataStatus.Skipped("Stopped")
+        }
+    }
+    next
+}
+
+/// The target rows of a probe, each without its leading place and keyed by it.
+pub fn data_matched_rows(table: core.Table) -> [i64: core.Cell[]] {
+    let matched: [i64: core.Cell[]] = [:]
+    for row in table.rows {
+        if row.len == 0 {
+            continue
+        }
+        let place = text.parse_int(row[0].value ?? "") or continue
+        var cells: core.Cell[] = []
+        for at in 1..row.len {
+            cells.push(row[at])
+        }
+        matched[place] = cells
+    }
+    matched
+}
+
+/// The status as the list shows it, with the rows that would change once compared.
+pub fn data_status_label(entry: DataEntry) -> str {
+    match entry.status {
+        Waiting => if entry.chosen { "Waiting" } else { "Not compared" }
+        Comparing => "Comparing…"
+        Compared => {
+            let changed = core.data_counts_changed(entry.counts)
+            if changed == 0 { "Identical" } else { "{changed} to change" }
+        }
+        Skipped(reason) => reason
+        Failed(reason) => reason
+    }
+}
+
+/// How many tables a listing found, and that the ones to compare are ticked.
+pub fn data_listed(data: DataDiff) -> str {
+    let found = if data.entries.len == 1 { "1 table" } else { "{data.entries.len} tables" }
+    "{found} listed; tick the ones to compare, then Compare"
+}
+
+/// How many chosen tables compared and how many of those differ.
+pub fn data_summary(data: DataDiff) -> str {
+    var compared = 0
+    var differ = 0
+    for entry in data.entries {
+        match entry.status {
+            Compared => {
+                compared += 1
+                if core.data_counts_changed(entry.counts) > 0 {
+                    differ += 1
+                }
+            }
+            _ => {}
+        }
+    }
+    "{compared} of {data_chosen_count(data)} chosen tables compared, {differ} differ"
+}
+
+/// A row of the data compare's list: a schema with the number of its tables, or one table by its place.
+pub enum DataRow {
+    Group(schema: str, count: i64)
+    Table(index: i64)
+}
+
+/// The schema and the name of a table as the list shows them: a qualified name splits at its first dot, and a table of a one-schema compare belongs to `schema`.
+pub fn data_named(entry: DataEntry, schema: str?) -> text.Cut {
+    let split = text.cut(entry.table.name, ".")
+    if split.found {
+        return split
+    }
+    text.Cut { before: schema ?? "", after: entry.table.name, found: false }
+}
+
+/// The list's rows: each schema in name order with its tables beneath it.
+pub fn data_rows(data: DataDiff, schema: str?) -> DataRow[] {
+    var order: i64[] = []
+    for at in 0..data.entries.len {
+        order.push(at)
+    }
+    slices.sort_stable_by(mut order, fn(a: i64, b: i64) -> bool { data_named(data.entries[a], schema).before < data_named(data.entries[b], schema).before })
+    var rows: DataRow[] = []
+    var at = 0
+    for at < order.len {
+        let group = data_named(data.entries[order[at]], schema).before
+        var stop = at
+        for stop < order.len && data_named(data.entries[order[stop]], schema).before == group {
+            stop += 1
+        }
+        rows.push(DataRow.Group(group, stop - at))
+        for place in at..stop {
+            rows.push(DataRow.Table(order[place]))
+        }
+        at = stop
+    }
+    rows
+}
+
+/// `entry` with a page's changed rows kept, up to `data_change_cap`.
+pub fn data_entry_added(entry: DataEntry, changes: core.DataChange[]) -> DataEntry {
+    var next = entry
+    for change in changes {
+        if next.changes.len >= data_change_cap {
+            next.overflow = true
+            return next
+        }
+        next.changes.push(change)
+    }
+    next
+}
+
+/// `entry` compared to the end.
+pub fn data_entry_compared(entry: DataEntry) -> DataEntry {
+    var next = entry
+    next.status = DataStatus.Compared
+    next
+}
+
+/// Whether the entry can be chosen: it has a key both sides share.
+pub fn data_choosable(entry: DataEntry) -> bool {
+    entry.table.skipped == none
+}
+
+/// Whether the entry's rows can change: compared, with rows that differ.
+pub fn data_changeable(entry: DataEntry) -> bool {
+    match entry.status {
+        Compared => core.data_counts_changed(entry.counts) > 0
+        _ => false
+    }
+}
+
+/// `data` with the table at `index` chosen when it was not, or not when it was.
+pub fn data_toggled(data: DataDiff, index: i64) -> DataDiff {
+    let next = data
+    next.entries[index].chosen = !data.entries[index].chosen
+    next
+}
+
+fn data_choosable_in(data: DataDiff, schema: str?, group: str) -> i64[] {
+    var found: i64[] = []
+    for at, entry in data.entries {
+        if data_choosable(entry) && data_named(entry, schema).before == group {
+            found.push(at)
+        }
+    }
+    found
+}
+
+/// Whether `group` has a table that can be chosen, and every such table is.
+pub fn data_group_chosen(data: DataDiff, schema: str?, group: str) -> bool {
+    let choosable = data_choosable_in(data, schema, group)
+    if choosable.len == 0 {
+        return false
+    }
+    for at in choosable {
+        if !data.entries[at].chosen {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `group` has a table that can be chosen.
+pub fn data_group_choosable(data: DataDiff, schema: str?, group: str) -> bool {
+    data_choosable_in(data, schema, group).len > 0
+}
+
+/// `data` with every table of `group` that can be chosen chosen, or none when all were.
+pub fn data_group_toggled(data: DataDiff, schema: str?, group: str) -> DataDiff {
+    let choose = !data_group_chosen(data, schema, group)
+    let next = data
+    for at in data_choosable_in(data, schema, group) {
+        next.entries[at].chosen = choose
+    }
+    next
+}
+
+/// How many tables are chosen for the script.
+pub fn data_chosen_count(data: DataDiff) -> i64 {
+    var count = 0
+    for entry in data.entries {
+        if entry.chosen {
+            count += 1
+        }
+    }
+    count
+}
+
+/// The chosen tables whose rows differ with their changed rows, or why they cannot be scripted: none differ, or a chosen table was not compared to the end or has more changed rows than it keeps.
+pub fn data_scripted(data: DataDiff) -> core.Answer[core.DataScripted[]] {
+    var scripted: core.DataScripted[] = []
+    for entry in data.entries {
+        if !entry.chosen {
+            continue
+        }
+        if entry.status != DataStatus.Compared {
+            return core.unanswered_by[core.DataScripted[]]("{entry.table.name} was not compared to the end; compare again to script it")
+        }
+        if !data_changeable(entry) {
+            continue
+        }
+        if entry.overflow {
+            return core.unanswered_by[core.DataScripted[]]("{entry.table.name} has more than {data_change_cap} changed rows, more than a script holds; untick it to script the others")
+        }
+        scripted.push(core.DataScripted { table: entry.table, changes: entry.changes })
+    }
+    if scripted.len == 0 {
+        return core.unanswered_by[core.DataScripted[]]("No chosen table has rows to change")
+    }
+    core.answered(scripted)
+}

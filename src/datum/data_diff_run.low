@@ -1,0 +1,238 @@
+import core
+import profiles
+import std/text
+import std/ui
+
+const data_page_size: i64 = 500
+const data_unconnected: str = "A side is not connected"
+
+/// One table's compare in flight: the window, the compare's ticket, the engine, the sides as they were when it started and the table's place.
+struct DataRun {
+    state: ui.Signal[Shell]
+    pane: SchemaDiffPane
+    stamp: i64
+    kind: profiles.Kind
+    source: DiffSide
+    target: DiffSide
+    index: i64 = -1
+}
+
+fn data_run_current(run: DataRun) -> bool {
+    schema_diff_current(run.pane, run.stamp)
+}
+
+fn data_run_table(run: DataRun) -> core.DataTable {
+    ui.get(run.pane.diff).data.entries[run.index].table
+}
+
+fn data_run_entry_changed(run: DataRun, change: fn(DataEntry) -> DataEntry) {
+    let index = run.index
+    schema_diff_changed(run.pane, fn(diff: SchemaDiff) -> SchemaDiff {
+        var next = diff
+        next.data = data_entry_changed(diff.data, index, change)
+        next
+    })
+}
+
+fn data_run_found(run: DataRun, counts: core.DataCounts, changes: core.DataChange[]) {
+    run.data_run_entry_changed(fn(entry: DataEntry) -> DataEntry {
+        var next = data_entry_added(entry, changes)
+        next.counts = counts
+        next
+    })
+}
+
+fn data_run_compared(run: DataRun) {
+    run.data_run_entry_changed(fn(entry: DataEntry) -> DataEntry { data_entry_compared(entry) })
+    data_table_next(run)
+}
+
+fn data_run_finished(run: DataRun, status: DataStatus) {
+    run.data_run_entry_changed(fn(entry: DataEntry) -> DataEntry {
+        var next = entry
+        next.status = status
+        next
+    })
+    data_table_next(run)
+}
+
+fn data_run_side_table(run: DataRun, side: DiffSide, sql_text: str, done: fn(core.Table)) {
+    let database = side.database ?? ""
+    let work = fn(link: *EngineLink) -> core.Answer[core.Table] { engine_table(link, database, sql_text) }
+    let answered = fn(answer: core.Answer[core.Table]) {
+        if !run.data_run_current() {
+            return
+        }
+        match answer.value {
+            some(table) => done(table)
+            none => run.data_run_finished(DataStatus.Failed(answer.failure ?? data_unconnected))
+        }
+    }
+    if !tree_sql(run.state, side.server, work, answered) {
+        run.data_run_finished(DataStatus.Failed(data_unconnected))
+    }
+}
+
+fn data_run_on_source(run: DataRun, sql_text: str, done: fn(core.Table)) {
+    run.data_run_side_table(run.source, sql_text, done)
+}
+
+fn data_run_on_target(run: DataRun, sql_text: str, done: fn(core.Table)) {
+    run.data_run_side_table(run.target, sql_text, done)
+}
+
+fn data_run_counts(run: DataRun) -> core.DataCounts {
+    ui.get(run.pane.diff).data.entries[run.index].counts
+}
+
+fn data_keys_of(table: core.DataTable, rows: core.Cell[][]) -> str[][] {
+    var keys: str[][] = []
+    for row in rows {
+        keys.push(core.data_key_of(table, row))
+    }
+    keys
+}
+
+fn data_places(table: core.Table) -> i64[] {
+    var places: i64[] = []
+    for row in table.rows {
+        if row.len > 0 {
+            places.push(text.parse_int(row[0].value ?? "") or continue)
+        }
+    }
+    places
+}
+
+/// Reads the source's next page of rows after `after` and has the target match them, keeping those that differ, then reads the target's rows once the source has none left.
+fn data_run_rows_paged(run: DataRun, after: str[]?) {
+    let table = run.data_run_table()
+    run.data_run_on_source(data_rows_sql(run.kind, table, after, data_page_size), fn(page: core.Table) {
+        if page.rows.len == 0 {
+            run.data_run_targets_paged(none)
+            return
+        }
+        let keys = data_keys_of(table, page.rows)
+        run.data_run_on_target(data_matched_sql(run.kind, table, keys), fn(matched: core.Table) {
+            let changes = core.data_page_changes(page.rows, data_matched_rows(matched))
+            run.data_run_found(core.data_page_counted(run.data_run_counts(), page.rows.len, changes), changes)
+            if page.rows.len < data_page_size {
+                run.data_run_targets_paged(none)
+                return
+            }
+            run.data_run_rows_paged(some(keys[keys.len - 1]))
+        })
+    })
+}
+
+/// Reads the target's next page of rows after `after` and keeps those whose keys the source lacks, until the target has none left.
+fn data_run_targets_paged(run: DataRun, after: str[]?) {
+    let table = run.data_run_table()
+    run.data_run_on_target(data_target_rows_sql(run.kind, table, after, data_page_size), fn(page: core.Table) {
+        if page.rows.len == 0 {
+            run.data_run_compared()
+            return
+        }
+        let keys = data_keys_of(table, page.rows)
+        run.data_run_on_source(data_missing_sql(run.kind, table, keys), fn(missing: core.Table) {
+            let changes = core.data_target_only(page.rows, data_places(missing))
+            run.data_run_found(core.data_keys_counted(run.data_run_counts(), changes.len), changes)
+            if page.rows.len < data_page_size {
+                run.data_run_compared()
+                return
+            }
+            run.data_run_targets_paged(some(keys[keys.len - 1]))
+        })
+    })
+}
+
+/// Compares the next chosen table still waiting, or ends the compare when none is left.
+fn data_table_next(started: DataRun) {
+    if !started.data_run_current() {
+        return
+    }
+    let index = data_next_waiting(ui.get(started.pane.diff).data)
+    if index < 0 {
+        schema_diff_changed(started.pane, fn(diff: SchemaDiff) -> SchemaDiff {
+            var next = diff
+            next.comparing = false
+            next.note = some(data_summary(diff.data))
+            next.failed = false
+            next
+        })
+        return
+    }
+    var run = started
+    run.index = index
+    run.data_run_entry_changed(fn(entry: DataEntry) -> DataEntry {
+        var next = entry
+        next.status = DataStatus.Comparing
+        next
+    })
+    run.data_run_rows_paged(none)
+}
+
+/// Lists the tables both sides of `pair` hold, keeping the ones chosen before, and compares the chosen ones a table at a time, a page at a time; with none chosen it only lists them. A compare started later, or a stop, drops this one's replies.
+pub fn data_compare_started(state: ui.Signal[Shell], pane: SchemaDiffPane, stamp: i64, pair: DiffPair) {
+    schema_diff_changed(pane, fn(diff: SchemaDiff) -> SchemaDiff {
+        var next = diff
+        next.data = data_rechosen(data_planned(pair, diff.source, diff.target), diff.data)
+        next.data.deletes = diff.data.deletes
+        next.data.source = some(diff.source)
+        next.data.target = some(diff.target)
+        next.comparing = true
+        next
+    })
+    let diff = ui.get(pane.diff)
+    if data_chosen_count(diff.data) == 0 {
+        schema_diff_changed(pane, fn(held: SchemaDiff) -> SchemaDiff {
+            var next = held
+            next.comparing = false
+            next.note = some(data_listed(held.data))
+            next.failed = false
+            next
+        })
+        return
+    }
+    data_table_next(DataRun { state, pane, stamp, kind: pane.kind, source: diff.source, target: diff.target })
+}
+
+/// Stops a compare in flight, of definitions or rows, as the target changes under it, and forgets the rows compared with the old target.
+pub fn schema_diff_retargeted(pane: SchemaDiffPane) {
+    if ui.get(pane.diff).comparing {
+        let _ = schema_diff_bumped(pane)
+    }
+    schema_diff_changed(pane, fn(diff: SchemaDiff) -> SchemaDiff {
+        var next = diff
+        next.data = DataDiff { deletes: diff.data.deletes }
+        next.comparing = false
+        next
+    })
+}
+
+/// Stops the compare in flight, keeping what it has counted.
+pub fn data_compare_stopped(pane: SchemaDiffPane) {
+    let _ = schema_diff_bumped(pane)
+    schema_diff_changed(pane, fn(diff: SchemaDiff) -> SchemaDiff {
+        var next = diff
+        next.data = data_stopped(diff.data)
+        next.comparing = false
+        next.note = some(data_summary(next.data))
+        next
+    })
+}
+
+/// Opens the script for the chosen tables in a new query tab on the target they were compared with, in the main window.
+pub fn data_generated(state: ui.Signal[Shell], pane: SchemaDiffPane) {
+    let diff = ui.get(pane.diff)
+    let target = diff.data.target ?? return
+    let answer = data_scripted(diff.data)
+    let scripted = answer.value ?? {
+        schema_diff_noted(pane, answer.failure ?? "")
+        return
+    }
+    match ui.get(state).chrome {
+        some(held) => ui.activate_window(ui.main_window(held.cx))
+        none => {}
+    }
+    tree_query_opened_with(state, target.server, target.database, data_script_sql(pane.kind, scripted, diff.data.deletes), false)
+}

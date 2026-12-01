@@ -1,0 +1,133 @@
+import core
+import islands = std/ui/islands
+import std/testing
+
+fn data_entry_named(name: str) -> DataEntry {
+    DataEntry { table: core.DataTable { name, source: name, target: name } }
+}
+
+fn test_data_rows_group_tables_under_their_schemas_in_name_order(t: *testing.T) {
+    let data = DataDiff { entries: [data_entry_named("shop.orders"), data_entry_named("billing.payment"), data_entry_named("shop.class")] }
+    var labels: str[] = []
+    for row in data_rows(data, none) {
+        let label = match row {
+            Group(schema, count) => "{schema} ({count})"
+            Table(index) => "  {data_named(data.entries[index], none).after}"
+        }
+        labels.push(label)
+    }
+
+    t.equal_slice(labels, ["billing (1)", "  payment", "shop (2)", "  orders", "  class"])
+}
+
+fn test_a_stop_leaves_no_chosen_table_waiting_and_keeps_what_was_counted(t: *testing.T) {
+    let data = DataDiff { entries: [data_entry_named("a"), data_entry_named("b"), data_entry_named("c"), data_entry_named("d")] }
+    data.entries[0].status = DataStatus.Compared
+    data.entries[1].status = DataStatus.Comparing
+    data.entries[1].counts.different = 3
+    data.entries[2].chosen = true
+
+    let stopped = data_stopped(data)
+
+    t.equal(data_next_waiting(stopped), -1)
+    t.equal(stopped.entries[1].counts.different, 3)
+    t.equal(data_status_label(stopped.entries[0]), "Identical")
+    t.equal(data_status_label(stopped.entries[2]), "Stopped")
+    t.equal(data_status_label(stopped.entries[3]), "Not compared")
+}
+
+fn test_only_chosen_tables_wait_for_the_compare_and_a_table_chosen_mid_compare_joins_it(t: *testing.T) {
+    let data = DataDiff { entries: [data_entry_named("a"), data_entry_named("b"), data_entry_named("c")] }
+    t.equal(data_next_waiting(data), -1)
+    t.equal(data_status_label(data.entries[0]), "Not compared")
+
+    let chosen = data_toggled(data, 2)
+    t.equal(data_next_waiting(chosen), 2)
+    t.equal(data_status_label(chosen.entries[2]), "Waiting")
+
+    chosen.entries[2].status = DataStatus.Compared
+    t.equal(data_next_waiting(data_toggled(chosen, 0)), 0)
+}
+
+fn test_listing_again_keeps_the_tables_chosen_by_name_and_never_chooses_one_without_a_key(t: *testing.T) {
+    var before = DataDiff { entries: [data_entry_named("shop.orders"), data_entry_named("shop.class")] }
+    before.entries[0].chosen = true
+    var listed = DataDiff { entries: [data_entry_named("shop.class"), data_entry_named("shop.orders"), data_entry_named("shop.bins")] }
+    listed.entries[2].table.skipped = some("No primary key or unique index without nulls")
+    before.entries.push(data_entry_named("shop.bins"))
+    before.entries[2].chosen = true
+
+    let kept = data_rechosen(listed, before)
+
+    t.is_false(kept.entries[0].chosen)
+    t.is_true(kept.entries[1].chosen)
+    t.is_false(kept.entries[2].chosen)
+    t.equal(data_chosen_count(kept), 1)
+    t.equal(data_chosen_count(data_group_toggled(kept, none, "shop")), 2)
+}
+
+fn test_probed_rows_are_keyed_by_their_place_without_it(t: *testing.T) {
+    let table = core.Table { columns: ["ord", "id"], rows: [[core.Cell { value: some("3") }, core.Cell { value: some("7") }]], truncated: false }
+    let matched = data_matched_rows(table)
+
+    t.equal((matched[3] ?? []).len, 1)
+}
+
+fn data_cell(value: str?) -> core.Cell {
+    core.Cell { value }
+}
+
+fn data_entry_changed_by(changes: core.DataChange[]) -> DataEntry {
+    var entry = DataEntry { table: core.DataTable { name: "shop.orders", source: "shop.orders", target: "shop.orders", columns: ["id", "note"], keys: [0] } }
+    entry.changes = changes
+    entry.counts.different = changes.len
+    entry.chosen = true
+    data_entry_compared(entry)
+}
+
+fn test_changed_rows_show_each_column_source_beside_target_with_the_differing_pair_marked(t: *testing.T) {
+    let entry = data_entry_changed_by([
+        core.DataChange { status: core.DiffStatus.Different, source: [data_cell(some("1")), data_cell(some("new"))], target: [data_cell(some("1")), data_cell(none)] },
+        core.DataChange { status: core.DiffStatus.SourceOnly, source: [data_cell(some("2")), data_cell(some("added"))] },
+        core.DataChange { status: core.DiffStatus.TargetOnly, target: [data_cell(some("3")), data_cell(some("gone"))] },
+    ])
+
+    let shown = data_shown_of(entry)
+
+    t.equal_slice(shown.table.columns, ["Change", "id", "note · source", "note · target"])
+    t.equal(shown.table.rows.len, 3)
+    t.equal(shown.table.rows[0][2] ?? "", "new")
+    t.is_none(shown.table.rows[0][3])
+    t.equal(shown.table.rows[1][3] ?? "-", "")
+    t.equal(shown.table.rows[2][1] ?? "", "3")
+    t.equal_slice(shown.changed[0], [false, false, true, true])
+    t.is_true(shown.marks[1] == islands.SheetRowMark.Added)
+    t.is_true(shown.marks[2] == islands.SheetRowMark.Removed)
+}
+
+fn test_a_script_needs_every_chosen_table_compared_to_the_end_and_leaves_out_the_identical_ones(t: *testing.T) {
+    let changed = [core.DataChange { status: core.DiffStatus.SourceOnly, source: [data_cell(some("2")), data_cell(none)] }]
+    var data = DataDiff { entries: [data_entry_changed_by(changed), data_entry_changed_by([])] }
+    t.equal((data_scripted(data).value ?? []).len, 1)
+
+    data.entries[0].overflow = true
+    t.is_none(data_scripted(data).value)
+
+    data.entries[0].overflow = false
+    data.entries[0].chosen = false
+    t.equal(data_scripted(data).failure ?? "", "No chosen table has rows to change")
+
+    data.entries[0].chosen = true
+    data.entries[0].status = DataStatus.Skipped("Stopped")
+    t.is_none(data_scripted(data).value)
+}
+
+fn test_the_selected_tables_rows_follow_the_compare_as_it_finds_them(t: *testing.T) {
+    let added = [core.DataChange { status: core.DiffStatus.SourceOnly, source: [data_cell(some("2")), data_cell(none)] }]
+    let waiting = DataEntry { table: core.DataTable { name: "shop.orders", source: "shop.orders", target: "shop.orders", columns: ["id", "note"], keys: [0] } }
+    let data = data_selected(DataDiff { entries: [waiting] }, 0)
+
+    let found = data_entry_changed(data, 0, fn(entry: DataEntry) -> DataEntry { data_entry_added(entry, added) })
+
+    t.equal(found.shown.table.rows.len, 1)
+}

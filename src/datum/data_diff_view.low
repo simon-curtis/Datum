@@ -1,0 +1,194 @@
+import core
+import islands = std/ui/islands
+import std/ui
+import std/ui/geometry
+
+const data_count_width: f32 = 110.0
+const data_status_width: f32 = 260.0
+const data_list_id: str = "data-diff-list"
+const data_sheet_id: str = "data-diff-rows"
+const data_snapshot_warning: str = "Pages are read one at a time, not under one snapshot: rows that change during a compare can be miscounted."
+
+fn data_count_cell(look: islands.Theme, value: str, colour: geometry.Color) -> ui.Element {
+    ui.row(ui.div()).width(data_count_width).shrink(0.0).justify_end().child(ui.text(value).text_color(colour).nowrap())
+}
+
+fn data_counted(entry: DataEntry, value: i64) -> str {
+    match entry.status {
+        Compared => "{value}"
+        Comparing => "{value}"
+        _ => ""
+    }
+}
+
+fn data_status_tint(look: islands.Theme, entry: DataEntry) -> geometry.Color {
+    match entry.status {
+        Compared => if core.data_counts_changed(entry.counts) == 0 { look.faint } else { look.warn }
+        Failed(_) => look.danger
+        _ => look.muted
+    }
+}
+
+fn data_table_row(look: islands.Theme, pane: SchemaDiffPane, diff: SchemaDiff, index: i64) -> ui.Element {
+    let entry = diff.data.entries[index]
+    let counts = entry.counts
+    var check = ui.div().width(schema_diff_check_width).shrink(0.0)
+    if data_choosable(entry) {
+        check = check.child(islands.checkbox(look, "data-diff-check-{index}", "", entry.chosen, fn() {
+            schema_diff_changed(pane, fn(held: SchemaDiff) -> SchemaDiff {
+                var next = held
+                next.data = data_toggled(held.data, index)
+                next
+            })
+        }))
+    }
+    let name = ui.row(ui.div()).grow(1.0).min_width(0.0).overflow_hidden().child(ui.text(data_named(entry, diff.source.schema).after).nowrap().ellipsis())
+    let status = ui.row(ui.div()).width(data_status_width).shrink(0.0).padding_left(islands.step(4.0)).overflow_hidden().child(ui.text(data_status_label(entry)).text_color(data_status_tint(look, entry)).nowrap().ellipsis())
+    let background = if diff.data.selected == index { look.selected } else { look.surface }
+    ui.row(ui.div()).id("data-diff-row-{index}").items_center().gap(islands.step(2.0)).height(islands.control_height).padding_left(schema_diff_indent).padding_right(schema_diff_list_trail).rounded(islands.radius).background(background).hover(fn(visual: ui.Visual) -> ui.Visual { visual.with_background(look.hover) }).on_click(fn(_: ui.ClickEvent) {
+        schema_diff_changed(pane, fn(held: SchemaDiff) -> SchemaDiff {
+            var next = held
+            next.data = data_selected(held.data, index)
+            next
+        })
+    }).child(check).child(name).child(data_count_cell(look, data_counted(entry, counts.different), look.warn)).child(data_count_cell(look, data_counted(entry, counts.source_only), look.ok)).child(data_count_cell(look, data_counted(entry, counts.target_only), look.danger)).child(data_count_cell(look, data_counted(entry, counts.identical), look.faint)).child(status)
+}
+
+fn data_group_row(look: islands.Theme, pane: SchemaDiffPane, diff: SchemaDiff, group: str, count: i64) -> ui.Element {
+    let schema = diff.source.schema
+    var check = ui.div().width(schema_diff_check_width).shrink(0.0)
+    if data_group_choosable(diff.data, schema, group) {
+        check = check.child(islands.checkbox(look, "data-diff-group-check-{group}", "", data_group_chosen(diff.data, schema, group), fn() {
+            schema_diff_changed(pane, fn(held: SchemaDiff) -> SchemaDiff {
+                var next = held
+                next.data = data_group_toggled(held.data, schema, group)
+                next
+            })
+        }))
+    }
+    let name = ui.row(ui.div()).grow(1.0).min_width(0.0).overflow_hidden().child(ui.text(if group == "" { "(no schema)" } else { group }).font_weight(islands.semibold).nowrap().ellipsis())
+    ui.row(ui.div()).id("data-diff-group-{group}").items_center().gap(islands.step(2.0)).height(islands.control_height).padding_left(islands.step(1.0)).padding_right(schema_diff_list_trail).child(islands.icon_in("layers", islands.small_icon_size, look.faint)).child(check).child(name).child(ui.text("{count}").text_color(look.faint).nowrap())
+}
+
+fn data_list_rows(look: islands.Theme, pane: SchemaDiffPane, diff: SchemaDiff, rows: DataRow[]) -> fn(i64, i64) -> ui.Element[] {
+    fn(first: i64, end: i64) -> ui.Element[] {
+        var views: ui.Element[] = []
+        for at in first..end {
+            let row = match rows[at] {
+                Group(group, count) => data_group_row(look, pane, diff, group, count)
+                Table(index) => data_table_row(look, pane, diff, index)
+            }
+            views.push(row)
+        }
+        views
+    }
+}
+
+fn data_rows_title(entry: DataEntry) -> str {
+    let name = entry.table.name
+    let shown = entry.changes.len
+    if entry.overflow {
+        return "{name} · the first {shown} changed rows, too many to script"
+    }
+    if shown == 1 { "{name} · 1 changed row" } else { "{name} · {shown} changed rows" }
+}
+
+fn data_sheet_host(cx: ui.Context, pane: SchemaDiffPane, menu: islands.OpenMenu) -> islands.SheetHost {
+    islands.SheetHost {
+        id: data_sheet_id
+        cx
+        menu
+        mode: islands.SheetMode.Results
+        read: fn() -> islands.SheetState { ui.get(pane.diff).data.sheet }
+        edit: fn(change: fn(islands.SheetState) -> islands.SheetState) {
+            schema_diff_changed(pane, fn(held: SchemaDiff) -> SchemaDiff {
+                var next = held
+                next.data.sheet = change(held.data.sheet)
+                next
+            })
+        }
+        notice: fn(message: str) { schema_diff_noted(pane, message) }
+    }
+}
+
+fn data_rows_body(look: islands.Theme, cx: ui.Context, pane: SchemaDiffPane, data: DataDiff, entry: DataEntry) -> ui.Element {
+    let menus = ui.get(pane.sheet_menu)
+    let source = data.shown.source ?? islands.sheet_table_source(data.shown.table, [])
+    if entry.changes.len == 0 || menus.len == 0 {
+        let note = if entry.status == DataStatus.Compared { "Every row matches" } else { "No changed rows found yet" }
+        return ui.row(ui.div()).grow(1.0).padding(islands.step(2.0)).child(ui.text(note).text_color(look.faint))
+    }
+    islands.sheet_view(look, islands.ruler(), data_sheet_host(cx, pane, menus[0]), source, data.sheet)
+}
+
+fn data_rows_pane(look: islands.Theme, cx: ui.Context, pane: SchemaDiffPane, data: DataDiff) -> ui.Element? {
+    if data.selected < 0 || data.selected >= data.entries.len {
+        return none
+    }
+    let entry = data.entries[data.selected]
+    let body = ui.column(ui.div()).grow(1.0).min_height(0.0).overflow_hidden().rounded(islands.radius).border(1.0, look.border).child(data_rows_body(look, cx, pane, data, entry))
+    some(ui.column(ui.div()).grow(1.0).basis(0.0).min_height(0.0).gap(islands.step(1.0)).child(ui.text(data_rows_title(entry)).text_color(look.muted).nowrap().ellipsis()).child(body))
+}
+
+fn data_heading(look: islands.Theme) -> ui.Element {
+    let label = fn(value: str) -> ui.Element { ui.row(ui.div()).width(data_count_width).shrink(0.0).justify_end().child(ui.text(value).text_color(look.muted).nowrap()) }
+    ui.row(ui.div()).items_center().gap(islands.step(2.0)).height(islands.control_height).padding_left(schema_diff_indent).padding_right(schema_diff_list_trail).border_bottom(1.0).border_color(look.border).child(ui.div().width(schema_diff_check_width).shrink(0.0)).child(ui.row(ui.div()).grow(1.0).child(ui.text("Table").text_color(look.muted))).child(label("Different")).child(label("Source only")).child(label("Target only")).child(label("Identical")).child(ui.row(ui.div()).width(data_status_width).shrink(0.0).padding_left(islands.step(4.0)).child(ui.text("Status").text_color(look.muted)))
+}
+
+/// The data compare's content: its tables grouped by schema, each with its rows' counts and status.
+pub fn data_diff_content(look: islands.Theme, cx: ui.Context, pane: SchemaDiffPane, diff: SchemaDiff) -> ui.Element {
+    if diff.data.entries.len == 0 {
+        var title = "Nothing compared yet"
+        var body = "Choose the target database and schema, then List tables to see the tables both sides hold. Tick the ones to compare and Compare counts the rows that differ in each."
+        if diff.comparing {
+            title = "Comparing…"
+            body = "Reading both sides."
+        } else if diff.data.planned {
+            title = "No tables to compare"
+            body = "Neither side holds a table the other does."
+        }
+        return ui.row(ui.div()).grow(1.0).min_height(0.0).padding(islands.step(4.0)).child(islands.empty_state(look, "table", title, body))
+    }
+    let rows = data_rows(diff.data, diff.source.schema)
+    let list = ui.uniform_list(data_list_id, rows.len, data_list_rows(look, pane, diff, rows)).grow(1.0).min_height(0.0).scrollbar(islands.scrollbars(look))
+    var parts = [ui.column(ui.div()).grow(1.0).basis(0.0).min_height(0.0).child(data_heading(look)).child(list)]
+    match data_rows_pane(look, cx, pane, diff.data) {
+        some(rows_pane) => parts.push(rows_pane)
+        none => {}
+    }
+    ui.column(ui.div()).grow(1.0).min_height(0.0).gap(islands.step(3.0)).padding(islands.step(4.0)).children(parts)
+}
+
+/// The footer of a data compare: the snapshot caveat, how many tables are chosen and the button that scripts them.
+pub fn data_diff_footer(look: islands.Theme, state: ui.Signal[Shell], pane: SchemaDiffPane, diff: SchemaDiff) -> ui.Element {
+    let chosen = data_chosen_count(diff.data)
+    let kind = if chosen > 0 && !diff.comparing { islands.ButtonKind.Primary } else { islands.ButtonKind.Unavailable }
+    let counted = if chosen == 1 { "1 table chosen" } else { "{chosen} tables chosen" }
+    let warning = ui.row(ui.div()).grow(1.0).min_width(0.0).items_center().gap(islands.step(2.0)).overflow_hidden().child(islands.icon_in("info", islands.small_icon_size, look.faint)).child(ui.text(data_snapshot_warning).text_color(look.faint).nowrap().ellipsis())
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(3.0)).padding_xy(islands.step(4.0), islands.step(3.0)).border_top(1.0).border_color(look.border).child(warning).child(ui.text(counted).text_color(look.muted).nowrap()).child(islands.button(look, "data-diff-generate", "Generate script", kind, fn() { data_generated(state, pane) }))
+}
+
+/// The options of a data compare.
+pub fn data_diff_options(look: islands.Theme, pane: SchemaDiffPane, diff: SchemaDiff) -> ui.Element[] {
+    [islands.checkbox(look, "data-diff-deletes", "Delete rows only in the target", diff.data.deletes, fn() {
+        schema_diff_changed(pane, fn(held: SchemaDiff) -> SchemaDiff {
+            var next = held
+            next.data.deletes = !held.data.deletes
+            next
+        })
+    })]
+}
+
+/// The switch between comparing definitions and comparing rows, with a divider after it.
+pub fn data_diff_mode_switch(look: islands.Theme, pane: SchemaDiffPane, diff: SchemaDiff) -> ui.Element[] {
+    let picked = fn(mode: DiffMode) -> fn() {
+        fn() {
+            schema_diff_changed(pane, fn(held: SchemaDiff) -> SchemaDiff {
+                var next = held
+                next.mode = mode
+                next
+            })
+        }
+    }
+    [islands.segmented(look, [islands.segment(look, "schema-diff-mode-schema", "Schema", diff.mode == DiffMode.Schema, picked(DiffMode.Schema)), islands.segment(look, "schema-diff-mode-data", "Data", diff.mode == DiffMode.Data, picked(DiffMode.Data))]), islands.divider(look)]
+}

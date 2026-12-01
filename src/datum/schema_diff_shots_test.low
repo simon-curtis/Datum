@@ -48,6 +48,74 @@ fn shot_diff() -> SchemaDiff {
     schema_diff_selected(schema_diff_fold_toggled(compared, "billing"), routine)
 }
 
+fn shot_cell(value: str?) -> core.Cell {
+    core.Cell { value }
+}
+
+fn shot_data_entry(name: str, changes: core.DataChange[], identical: i64) -> DataEntry {
+    var entry = DataEntry { table: core.DataTable { name, source: name, target: name, columns: ["id", "customer", "placed", "note"], keys: [0] } }
+    entry = data_entry_added(entry, changes)
+    for change in changes {
+        match change.status {
+            Different => {
+                entry.counts.different += 1
+            }
+            SourceOnly => {
+                entry.counts.source_only += 1
+            }
+            _ => {
+                entry.counts.target_only += 1
+            }
+        }
+    }
+    entry.counts.identical = identical
+    entry.chosen = true
+    data_entry_compared(entry)
+}
+
+fn shot_data_diff() -> SchemaDiff {
+    var changes: core.DataChange[] = []
+    for at in 0..30 {
+        let id: str? = "{at + 100}"
+        let placed: str? = "2026-11-{at % 18 + 10}T09:30:00.000000+00"
+        let status = match at % 3 {
+            0 => core.DiffStatus.Different
+            1 => core.DiffStatus.SourceOnly
+            _ => core.DiffStatus.TargetOnly
+        }
+        let source = [shot_cell(id), shot_cell(some("customer {at}")), shot_cell(placed), shot_cell(some("left at the door"))]
+        let target = [shot_cell(id), shot_cell(some("customer {at}")), shot_cell(placed), shot_cell(none)]
+        changes.push(core.DataChange { status, source: if status == core.DiffStatus.TargetOnly { [] } else { source }, target: if status == core.DiffStatus.SourceOnly { [] } else { target } })
+    }
+    var entries = [shot_data_entry("shop.orders", changes, 4812), shot_data_entry("shop.class", [], 12), shot_data_entry("billing.payment", [], 920)]
+    entries.push(DataEntry { table: core.DataTable { name: "warehouse.stock", source: "warehouse.stock", target: "warehouse.stock" }, status: DataStatus.Comparing, chosen: true })
+    entries.push(DataEntry { table: core.DataTable { name: "warehouse.bins", source: "warehouse.bins", target: "warehouse.bins", skipped: some("No primary key or unique index without nulls") }, status: DataStatus.Skipped("No primary key or unique index without nulls") })
+    entries.push(DataEntry { table: core.DataTable { name: "warehouse.moves", source: "warehouse.moves", target: "warehouse.moves" } })
+    let source_side = DiffSide { server: "a", name: "Local", database: some("shop"), schema: none }
+    let target_side = DiffSide { server: "a", name: "Local", database: some("shop_copy"), schema: none }
+    let data = data_selected(DataDiff { planned: true, source: source_side, target: target_side, entries }, 0)
+    SchemaDiff { source: source_side, target: target_side, mode: DiffMode.Data, data }
+}
+
+fn shot_window(t: *testing.T, g: gpu.Gpu, held: ui.Signal[Shell], cx: ui.Context, name: str, diff: SchemaDiff, folder: str) {
+    let pane = SchemaDiffPane {
+        title: "Schema diff · shop"
+        kind: profiles.Kind.Postgres
+        diff: ui.signal(cx, diff)
+        choices: ui.signal(cx, SchemaDiffChoices {})
+        menus: ui.signal(cx, schema_diff_no_menus())
+        sheet_menu: ui.signal(cx, [islands.open_menu(cx, "data-diff-rows-menu")])
+        ticket: ui.signal(cx, 0)
+    }
+    let key = "{schema_diff_key(diff.source)}-{name}"
+    let opening = islands.ToolWindow { title: pane.title, width: schema_diff_window_width, height: schema_diff_window_height }
+    let window = tool_opened(held, key, opening, schema_diff_view(held, pane)) ?? panic("the schema diff did not open")
+    let shot = Shot { name, cx: ui.window_context(window), paint: tool_painter(held, key, schema_diff_view(held, pane)), width: i64(schema_diff_window_width), height: i64(schema_diff_window_height) }
+    capture(g, shot, folder) catch {
+        e => t.error("{name}: {e}")
+    }
+}
+
 fn test_the_schema_diff_window_renders_to_a_png_file(t: *testing.T) {
     let folder = os.env("DATUM_SHOTS") ?? ""
     if folder.len == 0 {
@@ -64,20 +132,6 @@ fn test_the_schema_diff_window_renders_to_a_png_file(t: *testing.T) {
     let cx = ui.headless(islands.default_theme().canvas)
     let held = ui.signal(cx, art_prepared(cx, with_face(shell_with(sample_list()), some(sample_face()))))
     render(cx, held)
-    let diff = shot_diff()
-    let pane = SchemaDiffPane {
-        title: "Schema diff · shop"
-        kind: profiles.Kind.Postgres
-        diff: ui.signal(cx, diff)
-        choices: ui.signal(cx, SchemaDiffChoices {})
-        menus: ui.signal(cx, schema_diff_no_menus())
-        ticket: ui.signal(cx, 0)
-    }
-    let key = schema_diff_key(diff.source)
-    let opening = islands.ToolWindow { title: pane.title, width: schema_diff_window_width, height: schema_diff_window_height }
-    let window = tool_opened(held, key, opening, schema_diff_view(held, pane)) ?? panic("the schema diff did not open")
-    let shot = Shot { name: "schema-diff", cx: ui.window_context(window), paint: tool_painter(held, key, schema_diff_view(held, pane)), width: i64(schema_diff_window_width), height: i64(schema_diff_window_height) }
-    capture(g, shot, folder) catch {
-        e => t.error("schema-diff: {e}")
-    }
+    shot_window(t, g, held, cx, "schema-diff", shot_diff(), folder)
+    shot_window(t, g, held, cx, "data-diff", shot_data_diff(), folder)
 }
