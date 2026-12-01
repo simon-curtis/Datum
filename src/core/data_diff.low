@@ -1,0 +1,161 @@
+/// How the rows of one table compared: the same on both sides, different, only in the source and only in the target.
+pub struct DataCounts {
+    pub identical: i64 = 0
+    pub different: i64 = 0
+    pub source_only: i64 = 0
+    pub target_only: i64 = 0
+}
+
+/// A table both sides hold, as the data compare reads it: its name, each side's quoted name, the quoted columns both sides share with each one's type where both sides agree on it, else empty, the places of its key among them, each column's collation where its key literals need one, else empty, the places of the columns the target fills itself, which an insert must override and an update leave alone, the source's quoted names of the tables its foreign keys refer to, and why it cannot be compared, when it cannot.
+pub struct DataTable {
+    pub name: str
+    pub source: str
+    pub target: str
+    pub columns: str[] = []
+    pub keys: i64[] = []
+    pub types: str[] = []
+    pub collations: str[] = []
+    pub identity: i64[] = []
+    pub references: str[] = []
+    pub skipped: str? = none
+}
+
+/// A row that differs: Different with both sides' cells, Source only with the source's or Target only with the target's.
+pub struct DataChange {
+    pub status: DiffStatus
+    pub source: Cell[] = []
+    pub target: Cell[] = []
+}
+
+/// A compared table with its changed rows, as a script makes the target match.
+pub struct DataScripted {
+    pub table: DataTable
+    pub changes: DataChange[]
+}
+
+/// The values of `table`'s key in `row`, a row of its columns.
+pub fn data_key_of(table: DataTable, row: Cell[]) -> str[] {
+    var values: str[] = []
+    for at in table.keys {
+        values.push(row[at].value ?? "")
+    }
+    values
+}
+
+/// The rows that would change to make the target match the source.
+pub fn data_counts_changed(counts: DataCounts) -> i64 {
+    counts.different + counts.source_only + counts.target_only
+}
+
+fn data_rows_equal(source: Cell[], target: Cell[]) -> bool {
+    if source.len != target.len {
+        return false
+    }
+    for at, cell in source {
+        if cell.value != target[at].value {
+            return false
+        }
+    }
+    true
+}
+
+/// The rows of a page of source rows that differ, each paired with the target row the target matched to its key, by the source row's place in the page. A row with no match is only in the source.
+pub fn data_page_changes(source: Cell[][], matched: [i64: Cell[]]) -> DataChange[] {
+    var changes: DataChange[] = []
+    for at, row in source {
+        match matched[at] {
+            some(other) => {
+                if !data_rows_equal(row, other) {
+                    changes.push(DataChange { status: DiffStatus.Different, source: row, target: other })
+                }
+            }
+            none => {
+                changes.push(DataChange { status: DiffStatus.SourceOnly, source: row })
+            }
+        }
+    }
+    changes
+}
+
+/// `counts` with a page of `rows` source rows added, of which `changes` differ.
+pub fn data_page_counted(counts: DataCounts, rows: i64, changes: DataChange[]) -> DataCounts {
+    var next = counts
+    next.identical += rows - changes.len
+    for change in changes {
+        match change.status {
+            Different => {
+                next.different += 1
+            }
+            _ => {
+                next.source_only += 1
+            }
+        }
+    }
+    next
+}
+
+/// The target rows at the places in `missing`, which the source lacks.
+pub fn data_target_only(rows: Cell[][], missing: i64[]) -> DataChange[] {
+    var changes: DataChange[] = []
+    for at in missing {
+        if at >= 0 && at < rows.len {
+            changes.push(DataChange { status: DiffStatus.TargetOnly, target: rows[at] })
+        }
+    }
+    changes
+}
+
+/// `counts` with `found` rows only in the target added.
+pub fn data_keys_counted(counts: DataCounts, found: i64) -> DataCounts {
+    var next = counts
+    next.target_only += found
+    next
+}
+
+fn data_refers(table: DataTable, others: DataTable[], place: i64, at: i64) -> bool {
+    place != at && slices_has(table.references, others[place].source)
+}
+
+fn slices_has(names: str[], name: str) -> bool {
+    for held in names {
+        if held == name {
+            return true
+        }
+    }
+    false
+}
+
+/// The places of `tables` with every table after the tables it refers to, so rows are inserted into a parent before its children; a cycle keeps the rest in their given order.
+pub fn data_parents_first(tables: DataTable[]) -> i64[] {
+    var placed: bool[] = []
+    for _ in tables {
+        placed.push(false)
+    }
+    var order: i64[] = []
+    var progressed = true
+    for progressed {
+        progressed = false
+        for at, table in tables {
+            if placed[at] {
+                continue
+            }
+            var ready = true
+            for place in 0..tables.len {
+                if !placed[place] && data_refers(table, tables, place, at) {
+                    ready = false
+                }
+            }
+            if ready {
+                placed[at] = true
+                order.push(at)
+                progressed = true
+            }
+        }
+    }
+    for at in 0..tables.len {
+        if !placed[at] {
+            order.push(at)
+        }
+    }
+    order
+}
