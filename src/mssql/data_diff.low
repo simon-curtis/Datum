@@ -339,3 +339,95 @@ pub fn data_missing_query(table: core.DataTable, keys: str[][]) -> str {
     let probe = data_probe(table, keys, table.source, "p.ord", "LEFT JOIN")
     "{probe} WHERE t.{table.columns[table.keys[0]]} IS NULL ORDER BY p.ord"
 }
+
+/// The rows a data compare reads at a time from each side.
+pub const data_page_rows: i64 = 500
+
+/// How a data compare reaches its two sides: each runs a query on its server and answers its first result set, or none when the server failed, and `found` hears each page's changed rows with the counts so far.
+pub struct DataSides {
+    pub source: fn(str) -> core.Table?
+    pub target: fn(str) -> core.Table?
+    pub found: fn(core.DataCounts, core.DataChange[])
+}
+
+fn data_keys_of(table: core.DataTable, rows: core.Cell[][]) -> str[][] {
+    var keys: str[][] = []
+    for row in rows {
+        keys.push(core.data_key_of(table, row))
+    }
+    keys
+}
+
+fn data_matched_rows(table: core.Table) -> [i64: core.Cell[]] {
+    let matched: [i64: core.Cell[]] = [:]
+    for row in table.rows {
+        if row.len == 0 {
+            continue
+        }
+        let place = text.parse_int(row[0].value ?? "") or continue
+        var cells: core.Cell[] = []
+        for at in 1..row.len {
+            cells.push(row[at])
+        }
+        matched[place] = cells
+    }
+    matched
+}
+
+fn data_places(table: core.Table) -> i64[] {
+    var places: i64[] = []
+    for row in table.rows {
+        if row.len > 0 {
+            places.push(text.parse_int(row[0].value ?? "") or continue)
+        }
+    }
+    places
+}
+
+fn data_source_pass(table: core.DataTable, sides: DataSides, counts: core.DataCounts) -> core.DataCounts? {
+    var counted = counts
+    var after: str[]? = none
+    for true {
+        let page = sides.source(data_rows_query(table, after, data_page_rows)) ?? return none
+        if page.rows.len == 0 {
+            return some(counted)
+        }
+        let keys = data_keys_of(table, page.rows)
+        let matched = sides.target(data_matched_query(table, keys)) ?? return none
+        let changes = core.data_page_changes(page.rows, data_matched_rows(matched))
+        counted = core.data_page_counted(counted, page.rows.len, changes)
+        sides.found(counted, changes)
+        if page.rows.len < data_page_rows {
+            return some(counted)
+        }
+        after = some(keys[keys.len - 1])
+    }
+    some(counted)
+}
+
+fn data_target_pass(table: core.DataTable, sides: DataSides, counts: core.DataCounts) -> core.DataCounts? {
+    var counted = counts
+    var after: str[]? = none
+    for true {
+        let page = sides.target(data_target_rows_query(table, after, data_page_rows)) ?? return none
+        if page.rows.len == 0 {
+            return some(counted)
+        }
+        let keys = data_keys_of(table, page.rows)
+        let missing = sides.source(data_missing_query(table, keys)) ?? return none
+        let changes = core.data_target_only(page.rows, data_places(missing))
+        counted = core.data_keys_counted(counted, changes.len)
+        sides.found(counted, changes)
+        if page.rows.len < data_page_rows {
+            return some(counted)
+        }
+        after = some(keys[keys.len - 1])
+    }
+    some(counted)
+}
+
+/// Compares the rows of `table` on its two sides, a page at a time, and answers how they compared, or none when a side failed.
+pub fn data_compared(table: core.DataTable, sides: DataSides) -> core.DataCounts? {
+    let counts = data_source_pass(table, sides, core.DataCounts {}) ?? return none
+    data_target_pass(table, sides, counts)
+}
