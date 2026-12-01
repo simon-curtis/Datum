@@ -1,0 +1,141 @@
+import core
+import std/os
+import std/testing
+import std/text
+import std/time
+
+fn bench_variables() -> str[] {
+    ["DATUM_BENCH_SOURCE", "DATUM_BENCH_TARGET", "DATUM_BENCH_TABLE"]
+}
+
+struct Bench {
+    trips: i64 = 0
+    failed: bool = false
+}
+
+fn bench_bare(name: str) -> str {
+    text.replace(text.replace(name, "[", ""), "]", "")
+}
+
+fn bench_ran(bench: *Bench, catalog: *Catalog, sql_text: str) -> core.Table? {
+    bench.trips += 1
+    let table = catalog_table(catalog, sql_text) catch {
+        e => {
+            bench.failed = true
+            return none
+        }
+    }
+    some(table)
+}
+
+fn bench_databases(t: *testing.T, catalog: *Catalog, wanted: str) -> str[] {
+    let found = catalog_table(catalog, "SELECT name FROM sys.databases WHERE state = 0 AND HAS_DBACCESS(name) = 1 AND OBJECT_ID(QUOTENAME(name) + N'.' + {literal(wanted)}, N'U') IS NOT NULL ORDER BY name") catch {
+        e => {
+            t.fatal("the database lookup failed")
+            return []
+        }
+    }
+    var names: str[] = []
+    for row in found.rows {
+        names.push(row[0].value ?? "")
+    }
+    names
+}
+
+fn bench_holds(names: str[], name: str) -> bool {
+    for held in names {
+        if held == name {
+            return true
+        }
+    }
+    false
+}
+
+fn bench_database(t: *testing.T, source: str[], target: str[], named: str[]) -> str[] {
+    if source.len == 0 || target.len == 0 {
+        t.fatal("no database on one side holds the bench table")
+        return []
+    }
+    if bench_holds(source, named[0]) && bench_holds(target, named[1]) {
+        return named
+    }
+    for name in source {
+        for other in target {
+            if name == other {
+                return [name, other]
+            }
+        }
+    }
+    [source[0], target[0]]
+}
+
+fn bench_snapshot(t: *testing.T, catalog: *Catalog, database: str) -> Snapshot {
+    catalog_snapshot(catalog, database) catch {
+        e => {
+            t.fatal("a snapshot read failed")
+            Snapshot { definitions: [] }
+        }
+    }
+}
+
+fn bench_table(t: *testing.T, tables: core.DataTable[], wanted: str) -> core.DataTable? {
+    for table in tables {
+        if bench_bare(table.name) != bench_bare(wanted) {
+            continue
+        }
+        match table.skipped {
+            some(reason) => {
+                t.fatal("the bench table was skipped: {reason}")
+                return none
+            }
+            none => return some(table)
+        }
+    }
+    t.fatal("the bench table is not on both sides")
+    none
+}
+
+fn test_live_bench_compares_one_table_across_two_servers(t: *testing.T) {
+    for variable in bench_variables() {
+        if (os.env(variable) ?? "") == "" {
+            t.skip("needs {variable}")
+        }
+    }
+    let wanted = os.env("DATUM_BENCH_TABLE") ?? ""
+    let source_target = target_from(os.env("DATUM_BENCH_SOURCE") ?? "")
+    let target_target = target_from(os.env("DATUM_BENCH_TARGET") ?? "")
+    let source = catalog_new(source_target)
+    let target = catalog_new(target_target)
+    defer catalog_close(source)
+    defer catalog_close(target)
+    let from = bench_databases(t, source, wanted)
+    let to = bench_databases(t, target, wanted)
+    print("bench databases holding the table: source={from.len} target={to.len}")
+    let databases = bench_database(t, from, to, [source_target.database, target_target.database])
+    if databases.len < 2 {
+        return
+    }
+    let tables = data_tables(bench_snapshot(t, source, databases[0]), bench_snapshot(t, target, databases[1]), databases[0], databases[1])
+    let table = bench_table(t, tables, wanted) ?? return
+
+    let bench = new(Bench {})
+    let sides = DataSides {
+        source: fn(sql_text: str) -> core.Table? { bench_ran(bench, source, sql_text) }
+        target: fn(sql_text: str) -> core.Table? { bench_ran(bench, target, sql_text) }
+        found: fn(counts: core.DataCounts, changes: core.DataChange[]) {}
+    }
+    let started = time.monotonic_millis()
+    let compared = data_compared(table, sides)
+    let elapsed = time.monotonic_millis() - started
+    let counts = compared ?? {
+        t.fatal("a bench query failed")
+        return
+    }
+    if bench.failed {
+        t.fatal("a bench query failed")
+        return
+    }
+    print("bench seconds: {elapsed / 1000}.{text.pad_left("{elapsed % 1000}", 3, '0')}")
+    print("bench round trips: {bench.trips}")
+    print("bench counts: different={counts.different} source_only={counts.source_only} target_only={counts.target_only} identical={counts.identical}")
+}
