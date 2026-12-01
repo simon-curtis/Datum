@@ -1,5 +1,7 @@
 import core
+import mssql
 import profiles
+import std/atomic
 import std/text
 import std/ui
 
@@ -145,6 +147,63 @@ fn data_run_targets_paged(run: DataRun, after: str[]?) {
     })
 }
 
+/// What a compare running away from the window thread shares with it: whether the window has dropped it, and why a side failed, when one did.
+struct DataWork {
+    stop: atomic.Bool
+    failure: str = ""
+}
+
+fn data_work_read(work: *DataWork, link: *EngineLink, side: DiffSide, sql_text: str) -> core.Table? {
+    if atomic.load_bool(work.stop) {
+        return none
+    }
+    let answer = engine_table(link, side.database ?? "", sql_text)
+    match answer.value {
+        some(table) => some(table)
+        none => {
+            work.failure = answer.failure ?? data_unconnected
+            none
+        }
+    }
+}
+
+fn data_work_posted(run: DataRun, work: *DataWork, post: ui.Handle, then: fn()) {
+    ui.post(post, fn() {
+        if !run.data_run_current() {
+            atomic.store_bool(work.stop, true)
+            return
+        }
+        then()
+    })
+}
+
+fn data_work_ran(run: DataRun, table: core.DataTable, source: *EngineLink, target: *EngineLink, post: ui.Handle) {
+    let work = new(DataWork { stop: atomic.boolean(false) })
+    let sides = mssql.DataSides {
+        source: fn(sql_text: str) -> core.Table? { data_work_read(work, source, run.source, sql_text) }
+        target: fn(sql_text: str) -> core.Table? { data_work_read(work, target, run.target, sql_text) }
+        found: fn(counts: core.DataCounts, changes: core.DataChange[]) {
+            data_work_posted(run, work, post, fn() { run.data_run_found(counts, changes) })
+        }
+    }
+    let compared = mssql.data_compared(table, sides)
+    data_work_posted(run, work, post, fn() {
+        match compared {
+            some(_) => run.data_run_compared()
+            none => run.data_run_finished(DataStatus.Failed(if work.failure == "" { data_unconnected } else { work.failure }))
+        }
+    })
+}
+
+/// Compares a SQL Server table's rows away from the window thread, both sides at once, handing each page's changed rows to the window as they are found.
+fn data_run_worked(run: DataRun) {
+    let shell = ui.get(run.state)
+    let source = tree_link(shell, run.source.server) ?? return run.data_run_finished(DataStatus.Failed(data_unconnected))
+    let target = tree_link(shell, run.target.server) ?? return run.data_run_finished(DataStatus.Failed(data_unconnected))
+    let post = shell.host.post ?? return run.data_run_finished(DataStatus.Failed(data_unconnected))
+    spawn data_work_ran(run, run.data_run_table(), source, target, post)
+}
+
 /// Compares the next chosen table still waiting, or ends the compare when none is left.
 fn data_table_next(started: DataRun) {
     if !started.data_run_current() {
@@ -168,7 +227,10 @@ fn data_table_next(started: DataRun) {
         next.status = DataStatus.Comparing
         next
     })
-    run.data_run_rows_paged(none)
+    match run.kind {
+        SqlServer => run.data_run_worked()
+        _ => run.data_run_rows_paged(none)
+    }
 }
 
 /// Lists the tables both sides of `pair` hold, keeping the ones chosen before, and compares the chosen ones a table at a time, a page at a time; with none chosen it only lists them. A compare started later, or a stop, drops this one's replies.

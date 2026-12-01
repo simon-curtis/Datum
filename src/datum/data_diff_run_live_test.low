@@ -1,0 +1,85 @@
+import core
+import mssql
+import std/atomic
+import std/testing
+import std/time
+
+const data_run_live_names: str = "CREATE TABLE dbo.Names (Code varchar(20) COLLATE Cyrillic_General_CI_AS NOT NULL, Part int NOT NULL, Note nvarchar(20) NULL, CONSTRAINT PK_Names PRIMARY KEY (Code, Part))"
+
+fn data_run_live_ran(t: *testing.T, catalog: *mssql.Catalog, sql_text: str) {
+    let _ = mssql.catalog_table(catalog, sql_text) catch {
+        e => {
+            t.fatal(mssql.describe_session_error(e))
+            core.Table { columns: [], rows: [], truncated: false }
+        }
+    }
+}
+
+fn data_run_live_seeded(t: *testing.T, catalog: *mssql.Catalog, database: str, rows: str) {
+    data_run_live_ran(t, catalog, "CREATE DATABASE [{database}]")
+    data_run_live_ran(t, catalog, "USE [{database}]")
+    data_run_live_ran(t, catalog, data_run_live_names)
+    data_run_live_ran(t, catalog, "INSERT INTO dbo.Names VALUES {rows}")
+    data_run_live_ran(t, catalog, "USE master")
+}
+
+fn data_run_live_table(t: *testing.T, catalog: *mssql.Catalog, source: str, target: str) -> core.DataTable {
+    let from = mssql.catalog_snapshot(catalog, source) or mssql.Snapshot { definitions: [] }
+    let to = mssql.catalog_snapshot(catalog, target) or mssql.Snapshot { definitions: [] }
+    let tables = mssql.data_tables(from, to, source, target)
+    if tables.len != 1 {
+        t.fatal("the seeded databases hold {tables.len} tables to compare")
+        return core.DataTable { name: "", source: "", target: "" }
+    }
+    tables[0]
+}
+
+fn data_run_live_side(database: str) -> DiffSide {
+    DiffSide { server: "live", name: "live", database: some(database), schema: none }
+}
+
+fn test_live_a_sql_server_data_compare_reads_both_sides_through_the_tools_lane_and_stops_when_the_window_drops_it(t: *testing.T) {
+    let connection = engine_live_value(t, engine_live_mssql, "a connection string such as Server=host\\instance or Server=host;User=name;Password=secret")
+    let catalog = mssql.catalog_new(engine_live_mssql_target(connection))
+    defer mssql.catalog_close(catalog)
+    let stamp = time.monotonic()
+    let source = "datum_run_source_{stamp}"
+    let target = "datum_run_target_{stamp}"
+    data_run_live_seeded(t, catalog, source, "(N'ключа', 1, N'x'), (N'ключа', 2, N'x'), ('b  ', 2, N'y'), (N'Б', 3, N'z'), (N'в', 1, N'same'), (N'д', 1, N'gone')")
+    data_run_live_seeded(t, catalog, target, "(N'КЛЮЧА', 1, N'x'), (N'ключа', 2, N'x'), ('b', 2, N'y'), (N'б', 3, N'z2'), (N'в', 1, N'same'), (N'г', 1, N'extra'), (N'а', 9, N'first')")
+    let table = data_run_live_table(t, catalog, source, target)
+    let link = catalog_live_link(t)
+    t.is_true(engine_live_ready(link))
+
+    for rows in [1, 2, 500] {
+        let work = new(DataWork { stop: atomic.boolean(false) })
+        let found = new(core.DataCounts {})
+        let sides = mssql.DataSides {
+            source: fn(sql_text: str) -> core.Table? { data_work_read(work, link, data_run_live_side(source), sql_text) }
+            target: fn(sql_text: str) -> core.Table? { data_work_read(work, link, data_run_live_side(target), sql_text) }
+            found: fn(counts: core.DataCounts, changes: core.DataChange[]) {
+                *found = counts
+            }
+            rows
+        }
+        let counts = mssql.data_compared(table, sides) ?? core.DataCounts {}
+        t.equal(work.failure, "")
+        t.equal(counts.different, 3)
+        t.equal(counts.source_only, 1)
+        t.equal(counts.target_only, 2)
+        t.equal(counts.identical, 2)
+        t.equal(core.data_counts_changed(*found), 6)
+    }
+
+    let stopped = new(DataWork { stop: atomic.boolean(true) })
+    let dropped = mssql.DataSides {
+        source: fn(sql_text: str) -> core.Table? { data_work_read(stopped, link, data_run_live_side(source), sql_text) }
+        target: fn(sql_text: str) -> core.Table? { data_work_read(stopped, link, data_run_live_side(target), sql_text) }
+        found: fn(counts: core.DataCounts, changes: core.DataChange[]) {}
+    }
+    t.is_none(mssql.data_compared(table, dropped))
+
+    engine_link_release(link.owner, "server:live")
+    data_run_live_ran(t, catalog, "DROP DATABASE [{source}]")
+    data_run_live_ran(t, catalog, "DROP DATABASE [{target}]")
+}
