@@ -27,6 +27,7 @@ struct State {
     output: *core.Output?
     batch: Batch
     columns: sql.Column[]
+    columns_held: bool
     statement_failed: bool
     lost: str?
     fatal: bool
@@ -60,6 +61,7 @@ fn new_state(read_only: bool) -> *State {
         output: none
         batch: Batch { text: "", line: 1, repeat: 1 }
         columns: []
+        columns_held: false
         statement_failed: false
         lost: none
         fatal: false
@@ -275,7 +277,20 @@ fn close_rows(state: *State, writer: *core.Writer) {
     state.emit(core.Entry.Rows(rows))
 }
 
+fn open_held_rows(state: *State, writer: *core.Writer) {
+    if !state.columns_held {
+        return
+    }
+    state.columns_held = false
+    core.writer_open(writer, column_names(state.columns))
+}
+
 fn close_open_rows(state: *State, writer: *core.Writer) {
+    if state.statement_failed {
+        state.columns_held = false
+    } else {
+        state.open_held_rows(writer)
+    }
     if core.writer_is_open(writer) {
         state.close_rows(writer)
     }
@@ -283,12 +298,10 @@ fn close_open_rows(state: *State, writer: *core.Writer) {
 
 fn finish_statement(state: *State, writer: *core.Writer, count: i64?) {
     let failed = state.statement_failed
+    let had_rows = state.columns_held || core.writer_is_open(writer)
+    state.close_open_rows(writer)
     state.statement_failed = false
-    if core.writer_is_open(writer) {
-        state.close_rows(writer)
-        return
-    }
-    if failed {
+    if had_rows || failed {
         return
     }
     match count {
@@ -305,11 +318,11 @@ fn stream_event(state: *State, writer: *core.Writer, event: sql.Event) -> bool {
         Columns(columns) => {
             state.close_open_rows(writer)
             state.columns = columns
+            state.columns_held = true
             state.statement_failed = false
-            let names = column_names(columns)
-            core.writer_open(writer, names)
         }
         Row(values) => {
+            state.open_held_rows(writer)
             let cells = cells_of(values, state.columns)
             core.writer_push(writer, cells) catch {
                 error => state.keep_lost(core.describe_output_error(error))
@@ -343,6 +356,7 @@ fn execute_batch(session: Session, batch: Batch, output: *core.Output) -> core.O
     let writer = core.new_writer(output)
     state.batch = batch
     state.columns = []
+    state.columns_held = false
     state.fatal = false
     state.statement_failed = false
     state.lost = none
