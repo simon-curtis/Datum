@@ -1,0 +1,64 @@
+import core
+import std/testing
+
+fn read_snapshot(t: *testing.T, seeded: Seeded, schema: str) -> Snapshot {
+    catalog_snapshot(seeded.catalog, seeded.database, schema) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            Snapshot { schema, quoted: schema, definitions: [] }
+        }
+    }
+}
+
+fn applied(t: *testing.T, seeded: Seeded, script_text: str) {
+    catalog_table(seeded.catalog, seeded.database, script_text) catch {
+        e => {
+            t.fatal("{describe_session_error(e)}\n{script_text}")
+            core.Table { columns: [], rows: [], truncated: false }
+        }
+    }
+}
+
+fn changed_count(differences: core.Difference[]) -> i64 {
+    var count = 0
+    for difference in differences {
+        if difference.status != core.DiffStatus.Identical {
+            count += 1
+        }
+    }
+    count
+}
+
+fn test_a_schemas_snapshot_scripts_an_empty_schema_into_one_that_compares_identical(t: *testing.T) {
+    let seeded = seeded_open(t)
+    let copy = "{seeded.schema}_copy"
+    applied(t, seeded, "CREATE TABLE {seeded.schema}.tickets (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY); CREATE SCHEMA {copy}")
+
+    let source = read_snapshot(t, seeded, seeded.schema)
+    let first = compare(source, read_snapshot(t, seeded, copy), core.DiffOptions {})
+    t.is_true(changed_count(first) >= 8)
+    applied(t, seeded, script(first))
+    let second = compare(source, read_snapshot(t, seeded, copy), core.DiffOptions {})
+
+    t.equal(changed_count(second), 0)
+    t.equal(second.len, first.len)
+    applied(t, seeded, "DROP SCHEMA IF EXISTS {copy} CASCADE")
+    seeded_close(seeded)
+}
+
+fn test_a_table_snapshot_carries_its_columns_and_constraints(t: *testing.T) {
+    let seeded = seeded_open(t)
+    let source = read_snapshot(t, seeded, seeded.schema)
+    var columns = 0
+    var constraints = 0
+    for definition in source.definitions {
+        if definition.name == "orders" {
+            columns = definition.columns.len
+            constraints = definition.constraints.len
+            t.is_true(definition.ddl != "")
+        }
+    }
+    t.equal(columns, 3)
+    t.equal(constraints, 2)
+    seeded_close(seeded)
+}
