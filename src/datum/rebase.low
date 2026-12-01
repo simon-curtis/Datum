@@ -1,0 +1,218 @@
+import git
+import std/text
+
+/// What a rebase does with a commit in the rebase window: keeps it, keeps it and stops after it so it can be amended, melds it into the kept commit below it with its message added to that commit's or left out, or leaves it out.
+pub enum RebaseChoice {
+    Pick
+    Edit
+    Squash
+    Fixup
+    Drop
+}
+
+/// A commit in the rebase window, with its whole message, what the rebase does with it and its new message when it is reworded.
+pub struct RebaseRow {
+    pub commit: git.Commit
+    pub message: str
+    pub choice: RebaseChoice = RebaseChoice.Pick
+    pub reworded: str? = none
+}
+
+/// The rebase window's plan for the commits from `from` to `head`, HEAD of the branch checked out at `root` as it was read: the rows newest first, as the Graph lists them, the rows as read, the selected row, the rows before each change for Undo, the upstream already holding some of them, whether git is running it and why it last stopped or failed.
+pub struct RebasePlan {
+    pub root: str
+    pub branch: str
+    pub from: str
+    pub head: str = ""
+    pub rows: RebaseRow[] = []
+    pub original: RebaseRow[] = []
+    pub selected: i64 = 0
+    pub undo: RebaseRow[][] = []
+    pub published: str? = none
+    pub running: bool = false
+    pub note: str? = none
+}
+
+/// The plan for `range`, read oldest first, with every commit kept as it is and the newest selected.
+pub fn rebase_planned(root: str, branch: str, range: git.RebaseCommit[], published: str?) -> RebasePlan {
+    var rows: RebaseRow[] = []
+    var at = range.len - 1
+    for at >= 0 {
+        rows.push(RebaseRow { commit: range[at].commit, message: range[at].message })
+        at -= 1
+    }
+    let from = if range.len > 0 { range[0].commit.id } else { "" }
+    let head = if range.len > 0 { range[range.len - 1].commit.id } else { "" }
+    RebasePlan { root, branch, from, head, rows, original: rows, published }
+}
+
+fn rebase_changed_to(plan: RebasePlan, rows: RebaseRow[], selected: i64) -> RebasePlan {
+    var next = plan
+    next.undo.push(plan.rows)
+    next.rows = rows
+    next.selected = selected
+    next.note = none
+    next
+}
+
+/// The plan with the selected row moved `by` rows, up toward the newest when negative, staying selected; unchanged at either end.
+pub fn rebase_moved(plan: RebasePlan, by: i64) -> RebasePlan {
+    let to = plan.selected + by
+    if plan.selected < 0 || plan.selected >= plan.rows.len || to < 0 || to >= plan.rows.len {
+        return plan
+    }
+    var rows: RebaseRow[] = []
+    for row in plan.rows {
+        rows.push(row)
+    }
+    rows[plan.selected] = plan.rows[to]
+    rows[to] = plan.rows[plan.selected]
+    rebase_changed_to(plan, rows, to)
+}
+
+/// Whether the row at `at` has a kept commit below it to meld into.
+pub fn rebase_meldable(rows: RebaseRow[], at: i64) -> bool {
+    for below in at + 1..rows.len {
+        match rows[below].choice {
+            Pick => return true
+            Edit => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `choice` can be given to the selected row: a meld needs a kept commit below it.
+pub fn rebase_choosable(plan: RebasePlan, choice: RebaseChoice) -> bool {
+    if plan.selected < 0 || plan.selected >= plan.rows.len {
+        return false
+    }
+    match choice {
+        Squash => rebase_meldable(plan.rows, plan.selected)
+        Fixup => rebase_meldable(plan.rows, plan.selected)
+        _ => true
+    }
+}
+
+/// The plan with the selected row given `choice`, or put back to Pick when it has it already.
+pub fn rebase_chosen(plan: RebasePlan, choice: RebaseChoice) -> RebasePlan {
+    if !rebase_choosable(plan, choice) {
+        return plan
+    }
+    var rows: RebaseRow[] = []
+    for row in plan.rows {
+        rows.push(row)
+    }
+    rows[plan.selected].choice = if plan.rows[plan.selected].choice == choice { RebaseChoice.Pick } else { choice }
+    rebase_changed_to(plan, rows, plan.selected)
+}
+
+/// The message the selected row's commit carries: its new one when reworded, else its own.
+pub fn rebase_message(row: RebaseRow) -> str {
+    row.reworded ?? row.message
+}
+
+/// The plan with the selected row's message set to `message`, which stays its own when it matches the one it has.
+pub fn rebase_reworded(plan: RebasePlan, message: str) -> RebasePlan {
+    if plan.selected < 0 || plan.selected >= plan.rows.len {
+        return plan
+    }
+    let row = plan.rows[plan.selected]
+    let reworded: str? = if text.trim_end(message) == row.message { none } else { some(message) }
+    if reworded == row.reworded {
+        return plan
+    }
+    var next = plan
+    next.rows = []
+    for each in plan.rows {
+        next.rows.push(each)
+    }
+    next.rows[plan.selected].reworded = reworded
+    next
+}
+
+/// The plan before its last change, or unchanged when there is none.
+pub fn rebase_undone(plan: RebasePlan) -> RebasePlan {
+    if plan.undo.len == 0 {
+        return plan
+    }
+    var next = plan
+    next.rows = plan.undo[plan.undo.len - 1]
+    next.undo = plan.undo[..plan.undo.len - 1]
+    next.note = none
+    if next.selected >= next.rows.len {
+        next.selected = next.rows.len - 1
+    }
+    next
+}
+
+/// The plan with every row back as it was read, which Undo can take back.
+pub fn rebase_reset(plan: RebasePlan) -> RebasePlan {
+    rebase_changed_to(plan, plan.original, plan.selected)
+}
+
+/// Whether running the plan would change the branch.
+pub fn rebase_changes(plan: RebasePlan) -> bool {
+    for at, row in plan.rows {
+        if row.choice != RebaseChoice.Pick || row.reworded != none || row.commit.id != plan.original[at].commit.id {
+            return true
+        }
+    }
+    false
+}
+
+/// Why the plan cannot run, when a meld has no kept commit below it.
+pub fn rebase_problem(plan: RebasePlan) -> str? {
+    for at, row in plan.rows {
+        let melds = row.choice == RebaseChoice.Squash || row.choice == RebaseChoice.Fixup
+        if melds && !rebase_meldable(plan.rows, at) {
+            return some("{git.short_id(row.commit.id)} has no kept commit below it to meld into")
+        }
+    }
+    none
+}
+
+fn rebase_action(choice: RebaseChoice) -> git.RebaseAction {
+    match choice {
+        Pick => git.RebaseAction.Pick
+        Edit => git.RebaseAction.Edit
+        Squash => git.RebaseAction.Fixup
+        Fixup => git.RebaseAction.Fixup
+        Drop => git.RebaseAction.Drop
+    }
+}
+
+/// The steps git takes for the plan, oldest first: each kept commit carries the message it ends with, its own or its new one followed by those of the commits squashed into it, when that is not the one it has.
+pub fn rebase_steps(plan: RebasePlan) -> git.RebaseStep[] {
+    var steps: git.RebaseStep[] = []
+    var head = -1
+    var own = ""
+    var message = ""
+    var at = plan.rows.len - 1
+    for at >= 0 {
+        let row = plan.rows[at]
+        if row.choice == RebaseChoice.Pick || row.choice == RebaseChoice.Edit {
+            steps = rebase_settled(steps, head, own, message)
+            head = steps.len
+            own = row.message
+            message = rebase_message(row)
+        } else if row.choice == RebaseChoice.Squash {
+            message = "{message}\n\n{rebase_message(row)}"
+        }
+        steps.push(git.RebaseStep { commit: row.commit.id, action: rebase_action(row.choice) })
+        at -= 1
+    }
+    rebase_settled(steps, head, own, message)
+}
+
+fn rebase_settled(steps: git.RebaseStep[], head: i64, own: str, message: str) -> git.RebaseStep[] {
+    if head < 0 || message == own {
+        return steps
+    }
+    var next: git.RebaseStep[] = []
+    for step in steps {
+        next.push(step)
+    }
+    next[head].message = some(message)
+    next
+}

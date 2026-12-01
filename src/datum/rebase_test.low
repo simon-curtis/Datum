@@ -1,0 +1,101 @@
+import git
+import std/testing
+
+fn rebase_range_of(subjects: str[]) -> git.RebaseCommit[] {
+    var range: git.RebaseCommit[] = []
+    for at, subject in subjects {
+        range.push(git.RebaseCommit { commit: git.Commit { id: "c{at}", subject }, message: subject })
+    }
+    range
+}
+
+fn rebase_sample() -> RebasePlan {
+    rebase_planned("D:\\work\\shop", "main", rebase_range_of(["Add orders", "Add class", "Fix class", "Add payment"]), none)
+}
+
+fn rebase_ids(steps: git.RebaseStep[]) -> str[] {
+    var ids: str[] = []
+    for step in steps {
+        ids.push(step.commit)
+    }
+    ids
+}
+
+fn test_the_plan_lists_the_newest_commit_first_and_keeps_every_commit_as_it_is(t: *testing.T) {
+    let plan = rebase_sample()
+    t.equal(plan.from, "c0")
+    t.equal(plan.rows[0].commit.subject, "Add payment")
+    t.equal(plan.rows[3].commit.subject, "Add orders")
+    t.is_false(rebase_changes(plan))
+    t.equal_slice(rebase_ids(rebase_steps(plan)), ["c0", "c1", "c2", "c3"])
+    for step in rebase_steps(plan) {
+        t.is_none(step.message)
+    }
+}
+
+fn test_moving_a_commit_swaps_it_with_its_neighbour_and_undo_puts_it_back(t: *testing.T) {
+    var plan = rebase_sample()
+    plan.selected = 3
+    t.equal(rebase_moved(plan, 1).selected, 3)
+    let moved = rebase_moved(plan, -1)
+    t.equal(moved.selected, 2)
+    t.equal(moved.rows[2].commit.subject, "Add orders")
+    t.is_true(rebase_changes(moved))
+    t.equal_slice(rebase_ids(rebase_steps(moved)), ["c1", "c0", "c2", "c3"])
+    let undone = rebase_undone(moved)
+    t.is_false(rebase_changes(undone))
+    t.equal(undone.undo.len, 0)
+}
+
+fn test_a_squash_adds_its_message_to_the_kept_commit_below_and_a_fixup_leaves_its_own_out(t: *testing.T) {
+    var plan = rebase_sample()
+    plan.selected = 1
+    let squashed = rebase_chosen(plan, RebaseChoice.Squash)
+    let steps = rebase_steps(squashed)
+    t.is_true(steps[2].action == git.RebaseAction.Fixup)
+    t.equal(steps[1].message ?? "", "Add class\n\nFix class")
+    t.is_none(steps[0].message)
+
+    let fixed = rebase_chosen(plan, RebaseChoice.Fixup)
+    t.is_none(rebase_steps(fixed)[1].message)
+
+    var reworded = fixed
+    reworded.selected = 2
+    reworded = rebase_reworded(reworded, "Add class with its fix")
+    t.equal(rebase_steps(reworded)[1].message ?? "", "Add class with its fix")
+    t.is_none(rebase_reworded(reworded, "Add class\n").rows[2].reworded)
+}
+
+fn test_a_meld_needs_a_kept_commit_below_it(t: *testing.T) {
+    var plan = rebase_sample()
+    plan.selected = 3
+    t.is_false(rebase_choosable(plan, RebaseChoice.Squash))
+    t.equal(rebase_chosen(plan, RebaseChoice.Fixup).undo.len, 0)
+    plan.selected = 2
+    let dropped = rebase_chosen(rebase_chosen(plan, RebaseChoice.Fixup), RebaseChoice.Pick)
+    t.is_none(rebase_problem(dropped))
+
+    var below = rebase_sample()
+    below.selected = 3
+    below = rebase_chosen(below, RebaseChoice.Drop)
+    below.selected = 2
+    below = rebase_chosen(below, RebaseChoice.Squash)
+    t.is_true(below.rows[2].choice == RebaseChoice.Pick)
+    below.selected = 1
+    below = rebase_chosen(below, RebaseChoice.Squash)
+    below = rebase_moved(below, 2)
+    t.is_some(rebase_problem(below))
+}
+
+fn test_choosing_a_choice_again_puts_the_commit_back_to_pick_and_reset_restores_every_row(t: *testing.T) {
+    var plan = rebase_sample()
+    plan.selected = 0
+    let dropped = rebase_chosen(plan, RebaseChoice.Drop)
+    t.is_true(dropped.rows[0].choice == RebaseChoice.Drop)
+    t.is_true(rebase_chosen(dropped, RebaseChoice.Drop).rows[0].choice == RebaseChoice.Pick)
+    let edited = rebase_chosen(dropped, RebaseChoice.Edit)
+    t.is_true(rebase_steps(edited)[3].action == git.RebaseAction.Edit)
+    let reset = rebase_reset(edited)
+    t.is_false(rebase_changes(reset))
+    t.is_true(rebase_changes(rebase_undone(reset)))
+}
