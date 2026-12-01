@@ -1,0 +1,78 @@
+import core
+import std/testing
+import std/text
+import std/time
+
+fn diff_ran(t: *testing.T, catalog: *Catalog, sql_text: str) {
+    catalog_table(catalog, sql_text) catch {
+        e => {
+            t.fatal("{describe_session_error(e)}\n{sql_text}")
+            core.Table { columns: [], rows: [], truncated: false }
+        }
+    }
+}
+
+fn diff_snapshot(t: *testing.T, catalog: *Catalog, database: str) -> Snapshot {
+    catalog_snapshot(catalog, database) catch {
+        e => {
+            t.fatal(describe_session_error(e))
+            Snapshot { definitions: [] }
+        }
+    }
+}
+
+fn diff_changed(differences: core.Difference[]) -> i64 {
+    var count = 0
+    for difference in differences {
+        if difference.status != core.DiffStatus.Identical {
+            count += 1
+        }
+    }
+    count
+}
+
+fn diff_seeded(name: str) -> str[] {
+    [
+        "CREATE DATABASE [{name}]",
+        "USE [{name}]",
+        "EXEC('CREATE SCHEMA sales')",
+        "CREATE TABLE sales.Orders (Id int IDENTITY(1,1) NOT NULL PRIMARY KEY, Total decimal(10,2) NOT NULL DEFAULT 0, Note nvarchar(200) NULL)",
+        "CREATE INDEX IX_Orders_Total ON sales.Orders (Total)",
+        "CREATE TABLE dbo.Payment (Id int NOT NULL PRIMARY KEY, OrderId int NOT NULL REFERENCES sales.Orders (Id), Amount money NOT NULL CHECK (Amount >= 0))",
+        "EXEC('CREATE VIEW sales.Recent AS SELECT Id, Total FROM sales.Orders')",
+        "EXEC('CREATE FUNCTION dbo.Twice (@x int) RETURNS int AS BEGIN RETURN @x * 2 END')",
+        "EXEC('CREATE PROCEDURE sales.Reset AS SELECT 1')",
+        "EXEC('CREATE TRIGGER sales.Orders_Touch ON sales.Orders AFTER INSERT AS SET NOCOUNT ON')",
+        "USE master"
+    ]
+}
+
+fn test_a_databases_snapshot_scripts_an_empty_database_into_one_that_compares_identical(t: *testing.T) {
+    let catalog = live_catalog(t)
+    let stamp = time.monotonic()
+    let source = "datum_diff_source_{stamp}"
+    let target = "datum_diff_target_{stamp}"
+    for statement in diff_seeded(source) {
+        diff_ran(t, catalog, statement)
+    }
+    diff_ran(t, catalog, "CREATE DATABASE [{target}]")
+
+    let wanted = diff_snapshot(t, catalog, source)
+    let first = snapshot_compare(wanted, diff_snapshot(t, catalog, target), core.DiffOptions {})
+    t.is_true(diff_changed(first) >= 7)
+    let script_text = snapshot_script(wanted, diff_snapshot(t, catalog, target), first, core.DiffOptions {})
+    diff_ran(t, catalog, "USE [{target}]")
+    for batch in text.split_str(script_text, "\nGO") {
+        let statement = text.trim(batch)
+        if statement != "" {
+            diff_ran(t, catalog, statement)
+        }
+    }
+    diff_ran(t, catalog, "USE master")
+    let second = snapshot_compare(wanted, diff_snapshot(t, catalog, target), core.DiffOptions {})
+
+    t.equal(diff_changed(second), 0)
+    diff_ran(t, catalog, "DROP DATABASE [{source}]")
+    diff_ran(t, catalog, "DROP DATABASE [{target}]")
+    catalog_close(catalog)
+}
