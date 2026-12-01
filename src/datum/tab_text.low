@@ -64,24 +64,20 @@ fn offset_of(document: rope.Rope, place: ui.TextPosition) -> i64 {
     rope.byte_to_char(document, if bytes > last { last } else { bytes })
 }
 
-fn line_info(content: str, start: sql.State, dialect: sql.Dialect) -> sql.LineInfo {
-    sql.LineInfo { start, separator: sql.is_batch_separator(content, start, dialect) }
-}
-
-fn lines_reindexed(old: sql.LineInfo[], document: rope.Rope, dialect: sql.Dialect, first: i64, replaced: i64, added: i64) -> sql.LineInfo[] {
+fn lines_reindexed(old: sql.LineInfo[], document: rope.Rope, syntax: Syntax, first: i64, replaced: i64, added: i64) -> sql.LineInfo[] {
     var out: sql.LineInfo[] = []
     for at in 0..first {
         out.push(old[at])
     }
     var state = sql.State.Code
     if first > 0 {
-        state = sql.end_state(rope_line(document, first - 1), old[first - 1].start, dialect)
+        state = syntax_end_state(syntax, rope_line(document, first - 1), old[first - 1].start)
     }
     var line = first
     for line < first + added {
         let content = rope_line(document, line)
-        out.push(line_info(content, state, dialect))
-        state = sql.end_state(content, state, dialect)
+        out.push(syntax_line_info(syntax, content, state))
+        state = syntax_end_state(syntax, content, state)
         line += 1
     }
     var kept = first + replaced
@@ -93,16 +89,16 @@ fn lines_reindexed(old: sql.LineInfo[], document: rope.Rope, dialect: sql.Dialec
             return out
         }
         let content = rope_line(document, line)
-        out.push(line_info(content, state, dialect))
-        state = sql.end_state(content, state, dialect)
+        out.push(syntax_line_info(syntax, content, state))
+        state = syntax_end_state(syntax, content, state)
         line += 1
         kept += 1
     }
     out
 }
 
-pub fn tab_indexed(document: rope.Rope, dialect: sql.Dialect) -> sql.LineInfo[] {
-    lines_reindexed([], document, dialect, 0, 0, rope.len_lines(document))
+pub fn tab_indexed(document: rope.Rope, syntax: Syntax) -> sql.LineInfo[] {
+    lines_reindexed([], document, syntax, 0, 0, rope.len_lines(document))
 }
 
 pub fn tab_offset(tab: Tab, place: ui.TextPosition) -> i64 {
@@ -164,7 +160,7 @@ fn edit_in_one_line(edit: editor.Edit) -> bool {
     !has_line_break(edit.removed) && !has_line_break(edit.inserted)
 }
 
-fn lines_touched(old: sql.LineInfo[], document: rope.Rope, dialect: sql.Dialect, touched: i64[]) -> sql.LineInfo[] {
+fn lines_touched(old: sql.LineInfo[], document: rope.Rope, syntax: Syntax, touched: i64[]) -> sql.LineInfo[] {
     let out = slices.clone(old)
     var done = 0
     for line in touched {
@@ -175,8 +171,8 @@ fn lines_touched(old: sql.LineInfo[], document: rope.Rope, dialect: sql.Dialect,
         var start = out[at].start
         for {
             let content = rope_line(document, at)
-            out[at] = line_info(content, start, dialect)
-            let end = sql.end_state(content, start, dialect)
+            out[at] = syntax_line_info(syntax, content, start)
+            let end = syntax_end_state(syntax, content, start)
             at += 1
             if at >= out.len || out[at].start == end {
                 break
@@ -275,7 +271,7 @@ fn regions_of_lines(touched: i64[]) -> LineRegion[] {
     regions
 }
 
-fn lines_in_regions(old: sql.LineInfo[], document: rope.Rope, dialect: sql.Dialect, regions: LineRegion[]) -> sql.LineInfo[] {
+fn lines_in_regions(old: sql.LineInfo[], document: rope.Rope, syntax: Syntax, regions: LineRegion[]) -> sql.LineInfo[] {
     var out: sql.LineInfo[] = []
     var at = 0
     var state = sql.State.Code
@@ -287,8 +283,8 @@ fn lines_in_regions(old: sql.LineInfo[], document: rope.Rope, dialect: sql.Diale
             }
             if dirty {
                 let content = rope_line(document, out.len)
-                out.push(line_info(content, state, dialect))
-                state = sql.end_state(content, state, dialect)
+                out.push(syntax_line_info(syntax, content, state))
+                state = syntax_end_state(syntax, content, state)
             } else {
                 out.push(old[at])
             }
@@ -297,8 +293,8 @@ fn lines_in_regions(old: sql.LineInfo[], document: rope.Rope, dialect: sql.Diale
         var start = if dirty { state } else { old[region.old_first].start }
         for _ in region.new_first..region.new_last + 1 {
             let content = rope_line(document, out.len)
-            out.push(line_info(content, start, dialect))
-            start = sql.end_state(content, start, dialect)
+            out.push(syntax_line_info(syntax, content, start))
+            start = syntax_end_state(syntax, content, start)
         }
         state = start
         dirty = true
@@ -310,8 +306,8 @@ fn lines_in_regions(old: sql.LineInfo[], document: rope.Rope, dialect: sql.Diale
         }
         if dirty {
             let content = rope_line(document, out.len)
-            out.push(line_info(content, state, dialect))
-            state = sql.end_state(content, state, dialect)
+            out.push(syntax_line_info(syntax, content, state))
+            state = syntax_end_state(syntax, content, state)
         } else {
             out.push(old[at])
         }
@@ -356,7 +352,7 @@ pub fn tab_applied(tab: Tab, edits: editor.Edit[]) -> Tab {
     var regions: LineRegion[] = []
     if in_lines && rope.len_lines(document) == rope.len_lines(tab.text) {
         slices.sort(mut touched)
-        next.lines = lines_touched(tab.lines, document, tab_dialect(tab), touched)
+        next.lines = lines_touched(tab.lines, document, tab.syntax, touched)
         regions = regions_of_lines(touched)
     } else {
         var ascending: editor.Edit[] = []
@@ -365,10 +361,10 @@ pub fn tab_applied(tab: Tab, edits: editor.Edit[]) -> Tab {
         }
         if ascending.len > 0 {
             regions = line_regions(tab.text, document, ascending)
-            next.lines = lines_in_regions(tab.lines, document, tab_dialect(tab), regions)
+            next.lines = lines_in_regions(tab.lines, document, tab.syntax, regions)
         } else {
             regions = [LineRegion { old_first: first, old_last, new_first: first, new_last }]
-            next.lines = lines_reindexed(tab.lines, document, tab_dialect(tab), first, old_last + 1 - first, new_last + 1 - first)
+            next.lines = lines_reindexed(tab.lines, document, tab.syntax, first, old_last + 1 - first, new_last + 1 - first)
         }
     }
     next.batches = batches_in(next.lines)
