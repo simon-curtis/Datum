@@ -1,0 +1,330 @@
+import git
+import islands = std/ui/islands
+import std/text
+import std/ui
+
+pub const rebase_window_width: i64 = 1100
+pub const rebase_window_height: i64 = 720
+pub const rebase_body_id: str = "rebase"
+pub const rebase_published_dialog_id: str = "rebase-published"
+const rebase_in_progress_text: str = "A rebase is already in progress; continue, skip or abort it first"
+const rebase_detached_text: str = "HEAD is detached; check out a branch to rebase it"
+
+/// The files the selected commit changed, as they are read.
+pub enum RebaseFiles {
+    Loading
+    Ready(files: git.CommitFile[])
+    Failed(message: str)
+}
+
+/// The commit whose files the rebase window shows, and those files.
+pub struct RebaseShown {
+    pub commit: str = ""
+    pub files: RebaseFiles = RebaseFiles.Loading
+}
+
+/// One rebase window: its plan, the selected commit's files, the selected commit's message as it is typed, and the epoch that names the message box afresh when another commit is selected.
+pub struct RebasePane {
+    pub title: str
+    pub repository: git.Repository
+    pub handle: ui.Handle
+    pub plan: ui.Signal[RebasePlan]
+    pub shown: ui.Signal[RebaseShown]
+    pub message: ui.Signal[str[]]
+    pub epoch: ui.Signal[i64]
+}
+
+/// The key a rebase window is shown under, so one rebase of a working tree is planned at a time.
+pub fn rebase_key(repository: git.Repository) -> str {
+    "rebase:{repository.root}"
+}
+
+/// The rebase window's title: the branch and the commit it rebases from.
+pub fn rebase_title(plan: RebasePlan) -> str {
+    "Rebase {plan.branch} from {git.short_id(plan.from)}"
+}
+
+fn rebase_selected_row(plan: RebasePlan) -> RebaseRow? {
+    if plan.selected < 0 || plan.selected >= plan.rows.len {
+        return none
+    }
+    some(plan.rows[plan.selected])
+}
+
+fn rebase_selected_id(plan: RebasePlan) -> str {
+    let row = rebase_selected_row(plan) ?? return ""
+    row.commit.id
+}
+
+fn rebase_lines_of(plan: RebasePlan) -> str[] {
+    let row = rebase_selected_row(plan) ?? return [""]
+    text.split_str(rebase_message(row), "\n")
+}
+
+/// Puts `plan` in the window, taking the message box and the files to the commit it selects.
+pub fn rebase_changed(pane: RebasePane, plan: RebasePlan) {
+    let before = rebase_selected_id(ui.get(pane.plan))
+    ui.set(pane.plan, plan)
+    let message = rebase_lines_of(plan)
+    if text.join(ui.get(pane.message), "\n") != text.join(message, "\n") || before != rebase_selected_id(plan) {
+        ui.set(pane.message, message)
+        ui.set(pane.epoch, ui.get(pane.epoch) + 1)
+    }
+    rebase_files_loaded(pane)
+}
+
+/// Applies `change` to the window's plan.
+pub fn rebase_planned_with(pane: RebasePane, change: fn(RebasePlan) -> RebasePlan) {
+    let plan = ui.get(pane.plan)
+    if plan.running {
+        return
+    }
+    rebase_changed(pane, change(plan))
+}
+
+/// Applies an edit typed into the message box, rewording the selected commit.
+pub fn rebase_typed(pane: RebasePane, edit: ui.TextEdit) {
+    if ui.get(pane.plan).running {
+        return
+    }
+    let lines = lines_edited(ui.get(pane.message), edit)
+    ui.set(pane.message, lines)
+    ui.set(pane.plan, rebase_reworded(ui.get(pane.plan), text.join(lines, "\n")))
+}
+
+fn rebase_files_job(pane: RebasePane, commit: git.Commit) {
+    let files = git.commit_files(pane.repository, commit) catch { error => {
+        let failure = git.describe(error)
+        ui.post(pane.handle, fn() { rebase_files_settled(pane, commit.id, RebaseFiles.Failed(failure)) })
+        return
+    } }
+    ui.post(pane.handle, fn() { rebase_files_settled(pane, commit.id, RebaseFiles.Ready(files)) })
+}
+
+fn rebase_files_settled(pane: RebasePane, id: str, files: RebaseFiles) {
+    if ui.get(pane.shown).commit == id {
+        ui.set(pane.shown, RebaseShown { commit: id, files })
+    }
+}
+
+/// Reads the files of the selected commit, unless they are the ones shown.
+pub fn rebase_files_loaded(pane: RebasePane) {
+    let row = rebase_selected_row(ui.get(pane.plan)) ?? return
+    if ui.get(pane.shown).commit == row.commit.id {
+        return
+    }
+    ui.set(pane.shown, RebaseShown { commit: row.commit.id })
+    spawn rebase_files_job(pane, row.commit)
+}
+
+/// Shows the change the selected commit made to `file` in the main window.
+pub fn rebase_file_shown(state: ui.Signal[Shell], pane: RebasePane, file: git.CommitFile) {
+    let row = rebase_selected_row(ui.get(pane.plan)) ?? return
+    let pair = commits_pair(pane.repository, row.commit, file)
+    match ui.get(state).chrome {
+        some(held) => ui.activate_window(ui.main_window(held.cx))
+        none => {}
+    }
+    changes_show(state, pair.left, pair.right)
+}
+
+fn rebase_read(repository: git.Repository, branch: str, upstream: str?, from: str) -> RebasePlan ! git.GitError {
+    let range = git.rebase_range(repository, from)?
+    var published: str? = none
+    match upstream {
+        some(name) => {
+            if git.published(repository, from, name)? {
+                published = some(name)
+            }
+        }
+        none => {}
+    }
+    rebase_planned(repository.root, branch, range, published)
+}
+
+fn rebase_read_job(handle: ui.Handle, state: ui.Signal[Shell], repository: git.Repository, branch: str, upstream: str?, from: str) {
+    if git.rebasing(repository) {
+        ui.post(handle, fn() { scm_update(state, fn(scm: ScmState) -> ScmState { scm_ran(scm, some(rebase_in_progress_text)) }) })
+        return
+    }
+    let plan = rebase_read(repository, branch, upstream, from) catch { error => {
+        let failure = git.describe(error)
+        ui.post(handle, fn() { scm_update(state, fn(scm: ScmState) -> ScmState { scm_ran(scm, some(failure)) }) })
+        return
+    } }
+    ui.post(handle, fn() {
+        scm_update(state, fn(scm: ScmState) -> ScmState { scm_ran(scm, none) })
+        rebase_opened(state, repository, handle, plan)
+    })
+}
+
+/// Reads the commits from `id` to HEAD of the branch the Graph shows, and opens the rebase window over them, or brings the one open for the working tree forward.
+pub fn rebase_from(state: ui.Signal[Shell], id: str) {
+    let shell = ui.get(state)
+    let scm = shell.source_control
+    let handle = scm.handle ?? return
+    let tracked = commits_target(scm) ?? return
+    match tool_shown(shell, rebase_key(tracked.repository)) {
+        some(window) => {
+            ui.activate_window(window)
+            return
+        }
+        none => {}
+    }
+    if scm.busy {
+        return
+    }
+    let snapshot = match tracked.load {
+        Ready(read) => read
+        _ => return
+    }
+    let branch = snapshot.branch.head ?? {
+        scm_update(state, fn(held: ScmState) -> ScmState { scm_ran(held, some(rebase_detached_text)) })
+        return
+    }
+    let index = scm_index_of(scm, tracked.repository) ?? return
+    let upstream: str? = if snapshot.branch.compared { snapshot.branch.upstream } else { none }
+    scm_update(state, fn(held: ScmState) -> ScmState { scm_running(held, index) })
+    spawn rebase_read_job(handle, state, tracked.repository, branch, upstream, id)
+}
+
+/// A rebase window's pane over `plan`, for the working tree `repository`.
+pub fn rebase_pane_made(cx: ui.Context, repository: git.Repository, handle: ui.Handle, plan: RebasePlan) -> RebasePane {
+    RebasePane {
+        title: rebase_title(plan)
+        repository
+        handle
+        plan: ui.signal(cx, plan)
+        shown: ui.signal(cx, RebaseShown {})
+        message: ui.signal(cx, rebase_lines_of(plan))
+        epoch: ui.signal(cx, 0)
+    }
+}
+
+/// Opens the rebase window over `pane` and reads the selected commit's files.
+pub fn rebase_window_opened(state: ui.Signal[Shell], pane: RebasePane) -> ui.Window? {
+    let opening = islands.ToolWindow { title: pane.title, width: rebase_window_width, height: rebase_window_height }
+    let window = tool_opened(state, rebase_key(pane.repository), opening, rebase_view(state, pane)) ?? return none
+    ui.set_focus(ui.window_context(window), rebase_body_id)
+    rebase_files_loaded(pane)
+    some(window)
+}
+
+fn rebase_opened(state: ui.Signal[Shell], repository: git.Repository, handle: ui.Handle, plan: RebasePlan) {
+    let cx = ui.get(state).host.context ?? return
+    let _ = rebase_window_opened(state, rebase_pane_made(cx, repository, handle, plan))
+}
+
+/// What the confirmation before rewriting commits already on the upstream says.
+pub fn rebase_publishing(plan: RebasePlan, upstream: str) -> ScmConfirmation {
+    ScmConfirmation { title: "Rewrite commits already on {upstream}?", detail: "Some of these commits are on {upstream}. Rebasing them leaves {plan.branch} diverged from {upstream}, so a plain push is refused.", verb: "Rebase" }
+}
+
+/// Starts the plan, asking first in the window at `cx` when it rewrites commits already on the upstream.
+pub fn rebase_start_pressed(state: ui.Signal[Shell], pane: RebasePane, cx: ui.Context, look: islands.Theme) {
+    let plan = ui.get(pane.plan)
+    if plan.running || !rebase_changes(plan) || rebase_problem(plan) != none {
+        return
+    }
+    match plan.published {
+        some(upstream) => {
+            let asked = rebase_publishing(plan, upstream)
+            islands.open_confirm_dialog(cx, look, rebase_published_dialog_id, asked.title, asked.detail, asked.verb, fn() { rebase_started(state, pane) }, fn() {})
+        }
+        none => rebase_started(state, pane)
+    }
+}
+
+fn rebase_noted(pane: RebasePane, note: str) {
+    var plan = ui.get(pane.plan)
+    plan.running = false
+    plan.note = some(note)
+    ui.set(pane.plan, plan)
+}
+
+fn rebase_closed(state: ui.Signal[Shell], pane: RebasePane) {
+    let window = tool_shown(ui.get(state), rebase_key(pane.repository)) ?? return
+    ui.close_window(window)
+}
+
+fn rebase_run_job(state: ui.Signal[Shell], pane: RebasePane, plan: RebasePlan) {
+    let outcome = git.rebase(pane.repository, plan.branch, plan.head, plan.from, rebase_steps(plan)) catch { error => {
+        let failure = git.describe(error)
+        ui.post(pane.handle, fn() {
+            scm_update(state, fn(scm: ScmState) -> ScmState { scm_ran(scm, none) })
+            rebase_noted(pane, failure)
+            scm_refresh(state)
+        })
+        return
+    } }
+    let stopped: str? = match outcome {
+        Done => none
+        Stopped(message) => some(message)
+    }
+    ui.post(pane.handle, fn() {
+        scm_update(state, fn(scm: ScmState) -> ScmState { scm_ran(scm, stopped) })
+        rebase_closed(state, pane)
+        scm_refresh(state)
+    })
+}
+
+/// Runs the plan with git, closing the window once it is done or stopped and noting in it why it failed otherwise.
+pub fn rebase_started(state: ui.Signal[Shell], pane: RebasePane) {
+    let scm = ui.get(state).source_control
+    let plan = ui.get(pane.plan)
+    if plan.running || scm.busy {
+        return
+    }
+    let index = scm_index_of(scm, pane.repository) ?? {
+        rebase_noted(pane, scm_repository_gone_text)
+        return
+    }
+    var running = plan
+    running.running = true
+    running.note = none
+    ui.set(pane.plan, running)
+    scm_update(state, fn(held: ScmState) -> ScmState { scm_running(held, index) })
+    spawn rebase_run_job(state, pane, plan)
+}
+
+/// What the Source control panel can do with a rebase that stopped.
+pub enum RebaseResume {
+    Continue
+    Skip
+    Abort
+}
+
+fn rebase_resumed(repository: git.Repository, resume: RebaseResume) -> str? {
+    let outcome = match resume {
+        Continue => git.rebase_continued(repository) catch { error => return some(git.describe(error)) }
+        Skip => git.rebase_skipped(repository) catch { error => return some(git.describe(error)) }
+        Abort => {
+            git.rebase_aborted(repository) catch { error => return some(git.describe(error)) }
+            git.RebaseOutcome.Done
+        }
+    }
+    match outcome {
+        Done => none
+        Stopped(message) => some(message)
+    }
+}
+
+fn rebase_resume_job(handle: ui.Handle, state: ui.Signal[Shell], repository: git.Repository, resume: RebaseResume) {
+    let failure = rebase_resumed(repository, resume)
+    ui.post(handle, fn() {
+        scm_update(state, fn(scm: ScmState) -> ScmState { scm_ran(scm, failure) })
+        scm_refresh(state)
+    })
+}
+
+/// Continues, skips the commit of or aborts the rebase stopped in `repository`.
+pub fn rebase_resume(state: ui.Signal[Shell], repository: git.Repository, resume: RebaseResume) {
+    let scm = ui.get(state).source_control
+    let handle = scm.handle ?? return
+    if scm.busy {
+        return
+    }
+    let index = scm_index_of(scm, repository) ?? return
+    scm_update(state, fn(held: ScmState) -> ScmState { scm_running(held, index) })
+    spawn rebase_resume_job(handle, state, repository, resume)
+}

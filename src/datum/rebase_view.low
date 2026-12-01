@@ -1,0 +1,278 @@
+import git
+import islands = std/ui/islands
+import std/text
+import std/time
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+const rebase_list_id: str = "rebase-list"
+const rebase_choice_width: f32 = 64.0
+const rebase_id_width: f32 = 64.0
+const rebase_author_width: f32 = 140.0
+const rebase_age_width: f32 = 36.0
+const rebase_meld_indent: f32 = 16.0
+const rebase_details_width: f32 = 420.0
+const rebase_message_height: f32 = 170.0
+
+fn rebase_choice_label(choice: RebaseChoice) -> str {
+    match choice {
+        Pick => "pick"
+        Edit => "edit"
+        Squash => "squash"
+        Fixup => "fixup"
+        Drop => "drop"
+    }
+}
+
+fn rebase_choice_colour(look: islands.Theme, choice: RebaseChoice) -> geometry.Color {
+    match choice {
+        Pick => look.faint
+        Edit => look.accent
+        Squash => look.syntax_keyword
+        Fixup => look.syntax_keyword
+        Drop => look.danger
+    }
+}
+
+fn rebase_melds(choice: RebaseChoice) -> bool {
+    choice == RebaseChoice.Squash || choice == RebaseChoice.Fixup
+}
+
+fn rebase_row_view(look: islands.Theme, cx: ui.Context, pane: RebasePane, plan: RebasePlan, at: i64) -> ui.Element {
+    let row = plan.rows[at]
+    let selected = fn() {
+        ui.set_focus(cx, rebase_body_id)
+        rebase_planned_with(pane, fn(held: RebasePlan) -> RebasePlan {
+            var next = held
+            next.selected = at
+            next
+        })
+    }
+    let choice = ui.row(ui.div()).width(rebase_choice_width).shrink(0.0).child(if row.choice == RebaseChoice.Pick { ui.div() } else { islands.pill(rebase_choice_label(row.choice), rebase_choice_colour(look, row.choice)) })
+    let subject_text = text.split_str(rebase_message(row), "\n")[0]
+    var subject = ui.text(subject_text).nowrap().ellipsis()
+    if row.choice == RebaseChoice.Drop {
+        subject = subject.strikethrough().text_color(look.faint)
+    }
+    var middle = ui.row(ui.div()).grow(1.0).min_width(0.0).items_center().gap(islands.step(2.0)).overflow_hidden()
+    if rebase_melds(row.choice) {
+        middle = middle.padding_left(rebase_meld_indent)
+    }
+    middle = middle.child(ui.row(ui.div()).min_width(0.0).shrink(1.0).overflow_hidden().child(subject))
+    if row.reworded != none {
+        middle = middle.child(islands.pill("reworded", look.ok))
+    }
+    let id = ui.text(git.short_id(row.commit.id)).font_family(islands.code_font).text_size(islands.small_size).text_color(look.faint).nowrap()
+    let author = ui.row(ui.div()).width(rebase_author_width).shrink(0.0).overflow_hidden().child(ui.text(row.commit.author).text_size(islands.small_size).text_color(look.faint).nowrap().ellipsis())
+    let age = ui.row(ui.div()).width(rebase_age_width).shrink(0.0).justify_end().child(ui.text(commits_age(time.now(), row.commit.time)).text_size(islands.small_size).text_color(look.faint).nowrap())
+    islands.row(look, "rebase-row-{at}", plan.selected == at, selected).child(choice).child(ui.row(ui.div()).width(rebase_id_width).shrink(0.0).child(id)).child(middle).child(author).child(age)
+}
+
+fn rebase_rows_between(look: islands.Theme, cx: ui.Context, pane: RebasePane, plan: RebasePlan) -> fn(i64, i64) -> ui.Element[] {
+    fn(first: i64, end: i64) -> ui.Element[] {
+        var views: ui.Element[] = []
+        for at in first..end {
+            views.push(rebase_row_view(look, cx, pane, plan, at))
+        }
+        views
+    }
+}
+
+fn rebase_tool(look: islands.Theme, name: str, glyph: str, label: str, available: bool, act: fn()) -> ui.Element {
+    let colour = if available { look.muted } else { look.faint }
+    let button = islands.tool_button(look, name, glyph, colour, label, fn() {
+        if available {
+            act()
+        }
+    })
+    if available { button } else { button.opacity(0.5) }
+}
+
+fn rebase_choice_tool(look: islands.Theme, pane: RebasePane, plan: RebasePlan, choice: RebaseChoice, glyph: str, label: str) -> ui.Element {
+    let tool = rebase_tool(look, "rebase-{rebase_choice_label(choice)}", glyph, label, !plan.running && rebase_choosable(plan, choice), fn() {
+        rebase_planned_with(pane, fn(held: RebasePlan) -> RebasePlan { rebase_chosen(held, choice) })
+    })
+    let row = rebase_selected_row(plan) ?? return tool
+    if row.choice == choice { tool.background(look.accent_soft) } else { tool }
+}
+
+fn rebase_moves(pane: RebasePane, by: i64) -> fn() {
+    fn() { rebase_planned_with(pane, fn(held: RebasePlan) -> RebasePlan { rebase_moved(held, by) }) }
+}
+
+fn rebase_toolbar(look: islands.Theme, cx: ui.Context, pane: RebasePane, plan: RebasePlan) -> ui.Element {
+    let idle = !plan.running
+    let reword = fn() { ui.set_focus(cx, rebase_message_id(ui.get(pane.epoch))) }
+    let parts: ui.Element[] = [
+        islands.tooltip(look, rebase_tool(look, "rebase-up", "chevron-up", "Up", idle && plan.selected > 0, rebase_moves(pane, -1)), "Move the commit up, later in the branch (Alt+Up)")
+        islands.tooltip(look, rebase_tool(look, "rebase-down", "chevron-down", "Down", idle && plan.selected < plan.rows.len - 1, rebase_moves(pane, 1)), "Move the commit down, earlier in the branch (Alt+Down)")
+        islands.tooltip(look, rebase_tool(look, "rebase-undo", "undo-2", "Undo", idle && plan.undo.len > 0, fn() { rebase_planned_with(pane, rebase_undone) }), "Undo the last change to the plan")
+        islands.divider(look)
+        islands.tooltip(look, rebase_tool(look, "rebase-reword", "pencil", "Reword", idle && rebase_rewordable(plan), reword), "Edit the commit's message")
+        islands.tooltip(look, rebase_choice_tool(look, pane, plan, RebaseChoice.Edit, "pause", "Stop to edit"), "Stop after the commit so it can be amended")
+        islands.tooltip(look, rebase_choice_tool(look, pane, plan, RebaseChoice.Squash, "merge", "Squash"), "Meld into the commit below, keeping both messages")
+        islands.tooltip(look, rebase_choice_tool(look, pane, plan, RebaseChoice.Fixup, "git-merge", "Fixup"), "Meld into the commit below, leaving this message out")
+        islands.tooltip(look, rebase_choice_tool(look, pane, plan, RebaseChoice.Drop, "trash", "Drop"), "Leave the commit out (Delete)")
+        islands.divider(look)
+        islands.tooltip(look, rebase_tool(look, "rebase-reset", "rotate-ccw", "Reset", idle && rebase_changes(plan), fn() { rebase_planned_with(pane, rebase_reset) }), "Put every commit back as it was read")
+    ]
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(1.0)).padding_xy(islands.step(3.0), islands.step(2.0)).border_bottom(1.0).border_color(look.border).children(parts)
+}
+
+fn rebase_rewordable(plan: RebasePlan) -> bool {
+    let row = rebase_selected_row(plan) ?? return false
+    row.choice != RebaseChoice.Drop && row.choice != RebaseChoice.Fixup
+}
+
+fn rebase_message_id(epoch: i64) -> str {
+    "rebase-message-{epoch}"
+}
+
+fn rebase_message_source(pane: RebasePane) -> ui.LineSource {
+    let count = fn() -> i64 { ui.get(pane.message).len }
+    let line = fn(at: i64) -> str {
+        let lines = ui.get(pane.message)
+        if at < 0 || at >= lines.len { "" } else { lines[at] }
+    }
+    ui.line_source(count, line, fn(edit: ui.TextEdit) { rebase_typed(pane, edit) })
+}
+
+fn rebase_heading(look: islands.Theme, title: str) -> ui.Element {
+    ui.text(title).text_size(islands.small_size).text_color(look.muted).font_weight(islands.semibold)
+}
+
+fn rebase_message_view(look: islands.Theme, pane: RebasePane, plan: RebasePlan) -> ui.Element {
+    var area = ui.text_area(rebase_message_source(pane)).id(rebase_message_id(ui.get(pane.epoch))).line_height(islands.code_row).font_family(islands.code_font).text_color(look.text).grow(1.0).basis(0.0).min_width(0.0).h_full().scrollbar(islands.scrollbars(look))
+    if plan.running || !rebase_rewordable(plan) {
+        area = area.read_only()
+    }
+    let boxed = ui.row(ui.div()).height(rebase_message_height).shrink(0.0).overflow_hidden().padding(islands.step(2.0)).rounded(islands.radius).background(look.control).border(1.0, look.border).child(area)
+    ui.column(ui.div()).shrink(0.0).gap(islands.step(1.0)).child(rebase_heading(look, "Message")).child(boxed)
+}
+
+fn rebase_file_row(state: ui.Signal[Shell], look: islands.Theme, pane: RebasePane, at: i64, found: git.CommitFile) -> ui.Element {
+    let glyph = if scm_is_sql(found.path) { "file-code" } else { "file" }
+    let shown = found.original ?? ""
+    var parts: ui.Element[] = [islands.small_icon(glyph), ui.row(ui.div()).grow(1.0).min_width(0.0).overflow_hidden().child(ui.text(found.path).nowrap().ellipsis())]
+    if shown.len > 0 {
+        parts.push(ui.text("from {shown}").text_size(islands.small_size).text_color(look.faint).nowrap())
+    }
+    parts.push(ui.text(git.status_letter(found.status)).text_size(islands.small_size).text_color(look.faint))
+    islands.row(look, "rebase-file-{at}", false, fn() { rebase_file_shown(state, pane, found) }).children(parts)
+}
+
+fn rebase_files_view(state: ui.Signal[Shell], look: islands.Theme, pane: RebasePane) -> ui.Element {
+    let shown = ui.get(pane.shown)
+    var rows: ui.Element[] = []
+    match shown.files {
+        Loading => rows.push(ui.text("Reading the files…").text_size(islands.small_size).text_color(look.faint))
+        Failed(message) => rows.push(ui.text(message).text_size(islands.small_size).text_color(look.danger).wrapping())
+        Ready(files) => {
+            if files.len == 0 {
+                rows.push(ui.text("No files changed").text_size(islands.small_size).text_color(look.faint))
+            }
+            for at, found in files {
+                rows.push(rebase_file_row(state, look, pane, at, found))
+            }
+        }
+    }
+    let list = ui.column(ui.div()).id("rebase-files").grow(1.0).min_height(0.0).overflow_y_scroll().children(rows)
+    ui.column(ui.div()).grow(1.0).min_height(0.0).gap(islands.step(1.0)).child(rebase_heading(look, "Files")).child(list)
+}
+
+fn rebase_details(state: ui.Signal[Shell], look: islands.Theme, pane: RebasePane, plan: RebasePlan) -> ui.Element {
+    let row = rebase_selected_row(plan) ?? return ui.column(ui.div()).width(rebase_details_width).shrink(0.0)
+    let commit = row.commit
+    let who = ui.text("{git.short_id(commit.id)} · {commit.author} <{commit.email}>").text_size(islands.small_size).text_color(look.muted).nowrap().ellipsis()
+    ui.column(ui.div()).width(rebase_details_width).shrink(0.0).min_height(0.0).gap(islands.step(3.0)).padding(islands.step(3.0)).border_left(1.0).border_color(look.border).child(who).child(rebase_message_view(look, pane, plan)).child(rebase_files_view(state, look, pane))
+}
+
+fn rebase_warning(look: islands.Theme, upstream: str) -> ui.Element {
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(2.0)).padding_xy(islands.step(3.0), islands.step(1.5)).background(geometry.with_alpha(look.warn, 0.12)).text_size(islands.small_size).text_color(look.warn).child(islands.small_icon_in("triangle-exclamation-point", look.warn)).child(ui.text("Some of these commits are on {upstream}; rewriting them leaves the branch diverged from it."))
+}
+
+fn rebase_footer(state: ui.Signal[Shell], look: islands.Theme, cx: ui.Context, pane: RebasePane, plan: RebasePlan, closed: fn()) -> ui.Element {
+    let problem = rebase_problem(plan)
+    let note = plan.note ?? problem ?? ""
+    let colour = if plan.note != none || problem != none { look.danger } else { look.muted }
+    let status = ui.row(ui.div()).grow(1.0).min_width(0.0).overflow_hidden().child(ui.text(note).text_color(colour).nowrap().ellipsis())
+    let ready = !plan.running && rebase_changes(plan) && problem == none
+    let label = if plan.running { "Rebasing…" } else { "Start rebasing" }
+    let start = islands.button(look, "rebase-start", label, if ready { islands.ButtonKind.Primary } else { islands.ButtonKind.Unavailable }, fn() { rebase_start_pressed(state, pane, cx, look) })
+    let cancel = islands.button(look, "rebase-cancel", "Cancel", if plan.running { islands.ButtonKind.Unavailable } else { islands.ButtonKind.Secondary }, closed)
+    ui.row(ui.div()).shrink(0.0).items_center().gap(islands.step(3.0)).padding_xy(islands.step(4.0), islands.step(3.0)).border_top(1.0).border_color(look.border).child(status).child(cancel).child(start)
+}
+
+fn rebase_keys(cx: ui.Context, pane: RebasePane, closed: fn()) -> fn(platform.KeyEvent) -> bool {
+    fn(k: platform.KeyEvent) -> bool {
+        if !k.pressed || ui.focused(cx) == rebase_message_id(ui.get(pane.epoch)) {
+            return false
+        }
+        let named = match k.key {
+            Named(held) => held
+            Character(_) => return false
+        }
+        let plan = ui.get(pane.plan)
+        match named {
+            Escape => closed()
+            Up => {
+                if k.modifiers.alt {
+                    rebase_moves(pane, -1)()
+                } else {
+                    rebase_planned_with(pane, fn(held: RebasePlan) -> RebasePlan { rebase_selected_at(held, plan.selected - 1) })
+                }
+            }
+            Down => {
+                if k.modifiers.alt {
+                    rebase_moves(pane, 1)()
+                } else {
+                    rebase_planned_with(pane, fn(held: RebasePlan) -> RebasePlan { rebase_selected_at(held, plan.selected + 1) })
+                }
+            }
+            Delete => rebase_planned_with(pane, fn(held: RebasePlan) -> RebasePlan { rebase_chosen(held, RebaseChoice.Drop) })
+            _ => return false
+        }
+        true
+    }
+}
+
+fn rebase_selected_at(plan: RebasePlan, at: i64) -> RebasePlan {
+    if at < 0 || at >= plan.rows.len {
+        return plan
+    }
+    var next = plan
+    next.selected = at
+    next
+}
+
+fn rebase_window_body(state: ui.Signal[Shell], pane: RebasePane, look: islands.Theme, cx: ui.Context, closed: fn()) -> ui.Element {
+    let plan = ui.get(pane.plan)
+    var parts: ui.Element[] = [rebase_toolbar(look, cx, pane, plan)]
+    match plan.published {
+        some(upstream) => parts.push(rebase_warning(look, upstream))
+        none => {}
+    }
+    let list = ui.uniform_list(rebase_list_id, plan.rows.len, rebase_rows_between(look, cx, pane, plan)).grow(1.0).min_width(0.0).padding(islands.step(2.0)).scrollbar(islands.scrollbars(look))
+    parts.push(ui.row(ui.div()).grow(1.0).min_height(0.0).child(list).child(rebase_details(state, look, pane, plan)))
+    parts.push(rebase_footer(state, look, cx, pane, plan, closed))
+    ui.column(ui.div()).id(rebase_body_id).relative().grow(1.0).min_width(0.0).overflow_hidden().children(parts)
+}
+
+fn rebase_window(state: ui.Signal[Shell], pane: RebasePane, window: ui.Window) -> ui.Element {
+    let shell = ui.get(state)
+    let look = islands.theme(shell.scheme)
+    let cx = ui.window_context(window)
+    let closed = fn() {
+        if !ui.get(pane.plan).running {
+            ui.close_window(window)
+        }
+    }
+    let body = rebase_window_body(state, pane, look, cx, closed).focusable().on_key(rebase_keys(cx, pane, closed))
+    islands.tool_window(cx, look, shell.art, shell.scheme, pane.title, brand(look, shell), body)
+}
+
+/// The view of a rebase window over `pane`.
+pub fn rebase_view(state: ui.Signal[Shell], pane: RebasePane) -> fn(ui.Window) -> ui.Element {
+    fn(window: ui.Window) -> ui.Element { rebase_window(state, pane, window) }
+}

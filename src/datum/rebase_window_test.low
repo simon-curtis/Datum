@@ -1,0 +1,220 @@
+import git
+import std/file
+import std/testing
+import std/text
+import std/ui
+import std/ui/platform
+
+struct RebaseRig {
+    r: ScmRig
+    repository: git.Repository
+    pane: RebasePane
+    w: Rig
+}
+
+fn rebase_committed(t: *testing.T, fixture: ScmFixture, relative: str, content: str, message: str) {
+    scm_write(t, fixture.repository, relative, content)
+    git.commit(fixture.repository, message, true) catch { e => t.error(git.describe(e)) }
+}
+
+fn rebase_fixture(t: *testing.T) -> ScmFixture {
+    let fixture = scm_fixture(t)
+    rebase_committed(t, fixture, "Orders.sql", "select 1\n", "Add orders")
+    rebase_committed(t, fixture, "Class.sql", "select 2\n", "Add class")
+    rebase_committed(t, fixture, "Class.sql", "select 2 -- fixed\n", "Fix class")
+    rebase_committed(t, fixture, "Payment.sql", "select 3\n", "Add payment")
+    fixture
+}
+
+fn rebase_log(t: *testing.T, repository: git.Repository) -> str[] {
+    text.split(text.trim(scm_git(t, repository.root, ["log", "--reverse", "--format=%s"])), '\n')
+}
+
+fn rebase_id_of(h: CommitsState, subject: str) -> str {
+    let at = commits_at(h, subject)
+    if at < 0 { "" } else { h.commits[at].id }
+}
+
+fn rebase_rig_published(t: *testing.T, fixture: ScmFixture, from: str, published: str?) -> RebaseRig {
+    let r = commits_rig(t, fixture)
+    let h = commits_showing(t, r, ["Add payment", "Fix class", "Add class", "Add orders"])
+    let repository = scm_panel_state(r).tracked[0].repository
+    let none_read: git.RebaseCommit[] = []
+    let range = git.rebase_range(repository, rebase_id_of(h, from)) catch { e => t.unexpected(git.describe(e), none_read) }
+    let pane = rebase_pane_made(r.cx, repository, ui.handle(r.cx), rebase_planned(repository.root, "main", range, published))
+    let window = rebase_window_opened(r.state, pane) ?? panic("the rebase window did not open")
+    let w = Rig { cx: ui.window_context(window), state: r.state, paint: tool_painter(r.state, rebase_key(repository), rebase_view(r.state, pane)) }
+    shot(w)
+    RebaseRig { r, repository, pane, w }
+}
+
+fn rebase_rig(t: *testing.T, fixture: ScmFixture, from: str) -> RebaseRig {
+    rebase_rig_published(t, fixture, from, none)
+}
+
+fn rebase_click(t: *testing.T, g: RebaseRig, id: str) {
+    shot(g.w)
+    let place = ui.bounds_of(g.w.cx, id) ?? return t.fatal("the rebase window has no {id}")
+    click(g.w, place.x + place.width / 2.0, place.y + place.height / 2.0)
+    shot(g.w)
+}
+
+fn rebase_key_pressed(g: RebaseRig, key: platform.NamedKey, alt: bool) {
+    ui.set_focus(g.w.cx, rebase_body_id)
+    ui.dispatch(g.w.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(key), modifiers: platform.Modifiers { alt } }))
+    shot(g.w)
+}
+
+fn rebase_ended(t: *testing.T, g: RebaseRig) {
+    for _ in 0..400 {
+        scm_shot(g.r)
+        if tool_shown(ui.get(g.r.state), rebase_key(g.repository)) == none && scm_idle(g.r) {
+            return
+        }
+        sleep(20)
+    }
+    t.fatal("the rebase window did not close")
+}
+
+fn test_a_commits_menu_in_the_graph_opens_the_rebase_window_from_that_commit(t: *testing.T) {
+    let fixture = rebase_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = commits_rig(t, fixture)
+    let h = commits_showing(t, r, ["Add payment", "Fix class", "Add class", "Add orders"])
+    scm_shot(r)
+    let row = ui.bounds_of(r.cx, "git-graph-{commits_at(h, "Add class")}") ?? return t.fatal("the graph has no Add class row")
+    scm_press_at(r, platform.Button.Right, row.x + row.width / 2.0, row.y + row.height / 2.0)
+    t.equal(scm_menu_labels(r)[0], "Interactively rebase from here…")
+    scm_pick(t, r, 0)
+    scm_settle(t, r)
+    let repository = scm_panel_state(r).tracked[0].repository
+    t.is_true(tool_shown(ui.get(r.state), rebase_key(repository)) != none)
+    t.is_none(scm_panel_state(r).problem)
+}
+
+fn test_the_rebase_window_melds_moves_and_rewords_commits_and_rewrites_the_branch(t: *testing.T) {
+    let fixture = rebase_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let g = rebase_rig(t, fixture, "Add class")
+    t.equal(ui.get(g.pane.plan).rows.len, 3)
+
+    rebase_click(t, g, "rebase-row-1")
+    rebase_click(t, g, "rebase-fixup")
+    t.is_true(ui.get(g.pane.plan).rows[1].choice == RebaseChoice.Fixup)
+    rebase_key_pressed(g, platform.NamedKey.Up, false)
+    rebase_key_pressed(g, platform.NamedKey.Down, true)
+    rebase_key_pressed(g, platform.NamedKey.Down, true)
+    t.equal(ui.get(g.pane.plan).rows[2].commit.subject, "Add payment")
+
+    rebase_key_pressed(g, platform.NamedKey.Up, false)
+    t.equal(ui.get(g.pane.plan).rows[1].commit.subject, "Add class")
+    ui.set_focus(g.w.cx, rebase_message_id(ui.get(g.pane.epoch)))
+    for each in ["R", "e", ":", " "] {
+        typed(g.w, each)
+    }
+    t.equal(ui.get(g.pane.plan).rows[1].reworded ?? "", "Re: Add class")
+
+    rebase_click(t, g, "rebase-start")
+    rebase_ended(t, g)
+    t.is_none(scm_panel_state(g.r).problem)
+    t.equal_slice(rebase_log(t, g.repository), ["Add orders", "Add payment", "Re: Add class"])
+    t.equal(scm_git(t, g.repository.root, ["show", "HEAD:Class.sql"]), "select 2 -- fixed\n")
+}
+
+fn test_a_rebase_that_stops_shows_in_source_control_until_it_is_aborted(t: *testing.T) {
+    let fixture = scm_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    rebase_committed(t, fixture, "Orders.sql", "select 1\n", "Add orders")
+    rebase_committed(t, fixture, "Orders.sql", "select 2\n", "Add class")
+    rebase_committed(t, fixture, "Orders.sql", "select 3\n", "Fix class")
+    rebase_committed(t, fixture, "Payment.sql", "select 3\n", "Add payment")
+    let head = text.trim(scm_git(t, fixture.folder, ["rev-parse", "HEAD"]))
+    let g = rebase_rig(t, fixture, "Add class")
+
+    rebase_click(t, g, "rebase-row-1")
+    rebase_key_pressed(g, platform.NamedKey.Down, true)
+    rebase_click(t, g, "rebase-start")
+    rebase_ended(t, g)
+
+    t.is_some(scm_panel_state(g.r).problem)
+    t.is_true(git.rebasing(g.repository))
+    scm_shot(g.r)
+    t.is_true(ui.bounds_of(g.r.cx, "git-rebase-abort") != none)
+    scm_press(g.r, "git-rebase-abort")
+    scm_settle(t, g.r)
+    t.is_false(git.rebasing(g.repository))
+    t.equal(text.trim(scm_git(t, fixture.folder, ["rev-parse", "HEAD"])), head)
+    scm_shot(g.r)
+    t.is_true(ui.bounds_of(g.r.cx, "git-rebase-abort") == none)
+}
+
+fn test_the_graph_opens_the_rebase_window_on_a_branch_whose_upstream_is_gone(t: *testing.T) {
+    let fixture = rebase_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    scm_git(t, fixture.folder, ["remote", "add", "origin", fixture.folder])
+    scm_git(t, fixture.folder, ["update-ref", "refs/remotes/origin/main", "HEAD"])
+    scm_git(t, fixture.folder, ["config", "branch.main.remote", "origin"])
+    scm_git(t, fixture.folder, ["config", "branch.main.merge", "refs/heads/main"])
+    scm_git(t, fixture.folder, ["update-ref", "-d", "refs/remotes/origin/main"])
+    let r = commits_rig(t, fixture)
+    let h = commits_showing(t, r, ["Add payment", "Fix class", "Add class", "Add orders"])
+    let snapshot = scm_snapshot(scm_panel_state(r), 0) ?? return t.fatal("the status was not read")
+    t.equal(snapshot.branch.upstream ?? "", "origin/main")
+    t.is_false(snapshot.branch.compared)
+    rebase_from(r.state, rebase_id_of(h, "Add class"))
+    scm_settle(t, r)
+    t.is_none(scm_panel_state(r).problem)
+    t.is_true(tool_shown(ui.get(r.state), rebase_key(scm_panel_state(r).tracked[0].repository)) != none)
+}
+
+fn test_keys_typed_in_the_message_box_leave_the_plan_alone(t: *testing.T) {
+    let fixture = rebase_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let g = rebase_rig(t, fixture, "Add class")
+    rebase_click(t, g, "rebase-row-1")
+    ui.set_focus(g.w.cx, rebase_message_id(ui.get(g.pane.epoch)))
+    for key in [platform.NamedKey.Delete, platform.NamedKey.Up, platform.NamedKey.Down] {
+        ui.dispatch(g.w.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(key) }))
+        ui.dispatch(g.w.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(key), modifiers: platform.Modifiers { alt: true } }))
+        shot(g.w)
+    }
+    let plan = ui.get(g.pane.plan)
+    t.equal(plan.selected, 1)
+    t.is_true(plan.rows[1].choice == RebaseChoice.Pick)
+    t.equal(plan.rows[1].commit.subject, "Fix class")
+    t.equal(plan.undo.len, 0)
+}
+
+fn test_a_plan_over_commits_already_on_the_upstream_asks_before_rewriting_them(t: *testing.T) {
+    let fixture = rebase_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let g = rebase_rig_published(t, fixture, "Add class", some("origin/main"))
+    rebase_click(t, g, "rebase-row-0")
+    rebase_click(t, g, "rebase-drop")
+    rebase_click(t, g, "rebase-start")
+    t.is_true(ui.overlay_open(g.w.cx, rebase_published_dialog_id))
+    t.equal_slice(rebase_log(t, g.repository), ["Add orders", "Add class", "Fix class", "Add payment"])
+    press(g.w, "dialog-confirm")
+    rebase_ended(t, g)
+    t.equal_slice(rebase_log(t, g.repository), ["Add orders", "Add class", "Fix class"])
+}
+
+fn test_a_branch_that_moved_after_the_plan_was_read_is_not_rewritten(t: *testing.T) {
+    let fixture = rebase_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let g = rebase_rig(t, fixture, "Add class")
+    rebase_click(t, g, "rebase-row-0")
+    rebase_click(t, g, "rebase-drop")
+    rebase_committed(t, fixture, "Inbox.sql", "select 4\n", "Add inbox")
+    rebase_click(t, g, "rebase-start")
+    for _ in 0..400 {
+        scm_shot(g.r)
+        if !ui.get(g.pane.plan).running && scm_idle(g.r) {
+            break
+        }
+        sleep(20)
+    }
+    t.is_some(ui.get(g.pane.plan).note)
+    t.is_true(tool_shown(ui.get(g.r.state), rebase_key(g.repository)) != none)
+    t.equal_slice(rebase_log(t, g.repository), ["Add orders", "Add class", "Fix class", "Add payment", "Add inbox"])
+}
