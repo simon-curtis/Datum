@@ -1,0 +1,180 @@
+import core
+import std/testing
+import std/text
+import std/time
+
+fn data_live_ran(t: *testing.T, catalog: *Catalog, sql_text: str) -> core.Table {
+    catalog_table(catalog, sql_text) catch {
+        e => {
+            t.fatal("{describe_session_error(e)}\n{sql_text}")
+            core.Table { columns: [], rows: [], truncated: false }
+        }
+    }
+}
+
+fn data_live_failed(catalog: *Catalog, sql_text: str) -> bool {
+    let _ = catalog_table(catalog, sql_text) catch {
+        e => return true
+    }
+    false
+}
+
+fn data_live_seeded(t: *testing.T, catalog: *Catalog, database: str, statements: str[]) {
+    let _ = data_live_ran(t, catalog, "CREATE DATABASE [{database}]")
+    let _ = data_live_ran(t, catalog, "USE [{database}]")
+    for statement in statements {
+        let _ = data_live_ran(t, catalog, statement)
+    }
+    let _ = data_live_ran(t, catalog, "USE master")
+}
+
+fn data_live_matched(table: core.Table) -> [i64: core.Cell[]] {
+    let matched: [i64: core.Cell[]] = [:]
+    for row in table.rows {
+        var cells: core.Cell[] = []
+        for at in 1..row.len {
+            cells.push(row[at])
+        }
+        matched[text.parse_int(row[0].value ?? "") or -1] = cells
+    }
+    matched
+}
+
+fn data_live_keys(table: core.DataTable, rows: core.Cell[][]) -> str[][] {
+    var keys: str[][] = []
+    for row in rows {
+        keys.push(core.data_key_of(table, row))
+    }
+    keys
+}
+
+fn data_live_compared(t: *testing.T, catalog: *Catalog, table: core.DataTable, limit: i64) -> core.DataScripted {
+    let _ = data_live_ran(t, catalog, "SET LANGUAGE British; SET DATEFORMAT dmy")
+    var changes: core.DataChange[] = []
+    var after: str[]? = none
+    var more = true
+    for more {
+        let page = data_live_ran(t, catalog, data_rows_query(table, after, limit))
+        t.equal(data_live_ran(t, catalog, "SELECT @@LANGUAGE").rows[0][0].value ?? "", "British")
+        let keys = data_live_keys(table, page.rows)
+        if keys.len > 0 {
+            let matched = data_live_ran(t, catalog, data_matched_query(table, keys))
+            for change in core.data_page_changes(page.rows, data_live_matched(matched)) {
+                changes.push(change)
+            }
+            after = some(keys[keys.len - 1])
+        }
+        more = page.rows.len == limit
+    }
+    after = none
+    more = true
+    for more {
+        let page = data_live_ran(t, catalog, data_target_rows_query(table, after, limit))
+        let keys = data_live_keys(table, page.rows)
+        if keys.len > 0 {
+            let missing = data_live_ran(t, catalog, data_missing_query(table, keys))
+            var places: i64[] = []
+            for row in missing.rows {
+                places.push(text.parse_int(row[0].value ?? "") or -1)
+            }
+            for change in core.data_target_only(page.rows, places) {
+                changes.push(change)
+            }
+            after = some(keys[keys.len - 1])
+        }
+        more = page.rows.len == limit
+    }
+    core.DataScripted { table, changes }
+}
+
+fn data_live_every(t: *testing.T, catalog: *Catalog, source: str, target: str) -> core.DataScripted[] {
+    let from = catalog_snapshot(catalog, source) or Snapshot { definitions: [] }
+    let to = catalog_snapshot(catalog, target) or Snapshot { definitions: [] }
+    var scripted: core.DataScripted[] = []
+    for table in data_tables(from, to, source, target) {
+        match table.skipped {
+            some(reason) => t.error("{table.name} was skipped: {reason}")
+            none => scripted.push(data_live_compared(t, catalog, table, 2))
+        }
+    }
+    scripted
+}
+
+fn data_live_counted(scripted: core.DataScripted[], status: core.DiffStatus) -> i64 {
+    var count = 0
+    for held in scripted {
+        for change in held.changes {
+            if change.status == status {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+fn data_live_changed(scripted: core.DataScripted[]) -> i64 {
+    var count = 0
+    for held in scripted {
+        count += held.changes.len
+    }
+    count
+}
+
+const data_live_kinds: str = "CREATE TABLE dbo.Kinds (KInt int NOT NULL, KBig bigint NOT NULL, KDec decimal(10,2) NOT NULL, KFloat float NOT NULL, KChar varchar(10) NOT NULL, KUni nvarchar(20) NOT NULL, KGuid uniqueidentifier NOT NULL, KDate date NOT NULL, KDt datetime NOT NULL, KDt2 datetime2(3) NOT NULL, KDto datetimeoffset(7) NOT NULL, KTime time(7) NOT NULL, KSmall smalldatetime NOT NULL, KBin varbinary(8) NOT NULL, KMoney money NOT NULL, KCyr varchar(20) COLLATE Cyrillic_General_CI_AS NOT NULL, VCyr varchar(20) COLLATE Cyrillic_General_CI_AS NULL, Pic image NULL, Wide ntext NULL, Fixed binary(4) NULL, Code char(3) NULL, Short nchar(3) NULL, Exact numeric(8,3) NULL, Small smallmoney NULL, Tiny tinyint NULL, Little smallint NULL, Body nvarchar(max) NULL, Blob varbinary(max) NULL, Doc xml NULL, Flag bit NULL, Ratio real NULL, Old text NULL, Shout AS UPPER(KChar), CONSTRAINT PK_Kinds PRIMARY KEY (KInt, KBig, KDec, KFloat, KChar, KUni, KGuid, KDate, KDt, KDt2, KDto, KTime, KSmall, KBin, KMoney, KCyr))"
+
+fn data_live_kind(n: i64, body: str) -> str {
+    "INSERT INTO dbo.Kinds (KInt, KBig, KDec, KFloat, KChar, KUni, KGuid, KDate, KDt, KDt2, KDto, KTime, KSmall, KBin, KMoney, KCyr, VCyr, Pic, Wide, Fixed, Code, Short, Exact, Small, Tiny, Little, Body, Blob, Doc, Flag, Ratio, Old) VALUES ({n}, {n}000000000, {n}.25, {n}.1, 'k{n}', N'ключ{n}', '0000000{n}-0000-0000-0000-000000000000', '2026-01-0{n}', '2026-01-0{n}T10:00:00.123', '2026-01-0{n}T10:00:00.123', '2026-01-0{n}T10:00:00.1234567+05:30', '10:00:00.1234567', '2026-01-0{n}T10:00:00', 0x0{n}FF, {n}.5, N'ключ{n}', N'знач{n}', CONVERT(image, 0x0{n}AB), N'длинный {n}', 0x0{n}0000CD, 'c{n}', N'ш{n}', {n}.125, {n}.75, {n}, -{n}, {body}, CONVERT(varbinary(max), REPLICATE(CONVERT(varchar(max), 'ab'), 5000)), N'<a>{n}</a>', 1, 0.5, 'old')"
+}
+
+const data_live_long: str = "REPLICATE(CONVERT(nvarchar(max), N'é'), 10000)"
+
+fn test_live_every_read_type_compares_and_scripts_across_databases_on_one_connection(t: *testing.T) {
+    let catalog = live_catalog(t)
+    let stamp = time.monotonic()
+    let source = "datum_data_source_{stamp}"
+    let target = "datum_data_target_{stamp}"
+    data_live_seeded(t, catalog, source, [data_live_kinds, data_live_kind(1, data_live_long), data_live_kind(2, data_live_long), data_live_kind(3, data_live_long), data_live_kind(4, data_live_long), data_live_kind(5, data_live_long)])
+    data_live_seeded(t, catalog, target, [data_live_kinds, data_live_kind(1, data_live_long), data_live_kind(2, data_live_long), data_live_kind(3, data_live_long), data_live_kind(4, "N'changed'"), data_live_kind(6, data_live_long)])
+
+    t.equal(data_live_ran(t, catalog, "SELECT @@TEXTSIZE").rows[0][0].value ?? "", "-1")
+    let first = data_live_every(t, catalog, source, target)
+    t.equal(data_live_counted(first, core.DiffStatus.Different), 1)
+    t.equal(data_live_counted(first, core.DiffStatus.SourceOnly), 1)
+    t.equal(data_live_counted(first, core.DiffStatus.TargetOnly), 1)
+    let _ = data_live_ran(t, catalog, data_script(first, true))
+    t.equal(data_live_changed(data_live_every(t, catalog, source, target)), 0)
+    let lengths = data_live_ran(t, catalog, "SELECT MIN(LEN(Body)), MIN(DATALENGTH(Blob)) FROM [{target}].dbo.Kinds")
+    t.equal(lengths.rows[0][0].value ?? "", "10000")
+    t.equal(lengths.rows[0][1].value ?? "", "10000")
+
+    let _ = data_live_ran(t, catalog, "DROP DATABASE [{source}]")
+    let _ = data_live_ran(t, catalog, "DROP DATABASE [{target}]")
+    catalog_close(catalog)
+}
+
+const data_live_parents: str = "CREATE TABLE dbo.Parents (Id int IDENTITY(1,1) NOT NULL PRIMARY KEY, Name nvarchar(50) NULL)"
+const data_live_children: str = "CREATE TABLE dbo.Children (Id int NOT NULL PRIMARY KEY, ParentId int NOT NULL REFERENCES dbo.Parents (Id), Note nvarchar(50) NULL)"
+
+fn test_live_a_data_script_runs_as_one_transaction_and_makes_the_target_match_with_and_without_deletes(t: *testing.T) {
+    let catalog = live_catalog(t)
+    let stamp = time.monotonic()
+    let source = "datum_data_from_{stamp}"
+    let target = "datum_data_to_{stamp}"
+    data_live_seeded(t, catalog, source, [data_live_parents, data_live_children, "SET IDENTITY_INSERT dbo.Parents ON; INSERT INTO dbo.Parents (Id, Name) VALUES (1, N'Ann'), (2, N'O''Hara'), (3, N'New'); SET IDENTITY_INSERT dbo.Parents OFF", "INSERT INTO dbo.Children VALUES (1, 1, N'a'), (2, 3, N'moved'), (4, 2, N'x')"])
+    data_live_seeded(t, catalog, target, [data_live_parents, data_live_children, "INSERT INTO dbo.Parents (Name) VALUES (N'Ann'), (N'Ohara'); SET IDENTITY_INSERT dbo.Parents ON; INSERT INTO dbo.Parents (Id, Name) VALUES (0, N'Gone'); SET IDENTITY_INSERT dbo.Parents OFF", "INSERT INTO dbo.Children VALUES (1, 1, N'a'), (2, 0, N'old'), (3, 0, N'gone')"])
+
+    let first = data_live_every(t, catalog, source, target)
+    t.equal(data_live_changed(first), 6)
+    let script_text = data_script(first, true)
+    t.is_true(data_live_failed(catalog, text.replace(script_text, "COMMIT TRANSACTION;", "SELECT 1 / 0;\nCOMMIT TRANSACTION;")))
+    t.equal(data_live_changed(data_live_every(t, catalog, source, target)), 6)
+    let _ = data_live_ran(t, catalog, data_script(first, false))
+    t.equal(data_live_changed(data_live_every(t, catalog, source, target)), 2)
+    let _ = data_live_ran(t, catalog, data_script(data_live_every(t, catalog, source, target), true))
+    t.equal(data_live_changed(data_live_every(t, catalog, source, target)), 0)
+    let _ = data_live_ran(t, catalog, "INSERT INTO [{target}].dbo.Parents (Name) VALUES (N'next')")
+
+    let _ = data_live_ran(t, catalog, "DROP DATABASE [{source}]")
+    let _ = data_live_ran(t, catalog, "DROP DATABASE [{target}]")
+    catalog_close(catalog)
+}
