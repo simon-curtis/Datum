@@ -1,0 +1,72 @@
+import sql
+import std/testing
+
+struct EndCase {
+    line: str
+    start: sql.State
+    end: sql.State
+}
+
+fn kinds(lexed: sql.Lexed) -> sql.Token[] {
+    var tokens: sql.Token[] = []
+    for span in lexed.spans {
+        tokens.push(span.token)
+    }
+    tokens
+}
+
+fn texts(line: str) -> str[] {
+    var found: str[] = []
+    for span in spans(line, sql.State.Code).spans {
+        found.push(line[span.start..span.end])
+    }
+    found
+}
+
+fn test_line_start_states_follow_comments_verbatim_and_raw_strings_across_lines(t: *testing.T) {
+    let cases = [
+        EndCase { line: "int a; /* opens /* still one", start: sql.State.Code, end: sql.State.Comment(1) },
+        EndCase { line: "closes */ var b = 1;", start: sql.State.Comment(1), end: sql.State.Code },
+        EndCase { line: "var path = @\"C:\\shop\\\"\"orders\"\"", start: sql.State.Code, end: sql.State.String },
+        EndCase { line: "still \"\" inside\"; // done", start: sql.State.String, end: sql.State.Code },
+        EndCase { line: "var sql = $@\"select {{id}}", start: sql.State.Code, end: sql.State.String },
+        EndCase { line: "var raw = \"\"\"", start: sql.State.Code, end: sql.State.Dollar(3) },
+        EndCase { line: "  quotes \"\" and \"\"\" stay inside", start: sql.State.Dollar(4), end: sql.State.Dollar(4) },
+        EndCase { line: "  \"\"\"\";", start: sql.State.Dollar(4), end: sql.State.Code },
+        EndCase { line: "var json = $$\"\"\"\"", start: sql.State.Code, end: sql.State.Dollar(4) },
+        EndCase { line: "var one = \"\"\"on one line\"\"\";", start: sql.State.Code, end: sql.State.Code },
+        EndCase { line: "var text = \"an unclosed string", start: sql.State.Code, end: sql.State.Code },
+        EndCase { line: "var quote = '\"'; var slash = \"// /* not comments\";", start: sql.State.Code, end: sql.State.Code },
+    ]
+    for c in cases {
+        t.equal(end_state(c.line, c.start), c.end)
+    }
+}
+
+fn test_keywords_strings_numbers_and_comments_take_their_tokens(t: *testing.T) {
+    let line = "public static int Count(string name) => name.Length + 0x1F; // done"
+    t.equal_slice(kinds(spans(line, sql.State.Code)), [
+        sql.Token.Keyword, sql.Token.Keyword, sql.Token.Keyword, sql.Token.Identifier, sql.Token.Punctuation, sql.Token.Keyword, sql.Token.Identifier, sql.Token.Punctuation,
+        sql.Token.Punctuation, sql.Token.Punctuation, sql.Token.Identifier, sql.Token.Punctuation, sql.Token.Identifier, sql.Token.Punctuation, sql.Token.Number,
+        sql.Token.Punctuation, sql.Token.Comment,
+    ])
+    t.equal_slice(texts("var total = 1_000.5m;"), ["var", "total", "=", "1_000.5m", ";"])
+    t.equal_slice(kinds(spans("async Task<Order> Load() {{ await Next(); }}", sql.State.Code))[..2], [sql.Token.Keyword, sql.Token.Identifier])
+}
+
+fn test_an_interpolated_string_ends_after_the_strings_inside_its_holes(t: *testing.T) {
+    let line = "var label = $\"{{orders[\"open\"]}} of {{count:N0}} {{{{braces}}}}\" + name;"
+    t.equal_slice(texts(line), ["var", "label", "=", "$\"{{orders[\"open\"]}} of {{count:N0}} {{{{braces}}}}\"", "+", "name", ";"])
+    t.equal(spans(line, sql.State.Code).spans[3].token, sql.Token.String)
+}
+
+fn test_characters_and_escapes_stay_inside_their_literals(t: *testing.T) {
+    t.equal_slice(texts("char q = '\\''; string s = \"a\\\"b\";"), ["char", "q", "=", "'\\''", ";", "string", "s", "=", "\"a\\\"b\"", ";"])
+}
+
+fn test_a_preprocessor_directive_and_a_verbatim_identifier_are_told_apart(t: *testing.T) {
+    let directive = spans("  #region Orders", sql.State.Code)
+    t.equal(directive.spans[0].token, sql.Token.Keyword)
+    t.equal_slice(texts("var @class = 1;"), ["var", "@class", "=", "1", ";"])
+    t.equal(spans("var @class = 1;", sql.State.Code).spans[1].token, sql.Token.Identifier)
+}

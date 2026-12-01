@@ -1,0 +1,313 @@
+import sql
+
+struct Lexer {
+    body: str
+    position: i64
+    state: sql.State
+    collected: sql.Span[]
+    collect: bool
+}
+
+/// The spans of `line`, a line of C# that starts in `state`, and the state the next line starts in: code, a block comment, a verbatim string, or a raw string held as `Dollar` with the count of quotes that close it.
+pub fn spans(line: str, state: sql.State) -> sql.Lexed {
+    let lexer = new(Lexer { body: line, position: 0, state, collected: [], collect: true })
+    lexer.run()
+    sql.Lexed { spans: lexer.collected, end: lexer.state }
+}
+
+/// The state the line after `line`, a line of C# that starts in `state`, starts in.
+pub fn end_state(line: str, state: sql.State) -> sql.State {
+    let lexer = new(Lexer { body: line, position: 0, state, collected: [], collect: false })
+    lexer.run()
+    lexer.state
+}
+
+fn run(lexer: *Lexer) {
+    for lexer.position < lexer.body.len {
+        let start = lexer.position
+        let found: sql.Token? = match lexer.state {
+            Comment(_) => lexer.comment()
+            String => lexer.verbatim(false)
+            Dollar(quotes) => lexer.raw(i64(quotes))
+            _ => lexer.code()
+        }
+        match found {
+            some(token) => {
+                if lexer.collect {
+                    lexer.collected.push(sql.Span { start, end: lexer.position, token })
+                }
+            }
+            none => {}
+        }
+    }
+}
+
+fn peek_is(lexer: *Lexer, offset: i64, expected: u8) -> bool {
+    let at = lexer.position + offset
+    at < lexer.body.len && lexer.body[at] == expected
+}
+
+fn code(lexer: *Lexer) -> sql.Token? {
+    let byte = lexer.body[lexer.position]
+    if is_whitespace(byte) {
+        for lexer.position < lexer.body.len && is_whitespace(lexer.body[lexer.position]) {
+            lexer.position += 1
+        }
+        return none
+    }
+    if byte == '/' && lexer.peek_is(1, '/') {
+        lexer.position = lexer.body.len
+        return sql.Token.Comment
+    }
+    if byte == '/' && lexer.peek_is(1, '*') {
+        lexer.position += 2
+        return lexer.comment()
+    }
+    if byte == '#' && lexer.blank_before() {
+        lexer.position += 1
+        lexer.advance_while_word()
+        return sql.Token.Keyword
+    }
+    if byte == '\'' {
+        lexer.character()
+        return sql.Token.String
+    }
+    match lexer.string_opened() {
+        some(token) => return token
+        none => {}
+    }
+    if byte == '@' && lexer.position + 1 < lexer.body.len && is_word_start(lexer.body[lexer.position + 1]) {
+        lexer.position += 1
+        lexer.advance_while_word()
+        return sql.Token.Identifier
+    }
+    if is_digit(byte) {
+        lexer.number()
+        return sql.Token.Number
+    }
+    if is_word_start(byte) {
+        return lexer.word()
+    }
+    lexer.position += 1
+    sql.Token.Punctuation
+}
+
+fn blank_before(lexer: *Lexer) -> bool {
+    for at in 0..lexer.position {
+        if !is_whitespace(lexer.body[at]) {
+            return false
+        }
+    }
+    true
+}
+
+fn advance_while_word(lexer: *Lexer) {
+    for lexer.position < lexer.body.len && is_word(lexer.body[lexer.position]) {
+        lexer.position += 1
+    }
+}
+
+fn number(lexer: *Lexer) {
+    for lexer.position < lexer.body.len {
+        let byte = lexer.body[lexer.position]
+        let point = byte == '.' && lexer.position + 1 < lexer.body.len && is_digit(lexer.body[lexer.position + 1])
+        if !is_word(byte) && !point {
+            return
+        }
+        lexer.position += 1
+    }
+}
+
+fn word(lexer: *Lexer) -> sql.Token {
+    let start = lexer.position
+    lexer.advance_while_word()
+    if lexer.collect && is_keyword(lexer.body[start..lexer.position]) {
+        return sql.Token.Keyword
+    }
+    sql.Token.Identifier
+}
+
+fn comment(lexer: *Lexer) -> sql.Token? {
+    for lexer.position < lexer.body.len {
+        if lexer.peek_is(0, '*') && lexer.peek_is(1, '/') {
+            lexer.position += 2
+            lexer.state = sql.State.Code
+            return sql.Token.Comment
+        }
+        lexer.position += 1
+    }
+    lexer.state = sql.State.Comment(1)
+    sql.Token.Comment
+}
+
+fn character(lexer: *Lexer) {
+    lexer.position += 1
+    for lexer.position < lexer.body.len {
+        let byte = lexer.body[lexer.position]
+        lexer.position += if byte == '\\' { 2 } else { 1 }
+        if byte == '\'' {
+            break
+        }
+    }
+    lexer.clamp()
+}
+
+fn clamp(lexer: *Lexer) {
+    if lexer.position > lexer.body.len {
+        lexer.position = lexer.body.len
+    }
+}
+
+fn quote_run(lexer: *Lexer, from: i64) -> i64 {
+    var at = from
+    for at < lexer.body.len && lexer.body[at] == '"' {
+        at += 1
+    }
+    at - from
+}
+
+/// Lexes the string that opens at the position, after any `$` and `@` before its quotes, or returns `none` when no string opens there.
+fn string_opened(lexer: *Lexer) -> sql.Token? {
+    var at = lexer.position
+    var dollars = 0
+    var verbatim = false
+    for at < lexer.body.len && (lexer.body[at] == '$' || lexer.body[at] == '@') {
+        if lexer.body[at] == '@' {
+            if verbatim {
+                return none
+            }
+            verbatim = true
+        } else {
+            dollars += 1
+        }
+        at += 1
+    }
+    if at >= lexer.body.len || lexer.body[at] != '"' {
+        return none
+    }
+    let quotes = lexer.quote_run(at)
+    if quotes >= 3 && !verbatim {
+        lexer.position = at + quotes
+        return lexer.raw(quotes)
+    }
+    lexer.position = at + 1
+    if verbatim {
+        return lexer.verbatim(dollars > 0)
+    }
+    lexer.regular(dollars > 0)
+}
+
+fn regular(lexer: *Lexer, holes: bool) -> sql.Token? {
+    for lexer.position < lexer.body.len {
+        let byte = lexer.body[lexer.position]
+        if byte == '\\' {
+            lexer.position += 2
+        } else if byte == '"' {
+            lexer.position += 1
+            lexer.state = sql.State.Code
+            return sql.Token.String
+        } else if holes && byte == '{' {
+            lexer.braced()
+        } else {
+            lexer.position += 1
+        }
+    }
+    lexer.clamp()
+    lexer.state = sql.State.Code
+    sql.Token.String
+}
+
+fn verbatim(lexer: *Lexer, holes: bool) -> sql.Token? {
+    for lexer.position < lexer.body.len {
+        let byte = lexer.body[lexer.position]
+        if byte == '"' && lexer.peek_is(1, '"') {
+            lexer.position += 2
+        } else if byte == '"' {
+            lexer.position += 1
+            lexer.state = sql.State.Code
+            return sql.Token.String
+        } else if holes && byte == '{' {
+            lexer.braced()
+        } else {
+            lexer.position += 1
+        }
+    }
+    lexer.state = sql.State.String
+    sql.Token.String
+}
+
+/// Steps over `{{`, or over a hole of an interpolated string to its closing brace, past the strings and characters inside it.
+fn braced(lexer: *Lexer) {
+    if lexer.peek_is(1, '{') {
+        lexer.position += 2
+        return
+    }
+    lexer.position += 1
+    var depth = 1
+    for lexer.position < lexer.body.len {
+        let byte = lexer.body[lexer.position]
+        if byte == '}' {
+            lexer.position += 1
+            depth -= 1
+            if depth == 0 {
+                return
+            }
+        } else if byte == '{' {
+            lexer.position += 1
+            depth += 1
+        } else if byte == '\'' {
+            lexer.character()
+        } else if lexer.string_opened() == none {
+            lexer.position += 1
+        }
+    }
+}
+
+fn raw(lexer: *Lexer, quotes: i64) -> sql.Token? {
+    for lexer.position < lexer.body.len {
+        if lexer.body[lexer.position] != '"' {
+            lexer.position += 1
+            continue
+        }
+        let run = lexer.quote_run(lexer.position)
+        lexer.position += run
+        if run >= quotes {
+            lexer.state = sql.State.Code
+            return sql.Token.String
+        }
+    }
+    lexer.state = sql.State.Dollar(u64(quotes))
+    sql.Token.String
+}
+
+fn is_keyword(word: str) -> bool {
+    let set: [str: bool] = [
+        "abstract": true, "as": true, "base": true, "bool": true, "break": true, "byte": true, "case": true, "catch": true, "char": true, "checked": true, "class": true,
+        "const": true, "continue": true, "decimal": true, "default": true, "delegate": true, "do": true, "double": true, "else": true, "enum": true, "event": true,
+        "explicit": true, "extern": true, "false": true, "finally": true, "fixed": true, "float": true, "for": true, "foreach": true, "goto": true, "if": true,
+        "implicit": true, "in": true, "int": true, "interface": true, "internal": true, "is": true, "lock": true, "long": true, "namespace": true, "new": true, "null": true,
+        "object": true, "operator": true, "out": true, "override": true, "params": true, "private": true, "protected": true, "public": true, "readonly": true, "ref": true,
+        "return": true, "sbyte": true, "sealed": true, "short": true, "sizeof": true, "stackalloc": true, "static": true, "string": true, "struct": true, "switch": true,
+        "this": true, "throw": true, "true": true, "try": true, "typeof": true, "uint": true, "ulong": true, "unchecked": true, "unsafe": true, "ushort": true, "using": true,
+        "virtual": true, "void": true, "volatile": true, "while": true, "async": true, "await": true, "var": true, "dynamic": true, "record": true, "partial": true,
+        "get": true, "set": true, "init": true, "required": true, "yield": true, "when": true, "nameof": true, "nint": true, "nuint": true, "not": true, "and": true,
+        "or": true, "with": true, "global": true,
+    ]
+    set[word] ?? false
+}
+
+fn is_digit(byte: u8) -> bool {
+    byte >= '0' && byte <= '9'
+}
+
+fn is_word_start(byte: u8) -> bool {
+    byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || byte == '_' || byte >= 0x80
+}
+
+fn is_word(byte: u8) -> bool {
+    is_word_start(byte) || is_digit(byte)
+}
+
+fn is_whitespace(byte: u8) -> bool {
+    byte == ' ' || byte == '\t' || byte == '\r' || byte == '\n' || byte == 12
+}
