@@ -1,0 +1,199 @@
+import std/file
+import std/process
+import std/text
+import std/unicode
+
+const rebase_folder: str = "datum-rebase"
+
+/// What a rebase does with one commit: keeps it, keeps it and stops after it so it can be amended, melds it into the kept commit before it, or leaves it out.
+pub enum RebaseAction {
+    Pick
+    Edit
+    Fixup
+    Drop
+}
+
+/// One commit of a rebase's plan, with the message the commit it ends as carries when that is not the message it has; a commit melded into it by the fixups after it ends as that commit too.
+pub struct RebaseStep {
+    pub commit: str
+    pub action: RebaseAction = RebaseAction.Pick
+    pub message: str? = none
+}
+
+/// A commit a rebase can rewrite, with its whole message.
+pub struct RebaseCommit {
+    pub commit: Commit
+    pub message: str
+}
+
+/// How a rebase ended: every step done, or stopped with git's account of why, on a conflict or at a commit to edit, until it is continued, skipped or aborted.
+pub enum RebaseOutcome {
+    Done
+    Stopped(message: str)
+}
+
+/// The commits from `from` to HEAD, oldest first, with their whole messages; refused when `from` is not in the history of HEAD, or a merge lies among them, which a rebase would flatten.
+pub fn rebase_range(repository: Repository, from: str) -> RebaseCommit[] ! GitError {
+    if !holds(repository, from)? {
+        fail Failed("{short_id(from)} is not in the history of the checked-out branch")
+    }
+    let output = run(repository, ["log", "-z", "--reverse", "--format=%H%x1F%P%x1F%an%x1F%ae%x1F%at%x1F%B", "HEAD", "--not", "{from}^@", "--"], [])?
+    var found: RebaseCommit[] = []
+    for record in text.split(unicode.utf8_to_valid(str(output)), '\0') {
+        let fields = text.split(text.trim_start(record), field_separator)
+        if fields.len < 6 || fields[0].len == 0 {
+            continue
+        }
+        let message = text.trim_end(text.join(fields[5..], str([field_separator])))
+        let parents = if fields[1].len == 0 { [] } else { text.split(fields[1], ' ') }
+        if parents.len > 1 {
+            fail Failed("{short_id(fields[0])} is a merge, and a rebase would flatten it; rebase from a commit after it")
+        }
+        let commit = Commit { id: fields[0], parents, author: fields[2], email: fields[3], time: text.parse_int(fields[4]) or 0, subject: text.split(message, '\n')[0] }
+        found.push(RebaseCommit { commit, message })
+    }
+    found
+}
+
+/// Whether a rebase in `repository` has stopped and waits to be continued, skipped or aborted.
+pub fn rebasing(repository: Repository) -> bool {
+    file.exists(file.child_path(repository.git_dir, "rebase-merge")) || file.exists(file.child_path(repository.git_dir, "rebase-apply"))
+}
+
+/// Whether `id` is in the history of `upstream`, so rewriting it leaves the branch diverged from it.
+pub fn published(repository: Repository, id: str, upstream: str) -> bool ! GitError {
+    let output = execute(repository.root, ["merge-base", "--is-ancestor", id, upstream], [])?
+    match output.status {
+        Exited(code) => {
+            if code == 0 || code == 1 {
+                return code == 0
+            }
+        }
+        _ => {}
+    }
+    fail Failed(failure_text(output))
+}
+
+/// Rewrites `branch`, checked out in `repository` at `head`, from `from`, the oldest commit `steps` hold, as `steps` say in their order, stashing uncommitted changes around it. Refused once another branch is checked out or `branch` has moved, as `steps` would leave out what it gained.
+pub fn rebase(repository: Repository, branch: str, head: str, from: str, steps: RebaseStep[]) -> RebaseOutcome ! GitError {
+    if rebasing(repository) {
+        fail Failed("A rebase is already in progress; continue, skip or abort it first")
+    }
+    let checked_out = text.trim(unicode.utf8_to_valid(str(run(repository, ["rev-parse", "--abbrev-ref", "HEAD"], [])?)))
+    let now = text.trim(unicode.utf8_to_valid(str(run(repository, ["rev-parse", "HEAD"], [])?)))
+    if checked_out != branch || now != head {
+        fail Failed("{branch} is no longer as the rebase read it; open the rebase again")
+    }
+    let kept = rebase_first_kept(steps) ?? fail Failed("A rebase needs at least one commit kept")
+    if steps[kept].action == RebaseAction.Fixup {
+        fail Failed("{short_id(steps[kept].commit)} has no commit before it to meld into")
+    }
+    let folder = file.child_path(repository.git_dir, rebase_folder)
+    file.remove_all(folder) or {}
+    file.mkdir_all(folder) catch { error => fail Failed("{folder} was not created: {io_reason(error)}") }
+    let todo = file.child_path(folder, "todo")
+    let lines = rebase_todo(steps, folder)?
+    file.write_text(todo, lines) catch { error => fail Failed("{todo} was not written: {io_reason(error)}") }
+    let parents = text.split(text.trim(unicode.utf8_to_valid(str(run(repository, ["rev-list", "--parents", "--max-count=1", from, "--"], [])?))), ' ')
+    let base = if parents.len > 1 { parents[1] } else { "--root" }
+    rebase_ran(repository, ["rebase", "--interactive", "--autostash", base], some("cp {shell_quoted(todo)}"))
+}
+
+/// Carries on with a stopped rebase after its conflicts are resolved and staged, or after the commit it stopped to edit.
+pub fn rebase_continued(repository: Repository) -> RebaseOutcome ! GitError {
+    rebase_ran(repository, ["rebase", "--continue"], none)
+}
+
+/// Leaves out the commit a rebase stopped on and carries on.
+pub fn rebase_skipped(repository: Repository) -> RebaseOutcome ! GitError {
+    rebase_ran(repository, ["rebase", "--skip"], none)
+}
+
+/// Gives up a stopped rebase, putting the branch back as it was before it.
+pub fn rebase_aborted(repository: Repository) ! GitError {
+    run(repository, ["rebase", "--abort"], [])?
+    file.remove_all(file.child_path(repository.git_dir, rebase_folder)) or {}
+}
+
+fn rebase_first_kept(steps: RebaseStep[]) -> i64? {
+    for at, step in steps {
+        if step.action != RebaseAction.Drop {
+            return at
+        }
+    }
+    none
+}
+
+fn rebase_verb(action: RebaseAction) -> str {
+    match action {
+        Pick => "pick"
+        Edit => "edit"
+        Fixup => "fixup"
+        Drop => "drop"
+    }
+}
+
+/// The lines of the todo list for `steps`, writing each new message to a file in `folder` that an `exec` after its commit's fixups gives the commit.
+fn rebase_todo(steps: RebaseStep[], folder: str) -> str ! GitError {
+    var lines: str[] = []
+    var reworded = ""
+    for at, step in steps {
+        if step.action != RebaseAction.Fixup && reworded.len > 0 {
+            lines.push(reworded)
+            reworded = ""
+        }
+        lines.push("{rebase_verb(step.action)} {step.commit}")
+        let kept = step.action == RebaseAction.Pick || step.action == RebaseAction.Edit
+        match step.message {
+            some(message) => {
+                if kept {
+                    let place = file.child_path(folder, "message-{at}")
+                    file.write_text(place, message) catch { error => fail Failed("{place} was not written: {io_reason(error)}") }
+                    reworded = "exec git commit --amend --only --allow-empty --quiet --cleanup=whitespace --file={shell_quoted(place)}"
+                }
+            }
+            none => {}
+        }
+    }
+    if reworded.len > 0 {
+        lines.push(reworded)
+    }
+    text.join(lines, "\n") + "\n"
+}
+
+/// `path` with forward slashes, in single quotes for the shell git runs editors and `exec` lines in.
+fn shell_quoted(path: str) -> str {
+    let slashed = text.replace(path, "\\", "/")
+    "'{text.replace(slashed, "'", "'\\''")}'"
+}
+
+/// Runs a rebase command with editors that never wait for a person: git's own message kept for each commit it would ask about, and the todo list from `sequence` when it is given. A rebase that stops is not a failure; its folder of messages is removed once it ends.
+fn rebase_ran(repository: Repository, args: str[], sequence: str?) -> RebaseOutcome ! GitError {
+    let environment = git_environment()
+    environment["GIT_EDITOR"] = "true"
+    environment["GIT_SEQUENCE_EDITOR"] = sequence ?? "true"
+    let output = process.run(command_in(repository.root, args, environment), []) catch { error => fail NotStarted(io_reason(error)) }
+    if rebasing(repository) {
+        return RebaseOutcome.Stopped(rebase_account(output))
+    }
+    if !process.success(output.status) {
+        fail Failed(failure_text(output))
+    }
+    file.remove_all(file.child_path(repository.git_dir, rebase_folder)) or {}
+    RebaseOutcome.Done
+}
+
+/// What git said when a rebase stopped, without its progress counter or its hints on the commands to run next.
+fn rebase_account(output: process.Output) -> str {
+    let told = unicode.utf8_to_valid(str(output.stderr)) + "\n" + unicode.utf8_to_valid(str(output.stdout))
+    var lines: str[] = []
+    for raw in text.split(told, '\n') {
+        let parts = text.split(raw, '\r')
+        let line = text.trim(parts[parts.len - 1])
+        if line.len == 0 || text.starts_with(line, "hint:") {
+            continue
+        }
+        lines.push(line)
+    }
+    if lines.len == 0 { "The rebase stopped" } else { text.join(lines, "\n") }
+}

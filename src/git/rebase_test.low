@@ -1,0 +1,156 @@
+import std/file
+import std/testing
+import std/text
+
+fn rebase_commit(t: *testing.T, repository: Repository, relative: str, content: str, message: str) -> str {
+    write(t, repository, relative, content)
+    commit(repository, message, true) catch { e => t.error(describe(e)) }
+    text.trim(git(t, repository.root, ["rev-parse", "HEAD"]))
+}
+
+fn rebase_subjects(t: *testing.T, repository: Repository) -> str[] {
+    text.split(text.trim(git(t, repository.root, ["log", "--reverse", "--format=%s"])), '\n')
+}
+
+fn rebase_refused(repository: Repository, from: str) -> bool {
+    rebase_range(repository, from) catch { _ => return true }
+    false
+}
+
+fn rebase_done(t: *testing.T, outcome: RebaseOutcome) {
+    match outcome {
+        Done => {}
+        Stopped(message) => t.error("the rebase stopped: {message}")
+    }
+}
+
+fn rebase_stopped(t: *testing.T, outcome: RebaseOutcome) {
+    match outcome {
+        Done => t.error("the rebase did not stop")
+        Stopped(_) => {}
+    }
+}
+
+fn test_a_rebase_rewords_reorders_melds_and_drops_commits_in_a_worktree_with_awkward_characters_in_its_path(t: *testing.T) {
+    let fixture = scratch(t)
+    defer file.remove_all(fixture.folder) or {}
+    let base = rebase_commit(t, fixture.repository, "Orders.sql", "select 1\n", "Add orders")
+    let place = "{fixture.folder}/shop & o'brien's orders"
+    git(t, fixture.folder, ["worktree", "add", "--quiet", "-b", "feature", place, base])
+    let repository = found(t, place)
+    let first = rebase_commit(t, repository, "Class.sql", "select 2\n", "Add class")
+    let second = rebase_commit(t, repository, "Payment.sql", "select 3\n", "Add payment")
+    let third = rebase_commit(t, repository, "Class.sql", "select 2 -- fixed\n", "Fix class")
+    let fourth = rebase_commit(t, repository, "Inbox.sql", "select 4\n", "Add inbox")
+    write(t, repository, "Orders.sql", "select 1 -- not yet committed\n")
+
+    let outcome = rebase(repository, "feature", fourth, first, [
+        RebaseStep { commit: second, message: some("Add payment, reworded\n\nWith a body that keeps\n# this line") },
+        RebaseStep { commit: first, message: some("Add class with its fix") },
+        RebaseStep { commit: third, action: RebaseAction.Fixup },
+        RebaseStep { commit: fourth, action: RebaseAction.Drop },
+    ]) catch { e => t.unexpected(describe(e), RebaseOutcome.Done) }
+
+    rebase_done(t, outcome)
+    t.equal_slice(rebase_subjects(t, repository), ["Add orders", "Add payment, reworded", "Add class with its fix"])
+    t.equal(text.trim_end(git(t, repository.root, ["log", "-1", "--skip=1", "--format=%B"])), "Add payment, reworded\n\nWith a body that keeps\n# this line")
+    t.equal(git(t, repository.root, ["show", "HEAD:Class.sql"]), "select 2 -- fixed\n")
+    t.is_false(file.exists(file_path(repository, "Inbox.sql")))
+    t.equal(file.read_text(file_path(repository, "Orders.sql")) or "", "select 1 -- not yet committed\n")
+    t.is_false(rebasing(repository))
+    t.is_false(file.exists(file.child_path(repository.git_dir, "datum-rebase")))
+}
+
+fn test_a_rebase_that_stops_on_a_conflict_finishes_its_rewording_when_git_continues_it_alone(t: *testing.T) {
+    let fixture = scratch(t)
+    defer file.remove_all(fixture.folder) or {}
+    let repository = fixture.repository
+    rebase_commit(t, repository, "Orders.sql", "select 1\n", "Add orders")
+    let second = rebase_commit(t, repository, "Orders.sql", "select 2\n", "Count two")
+    let third = rebase_commit(t, repository, "Orders.sql", "select 3\n", "Count three")
+
+    let outcome = rebase(repository, "main", third, second, [
+        RebaseStep { commit: second, action: RebaseAction.Drop },
+        RebaseStep { commit: third, message: some("Count three, straight from one") },
+    ]) catch { e => t.unexpected(describe(e), RebaseOutcome.Done) }
+
+    rebase_stopped(t, outcome)
+    t.is_true(rebasing(repository))
+    write(t, repository, "Orders.sql", "select 3\n")
+    git(t, repository.root, ["add", "Orders.sql"])
+    git(t, repository.root, ["-c", "core.editor=true", "rebase", "--continue"])
+    t.is_false(rebasing(repository))
+    t.equal_slice(rebase_subjects(t, repository), ["Add orders", "Count three, straight from one"])
+}
+
+fn test_a_rebase_stops_at_a_commit_to_edit_and_carries_on_when_continued(t: *testing.T) {
+    let fixture = scratch(t)
+    defer file.remove_all(fixture.folder) or {}
+    let repository = fixture.repository
+    let first = rebase_commit(t, repository, "Orders.sql", "select 1\n", "Add orders")
+    let second = rebase_commit(t, repository, "Class.sql", "select 2\n", "Add class")
+
+    let outcome = rebase(repository, "main", second, first, [RebaseStep { commit: first, action: RebaseAction.Edit }, RebaseStep { commit: second }]) catch { e => t.unexpected(describe(e), RebaseOutcome.Done) }
+
+    rebase_stopped(t, outcome)
+    t.equal_slice(rebase_subjects(t, repository), ["Add orders"])
+    rebase_done(t, rebase_continued(repository) catch { e => t.unexpected(describe(e), RebaseOutcome.Done) })
+    t.equal_slice(rebase_subjects(t, repository), ["Add orders", "Add class"])
+}
+
+fn test_an_aborted_rebase_puts_the_branch_back(t: *testing.T) {
+    let fixture = scratch(t)
+    defer file.remove_all(fixture.folder) or {}
+    let repository = fixture.repository
+    rebase_commit(t, repository, "Orders.sql", "select 1\n", "Add orders")
+    let second = rebase_commit(t, repository, "Orders.sql", "select 2\n", "Count two")
+    let third = rebase_commit(t, repository, "Orders.sql", "select 3\n", "Count three")
+
+    rebase_stopped(t, rebase(repository, "main", third, second, [RebaseStep { commit: third }, RebaseStep { commit: second }]) catch { e => t.unexpected(describe(e), RebaseOutcome.Done) })
+    rebase_aborted(repository) catch { e => t.error(describe(e)) }
+
+    t.is_false(rebasing(repository))
+    t.equal(text.trim(git(t, repository.root, ["rev-parse", "HEAD"])), third)
+}
+
+fn test_the_range_runs_oldest_first_from_the_root_and_refuses_a_merge_or_a_commit_off_the_branch(t: *testing.T) {
+    let fixture = scratch(t)
+    defer file.remove_all(fixture.folder) or {}
+    let repository = fixture.repository
+    let root = rebase_commit(t, repository, "Orders.sql", "select 1\n", "Add orders\n\nWith a body.")
+    rebase_commit(t, repository, "Class.sql", "select 2\n", "Add class")
+    let none_read: RebaseCommit[] = []
+    let range = rebase_range(repository, root) catch { e => t.unexpected(describe(e), none_read) }
+    t.equal(range.len, 2)
+    t.equal(range[0].message, "Add orders\n\nWith a body.")
+    t.equal(range[0].commit.subject, "Add orders")
+    t.equal(range[1].commit.subject, "Add class")
+
+    rebase_done(t, rebase(repository, "main", range[1].commit.id, root, [RebaseStep { commit: root, message: some("Add the orders") }, RebaseStep { commit: range[1].commit.id }]) catch { e => t.unexpected(describe(e), RebaseOutcome.Done) })
+    t.equal_slice(rebase_subjects(t, repository), ["Add the orders", "Add class"])
+
+    git(t, repository.root, ["checkout", "--quiet", "-b", "side", "HEAD~1"])
+    let side = rebase_commit(t, repository, "Payment.sql", "select 3\n", "Add payment")
+    git(t, repository.root, ["checkout", "--quiet", "main"])
+    git(t, repository.root, ["merge", "--quiet", "--no-ff", "--no-edit", "side"])
+    t.is_true(rebase_refused(repository, root))
+    git(t, repository.root, ["checkout", "--quiet", "-b", "other", "HEAD~1"])
+    t.is_true(rebase_refused(repository, side))
+}
+
+fn test_a_rebase_is_refused_once_the_branch_moved_or_another_is_checked_out(t: *testing.T) {
+    let fixture = scratch(t)
+    defer file.remove_all(fixture.folder) or {}
+    let repository = fixture.repository
+    let first = rebase_commit(t, repository, "Orders.sql", "select 1\n", "Add orders")
+    let second = rebase_commit(t, repository, "Class.sql", "select 2\n", "Add class")
+    let steps = [RebaseStep { commit: second }, RebaseStep { commit: first }]
+    let third = rebase_commit(t, repository, "Payment.sql", "select 3\n", "Add payment")
+
+    let _ = rebase(repository, "main", second, first, steps) catch { _ => RebaseOutcome.Done }
+    t.equal(text.trim(git(t, repository.root, ["rev-parse", "HEAD"])), third)
+    git(t, repository.root, ["checkout", "--quiet", "-b", "side"])
+    let _ = rebase(repository, "main", third, first, steps) catch { _ => RebaseOutcome.Done }
+    t.equal(text.trim(git(t, repository.root, ["rev-parse", "HEAD"])), third)
+    t.equal_slice(rebase_subjects(t, repository), ["Add orders", "Add class", "Add payment"])
+}
