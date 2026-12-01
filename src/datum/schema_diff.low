@@ -1,0 +1,227 @@
+import core
+import mssql
+import pg
+import std/text
+
+const schema_diff_separator: str = " · "
+const schema_diff_none_chosen: str = "Choose at least one object to change"
+
+/// What one side of a comparison holds, read by its engine.
+pub enum DiffSnapshot {
+    Postgres(snapshot: pg.Snapshot)
+    SqlServer(snapshot: mssql.Snapshot)
+}
+
+/// One side of a comparison: the connection, its name, the database, and the schema when one schema is compared rather than the whole database.
+pub struct DiffSide {
+    pub server: str
+    pub name: str
+    pub database: str?
+    pub schema: str?
+}
+
+pub struct DiffPair {
+    pub source: DiffSnapshot
+    pub target: DiffSnapshot
+}
+
+/// The state of a Schema diff: both sides, the options, the snapshots read by the last compare, what they differ by, which statuses are shown, which objects are chosen for the script and which one is selected.
+pub struct SchemaDiff {
+    pub source: DiffSide
+    pub target: DiffSide
+    pub options: core.DiffOptions = core.DiffOptions {}
+    pub pair: DiffPair? = none
+    pub differences: core.Difference[] = []
+    pub hidden: core.DiffStatus[] = []
+    pub chosen: bool[] = []
+    pub selected: i64 = -1
+    pub comparing: bool = false
+    pub note: str? = none
+    pub failed: bool = false
+}
+
+/// The statuses in the order their filters show.
+pub fn schema_diff_statuses() -> core.DiffStatus[] {
+    [core.DiffStatus.Different, core.DiffStatus.SourceOnly, core.DiffStatus.TargetOnly, core.DiffStatus.Identical]
+}
+
+pub fn schema_diff_status_label(status: core.DiffStatus) -> str {
+    match status {
+        Different => "Different"
+        SourceOnly => "Source only"
+        TargetOnly => "Target only"
+        Identical => "Identical"
+    }
+}
+
+/// The side as it reads in the window: the connection, then the database and schema it names.
+pub fn diff_side_label(side: DiffSide) -> str {
+    var parts = [side.name]
+    match side.database {
+        some(database) => parts.push(database)
+        none => {}
+    }
+    match side.schema {
+        some(schema) => parts.push(schema)
+        none => {}
+    }
+    text.join(parts, schema_diff_separator)
+}
+
+/// Whether the target names everything the source compares: a database, and a schema when the source is one schema.
+pub fn schema_diff_ready(diff: SchemaDiff) -> bool {
+    if diff.target.database == none {
+        return false
+    }
+    diff.source.schema == none || diff.target.schema != none
+}
+
+fn schema_diff_compare(pair: DiffPair, options: core.DiffOptions) -> core.Difference[] {
+    match pair.source {
+        Postgres(source) => match pair.target {
+            Postgres(target) => pg.compare(source, target, options)
+            SqlServer(_) => []
+        }
+        SqlServer(source) => match pair.target {
+            SqlServer(target) => mssql.snapshot_compare(source, target, options)
+            Postgres(_) => []
+        }
+    }
+}
+
+/// The diff with `pair` compared under its options: every changed object chosen and the first selected.
+pub fn schema_diff_compared(diff: SchemaDiff, pair: DiffPair) -> SchemaDiff {
+    var next = diff
+    next.pair = some(pair)
+    next.comparing = false
+    next.differences = schema_diff_compare(pair, diff.options)
+    next.chosen = []
+    next.selected = -1
+    var changed = 0
+    for index, difference in next.differences {
+        let differs = difference.status != core.DiffStatus.Identical
+        next.chosen.push(differs)
+        if differs {
+            changed += 1
+            if next.selected < 0 {
+                next.selected = index
+            }
+        }
+    }
+    next.note = some("{next.differences.len} objects compared, {changed} to change")
+    next.failed = false
+    next
+}
+
+/// The diff with a compare that failed for `reason`.
+pub fn schema_diff_refused(diff: SchemaDiff, reason: str) -> SchemaDiff {
+    var next = diff
+    next.comparing = false
+    next.note = some(reason)
+    next.failed = true
+    next
+}
+
+/// The diff with `change` applied to its options, compared again from the snapshots it holds.
+pub fn schema_diff_optioned(diff: SchemaDiff, change: fn(core.DiffOptions) -> core.DiffOptions) -> SchemaDiff {
+    var next = diff
+    next.options = change(diff.options)
+    let pair = next.pair ?? return next
+    schema_diff_compared(next, pair)
+}
+
+pub fn schema_diff_count(diff: SchemaDiff, status: core.DiffStatus) -> i64 {
+    var count = 0
+    for difference in diff.differences {
+        if difference.status == status {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn schema_diff_shows(diff: SchemaDiff, status: core.DiffStatus) -> bool {
+    for hidden in diff.hidden {
+        if hidden == status {
+            return false
+        }
+    }
+    true
+}
+
+/// The diff with the filter for `status` flipped.
+pub fn schema_diff_filtered(diff: SchemaDiff, status: core.DiffStatus) -> SchemaDiff {
+    var next = diff
+    next.hidden = []
+    for hidden in diff.hidden {
+        if hidden != status {
+            next.hidden.push(hidden)
+        }
+    }
+    if schema_diff_shows(diff, status) {
+        next.hidden.push(status)
+    }
+    next
+}
+
+/// The indexes of the differences the filters show, in order.
+pub fn schema_diff_rows(diff: SchemaDiff) -> i64[] {
+    var rows: i64[] = []
+    for index, difference in diff.differences {
+        if schema_diff_shows(diff, difference.status) {
+            rows.push(index)
+        }
+    }
+    rows
+}
+
+/// The diff with the choice of the object at `index` flipped. An identical object is never chosen.
+pub fn schema_diff_toggled(diff: SchemaDiff, index: i64) -> SchemaDiff {
+    if index < 0 || index >= diff.differences.len || diff.differences[index].status == core.DiffStatus.Identical {
+        return diff
+    }
+    var next = diff
+    next.chosen[index] = !diff.chosen[index]
+    next
+}
+
+pub fn schema_diff_chosen_count(diff: SchemaDiff) -> i64 {
+    var count = 0
+    for on in diff.chosen {
+        if on {
+            count += 1
+        }
+    }
+    count
+}
+
+fn schema_diff_chosen(diff: SchemaDiff) -> core.Difference[] {
+    var chosen: core.Difference[] = []
+    for index, difference in diff.differences {
+        if diff.chosen[index] && difference.status != core.DiffStatus.Identical {
+            chosen.push(difference)
+        }
+    }
+    chosen
+}
+
+fn schema_diff_body(pair: DiffPair, chosen: core.Difference[], options: core.DiffOptions) -> str {
+    match pair.source {
+        Postgres(_) => pg.script(chosen)
+        SqlServer(source) => match pair.target {
+            SqlServer(target) => mssql.snapshot_script(source, target, chosen, options)
+            Postgres(_) => ""
+        }
+    }
+}
+
+/// The script that changes the target to match the source for the chosen objects, headed by what it changes, or why there is none.
+pub fn schema_diff_script(diff: SchemaDiff) -> core.Answer[str] {
+    let pair = diff.pair ?? return core.unanswered_by[str](schema_diff_none_chosen)
+    let chosen = schema_diff_chosen(diff)
+    if chosen.len == 0 {
+        return core.unanswered_by[str](schema_diff_none_chosen)
+    }
+    let header = "-- Changes {diff_side_label(diff.target)} to match {diff_side_label(diff.source)}"
+    core.answered("{header}\n\n{schema_diff_body(pair, chosen, diff.options)}\n")
+}

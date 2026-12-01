@@ -1,0 +1,32 @@
+import core
+import mssql
+import pg
+
+fn engine_catalog_snapshot(catalog: EngineCatalog, database: str, schema: str?) -> core.Answer[DiffSnapshot] {
+    match catalog {
+        SqlServer(held) => {
+            let read = mssql.catalog_snapshot(held, database) catch {
+                error => return core.unanswered_by[DiffSnapshot](mssql.describe_session_error(error))
+            }
+            core.answered(DiffSnapshot.SqlServer(read))
+        }
+        Postgres(held) => {
+            let read = match schema {
+                some(name) => pg.catalog_snapshot(held, database, name)
+                none => pg.catalog_database_snapshot(held, database)
+            } catch {
+                error => return core.unanswered_by[DiffSnapshot](pg.describe_session_error(error))
+            }
+            core.answered(DiffSnapshot.Postgres(read))
+        }
+    }
+}
+
+/// What the schema diff compares of `database`: one schema when `schema` names it, otherwise the whole database, read on the tools lane.
+pub fn engine_snapshot(link: *EngineLink, database: str, schema: str?) -> core.Answer[DiffSnapshot] {
+    let ready = engine_ready(link) catch {
+        error => return core.unanswered_by[DiffSnapshot](describe_engine_error(error))
+    }
+    let work = fn(catalog: EngineCatalog) -> core.Answer[DiffSnapshot] { engine_catalog_snapshot(catalog, database, schema) }
+    core.lanes_request(ready.lanes, core.Lane.Tools, core.lane_limit(core.Lane.Tools), work)
+}

@@ -1,0 +1,243 @@
+import core
+import islands = std/ui/islands
+import std/text
+import std/ui
+import std/ui/geometry
+
+const schema_diff_list_width: f32 = 380.0
+const schema_diff_script_height: f32 = 170.0
+const schema_diff_check_width: f32 = 22.0
+const schema_diff_kind_width: f32 = 120.0
+const schema_diff_shade: f32 = 0.16
+
+fn schema_diff_menu_pressed(pane: SchemaDiffPane, which: i64) -> fn() {
+    fn() {
+        let menus = ui.get(pane.menus)
+        if which >= menus.len {
+            return
+        }
+        let menu = menus[which]
+        if islands.menu_is_open(menu) {
+            islands.dismiss_menu(menu)
+            return
+        }
+        islands.show_menu(menu, geometry.Point {})
+    }
+}
+
+fn schema_diff_tint(look: islands.Theme, status: core.DiffStatus) -> geometry.Color {
+    match status {
+        Different => look.warn
+        SourceOnly => look.ok
+        TargetOnly => look.danger
+        Identical => look.faint
+    }
+}
+
+fn schema_diff_status_line(look: islands.Theme, diff: SchemaDiff) -> ui.Element {
+    let shown = diff.note ?? return ui.row(ui.div()).id("schema-diff-status").grow(1.0).min_width(0.0)
+    let colour = if diff.failed { look.danger } else { look.muted }
+    ui.row(ui.div()).id("schema-diff-status").grow(1.0).min_width(0.0).overflow_hidden().child(ui.text(shown).text_color(colour).nowrap().ellipsis())
+}
+
+fn schema_diff_sides(look: islands.Theme, state: ui.Signal[Shell], pane: SchemaDiffPane, diff: SchemaDiff) -> ui.Element {
+    let source = ui.row(ui.div()).id("schema-diff-source").items_center().gap(islands.step(2.0)).height(islands.control_height).padding_xy(islands.step(2.0), 0.0).rounded(islands.radius).background(look.control).border(1.0, look.border).child(islands.icon_in("lock", islands.small_icon_size, look.faint)).child(ui.text(diff_side_label(diff.source)).text_color(look.muted).nowrap())
+    var parts: ui.Element[] = [
+        ui.text("Source").text_color(look.muted)
+        source
+        islands.icon_in("chevron-right", islands.small_icon_size, look.faint)
+        ui.text("Target").text_color(look.muted)
+        islands.dropdown(look, "schema-diff-server", "server", some(diff.target.name), "Server", schema_diff_menu_pressed(pane, schema_diff_server_menu))
+        islands.dropdown(look, "schema-diff-database", "database", diff.target.database, "Database", schema_diff_menu_pressed(pane, schema_diff_database_menu))
+    ]
+    if diff.source.schema != none {
+        parts.push(islands.dropdown(look, "schema-diff-schema", "layers", diff.target.schema, "Schema", schema_diff_menu_pressed(pane, schema_diff_schema_menu)))
+    }
+    let label = if diff.comparing { "Comparing…" } else { "Compare" }
+    let kind = if schema_diff_ready(diff) && !diff.comparing { islands.ButtonKind.Primary } else { islands.ButtonKind.Unavailable }
+    parts.push(islands.button(look, "schema-diff-compare", label, kind, fn() { schema_diff_compare_started(state, pane) }))
+    parts.push(schema_diff_status_line(look, diff))
+    ui.row(ui.div()).items_center().gap(islands.step(2.0)).children(parts)
+}
+
+fn schema_diff_option(look: islands.Theme, pane: SchemaDiffPane, name: str, label: str, on: bool, change: fn(core.DiffOptions) -> core.DiffOptions) -> ui.Element {
+    islands.checkbox(look, name, label, on, fn() {
+        schema_diff_changed(pane, fn(diff: SchemaDiff) -> SchemaDiff { schema_diff_optioned(diff, change) })
+    })
+}
+
+fn schema_diff_filters(look: islands.Theme, pane: SchemaDiffPane, diff: SchemaDiff) -> ui.Element {
+    let options = diff.options
+    var parts: ui.Element[] = [
+        schema_diff_option(look, pane, "schema-diff-ignore-owner", "Ignore owners", options.ignore_owner, fn(held: core.DiffOptions) -> core.DiffOptions {
+            var next = held
+            next.ignore_owner = !held.ignore_owner
+            next
+        })
+        schema_diff_option(look, pane, "schema-diff-ignore-grants", "Ignore grants", options.ignore_grants, fn(held: core.DiffOptions) -> core.DiffOptions {
+            var next = held
+            next.ignore_grants = !held.ignore_grants
+            next
+        })
+        schema_diff_option(look, pane, "schema-diff-ignore-whitespace", "Ignore whitespace", options.ignore_whitespace, fn(held: core.DiffOptions) -> core.DiffOptions {
+            var next = held
+            next.ignore_whitespace = !held.ignore_whitespace
+            next
+        })
+    ]
+    if diff.differences.len > 0 {
+        parts.push(islands.divider(look))
+        for status in schema_diff_statuses() {
+            let label = schema_diff_status_label(status)
+            let name = "schema-diff-show-{text.replace(text.lower(label), " ", "-")}"
+            parts.push(islands.checkbox(look, name, "{label} ({schema_diff_count(diff, status)})", schema_diff_shows(diff, status), fn() {
+                schema_diff_changed(pane, fn(held: SchemaDiff) -> SchemaDiff { schema_diff_filtered(held, status) })
+            }))
+        }
+    }
+    ui.row(ui.div()).items_center().gap(islands.step(4.0)).children(parts)
+}
+
+fn schema_diff_header(look: islands.Theme, state: ui.Signal[Shell], pane: SchemaDiffPane, diff: SchemaDiff) -> ui.Element {
+    ui.column(ui.div()).shrink(0.0).gap(islands.step(3.0)).padding_xy(islands.step(4.0), islands.step(3.0)).border_bottom(1.0).border_color(look.border).child(schema_diff_sides(look, state, pane, diff)).child(schema_diff_filters(look, pane, diff))
+}
+
+fn schema_diff_row(look: islands.Theme, pane: SchemaDiffPane, diff: SchemaDiff, index: i64) -> ui.Element {
+    let difference = diff.differences[index]
+    var check = ui.div().width(schema_diff_check_width).shrink(0.0)
+    if difference.status != core.DiffStatus.Identical {
+        check = check.child(islands.checkbox(look, "schema-diff-check-{index}", "", diff.chosen[index], fn() {
+            schema_diff_changed(pane, fn(held: SchemaDiff) -> SchemaDiff { schema_diff_toggled(held, index) })
+        }))
+    }
+    let background = if diff.selected == index { look.selected } else { look.surface }
+    ui.row(ui.div()).id("schema-diff-row-{index}").items_center().gap(islands.step(2.0)).height(islands.control_height).padding_xy(islands.step(2.0), 0.0).rounded(islands.radius).background(background).hover(fn(visual: ui.Visual) -> ui.Visual { visual.with_background(look.hover) }).on_click(fn(_: ui.ClickEvent) {
+        schema_diff_changed(pane, fn(held: SchemaDiff) -> SchemaDiff {
+            var next = held
+            next.selected = index
+            next
+        })
+    }).child(check).child(ui.row(ui.div()).width(schema_diff_kind_width).shrink(0.0).child(ui.text(core.kind_singular(difference.kind)).text_color(look.faint).nowrap().ellipsis())).child(ui.row(ui.div()).grow(1.0).min_width(0.0).overflow_hidden().child(ui.text(difference.name).nowrap().ellipsis())).child(ui.text(schema_diff_status_label(difference.status)).text_color(schema_diff_tint(look, difference.status)).nowrap())
+}
+
+fn schema_diff_list(look: islands.Theme, pane: SchemaDiffPane, diff: SchemaDiff) -> ui.Element {
+    let rows = schema_diff_rows(diff)
+    if rows.len == 0 {
+        return islands.empty(look, "No objects match the filters")
+    }
+    var parts: ui.Element[] = []
+    for index in rows {
+        parts.push(schema_diff_row(look, pane, diff, index))
+    }
+    ui.column(ui.div()).id("schema-diff-list").gap(1.0).grow(1.0).min_height(0.0).overflow_y_scroll().children(parts).scrollbar(islands.scrollbars(look))
+}
+
+fn schema_diff_trimmed_lines(body: str?) -> [str: bool] {
+    var lines: [str: bool] = [:]
+    for line in text.split(body ?? "", '\n') {
+        lines[text.trim(line)] = true
+    }
+    lines
+}
+
+fn schema_diff_code(look: islands.Theme, name: str, title: str, body: str?, other: str?, marked: geometry.Color) -> ui.Element {
+    var lines: ui.Element[] = []
+    match body {
+        some(shown) => {
+            let others = schema_diff_trimmed_lines(other)
+            for line in text.split(shown, '\n') {
+                var row = ui.row(ui.div()).padding_xy(islands.step(1.0), 0.0).child(ui.text(if line == "" { " " } else { line }).font_family(islands.code_font).nowrap())
+                if other != none && !(others[text.trim(line)] ?? false) {
+                    row = row.background(geometry.with_alpha(marked, schema_diff_shade))
+                }
+                lines.push(row)
+            }
+        }
+        none => lines.push(ui.text("Not present").text_color(look.faint))
+    }
+    let code = ui.column(ui.div()).id(name).grow(1.0).min_height(0.0).overflow_scroll().padding(islands.step(2.0)).rounded(islands.radius).background(look.control).children(lines).scrollbar(islands.scrollbars(look))
+    ui.column(ui.div()).grow(1.0).basis(0.0).min_width(0.0).min_height(0.0).gap(islands.step(1.0)).child(ui.text(title).text_color(look.muted).nowrap().ellipsis()).child(code)
+}
+
+fn schema_diff_details(look: islands.Theme, diff: SchemaDiff) -> ui.Element {
+    if diff.selected < 0 || diff.selected >= diff.differences.len {
+        return islands.empty_state(look, "mouse-pointer-click", "No object selected", "Choose an object to see both definitions side by side.")
+    }
+    let difference = diff.differences[diff.selected]
+    let source = schema_diff_code(look, "schema-diff-source-code", "Source · {diff_side_label(diff.source)}", difference.source, difference.target, look.ok)
+    let target = schema_diff_code(look, "schema-diff-target-code", "Target · {diff_side_label(diff.target)}", difference.target, difference.source, look.danger)
+    let shown_script: str? = if difference.script == "" { none } else { some(difference.script) }
+    let script_view = ui.column(ui.div()).height(schema_diff_script_height).shrink(0.0).child(schema_diff_code(look, "schema-diff-script", "Script for this object", shown_script, none, look.faint))
+    let sides = ui.row(ui.div()).grow(1.0).min_height(0.0).gap(islands.step(2.0)).child(source).child(target)
+    ui.column(ui.div()).grow(1.0).min_width(0.0).min_height(0.0).gap(islands.step(2.0)).child(sides).child(script_view)
+}
+
+fn schema_diff_content(look: islands.Theme, pane: SchemaDiffPane, diff: SchemaDiff) -> ui.Element {
+    if diff.differences.len == 0 {
+        var title = "Nothing compared yet"
+        var body = "Choose the target database and schema, then Compare."
+        if diff.comparing {
+            title = "Comparing…"
+            body = "Reading both sides."
+        } else if schema_diff_ready(diff) {
+            title = "Ready to compare"
+            body = "Compare lists every object that differs between the two."
+        }
+        return ui.row(ui.div()).grow(1.0).min_height(0.0).padding(islands.step(4.0)).child(islands.empty_state(look, "git-compare", title, body))
+    }
+    let list = ui.column(ui.div()).width(schema_diff_list_width).shrink(0.0).min_height(0.0).child(schema_diff_list(look, pane, diff))
+    ui.row(ui.div()).grow(1.0).min_height(0.0).gap(islands.step(3.0)).padding(islands.step(4.0)).child(list).child(schema_diff_details(look, diff))
+}
+
+fn schema_diff_footer(look: islands.Theme, state: ui.Signal[Shell], pane: SchemaDiffPane, diff: SchemaDiff) -> ui.Element {
+    let chosen = schema_diff_chosen_count(diff)
+    let kind = if chosen > 0 { islands.ButtonKind.Primary } else { islands.ButtonKind.Unavailable }
+    ui.row(ui.div()).shrink(0.0).items_center().justify_end().gap(islands.step(3.0)).padding_xy(islands.step(4.0), islands.step(3.0)).border_top(1.0).border_color(look.border).child(ui.text("{chosen} chosen").text_color(look.muted)).child(islands.button(look, "schema-diff-generate", "Generate script", kind, fn() { schema_diff_generated(state, pane) }))
+}
+
+fn schema_diff_menu_items(state: ui.Signal[Shell], pane: SchemaDiffPane, which: i64) -> islands.MenuItem[] {
+    let choices = ui.get(pane.choices)
+    var items: islands.MenuItem[] = []
+    if which == schema_diff_server_menu {
+        for server in choices.servers {
+            items.push(islands.plain(server.name, "server", fn() { schema_diff_server_picked(state, pane, server) }))
+        }
+    }
+    if which == schema_diff_database_menu {
+        for name in choices.databases {
+            items.push(islands.plain(name, "database", fn() { schema_diff_database_picked(state, pane, name) }))
+        }
+    }
+    if which == schema_diff_schema_menu {
+        for name in choices.schemas {
+            items.push(islands.plain(name, "layers", fn() { schema_diff_schema_picked(pane, name) }))
+        }
+    }
+    items
+}
+
+fn schema_diff_window_body(state: ui.Signal[Shell], pane: SchemaDiffPane, look: islands.Theme) -> ui.Element {
+    let diff = ui.get(pane.diff)
+    var parts: ui.Element[] = [schema_diff_header(look, state, pane, diff), schema_diff_content(look, pane, diff)]
+    if diff.differences.len > 0 {
+        parts.push(schema_diff_footer(look, state, pane, diff))
+    }
+    for which, menu in ui.get(pane.menus) {
+        parts.push(islands.menu_element(look, menu, schema_diff_menu_items(state, pane, which)))
+    }
+    ui.column(ui.div()).id(schema_diff_body_id).relative().grow(1.0).min_width(0.0).overflow_hidden().children(parts)
+}
+
+fn schema_diff_window(state: ui.Signal[Shell], pane: SchemaDiffPane, window: ui.Window) -> ui.Element {
+    let shell = ui.get(state)
+    let look = islands.theme(shell.scheme)
+    let cx = ui.window_context(window)
+    let closed = fn() { ui.close_window(window) }
+    let body = schema_diff_window_body(state, pane, look).focusable().on_key(islands.escape_key(closed))
+    islands.tool_window(cx, look, shell.art, shell.scheme, pane.title, brand(look, shell), body)
+}
+
+/// The view of a Schema diff window over `pane`.
+pub fn schema_diff_view(state: ui.Signal[Shell], pane: SchemaDiffPane) -> fn(ui.Window) -> ui.Element {
+    fn(window: ui.Window) -> ui.Element { schema_diff_window(state, pane, window) }
+}

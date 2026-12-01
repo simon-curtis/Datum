@@ -1,0 +1,330 @@
+import core
+import islands = std/ui/islands
+import profiles
+import std/ui
+
+pub const schema_diff_window_width: i64 = 1280
+pub const schema_diff_window_height: i64 = 820
+pub const schema_diff_body_id: str = "schema-diff"
+pub const schema_diff_server_menu: i64 = 0
+pub const schema_diff_database_menu: i64 = 1
+pub const schema_diff_schema_menu: i64 = 2
+const schema_diff_unconnected: str = "The target is not connected"
+const schema_diff_schemas_query: str = "SELECT n.nspname::text FROM pg_namespace n WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' ORDER BY 1"
+
+/// A connection the target can be: its id and its name.
+pub struct DiffServer {
+    pub id: str
+    pub name: str
+}
+
+/// What the target's menus offer: the open connections of the source's kind, the target server's databases, and the target database's schemas.
+pub struct SchemaDiffChoices {
+    pub servers: DiffServer[] = []
+    pub databases: str[] = []
+    pub schemas: str[] = []
+}
+
+/// One Schema diff window: the diff, the target's choices, the menus of its pickers and a ticket, so a reply to an older compare or listing is dropped.
+pub struct SchemaDiffPane {
+    pub title: str
+    pub kind: profiles.Kind
+    pub diff: ui.Signal[SchemaDiff]
+    pub choices: ui.Signal[SchemaDiffChoices]
+    pub menus: ui.Signal[islands.OpenMenu[]]
+    pub ticket: ui.Signal[i64]
+}
+
+fn schema_diff_no_menus() -> islands.OpenMenu[] {
+    []
+}
+
+fn schema_diff_bumped(pane: SchemaDiffPane) -> i64 {
+    let next = ui.get(pane.ticket) + 1
+    ui.set(pane.ticket, next)
+    next
+}
+
+fn schema_diff_current(pane: SchemaDiffPane, stamp: i64) -> bool {
+    ui.get(pane.ticket) == stamp
+}
+
+fn schema_diff_changed(pane: SchemaDiffPane, change: fn(SchemaDiff) -> SchemaDiff) {
+    ui.set(pane.diff, change(ui.get(pane.diff)))
+}
+
+fn schema_diff_chose(pane: SchemaDiffPane, change: fn(SchemaDiffChoices) -> SchemaDiffChoices) {
+    ui.set(pane.choices, change(ui.get(pane.choices)))
+}
+
+fn schema_diff_server_name(shell: Shell, id: str) -> str {
+    let profile = profile_keyed(shell.servers, connection_key(id)) ?? return id
+    profile.name
+}
+
+/// The open connections of `kind`, which the target can be.
+pub fn schema_diff_servers(shell: Shell, kind: profiles.Kind) -> DiffServer[] {
+    var servers: DiffServer[] = []
+    for profile in shell.servers.items {
+        if profile.kind == kind && tree_link(shell, profile.id) != none {
+            servers.push(DiffServer { id: profile.id, name: profile.name })
+        }
+    }
+    servers
+}
+
+/// The key a Schema diff window is shown under, so one compare of a source is open at a time.
+pub fn schema_diff_key(source: DiffSide) -> str {
+    "schema-diff:{source.server}:{source.database ?? ""}:{source.schema ?? ""}"
+}
+
+/// The title of a Schema diff window: the schema or database compared.
+pub fn schema_diff_title(source: DiffSide) -> str {
+    match source.schema {
+        some(schema) => "Schema diff · {schema}"
+        none => "Schema diff · {source.database ?? source.name}"
+    }
+}
+
+fn schema_diff_databases_of(nodes: core.Node[], kind: profiles.Kind) -> str[] {
+    var names: str[] = []
+    for node in nodes {
+        match node.path {
+            Database(name) => {
+                if !tree_system_database(kind, name) {
+                    names.push(name)
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+fn schema_diff_names_of(table: core.Table) -> str[] {
+    var names: str[] = []
+    for row in table.rows {
+        if row.len > 0 {
+            names.push(row[0].value ?? continue)
+        }
+    }
+    names
+}
+
+fn schema_diff_noted(pane: SchemaDiffPane, reason: str) {
+    schema_diff_changed(pane, fn(diff: SchemaDiff) -> SchemaDiff { schema_diff_refused(diff, reason) })
+}
+
+/// Lists the databases of the target's server into its menu.
+pub fn schema_diff_databases_loaded(state: ui.Signal[Shell], pane: SchemaDiffPane) {
+    let server = ui.get(pane.diff).target.server
+    let kind = pane.kind
+    let work = fn(link: *EngineLink) -> core.Answer[core.Node[]] { engine_lookup(link, EngineLookup.Children(core.Path.Server)) }
+    let done = fn(answer: core.Answer[core.Node[]]) {
+        if ui.get(pane.diff).target.server != server {
+            return
+        }
+        match answer.failure {
+            some(reason) => schema_diff_noted(pane, reason)
+            none => {}
+        }
+        let databases = schema_diff_databases_of(answer.value ?? [], kind)
+        schema_diff_chose(pane, fn(choices: SchemaDiffChoices) -> SchemaDiffChoices {
+            var next = choices
+            next.databases = databases
+            next
+        })
+    }
+    if !tree_sql(state, server, work, done) {
+        schema_diff_noted(pane, schema_diff_unconnected)
+    }
+}
+
+fn schema_diff_schemas_loaded(state: ui.Signal[Shell], pane: SchemaDiffPane) {
+    let target = ui.get(pane.diff).target
+    let database = target.database ?? return
+    let work = fn(link: *EngineLink) -> core.Answer[core.Table] { engine_table(link, database, schema_diff_schemas_query) }
+    let done = fn(answer: core.Answer[core.Table]) {
+        if ui.get(pane.diff).target.database != some(database) {
+            return
+        }
+        match answer.failure {
+            some(reason) => schema_diff_noted(pane, reason)
+            none => {}
+        }
+        let schemas: str[] = match answer.value {
+            some(table) => schema_diff_names_of(table)
+            none => []
+        }
+        schema_diff_chose(pane, fn(choices: SchemaDiffChoices) -> SchemaDiffChoices {
+            var next = choices
+            next.schemas = schemas
+            next
+        })
+    }
+    if !tree_sql(state, target.server, work, done) {
+        schema_diff_noted(pane, schema_diff_unconnected)
+    }
+}
+
+/// Makes the target `server`, forgetting its database and schema, and lists its databases.
+pub fn schema_diff_server_picked(state: ui.Signal[Shell], pane: SchemaDiffPane, server: DiffServer) {
+    schema_diff_changed(pane, fn(diff: SchemaDiff) -> SchemaDiff {
+        var next = diff
+        next.target = DiffSide { server: server.id, name: server.name, database: none, schema: none }
+        next
+    })
+    schema_diff_chose(pane, fn(choices: SchemaDiffChoices) -> SchemaDiffChoices {
+        var next = choices
+        next.databases = []
+        next.schemas = []
+        next
+    })
+    schema_diff_databases_loaded(state, pane)
+}
+
+/// Makes the target `database`, forgetting its schema, and lists its schemas when one schema is compared.
+pub fn schema_diff_database_picked(state: ui.Signal[Shell], pane: SchemaDiffPane, database: str) {
+    schema_diff_changed(pane, fn(diff: SchemaDiff) -> SchemaDiff {
+        var next = diff
+        next.target.database = some(database)
+        next.target.schema = none
+        next
+    })
+    if ui.get(pane.diff).source.schema != none {
+        schema_diff_schemas_loaded(state, pane)
+    }
+}
+
+pub fn schema_diff_schema_picked(pane: SchemaDiffPane, schema: str) {
+    schema_diff_changed(pane, fn(diff: SchemaDiff) -> SchemaDiff {
+        var next = diff
+        next.target.schema = some(schema)
+        next
+    })
+}
+
+fn schema_diff_side_read(state: ui.Signal[Shell], side: DiffSide, done: fn(core.Answer[DiffSnapshot])) -> bool {
+    let database = side.database ?? ""
+    let schema = side.schema
+    let work = fn(link: *EngineLink) -> core.Answer[DiffSnapshot] { engine_snapshot(link, database, schema) }
+    tree_sql(state, side.server, work, done)
+}
+
+fn schema_diff_target_read(state: ui.Signal[Shell], pane: SchemaDiffPane, stamp: i64, source: DiffSnapshot) {
+    let done = fn(answer: core.Answer[DiffSnapshot]) {
+        if !schema_diff_current(pane, stamp) {
+            return
+        }
+        let target = answer.value ?? {
+            schema_diff_noted(pane, answer.failure ?? schema_diff_unconnected)
+            return
+        }
+        schema_diff_changed(pane, fn(diff: SchemaDiff) -> SchemaDiff { schema_diff_compared(diff, DiffPair { source, target }) })
+    }
+    if !schema_diff_side_read(state, ui.get(pane.diff).target, done) {
+        schema_diff_noted(pane, schema_diff_unconnected)
+    }
+}
+
+/// Reads the source and then the target, and compares them. A compare started later drops this one's replies.
+pub fn schema_diff_compare_started(state: ui.Signal[Shell], pane: SchemaDiffPane) {
+    if !schema_diff_ready(ui.get(pane.diff)) {
+        return
+    }
+    let stamp = schema_diff_bumped(pane)
+    schema_diff_changed(pane, fn(diff: SchemaDiff) -> SchemaDiff {
+        var next = diff
+        next.comparing = true
+        next.note = none
+        next.failed = false
+        next
+    })
+    let done = fn(answer: core.Answer[DiffSnapshot]) {
+        if !schema_diff_current(pane, stamp) {
+            return
+        }
+        let source = answer.value ?? {
+            schema_diff_noted(pane, answer.failure ?? schema_diff_unconnected)
+            return
+        }
+        schema_diff_target_read(state, pane, stamp, source)
+    }
+    if !schema_diff_side_read(state, ui.get(pane.diff).source, done) {
+        schema_diff_noted(pane, schema_diff_unconnected)
+    }
+}
+
+/// Opens the script for the chosen objects in a new query tab on the target, in the main window.
+pub fn schema_diff_generated(state: ui.Signal[Shell], pane: SchemaDiffPane) {
+    let diff = ui.get(pane.diff)
+    let answer = schema_diff_script(diff)
+    let script_text = answer.value ?? {
+        schema_diff_noted(pane, answer.failure ?? "")
+        return
+    }
+    match ui.get(state).chrome {
+        some(held) => ui.activate_window(ui.main_window(held.cx))
+        none => {}
+    }
+    tree_query_opened_with(state, diff.target.server, diff.target.database, script_text, false)
+}
+
+fn schema_diff_menus_of(cx: ui.Context) -> islands.OpenMenu[] {
+    [
+        islands.open_menu_below(cx, "schema-diff-server-menu", "schema-diff-server")
+        islands.open_menu_below(cx, "schema-diff-database-menu", "schema-diff-database")
+        islands.open_menu_below(cx, "schema-diff-schema-menu", "schema-diff-schema")
+    ]
+}
+
+/// The source a tree row compares: the database at `path`, and the schema when `path` is one.
+pub fn schema_diff_source_of(shell: Shell, server: str, path: core.Path) -> DiffSide? {
+    let database = core.path_database(path) ?? return none
+    var schema: str? = none
+    match path {
+        Entry(_, kind, _, name, _) => {
+            if kind != core.Kind.Schema {
+                return none
+            }
+            schema = some(name)
+        }
+        Database(_) => {}
+        _ => return none
+    }
+    some(DiffSide { server, name: schema_diff_server_name(shell, server), database: some(database), schema })
+}
+
+/// Opens the Schema diff window comparing the database or schema at `path`, or brings the one open for it forward. The target starts as the same connection.
+pub fn schema_diff_opened(state: ui.Signal[Shell], subject: TreeSubject, path: core.Path) {
+    let shell = ui.get(state)
+    let source = schema_diff_source_of(shell, subject.server, path) ?? return
+    let kind = (tree_source(shell.servers, subject.server) ?? return).kind
+    let key = schema_diff_key(source)
+    match tool_shown(shell, key) {
+        some(window) => {
+            ui.activate_window(window)
+            return
+        }
+        none => {}
+    }
+    let cx = shell.host.context ?? return
+    let target = DiffSide { server: source.server, name: source.name, database: none, schema: none }
+    let pane = SchemaDiffPane {
+        title: schema_diff_title(source)
+        kind
+        diff: ui.signal(cx, SchemaDiff { source, target })
+        choices: ui.signal(cx, SchemaDiffChoices { servers: schema_diff_servers(shell, kind) })
+        menus: ui.signal(cx, schema_diff_no_menus())
+        ticket: ui.signal(cx, 0)
+    }
+    let opening = islands.ToolWindow { title: pane.title, width: schema_diff_window_width, height: schema_diff_window_height }
+    let closing = fn() {
+        let _ = schema_diff_bumped(pane)
+    }
+    let window = tool_opened_closing(state, key, opening, schema_diff_view(state, pane), closing) ?? return
+    let window_cx = ui.window_context(window)
+    ui.set(pane.menus, schema_diff_menus_of(window_cx))
+    ui.set_focus(window_cx, schema_diff_body_id)
+    schema_diff_databases_loaded(state, pane)
+}

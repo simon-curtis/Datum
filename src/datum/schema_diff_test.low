@@ -1,0 +1,94 @@
+import core
+import pg
+import std/testing
+import std/text
+
+fn diff_definition(kind: core.Kind, name: str, ddl: str) -> pg.Definition {
+    pg.Definition { kind, name, qualified: "shop.{name}", ddl, columns: [], constraints: [] }
+}
+
+fn diff_pair() -> DiffPair {
+    let source = pg.Snapshot { schema: "shop", quoted: "shop", definitions: [
+        diff_definition(core.Kind.View, "recent", "CREATE OR REPLACE VIEW shop.recent AS\n SELECT 2;\n\nALTER VIEW shop.recent OWNER TO app;"),
+        diff_definition(core.Kind.View, "same", "CREATE OR REPLACE VIEW shop.same AS\n SELECT 1;"),
+        diff_definition(core.Kind.View, "owned", "CREATE OR REPLACE VIEW shop.owned AS\n SELECT 1;\n\nALTER VIEW shop.owned OWNER TO app;")
+    ] }
+    let target = pg.Snapshot { schema: "shop", quoted: "shop", definitions: [
+        diff_definition(core.Kind.View, "same", "CREATE OR REPLACE VIEW shop.same AS\n SELECT 1;"),
+        diff_definition(core.Kind.View, "owned", "CREATE OR REPLACE VIEW shop.owned AS\n SELECT 1;\n\nALTER VIEW shop.owned OWNER TO admin;"),
+        diff_definition(core.Kind.View, "stale", "CREATE OR REPLACE VIEW shop.stale AS\n SELECT 3;")
+    ] }
+    DiffPair { source: DiffSnapshot.Postgres(source), target: DiffSnapshot.Postgres(target) }
+}
+
+fn diff_made() -> SchemaDiff {
+    let source = DiffSide { server: "a", name: "Local", database: some("shop"), schema: some("shop") }
+    let target = DiffSide { server: "b", name: "Copy", database: some("shop_copy"), schema: some("shop") }
+    schema_diff_compared(SchemaDiff { source, target }, diff_pair())
+}
+
+fn diff_status_of(diff: SchemaDiff, name: str) -> core.DiffStatus? {
+    for difference in diff.differences {
+        if difference.name == name {
+            return difference.status
+        }
+    }
+    none
+}
+
+fn test_a_compare_chooses_every_changed_object_and_selects_the_first(t: *testing.T) {
+    let diff = diff_made()
+
+    t.equal(diff.differences.len, 4)
+    t.equal(schema_diff_chosen_count(diff), 3)
+    t.equal(diff.differences[diff.selected].status != core.DiffStatus.Identical, true)
+    t.equal(diff.note ?? "", "4 objects compared, 3 to change")
+    t.equal(schema_diff_count(diff, core.DiffStatus.Identical), 1)
+}
+
+fn test_a_filter_hides_its_status_and_shows_it_again(t: *testing.T) {
+    let hidden = schema_diff_filtered(diff_made(), core.DiffStatus.Identical)
+
+    t.equal(schema_diff_rows(hidden).len, 3)
+    t.is_false(schema_diff_shows(hidden, core.DiffStatus.Identical))
+    t.equal(schema_diff_rows(schema_diff_filtered(hidden, core.DiffStatus.Identical)).len, 4)
+}
+
+fn test_an_identical_object_is_never_chosen_and_nothing_chosen_has_no_script(t: *testing.T) {
+    var diff = diff_made()
+    for index, difference in diff.differences {
+        diff = schema_diff_toggled(diff, index)
+    }
+
+    t.equal(schema_diff_chosen_count(diff), 0)
+    t.equal(schema_diff_script(diff).failure ?? "", "Choose at least one object to change")
+}
+
+fn test_the_script_names_both_sides_and_drops_before_it_creates(t: *testing.T) {
+    let script_text = schema_diff_script(diff_made()).value ?? ""
+
+    t.is_true(text.starts_with(script_text, "-- Changes Copy · shop_copy · shop to match Local · shop · shop\n\n"))
+    let dropped = text.index(script_text, "DROP VIEW shop.stale")
+    let created = text.index(script_text, "CREATE OR REPLACE VIEW shop.recent")
+    t.is_true(dropped >= 0 && created > dropped)
+}
+
+fn test_ignoring_owners_compares_again_from_the_held_snapshots(t: *testing.T) {
+    let ignoring = schema_diff_optioned(diff_made(), fn(options: core.DiffOptions) -> core.DiffOptions {
+        var next = options
+        next.ignore_owner = true
+        next
+    })
+
+    t.equal(diff_status_of(ignoring, "owned") ?? core.DiffStatus.Different, core.DiffStatus.Identical)
+    t.equal(schema_diff_chosen_count(ignoring), 2)
+}
+
+fn test_a_schema_compare_waits_for_the_target_schema(t: *testing.T) {
+    var diff = diff_made()
+    t.is_true(schema_diff_ready(diff))
+    diff.target.schema = none
+    t.is_false(schema_diff_ready(diff))
+    diff.source.schema = none
+    t.is_true(schema_diff_ready(diff))
+}
