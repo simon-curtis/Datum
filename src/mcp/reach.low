@@ -1,0 +1,67 @@
+import app
+import profiles
+import std/json
+import std/text
+
+const unserved_reason: str = "The connection could not be opened."
+
+/// How the tools reach a database: `directory` holds the saved connections and the agent settings, and `route` opens a profile's endpoint, through its SSH tunnel when it has one, and calls `serve` while it is open.
+pub struct Reach {
+    pub directory: str
+    pub route: fn(profiles.Profiles, profiles.Profile, fn(profiles.Endpoint)) ! ToolError
+}
+
+/// The connection a tool call named, signed in read only to the database the call asked for, with the agent settings it is read under.
+pub struct Reached {
+    pub endpoint: profiles.Endpoint
+    pub agents: app.Agents
+}
+
+struct Served {
+    text: str
+    refusal: str?
+}
+
+/// Opens the connection the call's `connection` argument names, in its `database` argument when one is given, and returns what `use` makes of it. Every connection is signed in read only, whatever its profile says.
+pub fn reached(reach: Reach, arguments: json.Value, use: fn(Reached) -> str ! ToolError) -> str ! ToolError {
+    let settings = agent_settings(reach.directory)?
+    let profile = chosen_profile(settings, arguments)?
+    let served = new(Served { text: "", refusal: some(unserved_reason) })
+    reach.route(settings.store, profile, fn(endpoint: profiles.Endpoint) {
+        served.keep(use, Reached { endpoint, agents: settings.agents })
+    })?
+    match served.refusal {
+        some(reason) => fail ToolError.Refused(reason)
+        none => served.text
+    }
+}
+
+fn keep(served: *Served, use: fn(Reached) -> str ! ToolError, found: Reached) {
+    served.text = use(found) catch {
+        Refused(reason) => {
+            served.refusal = some(reason)
+            return
+        }
+    }
+    served.refusal = none
+}
+
+fn chosen_profile(settings: AgentSettings, arguments: json.Value) -> profiles.Profile ! ToolError {
+    let label = json.field_text(arguments, "connection") ?? fail ToolError.Refused("Name a connection in connection; list_connections gives their names.")
+    for entry in settings.named {
+        if entry.label == label {
+            return read_only_in(entry.profile, json.field_text(arguments, "database"))
+        }
+    }
+    fail ToolError.Refused("{label} is not a connection available to agents; list_connections gives their names.")
+}
+
+fn read_only_in(profile: profiles.Profile, database: str?) -> profiles.Profile {
+    var opened = profile
+    opened.options.read_only = true
+    let named = text.trim(database ?? "")
+    if named.len > 0 {
+        opened.database = named
+    }
+    opened
+}

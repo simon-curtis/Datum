@@ -1,0 +1,118 @@
+import app
+import core
+import mssql
+import pg
+import profiles
+import std/json
+import std/text
+import std/time/duration
+
+const masked_value: str = "[masked]"
+const null_value: str = "NULL"
+
+fn query_timeout() -> duration.Duration {
+    duration.minutes(2)
+}
+
+/// The `run_query` tool: one read-only query on a connection, its rows tab-separated under a header with `NULL` for nulls and `[masked]` for masked columns, and a closing line saying how many rows came back and whether there were more.
+pub fn query_tool(reach: Reach) -> Tool {
+    let input = object_schema([connection_property(), database_property(), text_property("sql", "One read-only query: a SELECT, or a WITH query ending in SELECT. On SQL Server, EXEC sp_executesql runs a statement held in a string or in a variable set from one SELECT."), whole_property("max_rows", "The most rows to return, below the user's row limit.")], ["connection", "sql"])
+    let run = fn(arguments: json.Value) -> str ! ToolError {
+        query_run(reach, arguments)
+    }
+    Tool { name: "run_query", description: "Run one read-only query on a connection and return its rows, tab-separated, with masked columns as [masked].", input, run }
+}
+
+fn query_run(reach: Reach, arguments: json.Value) -> str ! ToolError {
+    let sql_text = json.field_text(arguments, "sql") ?? fail ToolError.Refused("Give the query in sql.")
+    let asked = json.field_int(arguments, "max_rows")
+    reached(reach, arguments, fn(found: Reached) -> str ! ToolError {
+        unmasked(found.agents, sql_text)?
+        let table = engine_read(found.endpoint, sql_text, row_limit(found.agents, asked))?
+        table_text(table, found.agents.masked)
+    })
+}
+
+fn unmasked(agents: app.Agents, sql_text: str) ! ToolError {
+    match masked_mention(agents.masked, sql_text) {
+        some(reason) => fail ToolError.Refused(reason)
+        none => {}
+    }
+}
+
+fn row_limit(agents: app.Agents, asked: i64?) -> i64 {
+    let wanted = asked ?? return agents.row_limit
+    if wanted < 1 || wanted > agents.row_limit {
+        return agents.row_limit
+    }
+    wanted
+}
+
+fn mssql_refused(error: mssql.SessionError) -> ToolError {
+    ToolError.Refused(mssql.describe_session_error(error))
+}
+
+fn pg_refused(error: pg.SessionError) -> ToolError {
+    ToolError.Refused(pg.describe_session_error(error))
+}
+
+fn engine_read(endpoint: profiles.Endpoint, sql_text: str, limit: i64) -> core.Table ! ToolError {
+    let cancel = core.new_cancel()
+    match endpoint {
+        SqlServer(target) => mssql.read(target, sql_text, limit, cancel) catch mssql_refused
+        Postgres(target, _) => pg.read(target, sql_text, limit, query_timeout(), cancel) catch pg_refused
+    }
+}
+
+fn escaped(value: str) -> str {
+    let slashed = text.replace(value, "\\", "\\\\")
+    let tabbed = text.replace(slashed, "\t", "\\t")
+    let returned = text.replace(tabbed, "\r", "\\r")
+    text.replace(returned, "\n", "\\n")
+}
+
+fn shown_cell(cell: core.Cell, masked: bool) -> str {
+    if masked {
+        return masked_value
+    }
+    match cell.value {
+        some(value) => escaped(value)
+        none => null_value
+    }
+}
+
+fn row_line(row: core.Cell[], masks: bool[]) -> str {
+    var cells: str[] = []
+    for index, cell in row {
+        cells.push(shown_cell(cell, index < masks.len && masks[index]))
+    }
+    text.join(cells, "\t")
+}
+
+fn rows_note(table: core.Table) -> str {
+    let count = table.rows.len
+    let counted = if count == 1 { "1 row" } else { "{count} rows" }
+    if table.truncated {
+        return "{counted}; more rows exist."
+    }
+    "{counted}."
+}
+
+/// A table as an agent reads it: a header of column names, one tab-separated line per row, and a closing line with the row count and whether more rows exist.
+fn table_text(table: core.Table, terms: str[]) -> str {
+    if table.columns.len == 0 {
+        return "The query returned no result set."
+    }
+    var masks: bool[] = []
+    var names: str[] = []
+    for column in table.columns {
+        masks.push(masked_name(terms, column))
+        names.push(escaped(column))
+    }
+    var lines = [text.join(names, "\t")]
+    for row in table.rows {
+        lines.push(row_line(row, masks))
+    }
+    lines.push(rows_note(table))
+    text.join(lines, "\n")
+}

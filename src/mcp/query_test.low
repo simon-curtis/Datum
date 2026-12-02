@@ -1,0 +1,96 @@
+import app
+import core
+import mssql
+import profiles
+import std/file
+import std/testing
+
+fn reach_echoing(directory: str) -> Reach {
+    let route = fn(store: profiles.Profiles, profile: profiles.Profile, serve: fn(profiles.Endpoint)) ! ToolError {
+        serve(profiles.Endpoint.SqlServer(mssql.Target { server: "", database: profile.database, user: "", password: "", read_only: profile.options.read_only }))
+    }
+    Reach { directory, route }
+}
+
+fn reached_database(t: *testing.T, directory: str, arguments: str) -> str {
+    let found = reached(reach_echoing(directory), parsed(t, arguments), fn(opened: Reached) -> str ! ToolError {
+        match opened.endpoint {
+            SqlServer(target) => "{target.database} {target.read_only}"
+            Postgres(_, _) => "postgres"
+        }
+    }) catch {
+        Refused(reason) => reason
+    }
+    found
+}
+
+fn test_a_named_connection_opens_read_only_in_the_database_asked_for(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    connections_saved(t, directory, [saved_profile("a", "Reports", profiles.Kind.SqlServer, "shop")])
+    agents_saved(t, directory, ["a"])
+    t.equal(reached_database(t, directory, "{{\"connection\":\"Reports\"}}"), "shop true")
+    t.equal(reached_database(t, directory, "{{\"connection\":\"Reports\",\"database\":\"Warehouse\"}}"), "Warehouse true")
+    t.equal(reached_database(t, directory, "{{\"connection\":\"Reports\",\"database\":\"  \"}}"), "shop true")
+}
+
+fn test_a_connection_the_user_did_not_allow_is_not_opened(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    connections_saved(t, directory, [saved_profile("a", "Reports", profiles.Kind.SqlServer, "shop"), saved_profile("b", "Hidden", profiles.Kind.SqlServer, "shop")])
+    agents_saved(t, directory, ["a"])
+    t.equal(reached_database(t, directory, "{{\"connection\":\"Hidden\"}}"), "Hidden is not a connection available to agents; list_connections gives their names.")
+    t.equal(reached_database(t, directory, "{{}}"), "Name a connection in connection; list_connections gives their names.")
+}
+
+fn test_a_refused_route_reaches_the_agent(t: *testing.T) {
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    connections_saved(t, directory, [saved_profile("a", "Reports", profiles.Kind.SqlServer, "shop")])
+    agents_saved(t, directory, ["a"])
+    let route = fn(store: profiles.Profiles, profile: profiles.Profile, serve: fn(profiles.Endpoint)) ! ToolError {
+        fail ToolError.Refused("Reports has no saved password; edit the connection to add it.")
+    }
+    let result = reached(Reach { directory, route }, parsed(t, "{{\"connection\":\"Reports\"}}"), fn(opened: Reached) -> str ! ToolError { "opened" }) catch {
+        Refused(reason) => reason
+    }
+    t.equal(result, "Reports has no saved password; edit the connection to add it.")
+}
+
+fn test_masked_names_ignore_case_and_punctuation(t: *testing.T) {
+    let terms = app.agents_default_masked()
+    t.is_true(masked_name(terms, "EmailAddress"))
+    t.is_true(masked_name(terms, "e_mail"))
+    t.is_true(masked_name(terms, "Customer Post-Code"))
+    t.is_false(masked_name(terms, "OrderId"))
+    t.is_false(masked_name([""], "anything"))
+}
+
+fn test_a_query_that_names_a_masked_term_anywhere_is_refused(t: *testing.T) {
+    let terms = app.agents_default_masked()
+    t.is_true(masked_mention(terms, "SELECT Email FROM dbo.Customer") != none)
+    t.is_true(masked_mention(terms, "SELECT o.Id FROM dbo.Orders o WHERE o.[Billing Address] IS NULL") != none)
+    t.is_true(masked_mention(terms, "SELECT name FROM sys.columns WHERE name LIKE '%surname%'") != none)
+    t.is_true(masked_mention(terms, "SELECT \"phone_number\" FROM shop") != none)
+    t.equal(masked_mention(terms, "SELECT Id, Total FROM dbo.Orders WHERE Status = 'Paid'"), none)
+}
+
+fn test_rows_come_back_tab_separated_with_nulls_masks_and_escapes(t: *testing.T) {
+    let rows = [[core.Cell { value: some("1") }, core.Cell { value: none }, core.Cell { value: some("a@b") }], [core.Cell { value: some("2") }, core.Cell { value: some("tab\there\nline") }, core.Cell { value: some("x") }]]
+    let table = core.Table { columns: ["Id", "Note", "Email"], rows, truncated: false }
+    t.equal(table_text(table, app.agents_default_masked()), "Id\tNote\tEmail\n1\tNULL\t[masked]\n2\ttab\\there\\nline\t[masked]\n2 rows.")
+}
+
+fn test_a_cut_short_result_says_more_rows_exist(t: *testing.T) {
+    let table = core.Table { columns: ["Id"], rows: [[core.Cell { value: some("1") }]], truncated: true }
+    t.equal(table_text(table, []), "Id\n1\n1 row; more rows exist.")
+    t.equal(table_text(core.Table { columns: [], rows: [], truncated: false }, []), "The query returned no result set.")
+}
+
+fn test_max_rows_only_lowers_the_users_limit(t: *testing.T) {
+    let agents = app.Agents { connections: [], masked: [], row_limit: 200 }
+    t.equal(row_limit(agents, none), 200)
+    t.equal(row_limit(agents, some(5)), 5)
+    t.equal(row_limit(agents, some(5000)), 200)
+    t.equal(row_limit(agents, some(0)), 200)
+}
