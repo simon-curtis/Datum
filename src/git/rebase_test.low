@@ -154,3 +154,64 @@ fn test_a_rebase_is_refused_once_the_branch_moved_or_another_is_checked_out(t: *
     t.equal(text.trim(git(t, repository.root, ["rev-parse", "HEAD"])), third)
     t.equal_slice(rebase_subjects(t, repository), ["Add orders", "Add class", "Add payment"])
 }
+
+struct Diverged {
+    scratch: Scratch
+    feature: str
+}
+
+fn diverged(t: *testing.T, feature_content: str, main_content: str) -> Diverged {
+    let scratch = scratch(t)
+    let repository = scratch.repository
+    let _ = rebase_commit(t, repository, "Orders.sql", "select 1\n", "Add orders")
+    let _ = git(t, repository.root, ["switch", "--quiet", "-c", "feature"])
+    let feature = rebase_commit(t, repository, "Orders.sql", feature_content, "Count orders on feature")
+    let _ = git(t, repository.root, ["switch", "--quiet", "main"])
+    let _ = rebase_commit(t, repository, "Orders.sql", main_content, "Count orders on main")
+    let _ = git(t, repository.root, ["switch", "--quiet", "feature"])
+    Diverged { scratch, feature }
+}
+
+fn onto_refused(repository: Repository, branch: str, onto: str) -> bool {
+    rebase_onto(repository, branch, onto) catch { _ => return true }
+    false
+}
+
+fn test_rebase_onto_replays_the_checked_out_branch_on_another_keeping_uncommitted_changes(t: *testing.T) {
+    let d = diverged(t, "select 1\nselect 2\n", "select 0\nselect 1\n")
+    defer file.remove_all(d.scratch.folder) or {}
+    let repository = d.scratch.repository
+    write(t, repository, "Class.sql", "select 3\n")
+
+    rebase_done(t, rebase_onto(repository, "feature", "main") catch { e => t.unexpected(describe(e), RebaseOutcome.Done) })
+
+    t.equal_slice(rebase_subjects(t, repository), ["Add orders", "Count orders on main", "Count orders on feature"])
+    t.equal(text.trim(git(t, repository.root, ["rev-parse", "--abbrev-ref", "HEAD"])), "feature")
+    t.equal(file.read_text(file.child_path(repository.root, "Orders.sql")) or "", "select 0\nselect 1\nselect 2\n")
+    t.equal(file.read_text(file.child_path(repository.root, "Class.sql")) or "", "select 3\n")
+}
+
+fn test_rebase_onto_stops_on_a_conflict_and_an_abort_puts_the_branch_back(t: *testing.T) {
+    let d = diverged(t, "select 2\n", "select 3\n")
+    defer file.remove_all(d.scratch.folder) or {}
+    let repository = d.scratch.repository
+
+    rebase_stopped(t, rebase_onto(repository, "feature", "main") catch { e => t.unexpected(describe(e), RebaseOutcome.Done) })
+    t.is_true(rebasing(repository))
+    t.is_true(onto_refused(repository, "feature", "main"))
+    rebase_aborted(repository) catch { e => t.error(describe(e)) }
+
+    t.is_false(rebasing(repository))
+    t.equal(text.trim(git(t, repository.root, ["rev-parse", "HEAD"])), d.feature)
+}
+
+fn test_rebase_onto_is_refused_once_another_branch_is_checked_out_or_head_is_detached(t: *testing.T) {
+    let d = diverged(t, "select 1\nselect 2\n", "select 0\nselect 1\n")
+    defer file.remove_all(d.scratch.folder) or {}
+    let repository = d.scratch.repository
+
+    t.is_true(onto_refused(repository, "main", "feature"))
+    let _ = git(t, repository.root, ["switch", "--quiet", "--detach", "HEAD"])
+    t.is_true(onto_refused(repository, "HEAD", "main"))
+    t.equal(text.trim(git(t, repository.root, ["rev-parse", "HEAD"])), d.feature)
+}

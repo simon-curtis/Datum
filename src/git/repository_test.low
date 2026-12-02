@@ -174,3 +174,67 @@ fn test_push_sets_an_upstream_and_pull_rebases_onto_what_another_clone_pushed(t:
     push_branch(one.repository, branch_of(t, one.repository)) catch { e => t.error(describe(e)) }
     t.equal(branch_of(t, one.repository).ahead, 0)
 }
+
+fn push_refused(repository: Repository, forced: bool) -> bool {
+    let branch = status(repository) catch { _ => return true }
+    if forced {
+        force_push(repository, branch.branch) catch { _ => return true }
+    } else {
+        push_branch(repository, branch.branch) catch { _ => return true }
+    }
+    false
+}
+
+fn remote_subjects(t: *testing.T, remote: str, branch: str) -> str {
+    text.trim_end(git(t, remote, ["log", "--format=%s", branch]))
+}
+
+fn test_force_push_replaces_a_rewritten_branch_only_while_the_remote_holds_what_was_last_fetched(t: *testing.T) {
+    let remote = temporary_folder(t)
+    defer file.remove_all(remote) or {}
+    let _ = git(t, remote, ["init", "--quiet", "--bare", "--initial-branch=main"])
+    let one = scratch(t)
+    defer file.remove_all(one.folder) or {}
+    write(t, one.repository, "Orders.sql", "select 1\n")
+    commit(one.repository, "First", true) catch { e => t.error(describe(e)) }
+    let _ = git(t, one.folder, ["remote", "add", "origin", remote])
+    write(t, one.repository, "Orders.sql", "select 2\n")
+    commit(one.repository, "Second", true) catch { e => t.error(describe(e)) }
+    push_branch(one.repository, branch_of(t, one.repository)) catch { e => t.error(describe(e)) }
+
+    let _ = git(t, one.folder, ["commit", "--quiet", "--amend", "-m", "Second rewritten"])
+    t.is_true(push_refused(one.repository, false))
+    t.is_false(push_refused(one.repository, true))
+    t.equal(remote_subjects(t, remote, "main"), "Second rewritten\nFirst")
+
+    let two = scratch(t)
+    defer file.remove_all(two.folder) or {}
+    let _ = git(t, two.folder, ["remote", "add", "origin", remote])
+    let _ = git(t, two.folder, ["fetch", "--quiet", "origin"])
+    let _ = git(t, two.folder, ["reset", "--quiet", "--hard", "origin/main"])
+    let _ = git(t, two.folder, ["branch", "--quiet", "--set-upstream-to=origin/main"])
+    write(t, two.repository, "Class.sql", "select 3\n")
+    commit(two.repository, "From two", true) catch { e => t.error(describe(e)) }
+    push_branch(two.repository, branch_of(t, two.repository)) catch { e => t.error(describe(e)) }
+
+    let _ = git(t, one.folder, ["commit", "--quiet", "--amend", "-m", "Second again"])
+    t.is_true(push_refused(one.repository, true))
+    t.equal(remote_subjects(t, remote, "main"), "From two\nSecond rewritten\nFirst")
+}
+
+fn test_force_push_of_a_branch_with_no_upstream_creates_it_and_makes_it_the_upstream(t: *testing.T) {
+    let remote = temporary_folder(t)
+    defer file.remove_all(remote) or {}
+    let _ = git(t, remote, ["init", "--quiet", "--bare", "--initial-branch=main"])
+    let one = scratch(t)
+    defer file.remove_all(one.folder) or {}
+    write(t, one.repository, "Orders.sql", "select 1\n")
+    commit(one.repository, "First", true) catch { e => t.error(describe(e)) }
+    let _ = git(t, one.folder, ["remote", "add", "origin", remote])
+    let _ = git(t, one.folder, ["switch", "--quiet", "-c", "side"])
+
+    force_push(one.repository, branch_of(t, one.repository)) catch { e => t.error(describe(e)) }
+
+    t.equal(branch_of(t, one.repository).upstream, some("origin/side"))
+    t.equal(remote_subjects(t, remote, "side"), "First")
+}

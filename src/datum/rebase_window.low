@@ -257,10 +257,7 @@ fn rebase_run_job(state: ui.Signal[Shell], pane: RebasePane, plan: RebasePlan) {
         })
         return
     } }
-    let stopped: str? = match outcome {
-        Done => none
-        Stopped(message) => some(message)
-    }
+    let stopped = rebase_stop(outcome)
     ui.post(pane.handle, fn() {
         scm_update(state, fn(scm: ScmState) -> ScmState { scm_ran(scm, stopped) })
         rebase_closed(state, pane)
@@ -294,6 +291,13 @@ pub enum RebaseResume {
     Abort
 }
 
+fn rebase_stop(outcome: git.RebaseOutcome) -> str? {
+    match outcome {
+        Done => none
+        Stopped(message) => some(message)
+    }
+}
+
 fn rebase_resumed(repository: git.Repository, resume: RebaseResume) -> str? {
     let outcome = match resume {
         Continue => git.rebase_continued(repository) catch { error => return some(git.describe(error)) }
@@ -303,18 +307,36 @@ fn rebase_resumed(repository: git.Repository, resume: RebaseResume) -> str? {
             git.RebaseOutcome.Done
         }
     }
-    match outcome {
-        Done => none
-        Stopped(message) => some(message)
-    }
+    rebase_stop(outcome)
 }
 
-fn rebase_resume_job(handle: ui.Handle, state: ui.Signal[Shell], repository: git.Repository, resume: RebaseResume) {
-    let failure = rebase_resumed(repository, resume)
+fn rebase_settled_on(handle: ui.Handle, state: ui.Signal[Shell], failure: str?) {
     ui.post(handle, fn() {
         scm_update(state, fn(scm: ScmState) -> ScmState { scm_ran(scm, failure) })
         scm_refresh(state)
     })
+}
+
+fn rebase_resume_job(handle: ui.Handle, state: ui.Signal[Shell], repository: git.Repository, resume: RebaseResume) {
+    rebase_settled_on(handle, state, rebase_resumed(repository, resume))
+}
+
+fn rebase_onto_job(handle: ui.Handle, state: ui.Signal[Shell], repository: git.Repository, branch: str, onto: str) {
+    let outcome = git.rebase_onto(repository, branch, onto) catch { error => return rebase_settled_on(handle, state, some(git.describe(error))) }
+    rebase_settled_on(handle, state, rebase_stop(outcome))
+}
+
+/// Rebases `branch`, checked out in the repository Source control commits to, onto `onto`, off the UI thread; a rebase that stops shows in Source control to be continued, skipped or aborted.
+pub fn rebase_onto_started(state: ui.Signal[Shell], branch: str, onto: str) {
+    let scm = ui.get(state).source_control
+    let handle = scm.handle ?? return
+    if scm.busy {
+        return
+    }
+    let index = scm_target(scm) ?? return
+    let tracked = scm_tracked_at(scm, index) ?? return
+    scm_update(state, fn(held: ScmState) -> ScmState { scm_running(held, index) })
+    spawn rebase_onto_job(handle, state, tracked.repository, branch, onto)
 }
 
 /// Continues, skips the commit of or aborts the rebase stopped in `repository`.
