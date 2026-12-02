@@ -1,0 +1,165 @@
+import core
+import mssql
+import pg
+import profiles
+import std/json
+import std/text
+
+const object_kinds: str = "table, view, function, procedure or column"
+
+struct Queries {
+    mssql: str[]
+    pg: str[]
+}
+
+fn engine_catalog(endpoint: profiles.Endpoint, queries: Queries, limit: i64) -> core.Table[] ! ToolError {
+    let cancel = core.new_cancel()
+    match endpoint {
+        SqlServer(target) => mssql.read_catalog(target, queries.mssql, limit, cancel) catch mssql_refused
+        Postgres(target, _) => pg.read_catalog(target, queries.pg, limit, query_timeout(), cancel) catch pg_refused
+    }
+}
+
+fn section(title: str, table: core.Table, terms: str[]) -> str {
+    if table.rows.len == 0 {
+        return "{title}: none."
+    }
+    "{title}:\n{table_text(table, terms)}"
+}
+
+fn with_masks(table: core.Table, terms: str[]) -> core.Table {
+    var columns = table.columns
+    columns.push("masked")
+    var rows: core.Cell[][] = []
+    for row in table.rows {
+        var marked = row
+        let name = row[0].value ?? ""
+        marked.push(core.Cell { value: some(if masked_name(terms, name) { "yes" } else { "" }) })
+        rows.push(marked)
+    }
+    core.Table { columns, rows, truncated: table.truncated }
+}
+
+/// The `describe_schema` tool: a database's tables and views, or one table's or view's columns, indexes, foreign keys both ways, triggers and temporal history.
+pub fn describe_tool(reach: Reach) -> Tool {
+    let input = object_schema([connection_property(), database_property(), text_property("schema", "Only list the tables and views in this schema."), text_property("table", "A table or view, such as dbo.Orders, to describe in full.")], ["connection"])
+    let run = fn(arguments: json.Value) -> str ! ToolError {
+        reached(reach, arguments, fn(found: Reached) -> str ! ToolError {
+            match json.field_text(arguments, "table") {
+                some(table) => described(found, table)
+                none => listed(found, json.field_text(arguments, "schema"))
+            }
+        })
+    }
+    Tool { name: "describe_schema", description: "List a database's tables and views, or describe one: its columns with types, nullability, defaults, identity and generated columns and which are masked, its indexes, the foreign keys it holds and those pointing at it with their delete rules, its triggers and, on SQL Server, whether it is temporal with its history table.", input, run }
+}
+
+fn listed(found: Reached, schema: str?) -> str ! ToolError {
+    let limit = found.agents.row_limit
+    let queries = Queries { mssql: [mssql_objects_query(schema, limit)], pg: [pg_objects_query(schema, limit)] }
+    let tables = engine_catalog(found.endpoint, queries, limit)?
+    if tables[0].rows.len == 0 {
+        return "No tables or views."
+    }
+    table_text(tables[0], [])
+}
+
+fn described(found: Reached, table: str) -> str ! ToolError {
+    let queries = Queries { mssql: mssql_describe_queries(table), pg: pg_describe_queries(table) }
+    let tables = engine_catalog(found.endpoint, queries, core.unlimited_rows)?
+    if tables[0].rows.len == 0 {
+        fail ToolError.Refused("No table or view is named {table}. search_objects finds one by part of its name.")
+    }
+    let head = tables[0].rows[0]
+    let terms = found.agents.masked
+    var parts = ["{head[0].value ?? table} ({head[1].value ?? ""})", section("Columns", with_masks(tables[1], terms), []), section("Indexes", tables[2], []), section("Foreign keys", tables[3], []), section("Referenced by", tables[4], []), section("Triggers", tables[5], [])]
+    if tables.len > 6 {
+        parts.push(if tables[6].rows.len == 0 { "Temporal: no." } else { section("Temporal", tables[6], []) })
+    }
+    text.join(parts, "\n\n")
+}
+
+/// The `search_objects` tool: tables, views, functions, procedures and columns whose schema-qualified name, or column name, matches a pattern.
+pub fn search_tool(reach: Reach) -> Tool {
+    let input = object_schema([connection_property(), database_property(), text_property("pattern", "Part of a name, or a LIKE pattern when it holds %."), text_property("kind", "Only find a {object_kinds}. Without it, objects and columns are both searched.")], ["connection", "pattern"])
+    let run = fn(arguments: json.Value) -> str ! ToolError {
+        let pattern = json.field_text(arguments, "pattern") ?? fail ToolError.Refused("Give part of a name in pattern.")
+        let kind = search_kind(json.field_text(arguments, "kind"))?
+        reached(reach, arguments, fn(found: Reached) -> str ! ToolError {
+            searched(found, like_pattern(pattern), kind)
+        })
+    }
+    Tool { name: "search_objects", description: "Find tables, views, functions, procedures and columns by part of their name, so a link between tables without a foreign key can be found by its column name.", input, run }
+}
+
+fn search_kind(kind: str?) -> str? ! ToolError {
+    let given = kind ?? return none
+    let wanted = text.lower(text.trim(given))
+    if wanted.len == 0 {
+        return none
+    }
+    for known in ["table", "view", "function", "procedure", "column"] {
+        if wanted == known {
+            return some(wanted)
+        }
+    }
+    fail ToolError.Refused("{given} is not a kind of object; ask for a {object_kinds}.")
+}
+
+fn like_pattern(pattern: str) -> str {
+    if text.contains(pattern, "%") {
+        return pattern
+    }
+    "%{pattern}%"
+}
+
+fn searched(found: Reached, like: str, kind: str?) -> str ! ToolError {
+    let limit = found.agents.row_limit
+    let queries = Queries { mssql: mssql_search_queries(like, kind, limit), pg: pg_search_queries(like, kind, limit) }
+    let tables = engine_catalog(found.endpoint, queries, limit)?
+    if tables.len == 1 {
+        return section("Found", tables[0], [])
+    }
+    "{section("Objects", tables[0], [])}\n\n{section("Columns", tables[1], [])}"
+}
+
+/// The `explain_query` tool: the estimated plan of one read-only query, without running it.
+pub fn explain_tool(reach: Reach) -> Tool {
+    let input = object_schema([connection_property(), database_property(), text_property("sql", "One read-only query: a SELECT, or a WITH query ending in SELECT.")], ["connection", "sql"])
+    let run = fn(arguments: json.Value) -> str ! ToolError {
+        let sql_text = json.field_text(arguments, "sql") ?? fail ToolError.Refused("Give the query in sql.")
+        reached(reach, arguments, fn(found: Reached) -> str ! ToolError {
+            unmasked(found.agents, sql_text)?
+            engine_explain(found.endpoint, sql_text)
+        })
+    }
+    Tool { name: "explain_query", description: "Show the estimated plan of one read-only query without running it.", input, run }
+}
+
+fn engine_explain(endpoint: profiles.Endpoint, sql_text: str) -> str ! ToolError {
+    let cancel = core.new_cancel()
+    match endpoint {
+        SqlServer(target) => mssql.explain(target, sql_text, cancel) catch mssql_refused
+        Postgres(target, _) => pg.explain(target, sql_text, query_timeout(), cancel) catch pg_refused
+    }
+}
+
+/// The `active_sessions` tool: the requests running on the connection's server that its login can see, without their query text.
+pub fn sessions_tool(reach: Reach) -> Tool {
+    let input = object_schema([connection_property()], ["connection"])
+    let run = fn(arguments: json.Value) -> str ! ToolError {
+        reached(reach, arguments, fn(found: Reached) -> str ! ToolError {
+            let table = engine_sessions(found.endpoint, found.agents.row_limit)?
+            table_text(table, found.agents.masked)
+        })
+    }
+    Tool { name: "active_sessions", description: "List the requests running on a connection's server, with who runs them, how long they have run and what they wait on or are blocked by, without their query text.", input, run }
+}
+
+fn engine_sessions(endpoint: profiles.Endpoint, limit: i64) -> core.Table ! ToolError {
+    let cancel = core.new_cancel()
+    match endpoint {
+        SqlServer(target) => mssql.read(target, mssql.sessions, limit, cancel) catch mssql_refused
+        Postgres(target, _) => pg.read(target, pg.sessions, limit, query_timeout(), cancel) catch pg_refused
+    }
+}

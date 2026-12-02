@@ -1,0 +1,142 @@
+import core
+import mssql
+import profiles
+import std/file
+import std/os
+import std/testing
+import std/text
+
+const live_variable: str = "DATUM_TEST_MSSQL"
+
+fn live_set(mut target: mssql.Target, key: str, value: str) {
+    if key == "server" || key == "data source" {
+        target.server = value
+    } else if key == "user" || key == "user id" || key == "uid" {
+        target.user = value
+    } else if key == "password" || key == "pwd" {
+        target.password = value
+    }
+}
+
+fn live_writer(t: *testing.T) -> mssql.Target {
+    let source = os.env(live_variable) ?? ""
+    if source == "" {
+        t.skip("needs {live_variable}, a connection string such as Server=host\\instance or Server=host;User=name;Password=secret")
+    }
+    var target = mssql.Target { server: "", database: "master", user: "", password: "", read_only: false }
+    for pair in text.split(source, ';') {
+        let cut = text.cut(pair, "=")
+        if cut.found {
+            target.live_set(text.lower(text.trim(cut.before)), cut.after)
+        }
+    }
+    target
+}
+
+fn live_ran(t: *testing.T, target: mssql.Target, sql_text: str) {
+    using session = mssql.session_open(target) catch {
+        e => {
+            t.fatal(mssql.describe_session_error(e))
+            return
+        }
+    }
+    let _ = mssql.session_perform(session, sql_text, core.new_cancel(), fn(line: str) {}) catch {
+        e => {
+            t.fatal("{sql_text}: {mssql.describe_session_error(e)}")
+            return
+        }
+    }
+}
+
+fn live_shop(t: *testing.T, target: mssql.Target, database: str) {
+    live_dropped(t, target, database)
+    live_ran(t, target, "CREATE DATABASE [{database}]")
+    var shop = target
+    shop.database = database
+    live_ran(t, shop, "CREATE TABLE dbo.Class (Id int NOT NULL CONSTRAINT PK_Class PRIMARY KEY, Name nvarchar(50) NOT NULL)")
+    live_ran(t, shop, "CREATE TABLE dbo.Orders (Id int IDENTITY NOT NULL CONSTRAINT PK_Orders PRIMARY KEY, ClassId int NULL CONSTRAINT FK_Orders_Class REFERENCES dbo.Class (Id) ON DELETE SET NULL, CustomerEmail nvarchar(200) NULL, Total decimal(10, 2) NOT NULL CONSTRAINT DF_Orders_Total DEFAULT (0), Status varchar(20) NOT NULL, Doubled AS (Total * 2))")
+    live_ran(t, shop, "CREATE UNIQUE INDEX IX_Orders_Status ON dbo.Orders (Status DESC) INCLUDE (Total) WHERE Status <> 'Void'")
+    live_ran(t, shop, "CREATE TABLE dbo.Payment (Id int NOT NULL CONSTRAINT PK_Payment PRIMARY KEY, OrderId int NOT NULL, ValidFrom datetime2 GENERATED ALWAYS AS ROW START NOT NULL, ValidTo datetime2 GENERATED ALWAYS AS ROW END NOT NULL, PERIOD FOR SYSTEM_TIME (ValidFrom, ValidTo)) WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.PaymentHistory))")
+    live_ran(t, shop, "CREATE TRIGGER dbo.TR_Orders_Touch ON dbo.Orders AFTER UPDATE, DELETE AS SET NOCOUNT ON")
+    live_ran(t, shop, "INSERT INTO dbo.Class (Id, Name) VALUES (1, N'Retail'), (2, N'Trade'); INSERT INTO dbo.Orders (ClassId, CustomerEmail, Total, Status) VALUES (1, N'a@shop.test', 10, 'Paid'), (2, N'b@shop.test', 20, 'Open')")
+}
+
+fn live_dropped(t: *testing.T, target: mssql.Target, database: str) {
+    live_ran(t, target, "IF DB_ID('{database}') IS NOT NULL BEGIN ALTER DATABASE [{database}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{database}] END")
+}
+
+fn live_reach(t: *testing.T, directory: str, writer: mssql.Target, database: str) -> Reach {
+    connections_saved(t, directory, [saved_profile("live", "Shop", profiles.Kind.SqlServer, database)])
+    agents_saved(t, directory, ["live"])
+    let route = fn(store: profiles.Profiles, profile: profiles.Profile, serve: fn(profiles.Endpoint)) ! ToolError {
+        var reader = writer
+        reader.database = profile.database
+        reader.read_only = profile.options.read_only
+        serve(profiles.Endpoint.SqlServer(reader))
+    }
+    Reach { directory, route }
+}
+
+fn live_call(t: *testing.T, tool: Tool, arguments: str) -> str {
+    tool.run(parsed(t, arguments)) catch {
+        Refused(reason) => "refused: {reason}"
+    }
+}
+
+fn test_a_live_table_is_described_with_its_links_both_ways_its_trigger_and_its_history(t: *testing.T) {
+    let writer = live_writer(t)
+    live_shop(t, writer, "datum_mcp_describe")
+    defer live_dropped(t, writer, "datum_mcp_describe")
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    let describe = describe_tool(live_reach(t, directory, writer, "datum_mcp_describe"))
+    let orders = live_call(t, describe, "{{\"connection\":\"Shop\",\"table\":\"dbo.Orders\"}}")
+    t.contains(orders, "dbo.Orders (table)")
+    t.contains(orders, "Id\tint\tno\tNULL\tidentity\t")
+    t.contains(orders, "CustomerEmail\tnvarchar(200)\tyes\tNULL\tNULL\tyes")
+    t.contains(orders, "Total\tdecimal(10, 2)\tno\t((0))\tNULL\t")
+    t.contains(orders, "Doubled\tdecimal(12, 2)\tyes\tNULL\tcomputed as ([Total]*(2))\t")
+    t.contains(orders, "IX_Orders_Status\tunique\tnonclustered\tStatus DESC\tTotal\t([Status]<>'Void')")
+    t.contains(orders, "FK_Orders_Class\tClassId\tdbo.Class\tId\tset_null\t")
+    t.contains(orders, "TR_Orders_Touch\tafter\tupdate, delete\tenabled")
+    t.contains(orders, "Temporal: no.")
+    let class = live_call(t, describe, "{{\"connection\":\"Shop\",\"table\":\"Class\"}}")
+    t.contains(class, "Referenced by:\nforeign key\ttable\tcolumns\treferenced columns\ton delete\tstate\nFK_Orders_Class\tdbo.Orders\tClassId\tId\tset_null\t")
+    let payment = live_call(t, describe, "{{\"connection\":\"Shop\",\"table\":\"dbo.Payment\"}}")
+    t.contains(payment, "system_versioned_temporal_table\tdbo.PaymentHistory")
+    t.contains(payment, "ValidFrom\tdatetime2(7)\tno\tNULL\tgenerated always as row start\t")
+    let missing = live_call(t, describe, "{{\"connection\":\"Shop\",\"table\":\"dbo.Nothing\"}}")
+    t.equal(missing, "refused: No table or view is named dbo.Nothing. search_objects finds one by part of its name.")
+    let listing = live_call(t, describe, "{{\"connection\":\"Shop\",\"schema\":\"dbo\"}}")
+    t.equal(listing, "object\tkind\ndbo.Class\ttable\ndbo.Orders\ttable\ndbo.Payment\ttable\ndbo.PaymentHistory\ttable\n4 rows.")
+}
+
+fn test_live_columns_and_objects_are_found_by_part_of_their_name(t: *testing.T) {
+    let writer = live_writer(t)
+    live_shop(t, writer, "datum_mcp_search")
+    defer live_dropped(t, writer, "datum_mcp_search")
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    let search = search_tool(live_reach(t, directory, writer, "datum_mcp_search"))
+    t.equal(live_call(t, search, "{{\"connection\":\"Shop\",\"pattern\":\"%OrderId\",\"kind\":\"column\"}}"), "Found:\ntable\tcolumn\ttype\ndbo.Payment\tOrderId\tint\ndbo.PaymentHistory\tOrderId\tint\n2 rows.")
+    let both = live_call(t, search, "{{\"connection\":\"Shop\",\"pattern\":\"Class\"}}")
+    t.contains(both, "Objects:\nobject\tkind\ndbo.Class\ttable\n1 row.")
+    t.contains(both, "Columns:\ntable\tcolumn\ttype\ndbo.Orders\tClassId\tint\n1 row.")
+}
+
+fn test_a_live_query_reads_masked_and_capped_rows_on_a_read_only_session(t: *testing.T) {
+    let writer = live_writer(t)
+    live_shop(t, writer, "datum_mcp_query")
+    defer live_dropped(t, writer, "datum_mcp_query")
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    let reach = live_reach(t, directory, writer, "datum_mcp_query")
+    let query = query_tool(reach)
+    t.equal(live_call(t, query, "{{\"connection\":\"Shop\",\"sql\":\"SELECT * FROM dbo.Orders ORDER BY Id\",\"max_rows\":1}}"), "Id\tClassId\tCustomerEmail\tTotal\tStatus\tDoubled\n1\t1\t[masked]\t10.00\tPaid\t20.00\n1 row; more rows exist.")
+    t.contains(live_call(t, query, "{{\"connection\":\"Shop\",\"sql\":\"SELECT CustomerEmail FROM dbo.Orders\"}}"), "refused: The query mentions CustomerEmail")
+    t.contains(live_call(t, query, "{{\"connection\":\"Shop\",\"sql\":\"DELETE FROM dbo.Orders\"}}"), "refused: Only a SELECT")
+    t.equal(live_call(t, query, "{{\"connection\":\"Shop\",\"database\":\"master\",\"sql\":\"SELECT DB_NAME() AS name\"}}"), "name\nmaster\n1 row.")
+    let plan = live_call(t, explain_tool(reach), "{{\"connection\":\"Shop\",\"sql\":\"SELECT Id FROM dbo.Orders WHERE Status = 'Paid'\"}}")
+    t.contains(plan, "Orders")
+    t.contains(live_call(t, sessions_tool(reach), "{{\"connection\":\"Shop\"}}"), "session_id\tlogin\tdatabase")
+}

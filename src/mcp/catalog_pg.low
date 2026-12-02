@@ -1,0 +1,71 @@
+import pg
+
+const pg_user_schemas: str = "n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp%'"
+
+const pg_relation_kind: str = "CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'f' THEN 'foreign table' ELSE 'table' END"
+
+fn pg_objects_query(schema: str?, limit: i64) -> str {
+    let scoped = match schema {
+        some(name) => " AND n.nspname = {pg.literal(name)}"
+        none => ""
+    }
+    "SELECT n.nspname || '.' || c.relname AS object, {pg_relation_kind} AS kind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition AND {pg_user_schemas}{scoped} ORDER BY 1 LIMIT {limit + 1}"
+}
+
+fn pg_relation_kinds(kind: str?) -> str? {
+    let wanted = kind ?? return some("'r', 'p', 'v', 'm', 'f'")
+    match wanted {
+        "table" => some("'r', 'p', 'f'")
+        "view" => some("'v', 'm'")
+        _ => none
+    }
+}
+
+fn pg_routine_kinds(kind: str?) -> str? {
+    let wanted = kind ?? return some("'f', 'p', 'a', 'w'")
+    match wanted {
+        "function" => some("'f', 'a', 'w'")
+        "procedure" => some("'p'")
+        _ => none
+    }
+}
+
+fn pg_objects_search(like: str, kind: str?, limit: i64) -> str {
+    var parts: str[] = []
+    match pg_relation_kinds(kind) {
+        some(kinds) => parts.push("SELECT n.nspname || '.' || c.relname AS object, {pg_relation_kind} AS kind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ({kinds}) AND NOT c.relispartition AND {pg_user_schemas} AND n.nspname || '.' || c.relname ILIKE {like}")
+        none => {}
+    }
+    match pg_routine_kinds(kind) {
+        some(kinds) => parts.push("SELECT n.nspname || '.' || p.proname AS object, CASE p.prokind WHEN 'p' THEN 'procedure' ELSE 'function' END AS kind FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE p.prokind IN ({kinds}) AND {pg_user_schemas} AND n.nspname || '.' || p.proname ILIKE {like}")
+        none => {}
+    }
+    var union = ""
+    for index, part in parts {
+        union = if index == 0 { part } else { "{union} UNION ALL {part}" }
+    }
+    "SELECT DISTINCT object, kind FROM ({union}) found ORDER BY 1 LIMIT {limit + 1}"
+}
+
+fn pg_search_queries(pattern: str, kind: str?, limit: i64) -> str[] {
+    let like = pg.literal(pattern)
+    let columns = "SELECT n.nspname || '.' || c.relname AS table, a.attname AS column, format_type(a.atttypid, a.atttypmod) AS type FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition AND a.attnum > 0 AND NOT a.attisdropped AND {pg_user_schemas} AND a.attname ILIKE {like} ORDER BY 1, 2 LIMIT {limit + 1}"
+    match kind {
+        some(wanted) => if wanted == "column" { [columns] } else { [pg_objects_search(like, kind, limit)] }
+        none => [pg_objects_search(like, none, limit), columns]
+    }
+}
+
+/// The queries that describe one table or view: its name and kind, columns, indexes, the foreign keys it holds, those that point at it and its triggers, in that order.
+fn pg_describe_queries(table: str) -> str[] {
+    let id = "to_regclass({pg.literal(table)})"
+    let found = "SELECT n.nspname || '.' || c.relname AS object, {pg_relation_kind} AS kind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = {id}"
+    let generated = "concat_ws(', ', CASE a.attidentity WHEN 'a' THEN 'identity always' WHEN 'd' THEN 'identity by default' END, CASE WHEN a.attgenerated = 's' THEN 'generated as ' || pg_get_expr(d.adbin, d.adrelid) END)"
+    let columns = "SELECT a.attname AS column, format_type(a.atttypid, a.atttypmod) AS type, CASE WHEN a.attnotnull THEN 'no' ELSE 'yes' END AS nullable, CASE WHEN a.attgenerated = '' THEN pg_get_expr(d.adbin, d.adrelid) END AS default, NULLIF({generated}, '') AS generated FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE a.attrelid = {id} AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
+    let indexes = "SELECT ic.relname AS index, CASE WHEN i.indisprimary THEN 'primary key' WHEN i.indisunique THEN 'unique' ELSE '' END AS unique, am.amname AS kind, pg_get_indexdef(i.indexrelid) AS definition FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid JOIN pg_am am ON am.oid = ic.relam WHERE i.indrelid = {id} ORDER BY i.indisprimary DESC, ic.relname"
+    let on_delete = "CASE k.confdeltype WHEN 'a' THEN 'no action' WHEN 'r' THEN 'restrict' WHEN 'c' THEN 'cascade' WHEN 'n' THEN 'set null' WHEN 'd' THEN 'set default' END"
+    let held = "SELECT k.conname AS \"foreign key\", pg_get_constraintdef(k.oid) AS definition, k.confrelid::regclass::text AS references, {on_delete} AS \"on delete\", CASE WHEN k.convalidated THEN '' ELSE 'not validated' END AS state FROM pg_constraint k WHERE k.contype = 'f' AND k.conrelid = {id} ORDER BY 1"
+    let pointing = "SELECT k.conname AS \"foreign key\", k.conrelid::regclass::text AS table, pg_get_constraintdef(k.oid) AS definition, {on_delete} AS \"on delete\", CASE WHEN k.convalidated THEN '' ELSE 'not validated' END AS state FROM pg_constraint k WHERE k.contype = 'f' AND k.confrelid = {id} ORDER BY 2, 1"
+    let triggers = "SELECT g.tgname AS trigger, pg_get_triggerdef(g.oid) AS definition, CASE g.tgenabled WHEN 'D' THEN 'disabled' ELSE 'enabled' END AS state FROM pg_trigger g WHERE g.tgrelid = {id} AND NOT g.tgisinternal ORDER BY 1"
+    [found, columns, indexes, held, pointing, triggers]
+}

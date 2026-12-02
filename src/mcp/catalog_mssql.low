@@ -1,0 +1,59 @@
+import mssql
+
+fn mssql_listed(inner: str) -> str {
+    "STUFF(({inner} FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 2, '')"
+}
+
+fn mssql_object_kinds(kind: str?) -> str {
+    let wanted = kind ?? return "'U', 'V', 'P', 'PC', 'FN', 'IF', 'TF', 'FS', 'FT'"
+    match wanted {
+        "table" => "'U'"
+        "view" => "'V'"
+        "procedure" => "'P', 'PC'"
+        "function" => "'FN', 'IF', 'TF', 'FS', 'FT'"
+        _ => "''"
+    }
+}
+
+const mssql_kind_name: str = "CASE WHEN o.type = 'U' THEN 'table' WHEN o.type = 'V' THEN 'view' WHEN o.type IN ('P', 'PC') THEN 'procedure' ELSE 'function' END"
+
+fn mssql_objects_query(schema: str?, limit: i64) -> str {
+    let scoped = match schema {
+        some(name) => " AND s.name = {mssql.literal(name)}"
+        none => ""
+    }
+    "SELECT TOP ({limit + 1}) s.name + '.' + o.name AS [object], {mssql_kind_name} AS kind FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0{scoped} ORDER BY s.name, o.name"
+}
+
+fn mssql_search_queries(pattern: str, kind: str?, limit: i64) -> str[] {
+    let like = mssql.literal(pattern)
+    let objects = "SELECT TOP ({limit + 1}) s.name + '.' + o.name AS [object], {mssql_kind_name} AS kind FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id WHERE o.type IN ({mssql_object_kinds(kind)}) AND o.is_ms_shipped = 0 AND s.name + '.' + o.name LIKE {like} ORDER BY s.name, o.name"
+    let columns = "SELECT TOP ({limit + 1}) s.name + '.' + o.name AS [table], c.name AS [column], TYPE_NAME(c.user_type_id) AS type FROM sys.columns c JOIN sys.objects o ON o.object_id = c.object_id JOIN sys.schemas s ON s.schema_id = o.schema_id WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0 AND c.name LIKE {like} ORDER BY s.name, o.name, c.name"
+    match kind {
+        some(wanted) => if wanted == "column" { [columns] } else { [objects] }
+        none => [objects, columns]
+    }
+}
+
+const mssql_type_text: str = "TYPE_NAME(c.user_type_id) + CASE WHEN TYPE_NAME(c.user_type_id) IN ('varchar', 'char', 'varbinary', 'binary') THEN '(' + CASE WHEN c.max_length = -1 THEN 'max' ELSE CAST(c.max_length AS varchar(10)) END + ')' WHEN TYPE_NAME(c.user_type_id) IN ('nvarchar', 'nchar') THEN '(' + CASE WHEN c.max_length = -1 THEN 'max' ELSE CAST(c.max_length / 2 AS varchar(10)) END + ')' WHEN TYPE_NAME(c.user_type_id) IN ('decimal', 'numeric') THEN '(' + CAST(c.precision AS varchar(10)) + ', ' + CAST(c.scale AS varchar(10)) + ')' WHEN TYPE_NAME(c.user_type_id) IN ('datetime2', 'time', 'datetimeoffset') THEN '(' + CAST(c.scale AS varchar(10)) + ')' ELSE '' END"
+
+const mssql_generated_text: str = "STUFF(CASE WHEN c.is_identity = 1 THEN ', identity' ELSE '' END + CASE WHEN c.is_computed = 1 THEN ', computed as ' + cc.definition ELSE '' END + CASE c.generated_always_type WHEN 1 THEN ', generated always as row start' WHEN 2 THEN ', generated always as row end' ELSE '' END, 1, 2, '')"
+
+/// The queries that describe one table or view: its name and kind, columns, indexes, the foreign keys it holds, those that point at it, its triggers and whether it is temporal, in that order.
+fn mssql_describe_queries(table: str) -> str[] {
+    let id = "OBJECT_ID({mssql.literal(table)})"
+    let found = "SELECT OBJECT_SCHEMA_NAME(o.object_id) + '.' + o.name AS [object], {mssql_kind_name} AS kind FROM sys.objects o WHERE o.object_id = {id}"
+    let columns = "SELECT c.name AS [column], {mssql_type_text} AS type, CASE WHEN c.is_nullable = 1 THEN 'yes' ELSE 'no' END AS nullable, dc.definition AS [default], {mssql_generated_text} AS generated FROM sys.columns c LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id WHERE c.object_id = {id} ORDER BY c.column_id"
+    let keyed = mssql_listed("SELECT ', ' + c.name + CASE WHEN ic.is_descending_key = 1 THEN ' DESC' ELSE '' END FROM sys.index_columns ic JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0 ORDER BY ic.key_ordinal")
+    let included = mssql_listed("SELECT ', ' + c.name FROM sys.index_columns ic JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 1 ORDER BY c.name")
+    let indexes = "SELECT i.name AS [index], CASE WHEN i.is_primary_key = 1 THEN 'primary key' WHEN i.is_unique_constraint = 1 THEN 'unique constraint' WHEN i.is_unique = 1 THEN 'unique' ELSE '' END AS [unique], LOWER(i.type_desc) AS kind, {keyed} AS columns, {included} AS included, i.filter_definition AS filter FROM sys.indexes i WHERE i.object_id = {id} AND i.type > 0 ORDER BY i.is_primary_key DESC, i.name"
+    let held_columns = mssql_listed("SELECT ', ' + COL_NAME(k.parent_object_id, k.parent_column_id) FROM sys.foreign_key_columns k WHERE k.constraint_object_id = fk.object_id ORDER BY k.constraint_column_id")
+    let target_columns = mssql_listed("SELECT ', ' + COL_NAME(k.referenced_object_id, k.referenced_column_id) FROM sys.foreign_key_columns k WHERE k.constraint_object_id = fk.object_id ORDER BY k.constraint_column_id")
+    let state = "CASE WHEN fk.is_disabled = 1 THEN 'disabled' WHEN fk.is_not_trusted = 1 THEN 'not trusted' ELSE '' END"
+    let held = "SELECT fk.name AS [foreign key], {held_columns} AS columns, OBJECT_SCHEMA_NAME(fk.referenced_object_id) + '.' + OBJECT_NAME(fk.referenced_object_id) AS [references], {target_columns} AS [referenced columns], LOWER(fk.delete_referential_action_desc) AS [on delete], {state} AS state FROM sys.foreign_keys fk WHERE fk.parent_object_id = {id} ORDER BY fk.name"
+    let pointing = "SELECT fk.name AS [foreign key], OBJECT_SCHEMA_NAME(fk.parent_object_id) + '.' + OBJECT_NAME(fk.parent_object_id) AS [table], {held_columns} AS columns, {target_columns} AS [referenced columns], LOWER(fk.delete_referential_action_desc) AS [on delete], {state} AS state FROM sys.foreign_keys fk WHERE fk.referenced_object_id = {id} ORDER BY 2, fk.name"
+    let events = mssql_listed("SELECT ', ' + LOWER(te.type_desc) FROM sys.trigger_events te WHERE te.object_id = tr.object_id ORDER BY te.type")
+    let triggers = "SELECT tr.name AS [trigger], CASE WHEN tr.is_instead_of_trigger = 1 THEN 'instead of' ELSE 'after' END AS timing, {events} AS events, CASE WHEN tr.is_disabled = 1 THEN 'disabled' ELSE 'enabled' END AS state FROM sys.triggers tr WHERE tr.parent_id = {id} ORDER BY tr.name"
+    let temporal = "SELECT LOWER(t.temporal_type_desc) AS temporal, OBJECT_SCHEMA_NAME(t.history_table_id) + '.' + OBJECT_NAME(t.history_table_id) AS [history table] FROM sys.tables t WHERE t.object_id = {id} AND t.temporal_type <> 0"
+    [found, columns, indexes, held, pointing, triggers, temporal]
+}
