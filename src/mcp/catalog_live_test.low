@@ -1,3 +1,4 @@
+import app
 import core
 import mssql
 import profiles
@@ -68,6 +69,10 @@ fn live_dropped(t: *testing.T, target: mssql.Target, database: str) {
 fn live_reach(t: *testing.T, directory: str, writer: mssql.Target, database: str) -> Reach {
     connections_saved(t, directory, [saved_profile("live", "Shop", profiles.Kind.SqlServer, database)])
     agents_saved(t, directory, ["live"])
+    live_route(directory, writer)
+}
+
+fn live_route(directory: str, writer: mssql.Target) -> Reach {
     let route = fn(store: profiles.Profiles, profile: profiles.Profile, serve: fn(profiles.Endpoint)) ! ToolError {
         var reader = writer
         reader.database = profile.database
@@ -139,4 +144,36 @@ fn test_a_live_query_reads_masked_and_capped_rows_on_a_read_only_session(t: *tes
     let plan = live_call(t, explain_tool(reach), "{{\"connection\":\"Shop\",\"sql\":\"SELECT Id FROM dbo.Orders WHERE Status = 'Paid'\"}}")
     t.contains(plan, "Orders")
     t.contains(live_call(t, sessions_tool(reach), "{{\"connection\":\"Shop\"}}"), "session_id\tlogin\tdatabase")
+}
+
+fn test_live_rows_are_compared_and_counted_without_returning_their_values(t: *testing.T) {
+    let writer = live_writer(t)
+    live_shop(t, writer, "datum_mcp_rows")
+    defer live_dropped(t, writer, "datum_mcp_rows")
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    let reach = live_reach(t, directory, writer, "datum_mcp_rows")
+    let compare = compare_tool(reach)
+    t.equal(live_call(t, compare, "{{\"connection\":\"Shop\",\"table\":\"dbo.Orders\",\"key\":\"id\",\"first\":\"1\",\"second\":\"2\"}}"), "The rows differ in 6 of 6 columns:\nId\nClassId\nCustomerEmail\nTotal\nStatus\nDoubled")
+    t.equal(live_call(t, compare, "{{\"connection\":\"Shop\",\"table\":\"dbo.Orders\",\"key\":\"Id\",\"first\":\"1\",\"second\":\"1\"}}"), "The two rows hold the same value in every column.")
+    t.equal(live_call(t, compare, "{{\"connection\":\"Shop\",\"table\":\"dbo.Orders\",\"key\":\"Id\",\"first\":\"1\",\"second\":\"9\"}}"), "refused: Each key value must pick one row: Id = 1 picks 1 and Id = 9 picks 0.")
+    t.equal(live_call(t, compare, "{{\"connection\":\"Shop\",\"table\":\"dbo.Orders\",\"key\":\"CustomerEmail\",\"first\":\"a\",\"second\":\"b\"}}"), "refused: CustomerEmail holds a masked term, so rows cannot be picked or counted by it.")
+    let count = count_tool(reach)
+    t.equal(live_call(t, count, "{{\"connection\":\"Shop\",\"table\":\"dbo.Orders\",\"column\":\"ClassId\",\"values\":[\"2\",1,\"7\"]}}"), "ClassId\trows\n2\t1\n1\t1\n7\t0\n3 rows.")
+    t.equal(live_call(t, count, "{{\"connection\":\"Shop\",\"table\":\"dbo.Orders\",\"column\":\"Status\",\"values\":[\"Paid\"],\"flag\":\"Nothing\"}}"), "refused: [dbo].[Orders] has no column named Nothing. describe_schema lists its columns.")
+}
+
+fn test_a_live_connection_limited_to_metadata_refuses_queries_but_compares_and_counts(t: *testing.T) {
+    let writer = live_writer(t)
+    live_shop(t, writer, "datum_mcp_metadata")
+    defer live_dropped(t, writer, "datum_mcp_metadata")
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    connections_saved(t, directory, [saved_profile("live", "Shop", profiles.Kind.SqlServer, "datum_mcp_metadata")])
+    let agents = app.agents_with_access(app.agents_default(), "live", app.AgentAccess.Metadata)
+    app.save_agents(agents, directory) catch { e => t.fatal(profiles.failure_text(e)) }
+    let reach = live_route(directory, writer)
+    t.contains(live_call(t, query_tool(reach), "{{\"connection\":\"Shop\",\"sql\":\"SELECT Id FROM dbo.Orders\"}}"), "refused: This connection gives agents its schema, comparisons and counts but no rows")
+    t.equal(live_call(t, compare_tool(reach), "{{\"connection\":\"Shop\",\"table\":\"dbo.Class\",\"key\":\"Id\",\"first\":\"1\",\"second\":\"2\"}}"), "The rows differ in 2 of 2 columns:\nId\nName")
+    t.contains(live_call(t, connections_tool(directory), "{{}}"), "Shop: SQL Server, database datum_mcp_metadata, metadata only")
 }

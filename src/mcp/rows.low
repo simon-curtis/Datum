@@ -1,0 +1,221 @@
+import core
+import mssql
+import pg
+import profiles
+import std/json
+import std/text
+
+struct Resolved {
+    name: str
+    columns: str[]
+    types: str[]
+}
+
+fn mssql_resolve_queries(table: str) -> str[] {
+    let id = "OBJECT_ID({mssql.literal(table)})"
+    ["SELECT QUOTENAME(OBJECT_SCHEMA_NAME(o.object_id)) + '.' + QUOTENAME(o.name) AS name FROM sys.objects o WHERE o.object_id = {id} AND o.type IN ('U', 'V')", "SELECT c.name, TYPE_NAME(c.user_type_id) AS type FROM sys.columns c WHERE c.object_id = {id} ORDER BY c.column_id"]
+}
+
+fn pg_resolve_queries(table: str) -> str[] {
+    let id = "to_regclass({pg.literal(table)})"
+    ["SELECT c.oid::regclass::text AS name FROM pg_class c WHERE c.oid = {id} AND c.relkind IN ('r', 'p', 'v', 'm', 'f')", "SELECT a.attname AS name, format_type(a.atttypid, NULL) AS type FROM pg_attribute a WHERE a.attrelid = {id} AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"]
+}
+
+fn resolved(found: Reached, table: str) -> Resolved ! ToolError {
+    let queries = Queries { mssql: mssql_resolve_queries(table), pg: pg_resolve_queries(table) }
+    let tables = engine_catalog(found.endpoint, queries, core.unlimited_rows)?
+    if tables[0].rows.len == 0 {
+        fail ToolError.Refused("No table or view is named {table}. search_objects finds one by part of its name.")
+    }
+    var columns: str[] = []
+    var types: str[] = []
+    for row in tables[1].rows {
+        columns.push(row[0].value ?? "")
+        types.push(row[1].value ?? "")
+    }
+    Resolved { name: tables[0].rows[0][0].value ?? table, columns, types }
+}
+
+fn column_named(table: Resolved, given: str, terms: str[]) -> str ! ToolError {
+    if masked_name(terms, given) {
+        fail ToolError.Refused("{given} holds a masked term, so rows cannot be picked or counted by it.")
+    }
+    for column in table.columns {
+        if text.equal_fold(column, given) {
+            return column
+        }
+    }
+    fail ToolError.Refused("{table.name} has no column named {given}. describe_schema lists its columns.")
+}
+
+fn pg_identifier(name: str) -> str {
+    "\"{text.replace(name, "\"", "\"\"")}\""
+}
+
+fn engine_identifier(endpoint: profiles.Endpoint, name: str) -> str {
+    match endpoint {
+        SqlServer(_) => mssql.identifier(name)
+        Postgres(_, _) => pg_identifier(name)
+    }
+}
+
+fn engine_literal(endpoint: profiles.Endpoint, value: str) -> str {
+    match endpoint {
+        SqlServer(_) => mssql.literal(value)
+        Postgres(_, _) => pg.literal(value)
+    }
+}
+
+fn engine_rows(found: Reached, query: str) -> core.Table ! ToolError {
+    let tables = engine_catalog(found.endpoint, Queries { mssql: [query], pg: [query] }, core.unlimited_rows)?
+    tables[0]
+}
+
+/// The `compare_rows` tool: which columns differ between two rows of one table, each picked by its value in a key column, without returning any value.
+pub fn compare_tool(reach: Reach) -> Tool {
+    let input = object_schema([connection_property(), database_property(), text_property("table", "The table or view, such as dbo.Orders."), text_property("key", "The column whose value picks each row, such as Id."), text_property("first", "The key value of the first row."), text_property("second", "The key value of the second row.")], ["connection", "table", "key", "first", "second"])
+    let run = fn(arguments: json.Value) -> str ! ToolError {
+        let table = json.field_text(arguments, "table") ?? fail ToolError.Refused("Name the table in table.")
+        let key = json.field_text(arguments, "key") ?? fail ToolError.Refused("Name the key column in key.")
+        let first = json.field_text(arguments, "first") ?? fail ToolError.Refused("Give the first row's key value in first.")
+        let second = json.field_text(arguments, "second") ?? fail ToolError.Refused("Give the second row's key value in second.")
+        reached(reach, arguments, fn(found: Reached) -> str ! ToolError {
+            compared(found, table, key, first, second)
+        })
+    }
+    Tool { name: "compare_rows", description: "Name the columns whose values differ between two rows of one table, each picked by its value in a key column. No value is returned, so it works on masked columns and on connections limited to metadata.", input, run }
+}
+
+fn compared(found: Reached, table: str, key: str, first: str, second: str) -> str ! ToolError {
+    let target = resolved(found, table)?
+    let column = column_named(target, key, found.agents.masked)?
+    let quoted = engine_identifier(found.endpoint, column)
+    let picks = engine_rows(found, picks_query(found.endpoint, target.name, quoted, first, second))?
+    let first_rows = picks.rows[0][0].value ?? "0"
+    let second_rows = picks.rows[0][1].value ?? "0"
+    if first_rows != "1" || second_rows != "1" {
+        fail ToolError.Refused("Each key value must pick one row: {key} = {first} picks {first_rows} and {key} = {second} picks {second_rows}.")
+    }
+    let differing = engine_rows(found, differing_query(found.endpoint, target, quoted, first, second))?
+    if differing.rows.len == 0 {
+        return "The two rows hold the same value in every column."
+    }
+    var names: str[] = []
+    for row in differing.rows {
+        names.push(row[0].value ?? "")
+    }
+    "The rows differ in {names.len} of {target.columns.len} columns:\n{text.join(names, "\n")}"
+}
+
+fn key_test(endpoint: profiles.Endpoint, alias: str, key: str, value: str) -> str {
+    match endpoint {
+        SqlServer(_) => "{alias}.{key} = {mssql.literal(value)}"
+        Postgres(_, _) => "{alias}.{key}::text = {pg.literal(value)}"
+    }
+}
+
+fn picks_query(endpoint: profiles.Endpoint, table: str, key: str, first: str, second: str) -> str {
+    let first_count = "(SELECT COUNT(*) FROM {table} a WHERE {key_test(endpoint, "a", key, first)})"
+    let second_count = "(SELECT COUNT(*) FROM {table} a WHERE {key_test(endpoint, "a", key, second)})"
+    "SELECT {first_count} AS first_rows, {second_count} AS second_rows"
+}
+
+fn mssql_comparable(alias: str, column: str, kind: str) -> str {
+    let named = "{alias}.{mssql.identifier(column)}"
+    match kind {
+        "xml" => "CONVERT(nvarchar(max), {named})"
+        "text" => "CONVERT(nvarchar(max), {named})"
+        "ntext" => "CONVERT(nvarchar(max), {named})"
+        "image" => "CONVERT(varbinary(max), {named})"
+        "geography" => "{named}.STAsBinary()"
+        "geometry" => "{named}.STAsBinary()"
+        _ => named
+    }
+}
+
+fn differing_query(endpoint: profiles.Endpoint, target: Resolved, key: str, first: str, second: str) -> str {
+    var tests: str[] = []
+    for index, column in target.columns {
+        let kind = target.types[index]
+        match endpoint {
+            SqlServer(_) => tests.push("SELECT {mssql.literal(column)} AS [column] WHERE EXISTS (SELECT {mssql_comparable("a", column, kind)} FROM {target.name} a WHERE {key_test(endpoint, "a", key, first)} EXCEPT SELECT {mssql_comparable("b", column, kind)} FROM {target.name} b WHERE {key_test(endpoint, "b", key, second)})")
+            Postgres(_, _) => {
+                let named = pg_identifier(column)
+                tests.push("SELECT {pg.literal(column)} AS column WHERE (SELECT a.{named}::text FROM {target.name} a WHERE {key_test(endpoint, "a", key, first)}) IS DISTINCT FROM (SELECT b.{named}::text FROM {target.name} b WHERE {key_test(endpoint, "b", key, second)})")
+            }
+        }
+    }
+    text.join(tests, " UNION ALL ")
+}
+
+/// The `count_rows` tool: how many rows of a table hold each of the given values in one column, and how many of those a flag column marks, without returning any other value.
+pub fn count_tool(reach: Reach) -> Tool {
+    let input = object_schema([connection_property(), database_property(), text_property("table", "The table or view, such as dbo.Payment."), text_property("column", "The column whose values are counted, such as OrderId."), texts_property("values", "The values to count rows for."), text_property("flag", "A bit or boolean column, such as IsDeleted, whose set rows are counted apart.")], ["connection", "table", "column", "values"])
+    let run = fn(arguments: json.Value) -> str ! ToolError {
+        let table = json.field_text(arguments, "table") ?? fail ToolError.Refused("Name the table in table.")
+        let column = json.field_text(arguments, "column") ?? fail ToolError.Refused("Name the counted column in column.")
+        let values = given_values(arguments)?
+        reached(reach, arguments, fn(found: Reached) -> str ! ToolError {
+            counted(found, table, column, values, json.field_text(arguments, "flag"))
+        })
+    }
+    Tool { name: "count_rows", description: "Count a table's rows for each of the given values of one column, and how many of them a flag column such as IsDeleted marks, without reading the rows. It works on connections limited to metadata.", input, run }
+}
+
+fn given_values(arguments: json.Value) -> str[] ! ToolError {
+    let listed = json.get(arguments, "values") ?? fail ToolError.Refused("Give the values to count in values.")
+    var values: str[] = []
+    match listed {
+        Array(items) => {
+            for item in items {
+                match item {
+                    Str(value) => values.push(value)
+                    Int(number) => values.push("{number}")
+                    _ => fail ToolError.Refused("Each value in values is a string or a whole number.")
+                }
+            }
+        }
+        _ => fail ToolError.Refused("values is a list.")
+    }
+    if values.len == 0 {
+        fail ToolError.Refused("Give at least one value in values.")
+    }
+    values
+}
+
+fn counted(found: Reached, table: str, column: str, values: str[], flag: str?) -> str ! ToolError {
+    if values.len > found.agents.row_limit {
+        fail ToolError.Refused("Give at most {found.agents.row_limit} values, the user's row limit.")
+    }
+    let target = resolved(found, table)?
+    let counted_column = column_named(target, column, found.agents.masked)?
+    var flag_column: str? = none
+    match flag {
+        some(given) => {
+            flag_column = column_named(target, given, found.agents.masked)?
+        }
+        none => {}
+    }
+    let table_rows = engine_rows(found, count_query(found.endpoint, target.name, counted_column, values, flag_column))?
+    table_text(table_rows, [])
+}
+
+fn count_query(endpoint: profiles.Endpoint, table: str, column: str, values: str[], flag: str?) -> str {
+    var listed: str[] = []
+    for index, value in values {
+        listed.push("({index}, {engine_literal(endpoint, value)})")
+    }
+    let quoted = engine_identifier(endpoint, column)
+    let joined = match endpoint {
+        SqlServer(_) => "t.{quoted} = v.value"
+        Postgres(_, _) => "t.{quoted}::text = v.value"
+    }
+    let flagged = match flag {
+        some(name) => match endpoint {
+            SqlServer(_) => ", SUM(CASE WHEN t.{mssql.identifier(name)} = 1 THEN 1 ELSE 0 END) AS {mssql.identifier(name)}"
+            Postgres(_, _) => ", count(*) FILTER (WHERE t.{pg_identifier(name)}::text IN ('true', 't', '1')) AS {pg_identifier(name)}"
+        }
+        none => ""
+    }
+    "SELECT v.value AS {quoted}, COUNT(t.{quoted}) AS {engine_identifier(endpoint, "rows")}{flagged} FROM (VALUES {text.join(listed, ", ")}) v(ordinal, value) LEFT JOIN {table} t ON {joined} GROUP BY v.ordinal, v.value ORDER BY v.ordinal"
+}
