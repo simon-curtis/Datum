@@ -3,6 +3,7 @@ import core
 import mssql
 import profiles
 import std/file
+import std/json
 import std/os
 import std/testing
 import std/text
@@ -163,6 +164,30 @@ fn test_live_rows_are_compared_and_counted_without_returning_their_values(t: *te
     t.equal(live_call(t, count, "{{\"connection\":\"Shop\",\"table\":\"dbo.Orders\",\"column\":\"Status\",\"values\":[\"Paid\"],\"flag\":\"Nothing\"}}"), "refused: [dbo].[Orders] has no column named Nothing. describe_schema lists its columns.")
 }
 
+fn test_live_sp_executesql_is_expanded_and_its_statement_checked_before_it_runs(t: *testing.T) {
+    let writer = live_writer(t)
+    live_shop(t, writer, "datum_mcp_dynamic")
+    defer live_dropped(t, writer, "datum_mcp_dynamic")
+    let directory = scratch_directory(t)
+    defer file.remove_all(directory) or {}
+    let query = query_tool(live_reach(t, directory, writer, "datum_mcp_dynamic"))
+    let differing = "DECLARE @diff NVARCHAR(MAX) = (SELECT STRING_AGG(CAST(CONCAT('SELECT ''', c.name, ''' AS [column] WHERE EXISTS (SELECT a.', QUOTENAME(c.name), ' FROM dbo.Class a WHERE a.Id = 1 EXCEPT SELECT b.', QUOTENAME(c.name), ' FROM dbo.Class b WHERE b.Id = 2)') AS NVARCHAR(MAX)), ' UNION ALL ') FROM sys.columns c WHERE c.object_id = OBJECT_ID(N'dbo.Class')); EXEC [sys].[sp_executesql] @diff;"
+    t.equal(live_call(t, query, json_text_call(differing)), "column\nId\nName\n2 rows.")
+    t.equal(live_call(t, query, json_text_call("EXEC sp_executesql N'SELECT COUNT(*) AS orders FROM dbo.Orders'")), "orders\n2\n1 row.")
+    t.contains(live_call(t, query, json_text_call("DECLARE @w NVARCHAR(MAX) = (SELECT 'DELETE FROM dbo.Orders'); EXEC sp_executesql @w")), "refused: Only a SELECT")
+    t.contains(live_call(t, query, json_text_call("DECLARE @w NVARCHAR(MAX) = (SELECT 'SELECT 1; DROP TABLE dbo.Orders'); EXEC sp_executesql @w")), "refused: Only one statement can run at a time.")
+    t.contains(live_call(t, query, json_text_call("DECLARE @m NVARCHAR(MAX) = (SELECT 'SELECT ' + c.name + ' FROM dbo.Orders' FROM sys.columns c WHERE c.object_id = OBJECT_ID(N'dbo.Orders') AND c.column_id = 3); EXEC sp_executesql @m")), "refused: The query mentions CustomerEmail")
+    t.equal(live_call(t, query, json_text_call("DECLARE @n NVARCHAR(MAX) = (SELECT name FROM sys.columns WHERE 1 = 0); EXEC sp_executesql @n")), "The SELECT that sets the statement returned NULL or no row, so nothing ran.")
+    t.contains(live_call(t, query, json_text_call("EXEC sp_executesql N'SELECT 1', N'@a int', @a = 1")), "refused: EXEC sp_executesql runs only a statement in a string")
+    let rows = live_call(t, query, json_text_call("SELECT COUNT(*) AS orders FROM dbo.Orders"))
+    t.equal(rows, "orders\n2\n1 row.")
+}
+
+fn json_text_call(sql_text: str) -> str {
+    let arguments = json.object_value([json.text_member("connection", "Shop"), json.text_member("sql", sql_text)])
+    json.stringify(arguments, 0)
+}
+
 fn test_a_live_connection_limited_to_metadata_refuses_queries_but_compares_and_counts(t: *testing.T) {
     let writer = live_writer(t)
     live_shop(t, writer, "datum_mcp_metadata")
@@ -174,6 +199,7 @@ fn test_a_live_connection_limited_to_metadata_refuses_queries_but_compares_and_c
     app.save_agents(agents, directory) catch { e => t.fatal(profiles.failure_text(e)) }
     let reach = live_route(directory, writer)
     t.contains(live_call(t, query_tool(reach), "{{\"connection\":\"Shop\",\"sql\":\"SELECT Id FROM dbo.Orders\"}}"), "refused: This connection gives agents its schema, comparisons and counts but no rows")
+    t.contains(live_call(t, explain_tool(reach), json_text_call("DECLARE @v NVARCHAR(MAX) = (SELECT TOP 1 Status FROM dbo.Orders); EXEC sp_executesql @v")), "refused: Only one statement can run at a time.")
     t.equal(live_call(t, compare_tool(reach), "{{\"connection\":\"Shop\",\"table\":\"dbo.Class\",\"key\":\"Id\",\"first\":\"1\",\"second\":\"2\"}}"), "The rows differ in 2 of 2 columns:\nId\nName")
     t.contains(live_call(t, connections_tool(directory), "{{}}"), "Shop: SQL Server, database datum_mcp_metadata, metadata only")
 }

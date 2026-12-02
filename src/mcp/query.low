@@ -29,9 +29,40 @@ fn query_run(reach: Reach, arguments: json.Value) -> str ! ToolError {
     reached(reach, arguments, fn(found: Reached) -> str ! ToolError {
         rows_allowed(found)?
         unmasked(found.agents, sql_text)?
-        let table = engine_read(found.endpoint, sql_text, row_limit(found.agents, asked))?
+        let statement = expanded(found, sql_text)? ?? return generated_nothing
+        let table = engine_read(found.endpoint, statement, row_limit(found.agents, asked))?
         table_text(table, found.agents.masked)
     })
+}
+
+const generated_nothing: str = "The SELECT that sets the statement returned NULL or no row, so nothing ran."
+
+fn read_refused(error: mssql.ReadError) -> ToolError {
+    match error {
+        Refused(reason) => ToolError.Refused(reason)
+    }
+}
+
+/// The statement a query asks to run. On SQL Server, `EXEC sp_executesql` is expanded here rather than run as dynamic SQL: the SELECT that sets its variable is read as a checked query, and the text it returns is checked as any other query before it runs. None when that SELECT gives no statement.
+fn expanded(found: Reached, sql_text: str) -> str? ! ToolError {
+    let target = match found.endpoint {
+        SqlServer(target) => target
+        Postgres(_, _) => return sql_text
+    }
+    let dynamic = mssql.dynamic_of(sql_text) catch read_refused
+    let asked = dynamic ?? return sql_text
+    let statement = match asked {
+        Statement(given) => given
+        Generated(query) => {
+            let made = mssql.read(target, query, 1, core.new_cancel()) catch mssql_refused
+            if made.rows.len == 0 || made.rows[0].len == 0 {
+                return none
+            }
+            made.rows[0][0].value ?? return none
+        }
+    }
+    unmasked(found.agents, statement)?
+    statement
 }
 
 fn rows_allowed(found: Reached) ! ToolError {

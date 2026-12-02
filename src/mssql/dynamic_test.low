@@ -1,0 +1,42 @@
+import std/testing
+
+fn dynamic_text(sql: str) -> str {
+    let found = dynamic_of(sql) catch {
+        Refused(reason) => return "refused: {reason}"
+    }
+    match found {
+        some(asked) => match asked {
+            Statement(statement) => "statement: {statement}"
+            Generated(query) => "generated: {query}"
+        }
+        none => "plain"
+    }
+}
+
+fn test_a_batch_without_sp_executesql_is_left_alone(t: *testing.T) {
+    t.equal(dynamic_text("SELECT 1"), "plain")
+    t.equal(dynamic_text("SELECT 'sp_executesql' AS name"), "plain")
+    t.equal(dynamic_text("SELECT 1 -- sp_executesql"), "plain")
+}
+
+fn test_a_statement_in_a_string_is_read_with_its_quotes_undoubled(t: *testing.T) {
+    t.equal(dynamic_text("EXEC sp_executesql N'SELECT ''a'' AS x'"), "statement: SELECT 'a' AS x")
+    t.equal(dynamic_text("execute [sys].[sp_executesql] 'SELECT 1';"), "statement: SELECT 1")
+    t.equal(dynamic_text("EXEC sys.sp_executesql N'SELECT 2'"), "statement: SELECT 2")
+}
+
+fn test_a_variable_set_from_one_select_is_generated_by_that_select(t: *testing.T) {
+    let batch = "DECLARE @sql NVARCHAR(MAX) = (\n    SELECT STRING_AGG(CAST(CONCAT('SELECT ', QUOTENAME(c.name)) AS NVARCHAR(MAX)), ' UNION ALL ')\n    FROM sys.columns c /* ( */\n);\nEXEC [sys].[sp_executesql] @sql;"
+    t.equal(dynamic_text(batch), "generated: SELECT STRING_AGG(CAST(CONCAT('SELECT ', QUOTENAME(c.name)) AS NVARCHAR(MAX)), ' UNION ALL ')\n    FROM sys.columns c /* ( */")
+    t.equal(dynamic_text("DECLARE @s nvarchar(100) = N'SELECT 3' EXEC sp_executesql @s"), "statement: SELECT 3")
+}
+
+fn test_any_other_shape_is_refused_with_the_shapes_that_are_expanded(t: *testing.T) {
+    let refused = "refused: {dynamic_shape}"
+    t.equal(dynamic_text("EXEC sp_executesql N'SELECT @a', N'@a int', @a = 1"), refused)
+    t.equal(dynamic_text("DECLARE @sql nvarchar(max) = (SELECT 'SELECT 1'); EXEC sp_executesql @other"), refused)
+    t.equal(dynamic_text("DECLARE @sql nvarchar(max) = (SELECT 'SELECT 1'); SET @sql += ' UNION ALL SELECT 2'; EXEC sp_executesql @sql"), refused)
+    t.equal(dynamic_text("DECLARE @sql nvarchar(max) = 'SELECT 1'; EXEC sp_executesql @sql; DELETE FROM dbo.Orders"), refused)
+    t.equal(dynamic_text("EXEC sp_executesql @sql"), refused)
+    t.equal(dynamic_text("SELECT 1; EXEC sp_executesql N'SELECT 1'"), refused)
+}

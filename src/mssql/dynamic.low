@@ -1,0 +1,307 @@
+import std/text
+import std/unicode
+
+const dynamic_shape: str = "EXEC sp_executesql runs only a statement in a string, such as EXEC sp_executesql N'SELECT 1', or one in a variable set from one SELECT, such as DECLARE @sql nvarchar(max) = (SELECT ...); EXEC sp_executesql @sql. It takes no parameters."
+
+/// What a batch that runs `sp_executesql` asks for: the statement in its string, or the single SELECT that sets its variable, which reads the statement to run.
+pub enum Dynamic {
+    Statement(text: str)
+    Generated(query: str)
+}
+
+enum BatchPiece {
+    Word(text: str)
+    Variable(name: str)
+    Quoted(value: str)
+    Open(at: i64)
+    Close(at: i64)
+    Dot
+    Equals
+    End
+    Other
+}
+
+struct Scanner {
+    sql: str
+    at: i64
+}
+
+fn scanner_peek(scanner: *Scanner) -> u32? {
+    let rune = unicode.decode_rune(scanner.sql, scanner.at)
+    if rune.size == 0 {
+        return none
+    }
+    rune.code
+}
+
+fn scanner_next(scanner: *Scanner) -> u32? {
+    let rune = unicode.decode_rune(scanner.sql, scanner.at)
+    if rune.size == 0 {
+        return none
+    }
+    scanner.at += rune.size
+    rune.code
+}
+
+fn scanned_string(scanner: *Scanner) -> str ! ReadError {
+    var value: u8[] = []
+    for {
+        let code = scanner.scanner_next() ?? fail ReadError.Refused("the query has a string that never closes")
+        if code == '\'' {
+            if scanner.scanner_peek() != '\'' {
+                return str(value)
+            }
+            let _ = scanner.scanner_next()
+        }
+        text.append_char(mut value, code)
+    }
+}
+
+fn scanned_word(scanner: *Scanner, first: u32) -> str {
+    var word: u8[] = []
+    text.append_char(mut word, first)
+    for {
+        let code = scanner.scanner_peek() ?? break
+        if !(unicode.is_alphanumeric(code) || code == '_' || code == '@' || code == '#' || code == '$') {
+            break
+        }
+        text.append_char(mut word, code)
+        let _ = scanner.scanner_next()
+    }
+    str(word)
+}
+
+fn scanned_bracket(scanner: *Scanner) -> str ! ReadError {
+    var name: u8[] = []
+    for {
+        let code = scanner.scanner_next() ?? fail ReadError.Refused("the query has a quoted name that never closes")
+        if code == ']' {
+            if scanner.scanner_peek() != ']' {
+                return str(name)
+            }
+            let _ = scanner.scanner_next()
+        }
+        text.append_char(mut name, code)
+    }
+}
+
+fn scanner_skip_line(scanner: *Scanner) {
+    for {
+        let code = scanner.scanner_next() ?? return
+        if code == '\n' {
+            return
+        }
+    }
+}
+
+fn scanner_skip_comment(scanner: *Scanner) ! ReadError {
+    let _ = scanner.scanner_next()
+    var depth = 1
+    var previous: u32 = ' '
+    for depth > 0 {
+        let code = scanner.scanner_next() ?? fail ReadError.Refused("the query has a comment that never closes")
+        if previous == '/' && code == '*' {
+            depth += 1
+            previous = ' '
+        } else if previous == '*' && code == '/' {
+            depth -= 1
+            previous = ' '
+        } else {
+            previous = code
+        }
+    }
+}
+
+fn piece_of(scanner: *Scanner, code: u32, at: i64) -> BatchPiece? ! ReadError {
+    if code == '-' && scanner.scanner_peek() == '-' {
+        scanner.scanner_skip_line()
+        return none
+    }
+    if code == '/' && scanner.scanner_peek() == '*' {
+        scanner.scanner_skip_comment()?
+        return none
+    }
+    if unicode.is_space(code) {
+        return none
+    }
+    if (code == 'N' || code == 'n') && scanner.scanner_peek() == '\'' {
+        let _ = scanner.scanner_next()
+        return BatchPiece.Quoted(scanner.scanned_string()?)
+    }
+    match code {
+        '\'' => BatchPiece.Quoted(scanner.scanned_string()?)
+        '[' => BatchPiece.Word(unicode.upper(scanner.scanned_bracket()?))
+        '(' => BatchPiece.Open(at)
+        ')' => BatchPiece.Close(at)
+        '.' => BatchPiece.Dot
+        '=' => BatchPiece.Equals
+        ';' => BatchPiece.End
+        _ => {
+            if code == '@' {
+                return BatchPiece.Variable(unicode.upper(scanner.scanned_word(code)))
+            }
+            if unicode.is_letter(code) || code == '_' || code == '#' {
+                return BatchPiece.Word(unicode.upper(scanner.scanned_word(code)))
+            }
+            BatchPiece.Other
+        }
+    }
+}
+
+fn pieces_of(sql: str) -> BatchPiece[] ! ReadError {
+    let scanner = new(Scanner { sql, at: 0 })
+    var found: BatchPiece[] = []
+    for {
+        let at = scanner.at
+        let code = scanner.scanner_next() ?? break
+        let piece = scanner.piece_of(code, at)?
+        match piece {
+            some(kept) => found.push(kept)
+            none => {}
+        }
+    }
+    found
+}
+
+fn is_word(piece: BatchPiece, word: str) -> bool {
+    match piece {
+        Word(found) => found == word
+        _ => false
+    }
+}
+
+fn is_dot(piece: BatchPiece) -> bool {
+    match piece {
+        Dot => true
+        _ => false
+    }
+}
+
+fn is_equals(piece: BatchPiece) -> bool {
+    match piece {
+        Equals => true
+        _ => false
+    }
+}
+
+/// Reads what a batch asks `sp_executesql` to run, or none when it does not name `sp_executesql`. Anything beyond the shapes Datum expands is refused.
+pub fn dynamic_of(sql: str) -> Dynamic? ! ReadError {
+    let pieces = pieces_of(sql)?
+    var named = false
+    for piece in pieces {
+        if is_word(piece, "SP_EXECUTESQL") {
+            named = true
+        }
+    }
+    if !named {
+        return none
+    }
+    var kept: BatchPiece[] = []
+    for piece in pieces {
+        match piece {
+            End => {}
+            _ => kept.push(piece)
+        }
+    }
+    some(dynamic_parsed(sql, kept)?)
+}
+
+fn dynamic_parsed(sql: str, pieces: BatchPiece[]) -> Dynamic ! ReadError {
+    if pieces.len > 0 && is_word(pieces[0], "DECLARE") {
+        return declared(sql, pieces)?
+    }
+    let argument = executed(pieces, 0)?
+    match argument {
+        Quoted(value) => Dynamic.Statement(value)
+        _ => fail ReadError.Refused(dynamic_shape)
+    }
+}
+
+fn executed(pieces: BatchPiece[], start: i64) -> BatchPiece ! ReadError {
+    var at = start
+    if at >= pieces.len || !(is_word(pieces[at], "EXEC") || is_word(pieces[at], "EXECUTE")) {
+        fail ReadError.Refused(dynamic_shape)
+    }
+    at += 1
+    if at + 1 < pieces.len && is_word(pieces[at], "SYS") && is_dot(pieces[at + 1]) {
+        at += 2
+    }
+    if at >= pieces.len || !is_word(pieces[at], "SP_EXECUTESQL") {
+        fail ReadError.Refused(dynamic_shape)
+    }
+    if at + 2 != pieces.len {
+        fail ReadError.Refused(dynamic_shape)
+    }
+    pieces[at + 1]
+}
+
+fn closing_of(pieces: BatchPiece[], open: i64) -> i64? {
+    var depth = 0
+    for index in open..pieces.len {
+        match pieces[index] {
+            Open(_) => {
+                depth += 1
+            }
+            Close(_) => {
+                depth -= 1
+                if depth == 0 {
+                    return index
+                }
+            }
+            _ => {}
+        }
+    }
+    none
+}
+
+fn declared(sql: str, pieces: BatchPiece[]) -> Dynamic ! ReadError {
+    if pieces.len < 2 {
+        fail ReadError.Refused(dynamic_shape)
+    }
+    let variable = match pieces[1] {
+        Variable(name) => name
+        _ => fail ReadError.Refused(dynamic_shape)
+    }
+    var at = 2
+    var depth = 0
+    for at < pieces.len && !(depth == 0 && is_equals(pieces[at])) {
+        match pieces[at] {
+            Open(_) => {
+                depth += 1
+            }
+            Close(_) => {
+                depth -= 1
+            }
+            _ => {}
+        }
+        at += 1
+    }
+    if at + 1 >= pieces.len {
+        fail ReadError.Refused(dynamic_shape)
+    }
+    let value = pieces[at + 1]
+    var next = at + 2
+    let made = match value {
+        Quoted(statement) => Dynamic.Statement(statement)
+        Open(start) => {
+            let close = closing_of(pieces, at + 1) ?? fail ReadError.Refused(dynamic_shape)
+            let finish = match pieces[close] {
+                Close(position) => position
+                _ => fail ReadError.Refused(dynamic_shape)
+            }
+            next = close + 1
+            Dynamic.Generated(text.trim(sql[start + 1..finish]))
+        }
+        _ => fail ReadError.Refused(dynamic_shape)
+    }
+    let argument = executed(pieces, next)?
+    match argument {
+        Variable(name) => {
+            if name != variable {
+                fail ReadError.Refused(dynamic_shape)
+            }
+        }
+        _ => fail ReadError.Refused(dynamic_shape)
+    }
+    made
+}
