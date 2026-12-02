@@ -310,6 +310,25 @@ pub fn data_target_rows_query(table: core.DataTable, after: str[]?, limit: i64) 
     data_ordered(table, table.target, after, limit)
 }
 
+fn data_beyond(table: core.DataTable, key: str[], alias: str, strict: str, last: str) -> str {
+    let literals = data_key_literals(table, key)
+    var alternatives: str[] = []
+    for at in 0..table.keys.len {
+        var parts: str[] = []
+        for before in 0..at {
+            parts.push("{alias}{table.columns[table.keys[before]]} = {literals[before]}")
+        }
+        let operator = if at == table.keys.len - 1 { last } else { strict }
+        parts.push("{alias}{table.columns[table.keys[at]]} {operator} {literals[at]}")
+        alternatives.push("({text.join(parts, " AND ")})")
+    }
+    "{alias}{table.columns[table.keys[0]]} {strict}= {literals[0]} AND ({text.join(alternatives, " OR ")})"
+}
+
+fn data_within(table: core.DataTable, keys: str[][], alias: str) -> str {
+    "{data_beyond(table, keys[0], alias, ">", ">=")} AND {data_beyond(table, keys[keys.len - 1], alias, "<", "<=")}"
+}
+
 fn data_probe(table: core.DataTable, keys: str[][], relation: str, selected: str, join: str) -> str {
     var tuples: str[] = []
     for place, key in keys {
@@ -325,7 +344,7 @@ fn data_probe(table: core.DataTable, keys: str[][], relation: str, selected: str
         names.push("k{at}")
         joins.push("t.{table.columns[place]} = p.k{at}")
     }
-    "SELECT {selected} FROM (VALUES {text.join(tuples, ", ")}) AS p({text.join(names, ", ")}) {join} {relation} AS t ON {text.join(joins, " AND ")}"
+    "SELECT {selected} FROM (VALUES {text.join(tuples, ", ")}) AS p({text.join(names, ", ")}) {join} {relation} AS t ON {text.join(joins, " AND ")} AND {data_within(table, keys, "t.")}"
 }
 
 /// The target's rows of `table` whose keys are among `keys`, each after the place of its key in `keys`.
@@ -341,21 +360,14 @@ pub fn data_missing_query(table: core.DataTable, keys: str[][]) -> str {
 }
 
 /// The rows a data compare reads at a time from each side.
-pub const data_page_rows: i64 = 500
+pub const data_page_rows: i64 = 5000
 
 /// How a data compare reaches its two sides: each runs a query on its server and answers its first result set, or none when the server failed, and `found` hears each page's changed rows with the counts so far.
 pub struct DataSides {
     pub source: fn(str) -> core.Table?
     pub target: fn(str) -> core.Table?
     pub found: fn(core.DataCounts, core.DataChange[])
-}
-
-fn data_keys_of(table: core.DataTable, rows: core.Cell[][]) -> str[][] {
-    var keys: str[][] = []
-    for row in rows {
-        keys.push(core.data_key_of(table, row))
-    }
-    keys
+    pub rows: i64 = data_page_rows
 }
 
 fn data_matched_rows(table: core.Table) -> [i64: core.Cell[]] {
@@ -374,60 +386,399 @@ fn data_matched_rows(table: core.Table) -> [i64: core.Cell[]] {
     matched
 }
 
-fn data_places(table: core.Table) -> i64[] {
+fn data_key_text(key: str[]) -> str {
+    var parts: str[] = []
+    for value in key {
+        parts.push("{value.len}:{value}")
+    }
+    text.join(parts, "")
+}
+
+fn data_row_key(table: core.DataTable, row: core.Cell[]) -> str {
+    data_key_text(core.data_key_of(table, row))
+}
+
+/// The most characters `data_shown` reads from a column of `data_type`, or none when it has no bound or the two sides' types differ.
+fn data_shown_width(data_type: str) -> i64? {
+    let base = data_base_type(data_type)
+    let declared = text.parse_int(text.cut(text.cut(data_type, "(").after, ")").before) or -1
+    if base == "char" || base == "varchar" || base == "nchar" || base == "nvarchar" {
+        return if declared < 0 { none } else { some(declared) }
+    }
+    if base == "binary" || base == "varbinary" {
+        return if declared < 0 { none } else { some(declared * 2 + 2) }
+    }
+    match base {
+        "bigint" => some(40)
+        "int" => some(40)
+        "smallint" => some(40)
+        "tinyint" => some(40)
+        "bit" => some(40)
+        "decimal" => some(40)
+        "numeric" => some(40)
+        "money" => some(40)
+        "smallmoney" => some(40)
+        "float" => some(40)
+        "real" => some(40)
+        "uniqueidentifier" => some(40)
+        _ => if data_dated(base) { some(40) } else { none }
+    }
+}
+
+/// The width each column's text takes in a row's hash: its own bound while a row's whole text stays a value SQL Server handles in place, since a `max` value costs the server far more to build and hash.
+fn data_hashed_widths(table: core.DataTable) -> str[] {
+    var widths: str[] = []
+    var total = 0
+    for data_type in table.types {
+        let width = data_shown_width(data_type) ?? return data_hashed_unbounded(table)
+        total += width + 6
+        widths.push("{width}")
+    }
+    if total > 4000 {
+        return data_hashed_unbounded(table)
+    }
+    widths
+}
+
+fn data_hashed_unbounded(table: core.DataTable) -> str[] {
+    var widths: str[] = []
+    for _ in table.types {
+        widths.push("max")
+    }
+    widths
+}
+
+/// Every column of a row of `table` as one hash, from the same text `data_shown` reads, each value led by its length so no two rows of different values hash the same text.
+fn data_hashed(table: core.DataTable, alias: str) -> str {
+    let widths = data_hashed_widths(table)
+    var parts: str[] = []
+    for at, column in table.columns {
+        let value = "CONVERT(nvarchar({widths[at]}), {data_shown("{alias}{column}", table.types[at])})"
+        parts.push("ISNULL(CONVERT(nvarchar(20), DATALENGTH({value})) + N':' + {value}, N'-')")
+    }
+    "HASHBYTES('MD5', CONCAT({text.join(parts, ", ")}, N''))"
+}
+
+/// `table` cut to its key, whose rows a compare reads with each row's hash after the key.
+fn data_keyed(table: core.DataTable) -> core.DataTable {
+    var keyed = core.DataTable { name: table.name, source: table.source, target: table.target }
+    for at in table.keys {
+        keyed.keys.push(keyed.columns.len)
+        keyed.columns.push(table.columns[at])
+        keyed.types.push(table.types[at])
+        keyed.collations.push(if at < table.collations.len { table.collations[at] } else { "" })
+    }
+    keyed
+}
+
+/// How a compare reads one table: its rows in full, and cut to the key and each row's hash.
+struct DataShape {
+    table: core.DataTable
+    keyed: core.DataTable
+}
+
+fn data_shape_hashed(shape: DataShape, alias: str) -> str {
+    "{data_shown_columns(shape.keyed, alias)}, {data_hashed(shape.table, alias)}"
+}
+
+fn data_bounds(table: core.DataTable, after: str[]?, upto: str[]?, alias: str) -> str[] {
+    var bounds: str[] = []
+    match after {
+        some(key) => bounds.push(data_beyond(table, key, alias, ">", ">"))
+        none => {}
+    }
+    match upto {
+        some(key) => bounds.push(data_beyond(table, key, alias, "<", "<="))
+        none => {}
+    }
+    bounds
+}
+
+/// The next `limit` keys and row hashes of `relation` in key order, after the key `after` and up to the key `upto`, each when one is given.
+fn data_hashes_query(shape: DataShape, relation: str, after: str[]?, upto: str[]?, limit: i64) -> str {
+    let bounds = data_bounds(shape.keyed, after, upto, "")
+    let filter = if bounds.len == 0 { "" } else { " WHERE {text.join(bounds, " AND ")}" }
+    "SELECT TOP ({limit}) {data_shape_hashed(shape, "")} FROM {relation}{filter} ORDER BY {data_key_order(shape.keyed)}"
+}
+
+/// The rows of `relation` whose keys are among `keys`, all between the keys `after` and `upto`, each after its key's place in `keys` and selected as `selected` reads them.
+fn data_fetch_query(table: core.DataTable, relation: str, keys: str[][], after: str[]?, upto: str[]?, selected: str) -> str {
+    var tuples: str[] = []
+    for place, key in keys {
+        var values = ["{place}"]
+        for literal_value in data_key_literals(table, key) {
+            values.push(literal_value)
+        }
+        tuples.push("({text.join(values, ", ")})")
+    }
+    var names = ["ord"]
+    var joins: str[] = []
+    for at, place in table.keys {
+        names.push("k{at}")
+        joins.push("t.{table.columns[place]} = p.k{at}")
+    }
+    for bound in data_bounds(table, after, upto, "t.") {
+        joins.push(bound)
+    }
+    "SELECT p.ord, {selected} FROM (VALUES {text.join(tuples, ", ")}) AS p({text.join(names, ", ")}) JOIN {relation} AS t ON {text.join(joins, " AND ")} ORDER BY p.ord"
+}
+
+/// Each source row's place in its page paired with the target row of the same key, and the target rows paired with none.
+struct DataPairing {
+    matched: [i64: core.Cell[]]
+    unmatched: core.Cell[][]
+}
+
+fn data_paired_exactly(table: core.DataTable, source: core.Cell[][], target: core.Cell[][]) -> DataPairing {
+    let places: [str: i64] = [:]
+    for at, row in source {
+        places[data_row_key(table, row)] = at
+    }
+    let matched: [i64: core.Cell[]] = [:]
+    var unmatched: core.Cell[][] = []
+    for row in target {
+        match places[data_row_key(table, row)] {
+            some(at) => {
+                matched[at] = row
+            }
+            none => unmatched.push(row)
+        }
+    }
+    DataPairing { matched, unmatched }
+}
+
+/// Pairs the keyed rows of a key range, the same text being the same key; a source key and a target key whose texts differ yet which the collation may hold equal go to the target to pair.
+fn data_paired(shape: DataShape, sides: DataSides, source: core.Cell[][], target: core.Cell[][], after: str[]?, upto: str[]?) -> DataPairing? {
+    let exact = data_paired_exactly(shape.keyed, source, target)
+    if exact.unmatched.len == 0 || exact.matched.len == source.len {
+        return some(exact)
+    }
+    var keys: str[][] = []
     var places: i64[] = []
-    for row in table.rows {
-        if row.len > 0 {
-            places.push(text.parse_int(row[0].value ?? "") or continue)
+    for at, row in source {
+        if exact.matched[at] == none {
+            keys.push(core.data_key_of(shape.keyed, row))
+            places.push(at)
         }
     }
-    places
+    let probed = sides.target(data_fetch_query(shape.keyed, shape.table.target, keys, after, upto, data_shape_hashed(shape, "t."))) ?? return none
+    let paired: [str: bool] = [:]
+    for place, cells in data_matched_rows(probed) {
+        exact.matched[places[place]] = cells
+        paired[data_row_key(shape.keyed, cells)] = true
+    }
+    var unmatched: core.Cell[][] = []
+    for row in exact.unmatched {
+        if paired[data_row_key(shape.keyed, row)] == none {
+            unmatched.push(row)
+        }
+    }
+    some(DataPairing { matched: exact.matched, unmatched })
 }
 
-fn data_source_pass(table: core.DataTable, sides: DataSides, counts: core.DataCounts) -> core.DataCounts? {
-    var counted = counts
-    var after: str[]? = none
+fn data_hash_of(shape: DataShape, row: core.Cell[]) -> str? {
+    row[shape.keyed.columns.len].value
+}
+
+/// A key range whose source rows changed or may have: the keys of those rows in key order, with the target's full row for each the target holds, which the source's full rows are read against once the source has been read through.
+struct DataPending {
+    after: str[]?
+    upto: str[]?
+    keys: str[][] = []
+    matched: [i64: core.Cell[]]
+}
+
+/// What one key range found: the rows only the target holds, in full, the source rows whose hashes matched the target's, and the source rows still to compare in full.
+struct DataRange {
+    only: core.DataChange[] = []
+    identical: i64 = 0
+    pending: DataPending
+}
+
+fn data_range(shape: DataShape, sides: DataSides, page: core.Cell[][], after: str[]?, upto: str[]?) -> DataRange? {
+    let targets = data_hashes_within(shape, sides.target, shape.table.target, sides.rows, after, upto) ?? return none
+    let pairing = data_paired(shape, sides, page, targets, after, upto) ?? return none
+    var range = DataRange { pending: DataPending { after, upto, matched: [:] } }
+    var wanted: str[][] = []
+    var places: i64[] = []
+    for row in pairing.unmatched {
+        wanted.push(core.data_key_of(shape.keyed, row))
+        places.push(-1)
+    }
+    for at, row in page {
+        match pairing.matched[at] {
+            some(other) => {
+                if data_hash_of(shape, row) == data_hash_of(shape, other) {
+                    range.identical += 1
+                    continue
+                }
+                wanted.push(core.data_key_of(shape.keyed, other))
+                places.push(range.pending.keys.len)
+            }
+            none => {}
+        }
+        range.pending.keys.push(core.data_key_of(shape.keyed, row))
+    }
+    if wanted.len == 0 {
+        return some(range)
+    }
+    let fetched = sides.target(data_fetch_query(shape.keyed, shape.table.target, wanted, after, upto, data_shown_columns(shape.table, "t."))) ?? return none
+    for place, cells in data_matched_rows(fetched) {
+        if places[place] < 0 {
+            range.only.push(core.DataChange { status: core.DiffStatus.TargetOnly, target: cells })
+        } else {
+            range.pending.matched[places[place]] = cells
+        }
+    }
+    some(range)
+}
+
+/// `counts` with a pending key range's source rows read in full and compared with the target's.
+fn data_settled(shape: DataShape, sides: DataSides, pending: DataPending, counts: core.DataCounts) -> core.DataCounts? {
+    let fetched = sides.source(data_fetch_query(shape.keyed, shape.table.source, pending.keys, pending.after, pending.upto, data_shown_columns(shape.table, "t."))) ?? return none
+    let rows = data_matched_rows(fetched)
+    var source: core.Cell[][] = []
+    let matched: [i64: core.Cell[]] = [:]
+    for at in 0..pending.keys.len {
+        let row = rows[at] ?? continue
+        match pending.matched[at] {
+            some(other) => {
+                matched[source.len] = other
+            }
+            none => {}
+        }
+        source.push(row)
+    }
+    let changes = core.data_page_changes(source, matched)
+    let settled = core.data_page_counted(counts, source.len, changes)
+    sides.found(settled, changes)
+    some(settled)
+}
+
+/// Every `rows`-th key of `relation` in key order, which split its rows into ranges of `rows` rows.
+fn data_splits_query(shape: DataShape, relation: str, rows: i64) -> str {
+    let order = data_key_order(shape.keyed)
+    "SELECT {data_shown_columns(shape.keyed, "")} FROM (SELECT {order}, ROW_NUMBER() OVER (ORDER BY {order}) AS place FROM {relation}) AS s WHERE place % {rows} = 0 ORDER BY place"
+}
+
+/// How many rows a key range holds and two sums of their hashes, which two sides share only when the range's rows are the same.
+fn data_digest_columns() -> str {
+    "COUNT_BIG(*), SUM(CAST(CAST(SUBSTRING(x.h, 1, 7) AS bigint) AS decimal(38, 0))), SUM(CAST(CAST(SUBSTRING(x.h, 8, 7) AS bigint) AS decimal(38, 0)))"
+}
+
+fn data_min(left: i64, right: i64) -> i64 {
+    if left < right { left } else { right }
+}
+
+/// Which of the key ranges `first` to `last` a row's key falls in, found by halving them, so one scan of the table places every row.
+fn data_place(shape: DataShape, splits: str[][], first: i64, last: i64) -> str {
+    if first == last {
+        return "{first}"
+    }
+    let middle = (first + last) / 2
+    "CASE WHEN {data_beyond(shape.keyed, splits[middle], "t.", "<", "<=")} THEN {data_place(shape, splits, first, middle)} ELSE {data_place(shape, splits, middle + 1, last)} END"
+}
+
+/// The key ranges `first` to `last` of `relation`, the range at `at` holding the keys after split `at - 1` and up to split `at`, each range's place followed by its digest.
+fn data_digests_query(shape: DataShape, relation: str, splits: str[][], first: i64, last: i64) -> str {
+    let after: str[]? = if first == 0 { none } else { some(splits[first - 1]) }
+    let upto: str[]? = if last == splits.len { none } else { some(splits[last]) }
+    let bounds = data_bounds(shape.keyed, after, upto, "t.")
+    let filter = if bounds.len == 0 { "" } else { " WHERE {text.join(bounds, " AND ")}" }
+    "SELECT x.place, {data_digest_columns()} FROM {relation} AS t CROSS APPLY (SELECT {data_hashed(shape.table, "t.")} AS h, {data_place(shape, splits, first, last)} AS place) AS x{filter} GROUP BY x.place"
+}
+
+/// The most key ranges one statement digests: halving them nests a `CASE` a level deeper each time, and SQL Server nests at most ten.
+const data_digests_per_statement: i64 = 256
+
+/// A key range's digest: how many rows it holds, and the digest as text two sides compare.
+struct DataDigest {
+    rows: i64 = 0
+    text: str = "0::"
+}
+
+/// Each key range's digest on one side, or that side's failure to read them.
+struct DataDigests {
+    held: [i64: DataDigest]
+    failed: bool = false
+}
+
+fn data_digests(shape: DataShape, read: fn(str) -> core.Table?, relation: str, splits: str[][]) -> DataDigests {
+    let held: [i64: DataDigest] = [:]
+    var first = 0
+    for first <= splits.len {
+        let last = data_min(first + data_digests_per_statement - 1, splits.len)
+        let table = read(data_digests_query(shape, relation, splits, first, last)) ?? return DataDigests { held, failed: true }
+        for row in table.rows {
+            let place = text.parse_int(row[0].value ?? "") or -1
+            let rows = text.parse_int(row[1].value ?? "") or 0
+            held[place] = DataDigest { rows, text: "{rows}:{row[2].value ?? ""}:{row[3].value ?? ""}" }
+        }
+        first = last + 1
+    }
+    DataDigests { held }
+}
+
+fn data_digests_sent(shape: DataShape, sides: DataSides, splits: str[][], digests: chan[DataDigests]) {
+    digests <- data_digests(shape, sides.source, shape.table.source, splits)
+}
+
+/// The keys and row hashes of `relation` after the key `after` and up to the key `upto`, read `rows` at a time.
+fn data_hashes_within(shape: DataShape, read: fn(str) -> core.Table?, relation: str, rows: i64, after: str[]?, upto: str[]?) -> core.Cell[][]? {
+    var held: core.Cell[][] = []
+    var from = after
     for true {
-        let page = sides.source(data_rows_query(table, after, data_page_rows)) ?? return none
-        if page.rows.len == 0 {
-            return some(counted)
+        let limit = rows * 2
+        let page = read(data_hashes_query(shape, relation, from, upto, limit)) ?? return none
+        for row in page.rows {
+            held.push(row)
         }
-        let keys = data_keys_of(table, page.rows)
-        let matched = sides.target(data_matched_query(table, keys)) ?? return none
-        let changes = core.data_page_changes(page.rows, data_matched_rows(matched))
-        counted = core.data_page_counted(counted, page.rows.len, changes)
-        sides.found(counted, changes)
-        if page.rows.len < data_page_rows {
-            return some(counted)
+        if page.rows.len < limit {
+            return some(held)
         }
-        after = some(keys[keys.len - 1])
+        from = some(core.data_key_of(shape.keyed, page.rows[page.rows.len - 1]))
     }
-    some(counted)
+    some(held)
 }
 
-fn data_target_pass(table: core.DataTable, sides: DataSides, counts: core.DataCounts) -> core.DataCounts? {
-    var counted = counts
-    var after: str[]? = none
-    for true {
-        let page = sides.target(data_target_rows_query(table, after, data_page_rows)) ?? return none
-        if page.rows.len == 0 {
-            return some(counted)
-        }
-        let keys = data_keys_of(table, page.rows)
-        let missing = sides.source(data_missing_query(table, keys)) ?? return none
-        let changes = core.data_target_only(page.rows, data_places(missing))
-        counted = core.data_keys_counted(counted, changes.len)
-        sides.found(counted, changes)
-        if page.rows.len < data_page_rows {
-            return some(counted)
-        }
-        after = some(keys[keys.len - 1])
-    }
-    some(counted)
-}
-
-/// Compares the rows of `table` on its two sides, a page at a time, and answers how they compared, or none when a side failed.
+/// Compares the rows of `table` on its two sides a key range at a time: both sides digest every range of the source's keys at once, a range whose digests agree counts as identical, and only the ranges whose digests differ read each row's hash, then in full only the rows whose hashes differ or that one side lacks. Answers how they compared, or none when a side failed.
 pub fn data_compared(table: core.DataTable, sides: DataSides) -> core.DataCounts? {
-    let counts = data_source_pass(table, sides, core.DataCounts {}) ?? return none
-    data_target_pass(table, sides, counts)
+    let shape = DataShape { table, keyed: data_keyed(table) }
+    let split = sides.source(data_splits_query(shape, table.source, sides.rows)) ?? return none
+    var splits: str[][] = []
+    for row in split.rows {
+        splits.push(core.data_key_of(shape.keyed, row))
+    }
+    let sent = chan[DataDigests](1)
+    spawn data_digests_sent(shape, sides, splits, sent)
+    let target = data_digests(shape, sides.target, table.target, splits)
+    let source = <-sent ?? return none
+    if source.failed || target.failed {
+        return none
+    }
+    var counts = core.DataCounts {}
+    var pending: DataPending[] = []
+    for at in 0..splits.len + 1 {
+        let ours = source.held[at] ?? DataDigest {}
+        let theirs = target.held[at] ?? DataDigest {}
+        if ours.text == theirs.text {
+            counts.identical += ours.rows
+            continue
+        }
+        let after: str[]? = if at == 0 { none } else { some(splits[at - 1]) }
+        let upto: str[]? = if at == splits.len { none } else { some(splits[at]) }
+        let page = data_hashes_within(shape, sides.source, table.source, sides.rows, after, upto) ?? return none
+        let range = data_range(shape, sides, page, after, upto) ?? return none
+        counts.identical += range.identical
+        counts.target_only += range.only.len
+        if range.pending.keys.len > 0 {
+            pending.push(range.pending)
+        }
+        sides.found(counts, range.only)
+    }
+    sides.found(counts, [])
+    for range in pending {
+        counts = data_settled(shape, sides, range, counts) ?? return none
+    }
+    some(counts)
 }

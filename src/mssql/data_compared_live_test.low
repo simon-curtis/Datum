@@ -1,0 +1,57 @@
+import core
+import std/testing
+import std/time
+
+fn compared_sides(t: *testing.T, source: *Catalog, target: *Catalog, rows: i64) -> DataSides {
+    DataSides {
+        source: fn(sql_text: str) -> core.Table? { some(data_live_ran(t, source, sql_text)) }
+        target: fn(sql_text: str) -> core.Table? { some(data_live_ran(t, target, sql_text)) }
+        found: fn(counts: core.DataCounts, changes: core.DataChange[]) {}
+        rows
+    }
+}
+
+fn compared_reference(scripted: core.DataScripted[]) -> core.DataCounts {
+    core.DataCounts { different: data_live_counted(scripted, core.DiffStatus.Different), source_only: data_live_counted(scripted, core.DiffStatus.SourceOnly), target_only: data_live_counted(scripted, core.DiffStatus.TargetOnly) }
+}
+
+fn compared_agree(t: *testing.T, catalog: *Catalog, source: str, target: str) {
+    let reference = compared_reference(data_live_every(t, catalog, source, target))
+    let from = catalog_snapshot(catalog, source) or Snapshot { definitions: [] }
+    let to = catalog_snapshot(catalog, target) or Snapshot { definitions: [] }
+    let other = live_catalog(t)
+    defer catalog_close(other)
+    for rows in [1, 2, 3, 500] {
+        var counts = core.DataCounts {}
+        for table in data_tables(from, to, source, target) {
+            let found = data_compared(table, compared_sides(t, catalog, other, rows)) ?? core.DataCounts {}
+            counts.different += found.different
+            counts.source_only += found.source_only
+            counts.target_only += found.target_only
+        }
+        t.equal(counts.different, reference.different)
+        t.equal(counts.source_only, reference.source_only)
+        t.equal(counts.target_only, reference.target_only)
+    }
+}
+
+const compared_names: str = "CREATE TABLE dbo.Names (Code varchar(20) COLLATE Cyrillic_General_CI_AS NOT NULL, Part int NOT NULL, Note nvarchar(20) NULL, CONSTRAINT PK_Names PRIMARY KEY (Code, Part))"
+
+const compared_sparse: str = "CREATE TABLE dbo.Sparse (Id int NOT NULL PRIMARY KEY, Note nvarchar(20) NULL)"
+
+const compared_bare: str = "CREATE TABLE dbo.Bare (Id int NOT NULL PRIMARY KEY, Note nvarchar(20) NULL)"
+
+fn test_live_a_data_compare_that_reads_key_ranges_counts_what_the_servers_pairing_counts(t: *testing.T) {
+    let catalog = live_catalog(t)
+    let stamp = time.monotonic()
+    let source = "datum_ranges_source_{stamp}"
+    let target = "datum_ranges_target_{stamp}"
+    data_live_seeded(t, catalog, source, [data_live_kinds, data_live_kind(1, data_live_long), data_live_kind(2, data_live_long), data_live_kind(3, data_live_long), data_live_kind(4, data_live_long), data_live_kind(5, data_live_long), compared_names, "INSERT INTO dbo.Names VALUES (N'ключа', 1, N'x'), (N'ключа', 2, N'x'), ('b  ', 2, N'y'), (N'Б', 3, N'z'), (N'в', 1, N'same'), (N'д', 1, N'gone')", compared_sparse, compared_bare, "INSERT INTO dbo.Bare VALUES (1, N'a'), (2, NULL), (3, N'c')"])
+    data_live_seeded(t, catalog, target, [data_live_kinds, data_live_kind(1, data_live_long), data_live_kind(2, data_live_long), data_live_kind(3, data_live_long), data_live_kind(4, "N'changed'"), data_live_kind(6, data_live_long), compared_names, "INSERT INTO dbo.Names VALUES (N'КЛЮЧА', 1, N'x'), (N'ключа', 2, N'x'), ('b', 2, N'y'), (N'б', 3, N'z2'), (N'в', 1, N'same'), (N'г', 1, N'extra'), (N'а', 9, N'first')", compared_sparse, compared_bare, "INSERT INTO dbo.Sparse VALUES (1, N'a'), (2, N'b')"])
+
+    compared_agree(t, catalog, source, target)
+
+    let _ = data_live_ran(t, catalog, "DROP DATABASE [{source}]")
+    let _ = data_live_ran(t, catalog, "DROP DATABASE [{target}]")
+    catalog_close(catalog)
+}
