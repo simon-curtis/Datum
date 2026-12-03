@@ -26,5 +26,6 @@ Connection strings carry passwords: they travel only through the environment (`D
 ## Code
 - `win32` holds the Windows API declarations; any other call into a system library goes there too.
 - The look and every widget another app could use live in `std/ui/islands` in `simon-curtis/lowlang`, imported as `islands`: theme tokens and colour schemes, controls and cards, the backdrop, motion, menus, popovers, dialogs, tooltips, the title bar and the grid. A new widget goes there upstream before `datum` uses it.
+- Layouts: read `DESIGN.md` before building or changing a panel, tab or tool window, and check the result against each of its guidelines.
 - `emblem` holds Datum's own marks: the app and script icons in every scheme, the coil and the `.ico` packing.
 - A gap in `std/ui` or the compiler goes upstream to `simon-curtis/lowlang` as an issue with a minimal repro, after a duplicate check, naming nothing from this repository or its users.
