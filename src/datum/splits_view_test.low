@@ -1,0 +1,233 @@
+import app
+import islands = std/ui/islands
+import profiles
+import std/file
+import std/testing
+import std/ui
+import std/ui/geometry
+import std/ui/platform
+
+fn split_directory(t: *testing.T) -> str {
+    file.temp_dir("datum-split-") catch { e => t.unexpected(e, "") }
+}
+
+fn split_hosted(state: ui.Signal[Shell], directory: str) {
+    ui.update(state, fn(shell: Shell) -> Shell {
+        var next = shell
+        next.host.directory = directory
+        next
+    })
+}
+
+fn split_saved(t: *testing.T, directory: str, split: Split) -> u16 {
+    let appearance = app.load_appearance(directory) catch { e => t.unexpected(failure_message(e), app.Appearance {}) }
+    split_size(appearance.splits, split)
+}
+
+fn split_bounds(t: *testing.T, cx: ui.Context, id: str) -> geometry.Rect {
+    ui.bounds_of(cx, id) ?? t.unexpected("{id} is not drawn", geometry.Rect {})
+}
+
+/// The point a split's line is dragged to: `fraction` of the way across or down the split.
+fn split_target(t: *testing.T, cx: ui.Context, split: Split, fraction: f32) -> geometry.Point {
+    let area = split_bounds(t, cx, split_id(split))
+    let handle = split_bounds(t, cx, split_handle_id(split))
+    match split.axis {
+        Across => geometry.point(area.x + area.width * fraction, handle.y + handle.height / 2.0)
+        Down => geometry.point(handle.x + handle.width / 2.0, area.y + area.height * fraction)
+    }
+}
+
+/// Presses the handle of `split`, drags it to `to` and releases it there, drawing a frame between steps.
+fn split_dragged_to(t: *testing.T, cx: ui.Context, frame: fn(), split: Split, to: geometry.Point) {
+    frame()
+    let handle = split_bounds(t, cx, split_handle_id(split))
+    let from = geometry.point(handle.x + handle.width / 2.0, handle.y + handle.height / 2.0)
+    ui.dispatch(cx, platform.Event.PointerMoved(from.x, from.y))
+    ui.dispatch(cx, platform.Event.PointerDown(platform.ButtonEvent { button: platform.Button.Left, x: from.x, y: from.y }))
+    ui.dispatch(cx, platform.Event.PointerMoved(from.x + 5.0, from.y + 5.0))
+    frame()
+    ui.dispatch(cx, platform.Event.PointerMoved(to.x, to.y))
+    frame()
+    ui.dispatch(cx, platform.Event.PointerUp(platform.ButtonEvent { button: platform.Button.Left, x: to.x, y: to.y }))
+    frame()
+    frame()
+}
+
+fn test_dragging_the_line_above_the_graph_shares_the_panel_differently_and_saves_it(t: *testing.T) {
+    let directory = split_directory(t)
+    defer file.remove_all(directory) or {}
+    let fixture = scm_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = scm_rig(some(fixture.folder))
+    split_hosted(r.state, directory)
+    scm_settle(t, r)
+    let split = scm_graph_split()
+    let before = split_bounds(t, r.cx, "git-graph-toggle")
+    split_dragged_to(t, r.cx, fn() { scm_shot(r) }, split, split_target(t, r.cx, split, 0.3))
+    t.equal(split_size(ui.get(r.state).panes.splits, split), 30)
+    t.equal(split_saved(t, directory, split), 30)
+    t.is_true(split_bounds(t, r.cx, "git-graph-toggle").y < before.y - 40.0)
+}
+
+fn test_releasing_the_line_beside_the_pgagent_jobs_outside_it_keeps_and_saves_the_width(t: *testing.T) {
+    let directory = split_directory(t)
+    defer file.remove_all(directory) or {}
+    let g = pga_rig()
+    split_hosted(g.main.state, directory)
+    let split = pgagent_split()
+    let area = split_bounds(t, g.r.cx, split_id(split))
+    split_dragged_to(t, g.r.cx, fn() { shot(g.r) }, split, geometry.point(area.x + 500.0, area.y + area.height + 6.0))
+    t.equal(split_size(ui.get(g.r.state).panes.splits, split), 500)
+    t.equal(split_saved(t, directory, split), 500)
+    let handle = split_bounds(t, g.r.cx, split_handle_id(split))
+    same_number(t, handle.x + handle.width / 2.0, area.x + 500.0)
+}
+
+/// Drags the line before a T-SQL preview to `fraction` of its split and checks the preview's new width is held and saved.
+fn split_preview_dragged(t: *testing.T, r: Rig, directory: str, split: Split, preview: str) {
+    split_hosted(r.state, directory)
+    shot(r)
+    let area = split_bounds(t, r.cx, split_id(split))
+    split_dragged_to(t, r.cx, fn() { shot(r) }, split, split_target(t, r.cx, split, 0.5))
+    let wide = u16(floor(area.width * 0.5 + 0.5))
+    t.equal(split_size(ui.get(r.state).panes.splits, split), wide)
+    t.equal(split_saved(t, directory, split), wide)
+    same_number(t, split_bounds(t, r.cx, preview).width, f32(wide))
+}
+
+fn test_dragging_the_line_beside_the_backup_script_widens_it_and_saves_it(t: *testing.T) {
+    let directory = split_directory(t)
+    defer file.remove_all(directory) or {}
+    defer tree_sql_forgotten("mbk-split")
+    let g = mbk_rig_alone("mbk-split")
+    split_preview_dragged(t, g.r, directory, mssql_backup_split(), "mssql-backup-preview")
+    ui.close_window(mbk_window(g))
+}
+
+fn test_dragging_the_line_beside_the_restore_script_widens_it_and_saves_it(t: *testing.T) {
+    let directory = split_directory(t)
+    defer file.remove_all(directory) or {}
+    defer tree_sql_forgotten("mrp-split")
+    let g = mrp_rig_alone("mrp-split")
+    split_preview_dragged(t, g.r, directory, mssql_restore_split(), "mssql-restore-preview")
+    ui.close_window(mrp_window(g))
+}
+
+fn test_the_line_above_an_open_agent_job_shows_only_with_the_job_and_drags_and_saves_its_share(t: *testing.T) {
+    let directory = split_directory(t)
+    defer file.remove_all(directory) or {}
+    let g = ma_window()
+    split_hosted(g.r.state, directory)
+    let split = msagent_split()
+    t.is_none(ui.bounds_of(g.r.cx, split_handle_id(split)))
+    press(g.r, "msagent-new")
+    shot(g.r)
+    let area = split_bounds(t, g.r.cx, "msagent-area")
+    split_dragged_to(t, g.r.cx, fn() { shot(g.r) }, split, split_target(t, g.r.cx, split, 0.6))
+    t.equal(split_size(ui.get(g.r.state).panes.splits, split), 60)
+    t.equal(split_saved(t, directory, split), 60)
+    t.is_true(split_bounds(t, g.r.cx, "msagent-area").y > area.y + 60.0)
+}
+
+/// A Schema diff window showing `diff`, with the sizes saved to `directory`.
+fn split_diff_window(t: *testing.T, diff: SchemaDiff, directory: str) -> Rig {
+    let cx = ui.headless(islands.default_theme().canvas)
+    let held = ui.signal(cx, art_prepared(cx, with_face(shell_with(sample_list()), some(sample_face()))))
+    let _ = render(cx, held)
+    split_hosted(held, directory)
+    let pane = SchemaDiffPane {
+        title: "Schema diff · shop"
+        kind: profiles.Kind.Postgres
+        diff: ui.signal(cx, diff)
+        choices: ui.signal(cx, SchemaDiffChoices {})
+        menus: ui.signal(cx, schema_diff_no_menus())
+        sheet_menu: ui.signal(cx, schema_diff_no_menus())
+        ticket: ui.signal(cx, 0)
+    }
+    let key = schema_diff_key(diff.source)
+    let opening = islands.ToolWindow { title: pane.title, width: schema_diff_window_width, height: schema_diff_window_height }
+    let window = tool_opened(held, key, opening, schema_diff_view(held, pane)) ?? panic("the schema diff did not open")
+    let r = Rig { cx: ui.window_context(window), state: held, paint: tool_painter(held, key, schema_diff_view(held, pane)) }
+    split_diff_shot(r)
+    r
+}
+
+fn split_diff_shot(r: Rig) {
+    let size = geometry.size(f32(schema_diff_window_width), f32(schema_diff_window_height))
+    let _ = ui.frame(r.cx, r.paint, size, 1.0)
+    let _ = ui.frame(r.cx, r.paint, size, 1.0)
+}
+
+fn test_dragging_the_schema_diff_lines_shares_the_definitions_and_heightens_the_script_and_saves_both(t: *testing.T) {
+    let directory = split_directory(t)
+    defer file.remove_all(directory) or {}
+    let r = split_diff_window(t, shot_diff(), directory)
+    let frame = fn() { split_diff_shot(r) }
+    let sides = schema_diff_sides_split()
+    split_dragged_to(t, r.cx, frame, sides, split_target(t, r.cx, sides, 0.3))
+    t.equal(split_size(ui.get(r.state).panes.splits, sides), 30)
+    t.equal(split_saved(t, directory, sides), 30)
+    let script = schema_diff_script_split()
+    let area = split_bounds(t, r.cx, split_id(script))
+    split_dragged_to(t, r.cx, frame, script, geometry.point(area.x + 40.0, area.y + area.height - 260.0))
+    t.equal(split_size(ui.get(r.state).panes.splits, script), 260)
+    t.equal(split_saved(t, directory, script), 260)
+    t.equal(split_saved(t, directory, sides), 30)
+}
+
+fn test_dragging_the_line_above_the_changed_rows_shares_the_data_compare_and_saves_it(t: *testing.T) {
+    let directory = split_directory(t)
+    defer file.remove_all(directory) or {}
+    let r = split_diff_window(t, shot_data_diff(), directory)
+    let split = data_diff_rows_split()
+    split_dragged_to(t, r.cx, fn() { split_diff_shot(r) }, split, split_target(t, r.cx, split, 0.7))
+    t.equal(split_size(ui.get(r.state).panes.splits, split), 70)
+    t.equal(split_saved(t, directory, split), 70)
+}
+
+fn test_a_split_size_read_from_the_appearance_file_is_the_size_drawn(t: *testing.T) {
+    let g = pga_rig()
+    let split = pgagent_split()
+    ui.update(g.main.state, fn(shell: Shell) -> Shell { with_appearance(shell, app.Appearance { splits: [app.SplitSize { name: split.name, size: 450 }] }) })
+    shot(g.r)
+    shot(g.r)
+    let area = split_bounds(t, g.r.cx, split_id(split))
+    let handle = split_bounds(t, g.r.cx, split_handle_id(split))
+    same_number(t, handle.x + handle.width / 2.0, area.x + 450.0)
+}
+
+fn test_a_split_remembered_wider_than_its_window_leaves_the_other_pane_its_least(t: *testing.T) {
+    let g = pga_rig()
+    let split = pgagent_split()
+    ui.update(g.main.state, fn(shell: Shell) -> Shell { with_appearance(shell, app.Appearance { splits: [app.SplitSize { name: split.name, size: 5000 }] }) })
+    shot(g.r)
+    shot(g.r)
+    let area = split_bounds(t, g.r.cx, split_id(split))
+    let handle = split_bounds(t, g.r.cx, split_handle_id(split))
+    same_number(t, handle.x + handle.width / 2.0, area.x + area.width - split.least)
+}
+
+fn test_dragging_the_rebase_lines_widens_the_details_and_heightens_the_message_and_saves_both(t: *testing.T) {
+    let directory = split_directory(t)
+    defer file.remove_all(directory) or {}
+    let fixture = rebase_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let g = rebase_rig(t, fixture, "Add class")
+    split_hosted(g.w.state, directory)
+    rebase_click(t, g, "rebase-row-1")
+    let details = rebase_details_split()
+    let area = split_bounds(t, g.w.cx, split_id(details))
+    split_dragged_to(t, g.w.cx, fn() { shot(g.w) }, details, split_target(t, g.w.cx, details, 0.4))
+    let wide = u16(floor(area.width * 0.6 + 0.5))
+    t.equal(split_size(ui.get(g.w.state).panes.splits, details), wide)
+    t.equal(split_saved(t, directory, details), wide)
+    let message = rebase_message_split()
+    let files = split_bounds(t, g.w.cx, "rebase-files")
+    let column = split_bounds(t, g.w.cx, split_id(message))
+    split_dragged_to(t, g.w.cx, fn() { shot(g.w) }, message, geometry.point(column.x + 40.0, column.y + 250.0))
+    t.equal(split_size(ui.get(g.w.state).panes.splits, message), 250)
+    t.equal(split_saved(t, directory, message), 250)
+    t.equal(split_saved(t, directory, details), wide)
+    t.is_true(split_bounds(t, g.w.cx, "rebase-files").y > files.y + 60.0)
+}

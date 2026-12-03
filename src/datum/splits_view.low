@@ -1,0 +1,95 @@
+import islands = std/ui/islands
+import std/ui
+import std/ui/platform
+
+fn split_kind(split: Split) -> str {
+    "split-{split.name}"
+}
+
+pub fn split_handle_id(split: Split) -> str {
+    "{split.name}-resize"
+}
+
+pub fn split_id(split: Split) -> str {
+    "{split.name}-split"
+}
+
+/// The size `split` is drawn at: the pixels of its fixed pane, or the first pane's percentage.
+pub fn split_drawn(state: ui.Signal[Shell], split: Split) -> f32 {
+    f32(split_size(ui.get(state).panes.splits, split))
+}
+
+/// The handle on the leading edge of the later pane of `split`, reaching over the line before it; that pane must be `relative`, so the handle draws over the earlier one.
+pub fn split_handle(look: islands.Theme, split: Split) -> ui.Element {
+    let handle = match split.axis {
+        Across => islands.resize_strip(split_handle_id(split)).left(-islands.resize_strip_width / 2.0)
+        Down => islands.resize_divider(look, split_handle_id(split))
+    }
+    handle.on_drag(split_kind(split), "", islands.resize_ghost)
+}
+
+fn split_moved(state: ui.Signal[Shell], split: Split) -> fn(ui.DragMoveEvent) {
+    fn(event: ui.DragMoveEvent) {
+        let found = match split.axis {
+            Across => split_dragged(split, event.position.x - event.bounds.x, event.bounds.width)
+            Down => split_dragged(split, event.position.y - event.bounds.y, event.bounds.height)
+        }
+        let size = found ?? return
+        ui.update(state, fn(shell: Shell) -> Shell {
+            var panes = shell.panes
+            panes.splits = splits_with(panes.splits, split.name, size)
+            with_panes(shell, panes)
+        })
+    }
+}
+
+fn split_released(state: ui.Signal[Shell]) {
+    if panes_unsaved(ui.get(state)) {
+        ui.update(state, panes_kept)
+    }
+}
+
+/// Returns `container`, the element both panes of `split` fill, setting the split's size while its handle is dragged and saving the sizes when the handle is released, over the container or outside it.
+pub fn split_tracked(state: ui.Signal[Shell], split: Split, container: ui.Element) -> ui.Element {
+    let kind = split_kind(split)
+    let dropped = fn(event: ui.DropEvent) { split_released(state) }
+    let released = fn(event: ui.MouseUpEvent) { split_released(state) }
+    container.on_drag_move(kind, split_moved(state, split)).on_drop(kind, dropped).on_mouse_up_out(platform.Button.Left, released)
+}
+
+fn split_fixed(split: Split, pane: ui.Element, size: f32) -> ui.Element {
+    match split.axis {
+        Across => pane.width(size).shrink(1.0).min_width(split.least)
+        Down => pane.height(size).shrink(1.0).min_height(split.least)
+    }
+}
+
+fn split_flexible(split: Split, pane: ui.Element, share: f32) -> ui.Element {
+    match split.axis {
+        Across => pane.width(0.0).grow(share).min_width(split.least)
+        Down => pane.height(0.0).grow(share).min_height(split.least)
+    }
+}
+
+/// A pane of a split: `content` filling a box that clips it, inside one that leaves the handle unclipped.
+fn split_pane(content: ui.Element) -> ui.Element {
+    let clipped = ui.column(ui.div()).grow(1.0).basis(0.0).min_width(0.0).min_height(0.0).overflow_hidden().child(content.grow(1.0).basis(0.0).min_width(0.0).min_height(0.0))
+    ui.column(ui.div()).min_width(0.0).min_height(0.0).child(clipped)
+}
+
+/// Sets `first` and `second` out as `split` says, in the element `split_id` names, with the handle on the line between them.
+pub fn split_view(state: ui.Signal[Shell], look: islands.Theme, split: Split, first: ui.Element, second: ui.Element) -> ui.Element {
+    let size = split_drawn(state, split)
+    let lead = split_pane(first)
+    let trail = split_pane(second).relative()
+    let panes = match split.measure {
+        First => [split_fixed(split, lead, size), split_flexible(split, trail, 1.0)]
+        Last => [split_flexible(split, lead, 1.0), split_fixed(split, trail, size)]
+        Share => [split_flexible(split, lead, size), split_flexible(split, trail, percent - size)]
+    }
+    let container = match split.axis {
+        Across => ui.row(ui.div())
+        Down => ui.column(ui.div())
+    }
+    split_tracked(state, split, container.id(split_id(split)).grow(1.0).min_width(0.0).min_height(0.0).child(panes[0]).child(panes[1].child(split_handle(look, split))))
+}
