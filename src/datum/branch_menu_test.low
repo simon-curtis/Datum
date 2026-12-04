@@ -105,7 +105,7 @@ fn test_another_local_branch_pushes_fast_forwards_and_takes_the_checked_out_bran
     let r = commits_rig(t, fixture)
     branch_every_shown(t, r)
     branch_menu_pressed(t, r, "{branch_badge_id}:refs/heads/main")
-    t.equal_slice(scm_menu_labels(r), ["Push", "Pull (fast-forward)", "Rebase feature onto main"])
+    t.equal_slice(scm_menu_labels(r), ["Push", "Pull (rebase)", "Rebase feature onto main"])
     scm_pick(t, r, 2)
     scm_settle(t, r)
     t.is_none(scm_panel_state(r).problem)
@@ -168,6 +168,146 @@ fn test_pull_from_another_branchs_menu_fast_forwards_it_to_its_upstream_without_
     t.is_none(scm_panel_state(r).problem)
     t.equal(text.trim(scm_git(t, fixture.folder, ["log", "-1", "--format=%s", "main"])), "Count orders elsewhere")
     t.equal(text.trim(scm_git(t, fixture.folder, ["rev-parse", "--abbrev-ref", "HEAD"])), "feature")
+}
+
+fn branch_pushed_elsewhere(t: *testing.T, remote: str, relative: str, content: str, message: str) -> str {
+    let elsewhere = scm_temporary(t)
+    let _ = scm_git(t, elsewhere, ["clone", "--quiet", remote, "."])
+    file.write_text(file.child_path(elsewhere, relative), content) catch { e => t.error("{relative} was not written: {e}") }
+    let _ = scm_git(t, elsewhere, ["add", "--all"])
+    let _ = scm_git(t, elsewhere, ["-c", "user.name=Shop", "-c", "user.email=shop@example.com", "commit", "--quiet", "-m", message])
+    let _ = scm_git(t, elsewhere, ["push", "--quiet", "origin", "main"])
+    elsewhere
+}
+
+fn branch_main_committed(t: *testing.T, fixture: ScmFixture, content: str) {
+    let _ = scm_git(t, fixture.folder, ["switch", "--quiet", "main"])
+    rebase_committed(t, fixture, "Orders.sql", content, "Count orders on main")
+    let _ = scm_git(t, fixture.folder, ["switch", "--quiet", "feature"])
+}
+
+fn branch_main_pulled(t: *testing.T, r: ScmRig, wanted: str) {
+    let _ = commits_showing(t, r, ["Add class on feature", "Add orders"])
+    commits_scope_chosen(r.state, fn(h: CommitsState) -> CommitsState { commits_scoped(h, CommitsScope.All) })
+    let _ = commits_awaited(t, r, fn(h: CommitsState) -> bool { commits_at(h, wanted) >= 0 })
+    branch_menu_pressed(t, r, "{branch_badge_id}:refs/heads/main")
+    scm_pick(t, r, 1)
+    scm_settle(t, r)
+}
+
+fn branch_log_of(t: *testing.T, folder: str, branch: str) -> str[] {
+    text.split(text.trim(scm_git(t, folder, ["log", "--reverse", "--format=%s", branch])), '\n')
+}
+
+fn branch_worktrees(t: *testing.T, folder: str) -> i64 {
+    text.split(text.trim(scm_git(t, folder, ["worktree", "list"])), '\n').len
+}
+
+fn test_pull_rebases_a_branch_that_diverged_from_its_upstream_without_checking_it_out(t: *testing.T) {
+    let remote = scm_temporary(t)
+    defer file.remove_all(remote) or {}
+    let fixture = branch_remote_fixture(t, remote)
+    defer file.remove_all(fixture.folder) or {}
+    let elsewhere = branch_pushed_elsewhere(t, remote, "Payment.sql", "select 3\n", "Add payment elsewhere")
+    defer file.remove_all(elsewhere) or {}
+    branch_main_committed(t, fixture, "select 1\nselect 2\n")
+    let r = commits_rig(t, fixture)
+    branch_main_pulled(t, r, "Count orders on main")
+    t.is_none(scm_panel_state(r).problem)
+    t.equal_slice(branch_log_of(t, fixture.folder, "main"), ["Add orders", "Add payment elsewhere", "Count orders on main"])
+    t.equal(text.trim(scm_git(t, fixture.folder, ["rev-parse", "--abbrev-ref", "HEAD"])), "feature")
+    t.equal(branch_worktrees(t, fixture.folder), 1)
+}
+
+fn test_pull_gives_up_a_rebase_that_conflicts_and_says_why(t: *testing.T) {
+    let remote = scm_temporary(t)
+    defer file.remove_all(remote) or {}
+    let fixture = branch_remote_fixture(t, remote)
+    defer file.remove_all(fixture.folder) or {}
+    let elsewhere = branch_pushed_elsewhere(t, remote, "Orders.sql", "select 1\nselect 3\n", "Count orders elsewhere")
+    defer file.remove_all(elsewhere) or {}
+    branch_main_committed(t, fixture, "select 1\nselect 2\n")
+    let before = text.trim(scm_git(t, fixture.folder, ["rev-parse", "main"]))
+    let r = commits_rig(t, fixture)
+    branch_main_pulled(t, r, "Count orders on main")
+    let problem = scm_panel_state(r).problem ?? return t.fatal("the conflict was not reported")
+    t.is_true(text.contains(problem, "change the same lines"))
+    t.equal(text.trim(scm_git(t, fixture.folder, ["rev-parse", "main"])), before)
+    t.equal(branch_worktrees(t, fixture.folder), 1)
+}
+
+fn branch_main_elsewhere(t: *testing.T, fixture: ScmFixture) -> str {
+    let other = scm_temporary(t)
+    let checkout = file.child_path(other, "shop.main")
+    let _ = scm_git(t, fixture.folder, ["worktree", "add", "--quiet", checkout, "main"])
+    other
+}
+
+fn test_pull_of_a_branch_checked_out_in_another_worktree_rebases_it_there(t: *testing.T) {
+    let remote = scm_temporary(t)
+    defer file.remove_all(remote) or {}
+    let fixture = branch_remote_fixture(t, remote)
+    defer file.remove_all(fixture.folder) or {}
+    let other = branch_main_elsewhere(t, fixture)
+    defer file.remove_all(other) or {}
+    let elsewhere = branch_pushed_elsewhere(t, remote, "Payment.sql", "select 3\n", "Add payment elsewhere")
+    defer file.remove_all(elsewhere) or {}
+    let r = commits_rig(t, fixture)
+    branch_main_pulled(t, r, "Add orders")
+    t.is_none(scm_panel_state(r).problem)
+    t.equal(file.read_text(file.child_path(file.child_path(other, "shop.main"), "Payment.sql")) catch { e => t.unexpected(e, "") }, "select 3\n")
+}
+
+fn test_pull_in_another_worktree_gives_up_a_rebase_that_conflicts(t: *testing.T) {
+    let remote = scm_temporary(t)
+    defer file.remove_all(remote) or {}
+    let fixture = branch_remote_fixture(t, remote)
+    defer file.remove_all(fixture.folder) or {}
+    branch_main_committed(t, fixture, "select 1\nselect 2\n")
+    let other = branch_main_elsewhere(t, fixture)
+    defer file.remove_all(other) or {}
+    let checkout = file.child_path(other, "shop.main")
+    let elsewhere = branch_pushed_elsewhere(t, remote, "Orders.sql", "select 1\nselect 3\n", "Count orders elsewhere")
+    defer file.remove_all(elsewhere) or {}
+    let r = commits_rig(t, fixture)
+    branch_main_pulled(t, r, "Count orders on main")
+    let problem = scm_panel_state(r).problem ?? return t.fatal("the conflict was not reported")
+    t.is_true(text.contains(problem, "change the same lines"))
+    t.equal_slice(branch_log_of(t, fixture.folder, "main"), ["Add orders", "Count orders on main"])
+    t.equal(text.trim(scm_git(t, checkout, ["status", "--porcelain"])), "")
+}
+
+fn test_pull_of_a_branch_checked_out_in_a_worktree_with_uncommitted_changes_says_so(t: *testing.T) {
+    let remote = scm_temporary(t)
+    defer file.remove_all(remote) or {}
+    let fixture = branch_remote_fixture(t, remote)
+    defer file.remove_all(fixture.folder) or {}
+    let other = branch_main_elsewhere(t, fixture)
+    defer file.remove_all(other) or {}
+    let checkout = file.child_path(other, "shop.main")
+    file.write_text(file.child_path(checkout, "Orders.sql"), "select 9\n") catch { e => t.error("Orders.sql was not written: {e}") }
+    let elsewhere = branch_pushed_elsewhere(t, remote, "Payment.sql", "select 3\n", "Add payment elsewhere")
+    defer file.remove_all(elsewhere) or {}
+    let r = commits_rig(t, fixture)
+    branch_main_pulled(t, r, "Add orders")
+    let problem = scm_panel_state(r).problem ?? return t.fatal("the uncommitted changes were not reported")
+    t.is_true(text.starts_with(problem, "main is checked out in "))
+    t.is_true(text.ends_with(problem, "shop.main, which has uncommitted changes; commit or stash them there to pull main"))
+    t.equal_slice(branch_log_of(t, fixture.folder, "main"), ["Add orders"])
+}
+
+fn test_pull_of_the_checked_out_branch_with_uncommitted_changes_says_so(t: *testing.T) {
+    let remote = scm_temporary(t)
+    defer file.remove_all(remote) or {}
+    let fixture = branch_remote_fixture(t, remote)
+    defer file.remove_all(fixture.folder) or {}
+    let _ = scm_git(t, fixture.folder, ["switch", "--quiet", "main"])
+    scm_write(t, fixture.repository, "Orders.sql", "select 9\n")
+    let r = commits_rig(t, fixture)
+    branch_menu_pressed(t, r, branch_chip_id)
+    scm_pick(t, r, 0)
+    scm_settle(t, r)
+    t.equal(scm_panel_state(r).problem, some("main has uncommitted changes; commit or stash them to pull main"))
 }
 
 fn test_a_remote_branch_takes_the_checked_out_branch_rebased_onto_it(t: *testing.T) {
