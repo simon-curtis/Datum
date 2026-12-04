@@ -1,0 +1,68 @@
+import git
+import islands = std/ui/islands
+import std/text
+import std/ui
+
+pub const reword_dialog_id: str = "git-reword"
+pub const reword_message_id: str = "git-reword-message"
+pub const reword_confirm_id: str = "git-reword-confirm"
+const reword_width: f32 = 560.0
+const reword_message_height: f32 = 180.0
+const reword_empty_text: str = "A commit message cannot be empty"
+
+/// Asks for a new message for the commit `id` of the checked-out branch, and rewrites the branch from it with that message, keeping every commit after it.
+pub fn reword_from(state: ui.Signal[Shell], id: str) {
+    rebase_read_started(state, id, reword_opened)
+}
+
+fn reword_opened(state: ui.Signal[Shell], repository: git.Repository, handle: ui.Handle, plan: RebasePlan) {
+    let cx = ui.get(state).host.context ?? return
+    let look = islands.theme(ui.get(state).scheme)
+    var oldest = plan
+    oldest.selected = plan.rows.len - 1
+    let row = rebase_selected_row(oldest) ?? return
+    let message = ui.signal(cx, text.split_str(row.message, "\n"))
+    let saved = fn() { reword_saved(state, repository, handle, oldest, text.join(ui.get(message), "\n")) }
+    ui.open_dialog(cx, reword_dialog_id, fn() -> ui.Element { reword_card(cx, look, oldest, message, saved) })
+    ui.set_focus(cx, reword_message_id)
+}
+
+fn reword_card(cx: ui.Context, look: islands.Theme, plan: RebasePlan, message: ui.Signal[str[]], saved: fn()) -> ui.Element {
+    let card = islands.ActionCard { id: reword_dialog_id, width: reword_width, title: "Reword {git.short_id(plan.from)}", verb: "Reword", verb_id: reword_confirm_id }
+    let typed = fn(edit: ui.TextEdit) { ui.set(message, lines_edited(ui.get(message), edit)) }
+    let lines = fn(at: i64) -> str {
+        let held = ui.get(message)
+        if at < 0 || at >= held.len { "" } else { held[at] }
+    }
+    let area = ui.text_area(ui.line_source(fn() -> i64 { ui.get(message).len }, lines, typed)).id(reword_message_id).line_height(islands.code_row).font_family(islands.code_font).text_color(look.text).grow(1.0).min_width(0.0).h_full().scrollbar(islands.scrollbars(look))
+    let boxed = ui.row(ui.div()).height(reword_message_height).overflow_hidden().padding(islands.step(2.0)).rounded(islands.radius).background(look.control).border(1.0, look.border).child(area)
+    var body = [boxed]
+    match plan.published {
+        some(upstream) => body.push(ui.text("This commit is on {upstream}. Rewording it leaves {plan.branch} diverged from {upstream}, so pushing it takes a force push.").wrapping().text_size(islands.small_size).text_color(look.warn))
+        none => {}
+    }
+    islands.action_card(cx, look, card, body, saved, fn() {})
+}
+
+fn reword_saved(state: ui.Signal[Shell], repository: git.Repository, handle: ui.Handle, plan: RebasePlan, message: str) {
+    let scm = ui.get(state).source_control
+    if scm.busy {
+        return
+    }
+    if text.trim(message).len == 0 {
+        scm_update(state, fn(held: ScmState) -> ScmState { scm_ran(held, some(reword_empty_text)) })
+        return
+    }
+    let reworded = rebase_reworded(plan, message)
+    if !rebase_changes(reworded) {
+        return
+    }
+    let index = scm_index_of(scm, repository) ?? return
+    scm_update(state, fn(held: ScmState) -> ScmState { scm_running(held, index) })
+    spawn reword_job(handle, state, repository, reworded)
+}
+
+fn reword_job(handle: ui.Handle, state: ui.Signal[Shell], repository: git.Repository, plan: RebasePlan) {
+    let outcome = git.rebase(repository, plan.branch, plan.head, plan.from, rebase_steps(plan)) catch { error => return rebase_settled_on(handle, state, some(git.describe(error))) }
+    rebase_settled_on(handle, state, rebase_stop(outcome))
+}

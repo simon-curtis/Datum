@@ -13,6 +13,9 @@ const commits_dot: f32 = 3.5
 const commits_ring: f32 = 4.5
 const commits_hole: f32 = 2.0
 const commits_lanes_shown: i64 = 12
+const commits_ref_widest: f32 = 160.0
+const commits_subject_group: str = "git-graph-subject"
+const commits_row_group: str = "git-graph-row"
 
 fn commits_colour(look: islands.Theme, index: i64) -> geometry.Color {
     let palette = [look.accent, look.ok, look.warn, look.syntax_keyword, look.syntax_string, look.danger, look.syntax_number]
@@ -103,12 +106,32 @@ fn commits_badge(state: ui.Signal[Shell], look: islands.Theme, ref: git.Ref) -> 
         _ => look.muted
     }
     let colour = if ref.current { look.accent } else { tint }
-    let badge = ui.row(ui.div()).height(18.0).shrink(0.0).items_center().gap(3.0).padding_xy(5.0, 0.0).rounded(9.0).background(geometry.with_alpha(colour, 0.14)).text_size(islands.caption_size).text_color(colour).child(islands.small_icon_in(glyph, colour)).child(ui.text(ref.short).nowrap())
-    if !(ref.current && ref.kind == git.RefKind.Branch) {
+    let name = ui.row(ui.div()).min_width(0.0).max_width(commits_ref_widest).overflow_hidden().child(ui.text(ref.short).nowrap().ellipsis())
+    let badge = ui.row(ui.div()).shrink(1.0).min_width(0.0).items_center().gap(3.0).text_size(islands.caption_size).text_color(colour).child(islands.small_icon_in(glyph, colour)).child(name)
+    if ref.kind == git.RefKind.Tag {
         return badge
     }
-    let branch = ref.short
-    badge.id(branch_badge_id).on_mouse_down(platform.Button.Right, fn(event: ui.MouseDownEvent) { branch_menu_opened(state, branch, event.position) })
+    let named = ref.name
+    badge.id(branch_badge_key(ref)).on_mouse_down(platform.Button.Right, fn(event: ui.MouseDownEvent) { branch_menu_opened(state, named, event.position) })
+}
+
+fn commits_badges(state: ui.Signal[Shell], look: islands.Theme, refs: git.Ref[], clicked: fn(ui.ClickEvent)) -> ui.Element {
+    var badges: ui.Element[] = []
+    for ref in refs {
+        badges.push(commits_badge(state, look, ref))
+    }
+    let tinted = ui.row(ui.div()).min_width(0.0).h_full().items_center().gap(islands.step(2.0)).padding_left(islands.step(2.0)).group_hover(commits_row_group, fn(visual: ui.Visual) -> ui.Visual { visual.with_background(look.hover) }).children(badges)
+    let covering = ui.row(ui.div()).min_width(0.0).h_full().background(look.surface).block_mouse_except_scroll().on_click(clicked).group_hover(commits_subject_group, fn(visual: ui.Visual) -> ui.Visual { visual.with_opacity(0.0) }).child(tinted)
+    ui.row(ui.div()).absolute().top(0.0).bottom(0.0).left(0.0).right(0.0).justify_end().child(covering)
+}
+
+fn commits_subject(state: ui.Signal[Shell], look: islands.Theme, commit: git.Commit, refs: git.Ref[], expanded: bool, clicked: fn(ui.ClickEvent)) -> ui.Element {
+    let message = ui.text(commit.subject).nowrap().ellipsis().text_color(if expanded { look.text } else { look.muted })
+    let subject = ui.row(ui.div()).relative().grow(1.0).min_width(0.0).h_full().items_center().overflow_hidden().group(commits_subject_group).child(message)
+    if refs.len == 0 {
+        return subject
+    }
+    subject.child(commits_badges(state, look, refs, clicked))
 }
 
 fn commits_head_of(commits: CommitsState, commit: git.Commit) -> bool {
@@ -132,13 +155,9 @@ fn commits_commit_row(state: ui.Signal[Shell], commits: CommitsState, lanes: i64
     let commit = commits.commits[at]
     let expanded = commits_listed(commits.expanded, commit.id)
     let clicked = islands.click(fn() { commits_commit_toggled(state, at) })
-    let subject = ui.row(ui.div()).grow(1.0).min_width(0.0).overflow_hidden().child(ui.text(commit.subject).nowrap().ellipsis().text_color(if expanded { look.text } else { look.muted }))
-    var parts: ui.Element[] = [commits_dotted(look, commits.graph[at], lanes, commits_head_of(commits, commit), commit.parents.len > 1), subject]
-    for ref in commits_refs_at(commits, commit.id) {
-        parts.push(commits_badge(state, look, ref))
-    }
-    parts.push(ui.text(commits_age(time.now(), commit.time)).shrink(0.0).text_size(islands.small_size).text_color(look.faint))
-    let base = islands.row_with_clicks(look, "git-graph-{position}", false, clicked).height(scm_row_height).gap(islands.step(1.5)).padding_xy(0.0, 0.0).padding_left(islands.step(1.0)).padding_right(islands.step(2.0)).children(parts)
+    let subject = commits_subject(state, look, commit, commits_refs_at(commits, commit.id), expanded, clicked)
+    let parts = [commits_dotted(look, commits.graph[at], lanes, commits_head_of(commits, commit), commit.parents.len > 1), subject, ui.text(commits_age(time.now(), commit.time)).shrink(0.0).text_size(islands.small_size).text_color(look.faint)]
+    let base = islands.row_with_clicks(look, "git-graph-{position}", false, clicked).group(commits_row_group).height(scm_row_height).gap(islands.step(1.5)).padding_xy(0.0, 0.0).padding_left(islands.step(1.0)).padding_right(islands.step(2.0)).children(parts)
     let opened = fn(event: ui.MouseDownEvent) { commits_menu_opened(state, CommitsMenu.Commit(commit.id), event.position) }
     let tip = ["{git.short_id(commit.id)} · {commit.author} <{commit.email}>", commit.subject]
     islands.tooltip_lines(look, base.on_mouse_down(platform.Button.Right, opened), tip)
@@ -261,7 +280,7 @@ fn commits_branch_items(state: ui.Signal[Shell], commits_state: CommitsState) ->
         let picked = commits_state.scope == CommitsScope.Picked && commits_listed(commits_state.picked, branch.name)
         let name = branch.name
         let toggled = fn() { commits_scope_chosen(state, fn(commits: CommitsState) -> CommitsState { commits_toggled_branch(commits, name) }) }
-        items.push(islands.separated_when(islands.plain(branch.short, if picked { "square-check" } else { "square" }, toggled), items.len == 0))
+        items.push(islands.separated_when(islands.keeping_open(islands.plain(branch.short, if picked { "square-check" } else { "square" }, toggled)), items.len == 0))
     }
     items
 }
@@ -302,8 +321,9 @@ pub fn commits_menu_items(state: ui.Signal[Shell], scm: ScmState, wanted: Commit
         Commit(id) => {
             for commit in history.commits {
                 if commit.id == id {
+                    let reworded = islands.plain("Reword…", "pencil", fn() { reword_from(state, id) })
                     let rebased = islands.plain("Interactively rebase from here…", "list-ordered", fn() { rebase_from(state, id) })
-                    return [rebased, islands.separated_when(scm_copy_item(chosen, "Copy commit ID", commit.id), true), scm_copy_item(chosen, "Copy message", commit.subject)]
+                    return [reworded, rebased, islands.separated_when(scm_copy_item(chosen, "Copy commit ID", commit.id), true), scm_copy_item(chosen, "Copy message", commit.subject)]
                 }
             }
             []
@@ -313,7 +333,7 @@ pub fn commits_menu_items(state: ui.Signal[Shell], scm: ScmState, wanted: Commit
         Branches => {
             let current = fn() { commits_scope_chosen(state, fn(commits: CommitsState) -> CommitsState { commits_scoped(commits, CommitsScope.Current) }) }
             let all = fn() { commits_scope_chosen(state, fn(commits: CommitsState) -> CommitsState { commits_scoped(commits, CommitsScope.All) }) }
-            var items = [islands.plain("Current branch", commits_check(history.scope == CommitsScope.Current, "git-branch"), current), islands.plain("All branches", commits_check(history.scope == CommitsScope.All, "git-fork"), all)]
+            var items = [islands.keeping_open(islands.plain("Current branch", commits_check(history.scope == CommitsScope.Current, "git-branch"), current)), islands.keeping_open(islands.plain("All branches", commits_check(history.scope == CommitsScope.All, "git-fork"), all))]
             for item in commits_branch_items(state, history) {
                 items.push(item)
             }

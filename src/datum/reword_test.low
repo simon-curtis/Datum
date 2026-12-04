@@ -1,0 +1,80 @@
+import std/file
+import std/testing
+import std/text
+import std/ui
+import std/ui/platform
+
+fn reword_menu_opened(t: *testing.T, r: ScmRig, h: CommitsState, subject: str) {
+    scm_shot(r)
+    let row = ui.bounds_of(r.cx, "git-graph-{commits_at(h, subject)}") ?? return t.fatal("the graph has no {subject} row")
+    scm_press_at(r, platform.Button.Right, row.x + row.width * 0.25, row.y + row.height / 2.0)
+    t.equal(scm_menu_labels(r)[0], "Reword…")
+    scm_pick(t, r, 0)
+}
+
+fn reword_dialog_awaited(t: *testing.T, r: ScmRig) {
+    for _ in 0..400 {
+        scm_shot(r)
+        if ui.overlay_open(r.cx, reword_dialog_id) {
+            return
+        }
+        sleep(20)
+    }
+    t.fatal("the reword dialog did not open")
+}
+
+fn reword_typed(r: ScmRig, typed: str) {
+    for at in 0..typed.len {
+        msg_type(r, typed[at..at + 1])
+    }
+}
+
+fn test_rewording_a_commit_rewrites_its_message_and_keeps_the_commits_after_it(t: *testing.T) {
+    let fixture = rebase_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = commits_rig(t, fixture)
+    let h = commits_showing(t, r, ["Add payment", "Fix class", "Add class", "Add orders"])
+    reword_menu_opened(t, r, h, "Add class")
+    reword_dialog_awaited(t, r)
+    t.equal(ui.focused(r.cx), reword_message_id)
+    reword_typed(r, "Re: ")
+    scm_press(r, reword_confirm_id)
+    scm_settle(t, r)
+    t.is_false(ui.overlay_open(r.cx, reword_dialog_id))
+    t.is_none(scm_panel_state(r).problem)
+    t.equal_slice(rebase_log(t, fixture.repository), ["Add orders", "Re: Add class", "Fix class", "Add payment"])
+    t.equal(scm_git(t, fixture.repository.root, ["show", "HEAD:Class.sql"]), "select 2 -- fixed\n")
+}
+
+fn test_enter_in_the_reword_message_starts_a_new_line_and_ctrl_enter_rewords(t: *testing.T) {
+    let fixture = rebase_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = commits_rig(t, fixture)
+    ui.bind_keys(r.cx, editor_bindings())
+    let h = commits_showing(t, r, ["Add payment", "Fix class", "Add class", "Add orders"])
+    reword_menu_opened(t, r, h, "Add payment")
+    reword_dialog_awaited(t, r)
+    msg_named(r, platform.NamedKey.End)
+    msg_named(r, platform.NamedKey.Enter)
+    msg_named(r, platform.NamedKey.Enter)
+    reword_typed(r, "Body")
+    t.is_true(ui.overlay_open(r.cx, reword_dialog_id))
+    ui.dispatch(r.cx, platform.Event.Key(platform.KeyEvent { key: platform.Key.Named(platform.NamedKey.Enter), modifiers: platform.Modifiers { control: true } }))
+    scm_settle(t, r)
+    t.is_false(ui.overlay_open(r.cx, reword_dialog_id))
+    t.equal(text.trim(scm_git(t, fixture.repository.root, ["log", "-1", "--format=%B"])), "Add payment\n\nBody")
+}
+
+fn test_rewording_a_commit_of_a_branch_not_checked_out_is_refused_with_why(t: *testing.T) {
+    let fixture = commits_fixture(t)
+    defer file.remove_all(fixture.folder) or {}
+    let r = commits_rig(t, fixture)
+    let _ = commits_showing(t, r, ["Readme on main", "First"])
+    commits_scope_chosen(r.state, fn(h: CommitsState) -> CommitsState { commits_toggled_branch(h, "refs/heads/dev") })
+    let dev = commits_showing(t, r, ["Change on dev", "First"])
+    reword_menu_opened(t, r, dev, "Change on dev")
+    scm_settle(t, r)
+    t.is_false(ui.overlay_open(r.cx, reword_dialog_id))
+    let problem = scm_panel_state(r).problem ?? return t.fatal("no reason was given")
+    t.is_true(text.contains(problem, "not in the history of the checked-out branch"))
+}

@@ -45,16 +45,23 @@ fn scm_transferred(scm: ScmState, failure: str?) -> ScmState {
     next
 }
 
-fn scm_transfer_job(handle: ui.Handle, state: ui.Signal[Shell], repository: git.Repository, transfer: ScmTransfer, branch: git.Branch) {
-    let failure = scm_transfer_perform(repository, transfer, branch)
+fn scm_other_perform(repository: git.Repository, transfer: ScmTransfer, branch: str) -> str? {
+    match transfer {
+        Pull => git.pull_other(repository, branch) catch { error => return some(git.describe(error)) }
+        _ => git.push_other(repository, branch) catch { error => return some(git.describe(error)) }
+    }
+    none
+}
+
+fn scm_transfer_job(handle: ui.Handle, state: ui.Signal[Shell], performed: fn() -> str?) {
+    let failure = performed()
     ui.post(handle, fn() {
         scm_update(state, fn(scm: ScmState) -> ScmState { scm_transferred(scm, failure) })
         scm_refresh(state)
     })
 }
 
-/// Pulls with a rebase, pushes or force pushes the branch checked out in the repository Commit goes to, off the UI thread.
-pub fn scm_transfer(state: ui.Signal[Shell], transfer: ScmTransfer) {
+fn scm_transfer_begun(state: ui.Signal[Shell], shown: ScmTransfer?, performed: fn(git.Repository, git.Branch) -> str?) {
     let current = ui.get(state).source_control
     let handle = current.handle ?? return
     if current.busy {
@@ -65,8 +72,18 @@ pub fn scm_transfer(state: ui.Signal[Shell], transfer: ScmTransfer) {
     let repository = current.tracked[index].repository
     scm_update(state, fn(scm: ScmState) -> ScmState {
         var next = scm_running(scm, index)
-        next.transferring = some(transfer)
+        next.transferring = shown
         next
     })
-    spawn scm_transfer_job(handle, state, repository, transfer, snapshot.branch)
+    spawn scm_transfer_job(handle, state, fn() -> str? { performed(repository, snapshot.branch) })
+}
+
+/// Pulls with a rebase, pushes or force pushes the branch checked out in the repository Commit goes to, off the UI thread.
+pub fn scm_transfer(state: ui.Signal[Shell], transfer: ScmTransfer) {
+    scm_transfer_begun(state, some(transfer), fn(repository: git.Repository, branch: git.Branch) -> str? { scm_transfer_perform(repository, transfer, branch) })
+}
+
+/// Fast-forwards `branch` from its upstream, or pushes it, in the repository Commit goes to, off the UI thread, leaving the checked-out branch as it is.
+pub fn scm_branch_transfer(state: ui.Signal[Shell], transfer: ScmTransfer, branch: str) {
+    scm_transfer_begun(state, none, fn(repository: git.Repository, checked: git.Branch) -> str? { scm_other_perform(repository, transfer, branch) })
 }

@@ -5,6 +5,12 @@ import std/text
 import std/ui
 import std/ui/platform
 
+const branch_onto_row: i64 = 2
+
+fn branch_current_labels() -> str[] {
+    ["Pull (rebase)", "Push", "Rebase onto", "Force push"]
+}
+
 fn branch_ref(name: str, kind: git.RefKind, time: i64) -> git.Ref {
     let short = if text.starts_with(name, "refs/heads/") { name[11..] } else if text.starts_with(name, "refs/remotes/") { name[13..] } else { name[10..] }
     git.Ref { name, short, kind, commit: "c0ffee", time }
@@ -53,7 +59,7 @@ fn branch_onto_labels(r: ScmRig) -> str[] {
     if items.len == 0 {
         return labels
     }
-    for item in items[0].items {
+    for item in items[branch_onto_row].items {
         labels.push(item.label)
     }
     labels
@@ -61,7 +67,7 @@ fn branch_onto_labels(r: ScmRig) -> str[] {
 
 fn branch_onto_picked(t: *testing.T, r: ScmRig, index: i64) {
     scm_shot(r)
-    let parent = ui.bounds_of(r.cx, "{scm_menu_id}-0") ?? return t.fatal("the menu has no Rebase onto row")
+    let parent = ui.bounds_of(r.cx, "{scm_menu_id}-{branch_onto_row}") ?? return t.fatal("the menu has no Rebase onto row")
     let _ = scm_hover(r, parent.x + parent.width / 2.0, parent.y + parent.height / 2.0)
     scm_shot(r)
     scm_click_on(t, r, "{scm_menu_id}-sub-{index}")
@@ -74,7 +80,7 @@ fn test_the_source_control_branch_chip_opens_the_branch_menu(t: *testing.T) {
     let _ = commits_showing(t, r, ["Count orders on feature", "Add orders"])
     branch_menu_pressed(t, r, branch_chip_id)
     t.is_true(scm_menu_shown(r))
-    t.equal_slice(scm_menu_labels(r), ["Rebase onto", "Force push"])
+    t.equal_slice(scm_menu_labels(r), branch_current_labels())
     t.equal_slice(branch_onto_labels(r), ["main"])
 }
 
@@ -84,7 +90,144 @@ fn test_right_clicking_the_checked_out_branch_badge_in_the_graph_opens_the_branc
     let r = commits_rig(t, fixture)
     let _ = commits_showing(t, r, ["Count orders on feature", "Add orders"])
     branch_menu_pressed(t, r, branch_badge_id)
-    t.equal_slice(scm_menu_labels(r), ["Rebase onto", "Force push"])
+    t.equal_slice(scm_menu_labels(r), branch_current_labels())
+}
+
+fn branch_every_shown(t: *testing.T, r: ScmRig) {
+    let _ = commits_showing(t, r, ["Count orders on feature", "Add orders"])
+    commits_scope_chosen(r.state, fn(h: CommitsState) -> CommitsState { commits_scoped(h, CommitsScope.All) })
+    let _ = commits_awaited(t, r, fn(h: CommitsState) -> bool { h.commits.len == 3 })
+}
+
+fn test_another_local_branch_pushes_fast_forwards_and_takes_the_checked_out_branch_rebased_onto_it(t: *testing.T) {
+    let fixture = branch_fixture(t, "select 1\nselect 2\n", "select 0\nselect 1\n")
+    defer file.remove_all(fixture.folder) or {}
+    let r = commits_rig(t, fixture)
+    branch_every_shown(t, r)
+    branch_menu_pressed(t, r, "{branch_badge_id}:refs/heads/main")
+    t.equal_slice(scm_menu_labels(r), ["Push", "Pull (fast-forward)", "Rebase feature onto main"])
+    scm_pick(t, r, 2)
+    scm_settle(t, r)
+    t.is_none(scm_panel_state(r).problem)
+    t.equal_slice(rebase_log(t, fixture.repository), ["Add orders", "Count orders on main", "Count orders on feature"])
+    t.equal(text.trim(scm_git(t, fixture.folder, ["rev-parse", "--abbrev-ref", "HEAD"])), "feature")
+}
+
+fn branch_remote_fixture(t: *testing.T, remote: str) -> ScmFixture {
+    let _ = scm_git(t, remote, ["init", "--quiet", "--bare", "--initial-branch=main"])
+    let fixture = scm_fixture(t)
+    rebase_committed(t, fixture, "Orders.sql", "select 1\n", "Add orders")
+    let _ = scm_git(t, fixture.folder, ["remote", "add", "origin", remote])
+    let _ = scm_git(t, fixture.folder, ["push", "--quiet", "--set-upstream", "origin", "main"])
+    let _ = scm_git(t, fixture.folder, ["switch", "--quiet", "-c", "feature"])
+    rebase_committed(t, fixture, "Class.sql", "select 2\n", "Add class on feature")
+    fixture
+}
+
+fn branch_remote_shown(t: *testing.T, r: ScmRig) {
+    let _ = commits_showing(t, r, ["Add class on feature", "Add orders"])
+    commits_scope_chosen(r.state, fn(h: CommitsState) -> CommitsState { commits_scoped(h, CommitsScope.All) })
+    let _ = commits_awaited(t, r, fn(h: CommitsState) -> bool { h.scope == CommitsScope.All && h.commits.len == 2 })
+}
+
+fn test_push_from_another_branchs_menu_sends_it_to_its_remote_without_checking_it_out(t: *testing.T) {
+    let remote = scm_temporary(t)
+    defer file.remove_all(remote) or {}
+    let fixture = branch_remote_fixture(t, remote)
+    defer file.remove_all(fixture.folder) or {}
+    let _ = scm_git(t, fixture.folder, ["switch", "--quiet", "main"])
+    rebase_committed(t, fixture, "Orders.sql", "select 1\nselect 2\n", "Count orders on main")
+    let _ = scm_git(t, fixture.folder, ["switch", "--quiet", "feature"])
+    let r = commits_rig(t, fixture)
+    let _ = commits_showing(t, r, ["Add class on feature", "Add orders"])
+    commits_scope_chosen(r.state, fn(h: CommitsState) -> CommitsState { commits_scoped(h, CommitsScope.All) })
+    let _ = commits_awaited(t, r, fn(h: CommitsState) -> bool { commits_at(h, "Count orders on main") >= 0 })
+    branch_menu_pressed(t, r, "{branch_badge_id}:refs/heads/main")
+    scm_pick(t, r, 0)
+    scm_settle(t, r)
+    t.is_none(scm_panel_state(r).problem)
+    t.equal(text.trim(scm_git(t, remote, ["log", "-1", "--format=%s", "main"])), "Count orders on main")
+    t.equal(text.trim(scm_git(t, fixture.folder, ["rev-parse", "--abbrev-ref", "HEAD"])), "feature")
+}
+
+fn test_pull_from_another_branchs_menu_fast_forwards_it_to_its_upstream_without_checking_it_out(t: *testing.T) {
+    let remote = scm_temporary(t)
+    defer file.remove_all(remote) or {}
+    let fixture = branch_remote_fixture(t, remote)
+    defer file.remove_all(fixture.folder) or {}
+    let elsewhere = scm_temporary(t)
+    defer file.remove_all(elsewhere) or {}
+    let _ = scm_git(t, elsewhere, ["clone", "--quiet", remote, "."])
+    let _ = scm_git(t, elsewhere, ["-c", "user.name=Shop", "-c", "user.email=shop@example.com", "commit", "--quiet", "--allow-empty", "-m", "Count orders elsewhere"])
+    let _ = scm_git(t, elsewhere, ["push", "--quiet", "origin", "main"])
+    let r = commits_rig(t, fixture)
+    branch_remote_shown(t, r)
+    branch_menu_pressed(t, r, "{branch_badge_id}:refs/heads/main")
+    scm_pick(t, r, 1)
+    scm_settle(t, r)
+    t.is_none(scm_panel_state(r).problem)
+    t.equal(text.trim(scm_git(t, fixture.folder, ["log", "-1", "--format=%s", "main"])), "Count orders elsewhere")
+    t.equal(text.trim(scm_git(t, fixture.folder, ["rev-parse", "--abbrev-ref", "HEAD"])), "feature")
+}
+
+fn test_a_remote_branch_takes_the_checked_out_branch_rebased_onto_it(t: *testing.T) {
+    let remote = scm_temporary(t)
+    defer file.remove_all(remote) or {}
+    let fixture = branch_remote_fixture(t, remote)
+    defer file.remove_all(fixture.folder) or {}
+    let r = commits_rig(t, fixture)
+    branch_remote_shown(t, r)
+    branch_menu_pressed(t, r, "{branch_badge_id}:refs/remotes/origin/main")
+    t.equal_slice(scm_menu_labels(r), ["Rebase feature onto origin/main"])
+}
+
+fn test_the_branch_picker_stays_open_while_branches_are_ticked_until_a_press_outside(t: *testing.T) {
+    let fixture = branch_fixture(t, "select 1\nselect 2\n", "select 0\nselect 1\n")
+    defer file.remove_all(fixture.folder) or {}
+    let r = commits_rig(t, fixture)
+    let _ = commits_showing(t, r, ["Count orders on feature", "Add orders"])
+    scm_shot(r)
+    let scope = ui.bounds_of(r.cx, "git-graph-scope") ?? return t.fatal("the graph has no branch picker")
+    scm_click(r, scope.x + scope.width / 2.0, scope.y + scope.height / 2.0)
+    scm_shot(r)
+    t.equal_slice(scm_menu_labels(r), ["Current branch", "All branches", "feature", "main"])
+    scm_pick(t, r, 3)
+    let _ = commits_awaited(t, r, fn(h: CommitsState) -> bool { h.scope == CommitsScope.Picked && h.commits.len == 2 && h.commits[0].subject == "Count orders on main" })
+    t.is_true(scm_menu_shown(r))
+    scm_pick(t, r, 2)
+    let _ = commits_awaited(t, r, fn(h: CommitsState) -> bool { h.commits.len == 3 })
+    t.is_true(scm_menu_shown(r))
+    scm_click(r, 4.0, 4.0)
+    scm_shot(r)
+    t.is_false(scm_menu_shown(r))
+}
+
+fn test_branches_ticked_while_the_graph_is_still_reading_all_show_once_it_settles(t: *testing.T) {
+    let fixture = branch_fixture(t, "select 1\nselect 2\n", "select 0\nselect 1\n")
+    defer file.remove_all(fixture.folder) or {}
+    let r = commits_rig(t, fixture)
+    let _ = commits_showing(t, r, ["Count orders on feature", "Add orders"])
+    commits_scope_chosen(r.state, fn(h: CommitsState) -> CommitsState { commits_toggled_branch(h, "refs/heads/main") })
+    t.is_true(scm_panel_state(r).log.reading)
+    commits_scope_chosen(r.state, fn(h: CommitsState) -> CommitsState { commits_toggled_branch(h, "refs/heads/feature") })
+    let both = commits_awaited(t, r, fn(h: CommitsState) -> bool { !h.again && h.commits.len == 3 })
+    t.equal_slice(both.picked, ["refs/heads/main", "refs/heads/feature"])
+}
+
+fn test_hovering_a_commits_message_hides_the_branch_names_over_it_and_pointing_at_them_shows_them(t: *testing.T) {
+    let fixture = branch_fixture(t, "select 1\nselect 2\n", "select 0\nselect 1\n")
+    defer file.remove_all(fixture.folder) or {}
+    let r = commits_rig(t, fixture)
+    let h = commits_showing(t, r, ["Count orders on feature", "Add orders"])
+    scm_shot(r)
+    let row = ui.bounds_of(r.cx, "git-graph-{commits_at(h, "Count orders on feature")}") ?? return t.fatal("the graph has no feature row")
+    let badge = ui.bounds_of(r.cx, branch_badge_id) ?? return t.fatal("the feature badge is not drawn")
+    t.is_true(badge.x > row.x + row.width * 0.4)
+    t.is_true(scm_glyph_alpha(r, scm_frame(r), branch_badge_id) > 0.5)
+    let message = scm_hover(r, row.x + row.width * 0.25, row.y + row.height / 2.0)
+    t.is_true(scm_glyph_alpha(r, message, branch_badge_id) < 0.05)
+    let pointed = scm_hover(r, badge.x + badge.width / 2.0, badge.y + badge.height / 2.0)
+    t.is_true(scm_glyph_alpha(r, pointed, branch_badge_id) > 0.5)
 }
 
 fn test_rebase_onto_from_the_branch_menu_replays_the_branch_on_the_chosen_one(t: *testing.T) {
@@ -126,7 +269,7 @@ fn test_force_push_from_the_branch_menu_replaces_the_rewritten_branch_on_its_rem
     let _ = scm_git(t, fixture.folder, ["commit", "--quiet", "--amend", "-m", "Add the orders"])
     let r = commits_rig(t, fixture)
     branch_menu_pressed(t, r, branch_chip_id)
-    scm_pick(t, r, 1)
+    scm_pick(t, r, 3)
     scm_settle(t, r)
     t.is_none(scm_panel_state(r).problem)
     t.equal(text.trim(scm_git(t, remote, ["log", "--format=%s", "main"])), "Add the orders")

@@ -1,6 +1,7 @@
 import git
 import islands = std/ui/islands
 import std/slices
+import std/text
 import std/time
 import std/ui
 import std/ui/geometry
@@ -8,6 +9,22 @@ import std/ui/geometry
 pub const branch_chip_id: str = "git-branch-chip"
 pub const branch_badge_id: str = "git-branch-badge"
 const branch_none_text: str = "No other branches"
+const branch_local_prefix: str = "refs/heads/"
+const branch_remote_prefix: str = "refs/remotes/"
+const branch_fast_forward_text: str = "Pull (fast-forward)"
+
+/// The element id of `ref`'s name in the Graph: `branch_badge_id` for the checked-out branch, and that id followed by the full ref name for any other branch.
+pub fn branch_badge_key(ref: git.Ref) -> str {
+    if ref.current && ref.kind == git.RefKind.Branch {
+        return branch_badge_id
+    }
+    "{branch_badge_id}:{ref.name}"
+}
+
+/// The full ref name of the local branch `branch`.
+pub fn branch_local_ref(branch: str) -> str {
+    "{branch_local_prefix}{branch}"
+}
 
 /// The branches `branch` can be rebased onto, from the Graph's refs: every other local branch and the remote branches the picker offers, newest commit first.
 pub fn branch_menu_targets(commits: CommitsState, branch: str) -> git.Ref[] {
@@ -21,16 +38,65 @@ pub fn branch_menu_targets(commits: CommitsState, branch: str) -> git.Ref[] {
     targets
 }
 
-/// Opens the checked-out branch's menu at `at`, from the branch chip in the Source control header or its badge in the Graph.
-pub fn branch_menu_opened(state: ui.Signal[Shell], branch: str, at: geometry.Point) {
-    commits_menu_opened(state, CommitsMenu.Branch(branch), at)
+/// Opens the menu of the branch whose full ref name is `name` at `at`, from the branch chip in the Source control header or a branch's name in the Graph; a branch with nothing to offer opens none.
+pub fn branch_menu_opened(state: ui.Signal[Shell], name: str, at: geometry.Point) {
+    if branch_menu_items(state, ui.get(state).source_control, name).len == 0 {
+        return
+    }
+    commits_menu_opened(state, CommitsMenu.Branch(name), at)
 }
 
-/// The menu of the checked-out branch `branch`: Rebase onto, opening the branches it can be rebased onto, and Force push.
-pub fn branch_menu_items(state: ui.Signal[Shell], scm: ScmState, branch: str) -> islands.MenuItem[] {
-    let onto = islands.submenu("Rebase onto", "git-merge", branch_onto_items(state, scm, branch))
-    let forced = islands.plain(scm_transfer_label(ScmTransfer.ForcePush), scm_transfer_glyph(ScmTransfer.ForcePush), fn() { scm_transfer(state, ScmTransfer.ForcePush) })
-    [onto, islands.separated(islands.danger(forced, true))]
+/// The menu of the branch whose full ref name is `name`. The checked-out branch pulls with a rebase, pushes, rebases onto another branch and force pushes; another local branch pushes, fast-forwards from its upstream and takes the checked-out branch rebased onto it; a remote branch takes the checked-out branch rebased onto it.
+pub fn branch_menu_items(state: ui.Signal[Shell], scm: ScmState, name: str) -> islands.MenuItem[] {
+    let head = branch_checked_out(scm)
+    match head {
+        some(current) => {
+            if name == branch_local_ref(current) {
+                return branch_current_items(state, scm, current)
+            }
+        }
+        none => {}
+    }
+    var items: islands.MenuItem[] = []
+    if text.starts_with(name, branch_local_prefix) {
+        let branch = name[branch_local_prefix.len..]
+        items.push(branch_transfer_item(scm_transfer_label(ScmTransfer.Push), ScmTransfer.Push, fn() { scm_branch_transfer(state, ScmTransfer.Push, branch) }))
+        items.push(branch_transfer_item(branch_fast_forward_text, ScmTransfer.Pull, fn() { scm_branch_transfer(state, ScmTransfer.Pull, branch) }))
+    } else if !text.starts_with(name, branch_remote_prefix) {
+        return items
+    }
+    let current = head ?? return items
+    let short = branch_short_of(name)
+    items.push(islands.separated_when(islands.plain("Rebase {current} onto {short}", "git-merge", fn() { rebase_onto_started(state, current, name) }), items.len > 0))
+    items
+}
+
+fn branch_current_items(state: ui.Signal[Shell], scm: ScmState, branch: str) -> islands.MenuItem[] {
+    let pull = branch_transfer_item(scm_transfer_label(ScmTransfer.Pull), ScmTransfer.Pull, fn() { scm_transfer(state, ScmTransfer.Pull) })
+    let push = branch_transfer_item(scm_transfer_label(ScmTransfer.Push), ScmTransfer.Push, fn() { scm_transfer(state, ScmTransfer.Push) })
+    let onto = islands.separated(islands.submenu("Rebase onto", "git-merge", branch_onto_items(state, scm, branch)))
+    let forced = branch_transfer_item(scm_transfer_label(ScmTransfer.ForcePush), ScmTransfer.ForcePush, fn() { scm_transfer(state, ScmTransfer.ForcePush) })
+    [pull, push, onto, islands.separated(islands.danger(forced, true))]
+}
+
+fn branch_transfer_item(label: str, transfer: ScmTransfer, chosen: fn()) -> islands.MenuItem {
+    islands.plain(label, scm_transfer_glyph(transfer), chosen)
+}
+
+fn branch_short_of(name: str) -> str {
+    if text.starts_with(name, branch_local_prefix) {
+        return name[branch_local_prefix.len..]
+    }
+    if text.starts_with(name, branch_remote_prefix) {
+        return name[branch_remote_prefix.len..]
+    }
+    name
+}
+
+fn branch_checked_out(scm: ScmState) -> str? {
+    let index = scm_target(scm) ?? return none
+    let snapshot = scm_snapshot(scm, index) ?? return none
+    snapshot.branch.head
 }
 
 fn branch_onto_items(state: ui.Signal[Shell], scm: ScmState, branch: str) -> islands.MenuItem[] {
