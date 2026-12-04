@@ -1,0 +1,80 @@
+import std/testing
+import std/text
+import std/time
+
+fn head_at(script: str, top: i64, dialect: Dialect) -> i64 {
+    let lines = text.split_str(script, "\n")
+    let infos = index_lines(source_of(script), dialect)
+    chain_head(top, fn(line: i64) -> str { lines[line] }, fn(line: i64) -> State { infos[line].start }, dialect) ?? -1
+}
+
+const shop_classes: str = "DECLARE @Class TABLE (Id int, Name varchar(50))\nINSERT INTO @Class (Id, Name)\n    SELECT 1 AS [Id], 'Food' AS [Name]\nUNION SELECT 2, 'Drink'\nUNION SELECT 3, 'Garden'\nUNION ALL SELECT 4, 'Toys'\nDELETE FROM dbo.Class WHERE Id > 4"
+
+fn test_a_chain_s_later_lines_find_the_line_of_its_first_select(t: *testing.T) {
+    t.equal(head_at(shop_classes, 3, Dialect.TSql), 2)
+    t.equal(head_at(shop_classes, 5, Dialect.TSql), 2)
+}
+
+fn test_the_first_select_and_the_lines_outside_the_chain_find_none(t: *testing.T) {
+    t.equal(head_at(shop_classes, 2, Dialect.TSql), -1)
+    t.equal(head_at(shop_classes, 1, Dialect.TSql), -1)
+    t.equal(head_at(shop_classes, 6, Dialect.TSql), -1)
+}
+
+fn test_a_chain_inside_brackets_is_found_from_inside_them_and_not_from_after_them(t: *testing.T) {
+    let script = "MERGE dbo.Class AS target\nUSING (\n    SELECT 1 AS Id, 'Food' AS Name\n    UNION SELECT 2, (SELECT MAX(Name) FROM dbo.Orders)\n    UNION SELECT 3, 'Garden'\n) AS source\nON target.Id = source.Id\nWHEN MATCHED THEN UPDATE SET Name = source.Name;"
+    t.equal(head_at(script, 4, Dialect.TSql), 2)
+    t.equal(head_at(script, 3, Dialect.TSql), 2)
+    t.equal(head_at(script, 5, Dialect.TSql), -1)
+    t.equal(head_at(script, 6, Dialect.TSql), -1)
+}
+
+fn test_a_chain_ends_at_the_statement_before_it(t: *testing.T) {
+    let script = "SELECT @Count = 1\nSELECT 1 AS Id\nUNION SELECT 2;\nSELECT 3\nEXCEPT\nSELECT 4\nINTERSECT\nSELECT 5"
+    t.equal(head_at(script, 2, Dialect.TSql), 1)
+    t.equal(head_at(script, 7, Dialect.Postgres), 3)
+    t.equal(head_at(script, 5, Dialect.Postgres), 3)
+}
+
+fn test_set_operators_in_strings_and_comments_join_nothing(t: *testing.T) {
+    let script = "SELECT 1 AS Id\n-- UNION\nSELECT 'UNION'\n/* UNION */ SELECT 2"
+    t.equal(head_at(script, 2, Dialect.TSql), -1)
+    t.equal(head_at(script, 3, Dialect.TSql), -1)
+}
+
+fn test_a_chain_s_lines_after_its_first_select_find_it_across_several_lines_each(t: *testing.T) {
+    let script = "WITH paid AS (\n    SELECT Id,\n           Total\n    FROM dbo.Payment\n    UNION ALL\n    SELECT Id,\n           0\n    FROM Billing.dbo.Payment\n)\nSELECT * FROM paid"
+    t.equal(head_at(script, 6, Dialect.TSql), 1)
+    t.equal(head_at(script, 4, Dialect.TSql), 1)
+    t.equal(head_at(script, 2, Dialect.TSql), -1)
+    t.equal(head_at(script, 9, Dialect.TSql), -1)
+}
+
+fn test_chain_head_budget_reads_a_reach_of_wide_rows_within_four_milliseconds(t: *testing.T) {
+    var lines = ["SELECT 0 AS [Id], 'Name 0' AS [Name], 'A description of the row that runs wide' AS [Description], 0 AS [Kind], NULL AS [Parent]"]
+    for at in 1..chain_reach {
+        lines.push("UNION SELECT {at}, 'Name {at}', 'A description of the row that runs wide', 0, NULL")
+    }
+    let infos = index_lines(source_of(text.join(lines, "\n")), Dialect.TSql)
+    var quickest: i64 = 0
+    for _ in 0..5 {
+        let started = time.monotonic()
+        let head = chain_head(chain_reach - 1, fn(line: i64) -> str { lines[line] }, fn(line: i64) -> State { infos[line].start }, Dialect.TSql)
+        let took = time.monotonic() - started
+        t.equal(head ?? -1, 0)
+        if quickest == 0 || took < quickest {
+            quickest = took
+        }
+    }
+    t.is_true(quickest < 4_000_000)
+}
+
+fn test_a_first_select_beyond_the_reach_is_not_found(t: *testing.T) {
+    var lines = ["SELECT 0 AS Id"]
+    for at in 1..chain_reach + 1 {
+        lines.push("UNION SELECT {at}")
+    }
+    let script = text.join(lines, "\n")
+    t.equal(head_at(script, chain_reach - 1, Dialect.TSql), 0)
+    t.equal(head_at(script, chain_reach, Dialect.TSql), -1)
+}

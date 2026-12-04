@@ -1,0 +1,108 @@
+import std/text
+
+/// The most lines `chain_head` reads back from the line it starts on.
+pub const chain_reach: i64 = 2000
+
+struct Chain {
+    depth: i64 = 0
+    head: i64? = none
+    chained: bool = false
+    joining: bool = false
+    done: bool = false
+}
+
+/// The line holding the first SELECT of the UNION, EXCEPT or INTERSECT chain that line `top` lies in, read back from the end of `top` through `line_of` and `state_of`, which give a line's text and the lexer state it starts in. Brackets are read past whole, so a chain inside brackets is found from a line inside them. None when `top` lies in no such chain or in its first SELECT, or when the chain's first SELECT is more than `chain_reach` lines above `top`.
+pub fn chain_head(top: i64, line_of: fn(i64) -> str, state_of: fn(i64) -> State, dialect: Dialect) -> i64? {
+    let chain = new(Chain {})
+    var line = top
+    for line >= 0 && !chain.done {
+        if top - line >= chain_reach {
+            return none
+        }
+        chain.chain_read(line, line_of(line), state_of(line), dialect, line == top)
+        line -= 1
+    }
+    if !chain.chained {
+        return none
+    }
+    chain.head
+}
+
+fn chain_read(chain: *Chain, line: i64, content: str, start: State, dialect: Dialect, top: bool) {
+    let found = spans(content, start, dialect).spans
+    var at = found.len - 1
+    for at >= 0 && !chain.done {
+        let span = found[at]
+        match span.token {
+            Comment => {}
+            Punctuation => chain.chain_marks(content[span.start..span.end], top)
+            _ => chain.chain_word(line, content[span.start..span.end])
+        }
+        at -= 1
+    }
+}
+
+fn chain_marks(chain: *Chain, marks: str, top: bool) {
+    var at = marks.len - 1
+    for at >= 0 && !chain.done {
+        chain.chain_mark(marks[at], top)
+        at -= 1
+    }
+}
+
+fn chain_mark(chain: *Chain, mark: u8, top: bool) {
+    if mark == ')' {
+        chain.depth += 1
+        return
+    }
+    if chain.depth > 0 {
+        if mark == '(' {
+            chain.depth -= 1
+        }
+        return
+    }
+    if top && mark == ';' {
+        *chain = Chain {}
+        return
+    }
+    if mark == '(' && top {
+        return
+    }
+    if mark == '(' || mark == ';' || chain.joining {
+        chain.done = true
+    }
+}
+
+fn chain_word(chain: *Chain, line: i64, word: str) {
+    if chain.depth > 0 {
+        return
+    }
+    if text.equal_fold(word, "UNION") || text.equal_fold(word, "EXCEPT") || text.equal_fold(word, "INTERSECT") {
+        chain.chained = true
+        chain.joining = false
+        return
+    }
+    if chain.joining {
+        if !(text.equal_fold(word, "ALL") || text.equal_fold(word, "DISTINCT")) {
+            chain.done = true
+        }
+        return
+    }
+    if text.equal_fold(word, "SELECT") {
+        chain.head = some(line)
+        chain.joining = true
+        return
+    }
+    if chain_ended_by(word) {
+        chain.done = true
+    }
+}
+
+fn chain_ended_by(word: str) -> bool {
+    for starter in ["INSERT", "UPDATE", "DELETE", "MERGE", "DECLARE", "SET", "IF", "WHILE", "BEGIN", "RETURN", "PRINT", "RAISERROR", "THROW", "EXEC", "EXECUTE", "CREATE", "ALTER", "DROP", "TRUNCATE", "USE", "GO", "GRANT", "REVOKE", "DENY", "COMMIT", "ROLLBACK"] {
+        if text.equal_fold(word, starter) {
+            return true
+        }
+    }
+    false
+}
