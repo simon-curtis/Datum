@@ -1,0 +1,285 @@
+import core
+import sql
+import std/slices
+import std/testing
+import std/text
+
+fn shop_path(name: str) -> core.Path {
+    core.Path.Object("shop", core.Folder.Tables, "dbo", name)
+}
+
+fn orders_known(dialect: sql.Dialect) -> Known {
+    let columns: [str: Column[]] = [:]
+    columns[column_key(shop_path("Orders"))] = [Column { name: "Id", detail: some("int, not null") }, Column { name: "Placed", detail: some("datetime2(3), null") }, Column { name: "Note", detail: some("xml, null") }]
+    columns[column_key(shop_path("Payment"))] = [Column { name: "Id", detail: some("int, not null") }, Column { name: "OrderRef", detail: some("varchar(10), not null") }, Column { name: "Amount", detail: some("decimal(10,2), null") }, Column { name: "Label", detail: some("nvarchar(40), null") }]
+    let objects = [core.new_node(shop_path("Orders"), none), core.new_node(shop_path("Payment"), none), core.new_node(shop_path("Class"), none)]
+    Known { objects: some(objects), database: "shop", columns, dialect, linked: true }
+}
+
+fn described_at(body: str, word: str) -> Described? {
+    describe(orders_known(sql.Dialect.TSql), body, text.index(body, word))
+}
+
+fn missing() -> Described {
+    Described { start: -1, end: -1 }
+}
+
+fn messages_of(checked: Checked) -> str {
+    text.join(checked.findings.map(fn(found) found.message), "|")
+}
+
+fn detail_of(found: Described) -> str? {
+    let column = found.column ?? return none
+    column.detail
+}
+
+fn name_of(found: Described) -> str? {
+    let column = found.column ?? return none
+    some(column.name)
+}
+
+const joined = "SELECT o.Id, Amount FROM dbo.Orders o JOIN dbo.Payment p ON p.OrderRef = o.Id"
+
+fn test_a_qualified_column_names_its_table_and_type(t: *testing.T) {
+    let found = described_at(joined, "OrderRef") ?? missing()
+    t.equal(found.table, some("dbo.Payment"))
+    t.equal(detail_of(found), some("varchar(10), not null"))
+    t.equal(joined[found.start..found.end], "OrderRef")
+}
+
+fn test_an_alias_names_its_table(t: *testing.T) {
+    let found = described_at(joined, "p.OrderRef") ?? missing()
+    t.equal(found.table, some("dbo.Payment"))
+    t.equal(name_of(found), none)
+}
+
+fn test_a_bare_column_names_the_one_table_that_has_it(t: *testing.T) {
+    let found = described_at(joined, "Amount") ?? missing()
+    t.equal(found.table, some("dbo.Payment"))
+    t.equal(name_of(found), some("Amount"))
+}
+
+fn test_a_bare_column_two_tables_share_names_nothing(t: *testing.T) {
+    let body = "SELECT Id FROM dbo.Orders o JOIN dbo.Payment p ON p.Id = o.Id"
+    let found = described_at(body, "Id") ?? missing()
+    t.equal(name_of(found), none)
+}
+
+fn test_an_alias_bound_to_two_tables_names_nothing(t: *testing.T) {
+    let body = "SELECT x.Id FROM dbo.Orders x\nSELECT x.Id FROM dbo.Payment x"
+    let found = described_at(body, "Id") ?? missing()
+    t.equal(name_of(found), none)
+    t.equal(found.table, none)
+}
+
+fn test_a_table_whose_columns_are_not_read_is_wanted(t: *testing.T) {
+    let body = "SELECT c.Grade FROM dbo.Class c"
+    let found = described_at(body, "Grade") ?? missing()
+    t.equal(name_of(found), none)
+    t.equal(text.join(found.wants.map(want_key), "|"), "columns|shop|dbo|class")
+}
+
+fn described_columns(found: Described) -> str {
+    text.join(found.columns.map(fn(column) column.name), "|")
+}
+
+fn test_a_table_name_after_from_names_the_table_and_its_columns(t: *testing.T) {
+    let table = described_at(joined, "Orders") ?? missing()
+    t.equal(name_of(table), none)
+    t.equal(table.table, some("dbo.Orders"))
+    t.equal(described_columns(table), "Id|Placed|Note")
+    t.is_true(described_at(joined, "= o") == none)
+}
+
+fn test_an_alias_where_it_is_given_and_as_a_qualifier_names_the_table_and_its_columns(t: *testing.T) {
+    let given = described_at(joined, "p ON") ?? missing()
+    t.equal(given.table, some("dbo.Payment"))
+    t.equal(described_columns(given), "Id|OrderRef|Amount|Label")
+    t.equal(described_columns(described_at(joined, "o.Id") ?? missing()), "Id|Placed|Note")
+}
+
+fn test_a_name_a_common_table_expression_defines_names_nothing(t: *testing.T) {
+    let body = "WITH Orders AS (SELECT 1 AS Total) SELECT Orders.Total FROM Orders"
+    let found = described_at(body, "Orders.Total") ?? missing()
+    t.equal(found.table, none)
+    t.equal(messages_of(findings(orders_known(sql.Dialect.TSql), body)), "")
+}
+
+const declared = "DECLARE @ref nvarchar(20) = N'a', @id AS int = 4\nSELECT 1 FROM dbo.Payment p WHERE p.OrderRef = @ref AND p.Id = @id\nGO\nSELECT @ref"
+
+fn test_a_variable_names_the_type_its_batch_declares(t: *testing.T) {
+    let found = described_at(declared, "@ref AND") ?? missing()
+    t.is_true(found.variable)
+    t.equal(detail_of(found), some("nvarchar(20)"))
+    t.equal(detail_of(described_at(declared, "@id\n") ?? missing()), some("int"))
+    let after = describe(orders_known(sql.Dialect.TSql), declared, declared.len - 2) ?? missing()
+    t.equal(detail_of(after), none)
+}
+
+fn test_a_column_compared_with_a_variable_of_another_type_is_reported(t: *testing.T) {
+    t.equal(messages_of(findings(orders_known(sql.Dialect.TSql), declared)), "Implicit conversion of p.OrderRef to nvarchar(20)|@ref is not declared")
+}
+
+fn test_a_column_compared_with_a_constant_it_does_not_take_is_reported(t: *testing.T) {
+    let known = orders_known(sql.Dialect.TSql)
+    let body = "SELECT 1 FROM dbo.Payment p WHERE p.OrderRef = 4 AND p.OrderRef = N'a' AND p.Id = 'abc' AND 1.5 < p.OrderRef"
+    let checked = findings(known, body)
+    t.equal(messages_of(checked), "Implicit conversion of p.OrderRef to int|Implicit conversion of p.OrderRef to nvarchar|'abc' does not convert to int|Implicit conversion of p.OrderRef to numeric")
+    t.equal(body[checked.findings[1].start..checked.findings[1].end], "p.OrderRef = N'a'")
+    t.is_true(checked.findings[2].level == Level.Error)
+    let postgres = findings(orders_known(sql.Dialect.Postgres), "SELECT 1 FROM dbo.Payment p WHERE p.OrderRef = 4 AND p.Id = 'abc'")
+    t.equal(messages_of(postgres), "No operator for varchar(10) = int|'abc' does not convert to int")
+}
+
+fn test_constants_a_column_takes_are_not_reported(t: *testing.T) {
+    let known = orders_known(sql.Dialect.TSql)
+    let body = "SELECT 1 FROM dbo.Payment p WHERE p.OrderRef = 'a' AND p.Id = 4 AND p.Id = '4' AND p.Label = N'a' AND p.Label = 'a' AND p.Amount = 'abc' AND 1 = 1"
+    t.equal(messages_of(findings(known, body)), "")
+}
+
+fn test_a_varchar_column_compared_with_an_nvarchar_column_is_reported(t: *testing.T) {
+    let body = "SELECT 1 FROM dbo.Payment p WHERE p.Label = p.OrderRef"
+    t.equal(messages_of(findings(orders_known(sql.Dialect.TSql), body)), "Implicit conversion of p.OrderRef to nvarchar(40)")
+    t.equal(messages_of(findings(orders_known(sql.Dialect.Postgres), body)), "")
+}
+
+fn test_a_qualified_name_its_table_does_not_have_is_reported(t: *testing.T) {
+    let known = orders_known(sql.Dialect.TSql)
+    let body = "SELECT p.Amout, p.Amount, o.Note.value('a', 'int'), p.$identity, c.Grade FROM dbo.Orders o JOIN dbo.Payment p ON p.Id = o.Id JOIN dbo.Class c ON c.Id = o.Id"
+    let checked = findings(known, body)
+    t.equal(messages_of(checked), "No column Amout in dbo.Payment. Did you mean Amount?")
+    t.equal(messages_of(findings(known, "SELECT p.Shipped FROM dbo.Payment p")), "No column Shipped in dbo.Payment")
+    t.equal(body[checked.findings[0].start..checked.findings[0].end], "Amout")
+    t.is_true(checked.findings[0].level == Level.Error)
+}
+
+fn test_a_text_that_alters_a_table_reports_no_unknown_column(t: *testing.T) {
+    let body = "ALTER TABLE dbo.Payment ADD Paid bit;\nSELECT p.Paid FROM dbo.Payment p"
+    t.equal(messages_of(findings(orders_known(sql.Dialect.TSql), body)), "")
+}
+
+fn test_a_text_column_compared_with_an_int_column_is_reported_where_it_is_written(t: *testing.T) {
+    let checked = findings(orders_known(sql.Dialect.TSql), joined)
+    t.equal(messages_of(checked), "Implicit conversion of p.OrderRef to int")
+    let found = checked.findings[0]
+    t.equal(joined[found.start..found.end], "p.OrderRef = o.Id")
+}
+
+fn test_postgres_reports_that_the_comparison_fails(t: *testing.T) {
+    let checked = findings(orders_known(sql.Dialect.Postgres), joined)
+    t.equal(messages_of(checked), "No operator for varchar(10) = int")
+}
+
+fn test_every_comparison_operator_and_a_bracketed_comparison_are_checked(t: *testing.T) {
+    let known = orders_known(sql.Dialect.TSql)
+    let body = "SELECT 1 FROM dbo.Orders o JOIN dbo.Payment p ON o.Id <> p.OrderRef WHERE (o.Placed >= p.Amount) OR p.Label != o.Id"
+    t.equal(findings(known, body).findings.len, 3)
+}
+
+fn test_columns_of_one_family_unknown_types_and_wider_operands_are_not_reported(t: *testing.T) {
+    let known = orders_known(sql.Dialect.TSql)
+    let quiet = [
+        "SELECT 1 FROM dbo.Orders o JOIN dbo.Payment p ON p.Label = p.Label AND p.Amount = o.Id",
+        "SELECT 1 FROM dbo.Orders o JOIN dbo.Payment p ON o.Note = p.OrderRef",
+        "SELECT 1 FROM dbo.Orders o JOIN dbo.Payment p ON p.OrderRef + 1 = o.Id",
+        "SELECT 1 FROM dbo.Orders o JOIN dbo.Payment p ON o.Id = LEN(p.OrderRef)",
+        "SELECT 1 FROM dbo.Orders o JOIN dbo.Payment p ON o.Id = p.OrderRef COLLATE Latin1_General_CI_AS + 'x'",
+        "UPDATE o SET o.Id = p.OrderRef FROM dbo.Orders o JOIN dbo.Payment p ON p.Id = o.Id",
+        "SELECT o.Id = p.OrderRef FROM dbo.Orders o JOIN dbo.Payment p ON p.Id = o.Id",
+        "SELECT 1 FROM dbo.Orders o JOIN dbo.Class c ON c.Grade = o.Id",
+    ]
+    for body in quiet {
+        t.equal(messages_of(findings(known, body)), "")
+    }
+}
+
+fn test_type_names_lose_lengths_and_nullability(t: *testing.T) {
+    t.equal(type_shown("decimal(10,2), not null"), "decimal(10,2)")
+    t.equal(type_base("character varying(10), null"), "character varying")
+    t.equal(type_base("timestamp(3) without time zone, not null"), "timestamp without time zone")
+    t.equal(family_of("timestamp, not null", sql.Dialect.TSql), some(Family.Binary))
+    t.equal(family_of("timestamp(3) with time zone, null", sql.Dialect.Postgres), some(Family.Temporal))
+    t.equal(family_of("integer[], null", sql.Dialect.Postgres), none)
+}
+
+fn test_statement_ranges_bound_each_statement_as_statement_range_does(t: *testing.T) {
+    let body = "SELECT 1 FROM a; -- x; y\nSELECT 'b;c' FROM b\nGO\nUPDATE c SET d = 1 /* ; */\ngo  \nDELETE FROM e;"
+    let ranges = statement_ranges(body)
+    for at in 0..body.len {
+        if !is_word_at(body, at) || text.equal_fold(body[word_start(body, at, 0)..word_end(body, at)], "go") {
+            continue
+        }
+        let want = statement_range(body, at)
+        var got = sql.Range { start: -1, end: -1 }
+        for range in ranges {
+            if at >= range.start && at < range.end {
+                got = range
+            }
+        }
+        t.equal("{got.start}..{got.end}", "{want.start}..{want.end}")
+    }
+}
+
+fn test_a_variable_no_declaration_reaches_is_reported(t: *testing.T) {
+    let known = orders_known(sql.Dialect.TSql)
+    t.equal(messages_of(findings(known, "declare @ref int = 1\nselect @ref")), "")
+    let cut = "declare @ref int\ngo\n\nselect @ref"
+    let checked = findings(known, cut)
+    t.equal(messages_of(checked), "@ref is not declared")
+    t.equal(cut[checked.findings[0].start..checked.findings[0].end], "@ref")
+    t.equal(checked.findings[0].statement.start, text.index(cut, "\nselect"))
+    t.equal(messages_of(findings(known, "SELECT @a\nDECLARE @a int = 1\nSET @b = 1")), "@a is not declared|@b is not declared")
+}
+
+fn test_declared_variables_parameters_and_named_arguments_are_not_reported(t: *testing.T) {
+    let known = orders_known(sql.Dialect.TSql)
+    let quiet = [
+        "DECLARE @a int = 1, @b AS varchar(10) = LEFT('x', 1), @t TABLE (Id int)\nSELECT @a, @b, @@ROWCOUNT FROM @t",
+        "CREATE PROCEDURE dbo.Find @id int, @name nvarchar(20) = NULL OUTPUT AS SELECT @id, @name",
+        "CREATE FUNCTION dbo.Twice(@n int) RETURNS @out TABLE (n int) AS BEGIN INSERT @out SELECT @n RETURN END",
+        "DECLARE @rc int\nEXEC @rc = dbo.Find @id = 4, @name = 'a'",
+        "DECLARE @c CURSOR, @x xml\nSET @x = '<a/>'",
+    ]
+    for body in quiet {
+        t.equal(messages_of(findings(known, body)), "")
+    }
+    t.equal(messages_of(findings(orders_known(sql.Dialect.Postgres), "SELECT @ref")), "")
+}
+
+fn test_a_variable_read_before_anything_sets_it_is_reported_until_it_is_set(t: *testing.T) {
+    let known = orders_known(sql.Dialect.TSql)
+    let body = "declare @ref int\nselect @ref\nif @ref is null set @ref = 1\nselect @ref"
+    let checked = findings(known, body)
+    t.equal(messages_of(checked), "@ref has not been set, so it is NULL|@ref has not been set, so it is NULL")
+    t.is_true(checked.findings[0].level == Level.Warning)
+    t.equal(body[checked.findings[1].start..], "@ref is null set @ref = 1\nselect @ref")
+    t.equal(checked.findings[0].statement.start, text.index(body, "@ref"))
+}
+
+fn test_a_variable_given_a_value_any_way_is_not_reported(t: *testing.T) {
+    let known = orders_known(sql.Dialect.TSql)
+    let quiet = [
+        "DECLARE @a int = 1, @b varchar(10) = 'x'\nSELECT @a, @b",
+        "DECLARE @a int, @b int\nSELECT @a = 1, @b = 2\nSELECT @a, @b",
+        "DECLARE @a int\nSET @a += 1\nSELECT @a",
+        "DECLARE @a int, @b int\nFETCH NEXT FROM c INTO @a, @b\nSELECT @a, @b",
+        "DECLARE @a int\nEXEC dbo.Find 4, @a OUTPUT\nSELECT @a",
+        "DECLARE @t TABLE (Id int), @x xml\nSELECT @x FROM @t",
+        "CREATE PROCEDURE dbo.Find @id int AS SELECT @id",
+        "DECLARE @a int\nagain:\nSELECT @a\nSET @a = 1\nGOTO again",
+    ]
+    for body in quiet {
+        t.equal(messages_of(findings(known, body)), "")
+    }
+}
+
+fn test_a_whole_number_variable_given_a_string_that_does_not_convert_is_reported(t: *testing.T) {
+    let known = orders_known(sql.Dialect.TSql)
+    let body = "declare @count int = 'asda', @size AS bigint = 'x'\nset @count = 'b'\nselect @count"
+    let checked = findings(known, body)
+    t.equal(messages_of(checked), "'asda' does not convert to int|'x' does not convert to bigint|'b' does not convert to int")
+    t.equal(body[checked.findings[0].start..checked.findings[0].end], "@count int = 'asda'")
+    t.is_true(checked.findings[0].level == Level.Error)
+    let quiet = "declare @count int = '4', @name varchar(10) = 5, @size int = 'a' + 'b'\nset @count = 7\nselect @count, @name, @size"
+    t.equal(messages_of(findings(known, quiet)), "")
+}

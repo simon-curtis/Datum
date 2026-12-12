@@ -1,0 +1,218 @@
+import core
+import std/file
+import std/os
+import std/slices
+import std/ui/gpu
+import islands = std/ui/islands
+import profiles
+import std/testing
+import std/text
+import std/ui
+import std/ui/geometry
+
+const columns_query = "SELECT o.Id, p.Amount\nFROM dbo.Orders o\nJOIN dbo.Payment p ON p.OrderRef = o.Id\nWHERE o.Id > 4"
+
+fn columns_shop_target() -> Target {
+    Target { id: "server:a", label: "server:a", kind: profiles.Kind.SqlServer, database: some("shop") }
+}
+
+fn columns_table(name: str) -> core.Path {
+    core.Path.Object("shop", core.Folder.Tables, "dbo", name)
+}
+
+fn columns_listed(table: str, names: str[], details: str[]) -> core.Node[] {
+    var nodes: core.Node[] = []
+    for at, name in names {
+        nodes.push(core.new_node(core.Path.Column("shop", core.Folder.Tables, "dbo", table, name), some(details[at])))
+    }
+    nodes
+}
+
+fn columns_shop(body: str) -> Shell {
+    let target = columns_shop_target()
+    let key = completion_key(target)
+    var s = editing(body)
+    s = with_tabs(s, tabs_targeted(s.tabs, target))
+    s = completion_names_answered_in(s, key, [core.new_node(columns_table("Orders"), none), core.new_node(columns_table("Payment"), none)])
+    s = completion_columns_answered_in(s, key, columns_table("Orders"), columns_listed("Orders", ["Id", "Placed"], ["int, not null", "datetime2(3), null"]))
+    completion_columns_answered_in(s, key, columns_table("Payment"), columns_listed("Payment", ["Id", "OrderRef", "Amount"], ["int, not null", "varchar(10), not null", "decimal(10,2), null"]))
+}
+
+fn columns_rig(body: str) -> Rig {
+    let r = ed_rig(columns_shop(body))
+    shot(r)
+    shot(r)
+    r
+}
+
+fn columns_point(r: Rig, line: i64, column: i64) -> geometry.Point {
+    let corner = ui.text_area_point_of(r.cx, editor_key(1), ui.TextPosition { line, column }) ?? geometry.Point {}
+    geometry.point(corner.x + 2.0, corner.y + 4.0)
+}
+
+fn columns_rest(r: Rig, line: i64, word: str) {
+    let column = text.index(tab_line_text(ed_tab(r), line), word)
+    let at = columns_point(r, line, column)
+    chrome_move(r, at.x, at.y)
+    shot(r)
+}
+
+fn test_a_text_column_compared_with_an_int_column_is_underlined_in_the_warning_colour(t: *testing.T) {
+    let r = columns_rig(columns_query)
+    let look = islands.default_theme()
+    let marks = columns_marks(look, ed_tab(r), 2)
+    t.equal(marks.len, 1)
+    let line = tab_line_text(ed_tab(r), 2)
+    t.equal(line[marks[0].start..marks[0].end], "p.OrderRef = o.Id")
+    t.is_true(marks[0].style == ui.MarkStyle.Squiggle && marks[0].color == look.warn)
+    t.equal(columns_marks(look, ed_tab(r), 3).len, 0)
+}
+
+fn test_an_edit_reads_the_comparisons_again_for_the_new_text(t: *testing.T) {
+    let r = columns_rig(columns_query)
+    ui.set_focus(r.cx, editor_key(1))
+    ui.set_text_area_selection(r.cx, editor_key(1), ui.TextPosition { line: 3, column: 14 }, ui.TextPosition { line: 3, column: 14 })
+    ed_type(r, "0")
+    t.equal(ed_tab(r).columns.revision, ed_tab(r).revision)
+    t.equal(columns_marks(islands.default_theme(), ed_tab(r), 2).len, 1)
+}
+
+fn test_resting_on_a_column_shows_its_type_and_table_after_the_delay(t: *testing.T) {
+    let r = columns_rig(columns_query)
+    columns_rest(r, 0, "Amount")
+    ui.advance_clock(r.cx, hover_delay_ms - 1)
+    shot(r)
+    t.is_true(ui.bounds_of(r.cx, editor_hover_id(1)) == none)
+    ui.advance_clock(r.cx, 1)
+    shot(r)
+    t.is_true(ui.bounds_of(r.cx, editor_hover_id(1)) != none)
+    t.equal(hover_told(r), "Amount|decimal(10,2)|null|dbo.Payment")
+}
+
+fn hover_told(r: Rig) -> str {
+    let name = ed_tab(r).hovered.card.name ?? return "nothing"
+    "{name.column}|{name.type_name}|{name.nullability}|{name.table}"
+}
+
+fn test_resting_on_a_warned_comparison_shows_the_warning_before_the_column(t: *testing.T) {
+    let r = columns_rig(columns_query)
+    columns_rest(r, 2, "OrderRef")
+    ui.advance_clock(r.cx, hover_delay_ms)
+    shot(r)
+    t.equal(text.join(ed_tab(r).hovered.card.verdicts.map(fn(verdict) verdict.message), "|"), "Implicit conversion of p.OrderRef to int")
+    t.equal(hover_told(r), "OrderRef|varchar(10)|not null|dbo.Payment")
+}
+
+fn test_resting_on_an_alias_names_its_table_and_moving_away_hides_the_card(t: *testing.T) {
+    let r = columns_rig(columns_query)
+    columns_rest(r, 0, "o.Id")
+    ui.advance_clock(r.cx, hover_delay_ms)
+    shot(r)
+    t.equal(hover_told(r), "|||dbo.Orders")
+    chrome_move(r, 1.0, 1.0)
+    shot(r)
+    t.is_true(ui.bounds_of(r.cx, editor_hover_id(1)) == none)
+}
+
+fn test_resting_on_a_keyword_shows_no_card(t: *testing.T) {
+    let r = columns_rig(columns_query)
+    columns_rest(r, 3, "WHERE")
+    ui.advance_clock(r.cx, hover_delay_ms)
+    shot(r)
+    t.is_true(ui.bounds_of(r.cx, editor_hover_id(1)) == none)
+}
+
+const columns_script = "DECLARE @ref nvarchar(20) = N'a'\nSELECT p.Amout\nFROM dbo.Payment p\nWHERE p.OrderRef = @ref AND p.Id = 'abc'"
+
+fn test_an_unknown_column_and_a_constant_that_does_not_convert_are_underlined_in_the_danger_colour(t: *testing.T) {
+    let r = columns_rig(columns_script)
+    let look = islands.default_theme()
+    let unknown = columns_marks(look, ed_tab(r), 1)
+    t.equal(unknown.len, 1)
+    t.equal(tab_line_text(ed_tab(r), 1)[unknown[0].start..unknown[0].end], "Amout")
+    t.is_true(unknown[0].color == look.danger)
+    let compared = columns_marks(look, ed_tab(r), 3)
+    t.equal(compared.len, 2)
+    t.is_true(compared[0].color == look.warn && compared[1].color == look.danger)
+}
+
+fn test_resting_on_a_variable_shows_its_declared_type_under_the_warning_it_causes(t: *testing.T) {
+    let r = columns_rig(columns_script)
+    columns_rest(r, 3, "@ref")
+    ui.advance_clock(r.cx, hover_delay_ms)
+    shot(r)
+    let card = ed_tab(r).hovered.card
+    t.equal(text.join(card.verdicts.map(fn(verdict) verdict.message), "|"), "Implicit conversion of p.OrderRef to nvarchar(20)")
+    t.equal(hover_told(r), "@ref|nvarchar(20)||")
+    t.is_true((card.name ?? HoverName {}).variable)
+}
+
+fn test_resting_on_a_table_name_shows_its_columns(t: *testing.T) {
+    let r = columns_rig(columns_script)
+    columns_rest(r, 2, "Payment")
+    ui.advance_clock(r.cx, hover_delay_ms)
+    shot(r)
+    let name = ed_tab(r).hovered.card.name ?? HoverName {}
+    t.equal(name.table, "dbo.Payment")
+    t.equal(text.join(name.columns.map(fn(column) column.name), "|"), "Id|OrderRef|Amount")
+    t.is_true(ui.bounds_of(r.cx, editor_hover_id(1)) != none)
+}
+
+fn test_a_variable_declared_in_an_earlier_batch_is_underlined_in_the_danger_colour(t: *testing.T) {
+    let look = islands.default_theme()
+    let declared = columns_rig("declare @ref int = 1\nselect @ref")
+    t.equal(columns_marks(look, ed_tab(declared), 1).len, 0)
+    let r = columns_rig("declare @ref int\ngo\n\nselect @ref")
+    let marks = columns_marks(look, ed_tab(r), 3)
+    t.equal(marks.len, 1)
+    t.equal(tab_line_text(ed_tab(r), 3)[marks[0].start..marks[0].end], "@ref")
+    t.is_true(marks[0].color == look.danger)
+    columns_rest(r, 3, "@ref")
+    ui.advance_clock(r.cx, hover_delay_ms)
+    shot(r)
+    t.equal(text.join(ed_tab(r).hovered.card.verdicts.map(fn(verdict) verdict.message), "|"), "@ref is not declared")
+}
+
+fn test_a_variable_read_before_it_is_set_is_underlined_in_the_warning_colour(t: *testing.T) {
+    let look = islands.default_theme()
+    let r = columns_rig("declare @ref int\nselect @ref")
+    let marks = columns_marks(look, ed_tab(r), 1)
+    t.equal(marks.len, 1)
+    t.is_true(marks[0].color == look.warn)
+    columns_rest(r, 1, "@ref")
+    ui.advance_clock(r.cx, hover_delay_ms)
+    shot(r)
+    t.equal(text.join(ed_tab(r).hovered.card.verdicts.map(fn(verdict) verdict.message), "|"), "@ref has not been set, so it is NULL")
+    t.equal(hover_told(r), "@ref|int||")
+}
+
+fn columns_captured(t: *testing.T, g: gpu.Gpu, folder: str, name: str, body: str, line: i64, word: str) {
+    let r = columns_rig(body)
+    columns_rest(r, line, word)
+    ui.advance_clock(r.cx, hover_delay_ms)
+    shot(r)
+    capture(g, Shot { name, cx: r.cx, paint: r.paint }, folder) catch {
+        e => t.error("{name}: {e}")
+    }
+}
+
+fn test_the_findings_and_their_cards_render_to_png_files(t: *testing.T) {
+    let folder = os.env("DATUM_SHOTS") ?? ""
+    if folder.len == 0 {
+        t.skip("needs DATUM_SHOTS, the folder the screenshots are written to")
+        return
+    }
+    file.mkdir_all(folder) or {}
+    using g = gpu.open() catch {
+        e => {
+            t.fatal("no GPU: {e}")
+            return
+        }
+    }
+    columns_captured(t, g, folder, "editor-type-warning", columns_query, 2, "OrderRef")
+    columns_captured(t, g, folder, "editor-unknown-column", columns_script, 1, "Amout")
+    columns_captured(t, g, folder, "editor-table-card", columns_script, 2, "Payment")
+    columns_captured(t, g, folder, "editor-variable-card", columns_script, 3, "@ref")
+    columns_captured(t, g, folder, "editor-unset-variable", "declare @ref int\nselect @ref", 1, "@ref")
+    columns_captured(t, g, folder, "editor-undeclared-variable", "declare @ref int\ngo\n\nselect @ref", 3, "@ref")
+}

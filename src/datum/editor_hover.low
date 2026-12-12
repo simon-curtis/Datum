@@ -1,0 +1,321 @@
+import complete
+import islands = std/ui/islands
+import std/math
+import std/slices
+import std/text
+import std/ui
+import std/ui/geometry
+
+pub const hover_delay_ms: i64 = 500
+const hover_card_gap: f32 = 4.0
+pub const hover_columns_shown: i64 = 12
+const hover_card_margin: f32 = 8.0
+
+/// What the pointer rests on in an editor: the tab, the revision of its text, the line, and the bytes of the word or of the one character under it.
+pub struct HoverSpot {
+    pub tab: i64
+    pub revision: u64
+    pub line: i64
+    pub start: i64
+    pub end: i64
+}
+
+/// The spot the pointer rests on, a count that moves on with every spot so a wait for one the pointer has left lands on nothing, and whether its card shows.
+pub struct EditorHover {
+    pub spot: HoverSpot? = none
+    pub serial: i64 = 0
+    pub shown: bool = false
+}
+
+/// The card of a spot, kept for the spot's count and the catalog answers it was read with.
+pub struct HoverMemo {
+    pub serial: i64 = -1
+    pub known: str = ""
+    pub card: HoverCard = HoverCard {}
+}
+
+fn spots_equal(left: HoverSpot?, right: HoverSpot?) -> bool {
+    match left {
+        some(held) => {
+            let other = right ?? return false
+            held.tab == other.tab && held.revision == other.revision && held.line == other.line && held.start == other.start && held.end == other.end
+        }
+        none => right == none
+    }
+}
+
+fn hover_cell_start(content: str, column: i64) -> i64 {
+    var at = column - 1
+    for at > 0 && content[at] >= 0x80 && content[at] < 0xC0 {
+        at -= 1
+    }
+    at
+}
+
+fn hover_cell_end(content: str, column: i64) -> i64 {
+    var at = column + 1
+    for at < content.len && content[at] >= 0x80 && content[at] < 0xC0 {
+        at += 1
+    }
+    at
+}
+
+fn hover_cell_of(cx: ui.Context, key: str, line: i64, content: str, place: ui.TextPosition, pointer: geometry.Point) -> i64? {
+    let near = ui.text_area_point_of(cx, key, place) ?? return none
+    let column = if pointer.x < near.x && place.column > 0 { hover_cell_start(content, place.column) } else { place.column }
+    if column >= content.len {
+        return none
+    }
+    let left = ui.text_area_point_of(cx, key, ui.TextPosition { line, column }) ?? return none
+    let right = ui.text_area_point_of(cx, key, ui.TextPosition { line, column: hover_cell_end(content, column) }) ?? return none
+    if pointer.x < left.x || (right.x > left.x && pointer.x >= right.x) {
+        return none
+    }
+    column
+}
+
+/// The spot under window point `pointer` in the editor of the active tab: the word there, or the character there when a finding covers it. None off the text, between words, in a C# file, or while the editor is not drawn.
+pub fn hover_spot_at(shell: Shell, pointer: geometry.Point) -> HoverSpot? {
+    let cx = shell.host.context ?? return none
+    let tab = tabs_editing(shell.tabs) ?? return none
+    if tab.syntax == Syntax.CSharp {
+        return none
+    }
+    let key = editor_key(tab.id)
+    let area = ui.bounds_of(cx, key) ?? return none
+    if !geometry.contains(area, pointer) {
+        return none
+    }
+    let place = ui.text_area_position_at(cx, key, pointer) ?? return none
+    let row = ui.text_area_point_of(cx, key, ui.TextPosition { line: place.line, column: 0 }) ?? return none
+    if pointer.y < row.y || pointer.y >= row.y + row_height(f32(shell.code_size)) {
+        return none
+    }
+    let content = tab_line_text(tab, place.line)
+    let column = hover_cell_of(cx, key, place.line, content, place, pointer) ?? return none
+    if complete.is_word_at(content, column) {
+        let start = complete.word_start(content, column, 0)
+        return HoverSpot { tab: tab.id, revision: tab.revision, line: place.line, start, end: complete.word_end(content, column) }
+    }
+    if columns_verdicts_at(tab, place.line, column).len == 0 {
+        return none
+    }
+    HoverSpot { tab: tab.id, revision: tab.revision, line: place.line, start: column, end: hover_cell_end(content, column) }
+}
+
+fn hover_moved_in(spot: HoverSpot?, serial: i64) -> fn(Shell) -> Shell {
+    fn(current: Shell) -> Shell {
+        var next = current
+        next.hover = EditorHover { spot, serial }
+        next
+    }
+}
+
+fn hover_shown(state: ui.Signal[Shell], serial: i64) {
+    if ui.get(state).hover.serial != serial {
+        return
+    }
+    ui.update(state, fn(current: Shell) -> Shell {
+        var next = current
+        next.hover.shown = true
+        next
+    })
+}
+
+/// Returns the handler that follows the pointer over the window: once it has rested on a name or a type warning in the editor for `hover_delay_ms` the card shows, and it hides when the pointer moves off it or a button is held.
+pub fn editor_hover_moved(state: ui.Signal[Shell]) -> fn(ui.MouseMoveEvent) {
+    fn(event: ui.MouseMoveEvent) {
+        let shell = ui.get(state)
+        var spot: HoverSpot? = none
+        if event.pressed_button == none {
+            spot = hover_spot_at(shell, event.position)
+        }
+        if spots_equal(spot, shell.hover.spot) {
+            return
+        }
+        let serial = shell.hover.serial + 1
+        ui.update(state, hover_moved_in(spot, serial))
+        if spot == none {
+            return
+        }
+        let cx = shell.host.context ?? return
+        let _ = ui.after(cx, hover_delay_ms, fn() { hover_shown(state, serial) })
+    }
+}
+
+/// Returns the handler that hides the card when a button is pressed.
+pub fn editor_hover_pressed(state: ui.Signal[Shell]) -> fn(ui.MouseDownEvent) {
+    fn(event: ui.MouseDownEvent) {
+        let held = ui.get(state).hover
+        if held.spot == none {
+            return
+        }
+        ui.update(state, hover_moved_in(none, held.serial + 1))
+    }
+}
+
+/// What the card says of a name: the table it stands for or belongs to, that table's columns when the name is the table, and, for a column or a variable, its name, type and nullability.
+pub struct HoverName {
+    pub table: str = ""
+    pub columns: complete.Column[] = []
+    pub column: str = ""
+    pub type_name: str = ""
+    pub nullability: str = ""
+    pub variable: bool = false
+}
+
+/// What the card of a spot holds: what is wrong there and what the name there stands for.
+pub struct HoverCard {
+    pub verdicts: complete.Verdict[] = []
+    pub name: HoverName? = none
+}
+
+fn hover_typed(named: HoverName, column: complete.Column) -> HoverName {
+    var typed = named
+    typed.column = column.name
+    let detail = column.detail ?? return typed
+    typed.type_name = complete.type_shown(detail)
+    typed.nullability = detail[typed.type_name.len..].trim_prefix(",").trim()
+    typed
+}
+
+/// What the card says of `described`: a variable with its type, a column with its table, type and nullability, or a table with its columns.
+pub fn hover_name_of(described: complete.Described) -> HoverName? {
+    let named = HoverName { table: described.table ?? "", columns: described.columns, variable: described.variable }
+    match described.column {
+        some(column) => hover_typed(named, column)
+        none => named when named.table != ""
+    }
+}
+
+fn hover_name_read(state: ui.Signal[Shell], shell: Shell, tab: Tab, spot: HoverSpot) -> HoverName? {
+    let window = columns_window(tab, spot.line - columns_lines_before, spot.line + columns_lines_after)
+    if spot.line < window.first || spot.line >= window.end {
+        return none
+    }
+    let at = window.starts[spot.line - window.first] + spot.start
+    let described = complete.describe(completion_known(shell, tab), window.body, at) ?? return none
+    if described.wants.len > 0 {
+        columns_wants_sent(state, shell, tab, described.wants)
+    }
+    if !columns_whole(window, described.statement) {
+        return none
+    }
+    hover_name_of(described)
+}
+
+fn hover_card(state: ui.Signal[Shell], shell: Shell, tab: Tab, spot: HoverSpot) -> HoverCard {
+    let memo = tab.hovered
+    let known = columns_known_key(shell, tab)
+    if memo.serial == shell.hover.serial && memo.known == known {
+        return memo.card
+    }
+    let card = HoverCard { verdicts: columns_verdicts_at(tab, spot.line, spot.start), name: hover_name_read(state, shell, tab, spot) }
+    *memo = HoverMemo { serial: shell.hover.serial, known, card }
+    card
+}
+
+fn hover_verdict_glyph(level: complete.Level) -> str {
+    match level {
+        Warning => "triangle-exclamation-point"
+        Error => "circle-x"
+    }
+}
+
+fn hover_verdict_row(look: islands.Theme, verdict: complete.Verdict) -> ui.Element {
+    let icon = ui.div().shrink(0.0).child(islands.small_icon_in(hover_verdict_glyph(verdict.level), columns_level_colour(look, verdict.level)))
+    ui.row(ui.div()).items_center().gap(islands.step(2.0)).padding_xy(islands.step(3.0), islands.step(2.0)).text_size(islands.small_size).text_color(look.text).child(icon).child(ui.text(verdict.message))
+}
+
+fn hover_glyph(name: HoverName) -> str {
+    if name.variable {
+        return "braces"
+    }
+    complete.kind_icon(if name.column == "" { complete.Kind.Table } else { complete.Kind.Column })
+}
+
+fn hover_signature(look: islands.Theme, name: HoverName) -> ui.Element {
+    if name.column == "" {
+        return ui.row(ui.div()).child(ui.text(name.table).nowrap())
+    }
+    let signature = ui.row(ui.div()).items_center().gap(islands.step(2.5)).child(ui.text(name.column).nowrap())
+    if name.type_name == "" {
+        return signature
+    }
+    signature.child(ui.text(name.type_name).nowrap().text_color(look.syntax_keyword)).child(ui.text(name.nullability).nowrap().text_color(look.muted))
+}
+
+fn hover_origin(name: HoverName) -> str {
+    if name.variable {
+        return "Variable"
+    }
+    if name.column == "" {
+        return ""
+    }
+    name.table
+}
+
+fn hover_name_rows(shell: Shell, look: islands.Theme, name: HoverName) -> ui.Element {
+    let height = row_height(f32(shell.code_size))
+    let icon = ui.row(ui.div()).shrink(0.0).items_center().height(height).child(islands.small_icon_in(hover_glyph(name), look.muted))
+    var lines = ui.column(ui.div()).min_width(0.0).font_family(settings_code_family(shell)).text_size(f32(shell.code_size)).text_color(look.syntax_plain).child(ui.row(ui.div()).items_center().height(height).child(hover_signature(look, name)))
+    let origin = hover_origin(name)
+    if origin != "" {
+        lines = lines.child(ui.text(origin).nowrap().font_family(islands.ui_font).text_size(islands.small_size).text_color(look.muted))
+    }
+    ui.row(ui.div()).items_start().gap(islands.step(2.0)).padding_xy(islands.step(3.0), islands.step(2.0)).child(icon).child(lines)
+}
+
+fn hover_listed_cells(columns: complete.Column[], colour: geometry.Color, cell: fn(HoverName) -> str) -> ui.Element {
+    let cells = columns.map(fn(column) ui.text(cell(hover_typed(HoverName {}, column))).nowrap())
+    ui.column(ui.div()).gap(islands.step(1.0)).text_color(colour).children(cells)
+}
+
+fn hover_columns_listed(shell: Shell, look: islands.Theme, columns: complete.Column[]) -> ui.Element {
+    let shown = columns[..math.min(columns.len, hover_columns_shown)]
+    let names = hover_listed_cells(shown, look.syntax_plain, fn(typed) typed.column)
+    let types = hover_listed_cells(shown, look.syntax_keyword, fn(typed) typed.type_name)
+    let nullabilities = hover_listed_cells(shown, look.muted, fn(typed) typed.nullability)
+    let listed = ui.row(ui.div()).gap(islands.step(4.0)).font_family(settings_code_family(shell)).text_size(islands.small_size).child(names).child(types).child(nullabilities)
+    var list = ui.column(ui.div()).gap(islands.step(1.5)).padding_xy(islands.step(3.0), islands.step(2.0)).padding_left(islands.step(5.0) + islands.small_icon_size).border_top(1.0).border_color(look.border).child(listed)
+    if columns.len > shown.len {
+        list = list.child(ui.text("and {columns.len - shown.len} more").text_size(islands.small_size).text_color(look.faint))
+    }
+    list
+}
+
+fn hover_card_rows(shell: Shell, look: islands.Theme, card: HoverCard) -> ui.Element[] {
+    var rows = card.verdicts.map(fn(verdict) hover_verdict_row(look, verdict))
+    let name = card.name ?? return rows
+    let named = hover_name_rows(shell, look, name)
+    rows.push(named.border_top(1.0).border_color(look.border) when rows.len > 0 else named)
+    if name.column == "" && name.columns.len > 0 {
+        rows.push(hover_columns_listed(shell, look, name.columns))
+    }
+    rows
+}
+
+/// Draws the card for the spot the pointer rests on in the editor of `tab`, below the spot's word: what is wrong there, each finding beside an icon of its level, then over a rule what the name stands for in the code font. A column or variable shows its type and nullability with its table under it; a table shows its name over the first `hover_columns_shown` of its columns. Nothing is drawn before the pointer has rested, once the text has changed, or when there is nothing to say.
+pub fn editor_hover_view(state: ui.Signal[Shell], shell: Shell, look: islands.Theme, tab: Tab) -> ui.Element[] {
+    if !shell.hover.shown {
+        return []
+    }
+    let spot = shell.hover.spot ?? return []
+    if spot.tab != tab.id || spot.revision != tab.revision {
+        return []
+    }
+    let cx = shell.host.context ?? return []
+    let rows = hover_card_rows(shell, look, hover_card(state, shell, tab, spot))
+    if rows.len == 0 {
+        return []
+    }
+    let corner = ui.text_area_point_of(cx, editor_key(tab.id), ui.TextPosition { line: spot.line, column: spot.start }) ?? return []
+    let at = geometry.point(corner.x, corner.y + row_height(f32(shell.code_size)) + hover_card_gap)
+    let card = ui.column(islands.popover(look)).id(editor_hover_id(tab.id)).overflow_hidden().children(rows)
+    [ui.deferred(ui.anchored().position(at).snap_to_window_with_margin(geometry.edges(hover_card_margin)).child(card)).priority(1)]
+}
+
+/// The id of the hover card of the editor of tab `id`.
+pub fn editor_hover_id(id: i64) -> str {
+    "editor-hover-{id}"
+}

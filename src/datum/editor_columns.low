@@ -1,0 +1,210 @@
+import complete
+import islands = std/ui/islands
+import sql
+import std/math
+import std/slices
+import std/text
+import std/ui
+import std/ui/geometry
+
+const columns_block_lines: i64 = 64
+const columns_lines_before: i64 = 200
+const columns_lines_after: i64 = 100
+const columns_window_bytes: i64 = 131072
+
+/// Lines of a tab joined with line feeds for reading the columns they name: the first and the end line, the byte each line starts at in the text, and whether the text runs from the first line of the tab to the last.
+pub struct ColumnsWindow {
+    pub first: i64
+    pub end: i64
+    pub starts: i64[]
+    pub body: str
+    pub from_top: bool
+    pub to_bottom: bool
+}
+
+/// A finding drawn with a squiggle: its line, its bytes on that line, and what is wrong.
+pub struct ColumnMark {
+    pub line: i64
+    pub start: i64
+    pub end: i64
+    pub verdict: complete.Verdict
+}
+
+/// The findings of `complete.findings` in the lines around a tab's view, kept for the revision, the catalog answers and the block of lines they were read for.
+pub struct ColumnsMemo {
+    pub revision: u64 = 0
+    pub known: str = ""
+    pub block: i64 = -1
+    pub marks: ColumnMark[] = []
+}
+
+fn in_code(state: sql.State) -> bool {
+    match state {
+        Code => true
+        _ => false
+    }
+}
+
+/// The lines from `first` up to `end` of `tab`, widened back to a line that starts outside a string or comment, and stopped before `columns_window_bytes`.
+pub fn columns_window(tab: Tab, first: i64, end: i64) -> ColumnsWindow {
+    var from = math.max(first, 0)
+    for from > 0 && !in_code(start_state(tab, from)) {
+        from -= 1
+    }
+    let total = tab_line_count(tab)
+    let last = math.min(end, total)
+    var starts: i64[] = []
+    var parts: str[] = []
+    var size = 0
+    var line = from
+    for line < last && size < columns_window_bytes {
+        starts.push(size)
+        let content = tab_line_text(tab, line)
+        parts.push(content)
+        size += content.len + 1
+        line += 1
+    }
+    ColumnsWindow { first: from, end: line, starts, body: text.join(parts, "\n"), from_top: from == 0, to_bottom: line >= total }
+}
+
+/// The line of the window that byte `at` of its text lies on, counted in the tab.
+pub fn columns_line_at(window: ColumnsWindow, at: i64) -> i64 {
+    var low = 0
+    var high = window.starts.len - 1
+    for low < high {
+        let middle = (low + high + 1) / 2
+        if window.starts[middle] <= at {
+            low = middle
+        } else {
+            high = middle - 1
+        }
+    }
+    window.first + low
+}
+
+/// Whether a statement read from bytes `range` of the window's text is whole: it does not run into an edge of the text that is not an edge of the tab.
+pub fn columns_whole(window: ColumnsWindow, range: sql.Range) -> bool {
+    (range.start > 0 || window.from_top) && (range.end < window.body.len || window.to_bottom)
+}
+
+fn columns_marks_of(window: ColumnsWindow, found: complete.Finding) -> ColumnMark[] {
+    let first = columns_line_at(window, found.start)
+    let last = columns_line_at(window, found.end)
+    let verdict = complete.Verdict { level: found.level, message: found.message }
+    var marks: ColumnMark[] = []
+    for line in first..last + 1 {
+        let begin = window.starts[line - window.first]
+        let content = columns_line_length(window, line)
+        let start = math.max(found.start - begin, 0)
+        let end = math.min(found.end - begin, content)
+        marks.push(ColumnMark { line, start, end, verdict })
+    }
+    marks
+}
+
+fn columns_line_length(window: ColumnsWindow, line: i64) -> i64 {
+    let index = line - window.first
+    let next = if index + 1 < window.starts.len { window.starts[index + 1] - 1 } else { window.body.len }
+    next - window.starts[index]
+}
+
+/// A key that changes whenever the catalog answers `tab`'s completion hold change: its target, and how many objects, column lists, session tables, other databases and script tables are known.
+pub fn columns_known_key(shell: Shell, tab: Tab) -> str {
+    let known = completion_known(shell, tab)
+    let objects = (known.objects ?? []).len
+    "{completion_target_key(tab)}|{tab_dialect(tab)}|{objects}|{known.columns.len}|{known.session.len}|{known.others.len}|{known.defined.len}|{known.databases.len}"
+}
+
+fn columns_wants_sent(state: ui.Signal[Shell], shell: Shell, tab: Tab, wants: complete.Want[]) {
+    if tab.target == none {
+        return
+    }
+    let post = shell.host.post ?? return
+    ui.post(post, fn() {
+        completion_names_loaded(state, tab)
+        if wants.len > 0 {
+            completion_wants_sent(state, tab, wants)
+        }
+    })
+}
+
+fn columns_block_of(first: i64) -> i64 {
+    first / columns_block_lines
+}
+
+/// The window the columns of `tab` are read in while line `first` is the first in view: the block of lines holding it, with the lines before and after it that a statement in view may start or end on.
+pub fn columns_block_window(tab: Tab, block: i64, rows: i64) -> ColumnsWindow {
+    let top = block * columns_block_lines
+    columns_window(tab, top - columns_lines_before, top + columns_block_lines + rows + columns_lines_after)
+}
+
+/// Finds what `complete.findings` tells is wrong around the view of `tab`, whose first line in view is `first` and which shows `rows` lines, unless the memo already holds them for its text, catalog answers and block. Called as the editor draws. A tab with no connection and no tables of its own script or session reads nothing. A finding counts only when its statement lies whole in the lines read. Columns the catalog has not yet given are asked for, and the findings are read again when they arrive.
+pub fn columns_watched(state: ui.Signal[Shell], shell: Shell, tab: Tab, first: i64, rows: i64) {
+    if tab.syntax == Syntax.CSharp {
+        return
+    }
+    let memo = tab.columns
+    let known_key = columns_known_key(shell, tab)
+    let block = columns_block_of(first)
+    if memo.revision == tab.revision && memo.known == known_key && memo.block == block {
+        return
+    }
+    let known = completion_known(shell, tab)
+    if !known.linked && known.defined.len == 0 && known.session.len == 0 {
+        *memo = ColumnsMemo { revision: tab.revision, known: known_key, block }
+        return
+    }
+    let window = columns_block_window(tab, block, rows)
+    let checked = complete.findings(known, window.body)
+    let whole = checked.findings.filter(fn(found) columns_whole(window, found.statement))
+    let marks = whole.flat_map(fn(found) columns_marks_of(window, found))
+    *memo = ColumnsMemo { revision: tab.revision, known: known_key, block, marks }
+    let unread = match known.objects {
+        some(_) => false
+        none => true
+    }
+    if checked.wants.len > 0 || unread {
+        columns_wants_sent(state, shell, tab, checked.wants)
+    }
+}
+
+/// The colour a finding of `level` is drawn in: `warn` for a warning and `danger` for an error.
+pub fn columns_level_colour(look: islands.Theme, level: complete.Level) -> geometry.Color {
+    match level {
+        Warning => look.warn
+        Error => look.danger
+    }
+}
+
+/// The marks of `line` of `tab`: a squiggle under each finding, in the colour of its level, while the memo describes the tab's text.
+pub fn columns_marks(look: islands.Theme, tab: Tab, line: i64) -> ui.TextMark[] {
+    let memo = tab.columns
+    if memo.revision != tab.revision {
+        return []
+    }
+    var marks: ui.TextMark[] = []
+    for mark in memo.marks {
+        if mark.line == line {
+            marks.push(ui.TextMark { start: mark.start, end: mark.end, color: columns_level_colour(look, mark.verdict.level), style: ui.MarkStyle.Squiggle })
+        }
+    }
+    marks
+}
+
+/// What is wrong at byte `column` of `line` of `tab`: the verdict of each finding whose mark covers it, each once.
+pub fn columns_verdicts_at(tab: Tab, line: i64, column: i64) -> complete.Verdict[] {
+    let memo = tab.columns
+    if memo.revision != tab.revision {
+        return []
+    }
+    var verdicts: complete.Verdict[] = []
+    for mark in memo.marks {
+        if mark.line != line || column < mark.start || column >= mark.end {
+            continue
+        }
+        if !verdicts.any(fn(held) held.message == mark.verdict.message) {
+            verdicts.push(mark.verdict)
+        }
+    }
+    verdicts
+}

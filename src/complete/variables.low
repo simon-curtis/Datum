@@ -1,0 +1,206 @@
+import sql
+import std/text
+
+/// A variable a script declares: its name with the `@`, its type as written when Datum places it and otherwise empty, the byte its name starts at, and whether it starts out NULL: a DECLARE gives it a type Datum places and no value.
+struct Variable {
+    name: str
+    detail: str
+    at: i64
+    unset: bool = false
+}
+
+/// The variables a text declares, in order, and the `GO` lines that end their batches.
+struct Variables {
+    declared: Variable[]
+    cuts: sql.Range[]
+}
+
+fn is_variable(name: str) -> bool {
+    name.len > 1 && name[0] == '@' && name[1] != '@'
+}
+
+fn closing_token(tokens: Token[], open: i64) -> i64? {
+    var depth = 0
+    for at in open..tokens.len {
+        if tokens[at].kind == TokenKind.Open {
+            depth += 1
+        } else if tokens[at].kind == TokenKind.Close {
+            depth -= 1
+            if depth == 0 {
+                return at
+            }
+        }
+    }
+    none
+}
+
+fn type_written(body: str, tokens: Token[], at: i64) -> str {
+    let name = tokens[at].text
+    if !kind_at(tokens, at + 1, TokenKind.Open) {
+        return name
+    }
+    let close = closing_token(tokens, at + 1) ?? return name
+    "{name}{body[tokens[at + 1].start..tokens[close].end]}"
+}
+
+fn type_end(tokens: Token[], typed: i64) -> i64 {
+    if !kind_at(tokens, typed + 1, TokenKind.Open) {
+        return typed
+    }
+    closing_token(tokens, typed + 1) ?? typed
+}
+
+fn typed_at(tokens: Token[], index: i64) -> i64 {
+    if is_named_at(tokens, index + 1, ["AS"]) { index + 2 } else { index + 1 }
+}
+
+/// The token of the `=` that gives the variable at token `index` a value: the one after its type where `declared` says a DECLARE item opens there, and otherwise the one after its name in a SET.
+fn assignment_at(tokens: Token[], index: i64, declared: bool) -> i64? {
+    let equals = if declared { type_end(tokens, typed_at(tokens, index)) + 1 } else { index + 1 }
+    if !kind_at(tokens, equals, TokenKind.Equals) || !(declared || is_named_at(tokens, index - 1, ["SET"])) {
+        return none
+    }
+    equals
+}
+
+fn variable_typed(body: str, tokens: Token[], index: i64, heading: bool) -> Variable {
+    let token = tokens[index]
+    let untyped = Variable { name: token.text, detail: "", at: token.start }
+    let typed = typed_at(tokens, index)
+    if !kind_at(tokens, typed, TokenKind.Name) {
+        return untyped
+    }
+    let detail = type_written(body, tokens, typed)
+    if family_of(detail, sql.Dialect.TSql) == none {
+        return untyped
+    }
+    let unset = !heading && !kind_at(tokens, type_end(tokens, typed) + 1, TokenKind.Equals)
+    Variable { name: token.text, detail, at: token.start, unset }
+}
+
+fn statement_words() -> str[] {
+    ["SELECT", "SET", "IF", "WHILE", "BEGIN", "EXEC", "EXECUTE", "INSERT", "UPDATE", "DELETE", "MERGE", "PRINT", "RETURN", "WITH", "OPEN", "FETCH"]
+}
+
+fn heads_routine(tokens: Token[], index: i64) -> bool {
+    is_named_at(tokens, index, ["PROC", "PROCEDURE", "FUNCTION"]) && is_named_at(tokens, index - 1, ["CREATE", "ALTER"])
+}
+
+fn ends_heading(tokens: Token[], index: i64) -> bool {
+    if is_named_at(tokens, index, ["BEGIN"]) {
+        return true
+    }
+    is_named_at(tokens, index, ["AS"]) && !(kind_at(tokens, index - 1, TokenKind.Name) && is_variable(tokens[index - 1].text))
+}
+
+/// Where a walk through a text stands: inside the brackets of a DECLARE, inside a DECLARE, or inside the heading of a procedure or function.
+struct Declaring {
+    depth: i64 = 0
+    listing: bool = false
+    heading: bool = false
+}
+
+fn declares(mut walk: Declaring, body: str, tokens: Token[], index: i64) -> bool {
+    let token = tokens[index]
+    match token.kind {
+        Open => {
+            walk.depth += 1
+        }
+        Close => {
+            walk.depth -= 1
+        }
+        Other => {
+            if body[token.start] == ';' {
+                walk.listing = false
+            }
+        }
+        Name => {
+            if is_variable(token.text) {
+                let listed = walk.listing && walk.depth == 0 && (kind_at(tokens, index - 1, TokenKind.Comma) || is_named_at(tokens, index - 1, ["DECLARE"]))
+                return walk.heading || listed
+            }
+            if is_named_at(tokens, index, ["DECLARE"]) {
+                walk.listing = true
+                walk.depth = 0
+            } else if heads_routine(tokens, index) {
+                walk.heading = true
+            } else if walk.heading && ends_heading(tokens, index) {
+                walk.heading = false
+            } else if walk.listing && walk.depth == 0 && is_named_at(tokens, index, statement_words()) {
+                walk.listing = false
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+/// The variables `body` declares: each `@name` that opens an item of a DECLARE or stands in the heading of a procedure or function. A dialect without `@` variables declares none.
+fn variables_in(body: str, tokens: Token[], dialect: sql.Dialect) -> Variables {
+    if dialect != sql.Dialect.TSql {
+        return Variables { declared: [], cuts: [] }
+    }
+    var declared: Variable[] = []
+    var walk = Declaring {}
+    for index in 0..tokens.len {
+        if walk.declares(body, tokens, index) {
+            declared.push(variable_typed(body, tokens, index, walk.heading))
+        }
+    }
+    Variables { declared, cuts: separator_cuts(body) }
+}
+
+fn cut_between(cuts: sql.Range[], from: i64, to: i64) -> bool {
+    for cut in cuts {
+        if cut.start > from && cut.start < to {
+            return true
+        }
+    }
+    false
+}
+
+/// The declaration that gives `name` its type at byte `at`: the last one before it in its batch.
+fn variable_at(variables: Variables, name: str, at: i64) -> Variable? {
+    var found: Variable? = none
+    for variable in variables.declared {
+        if variable.at > at {
+            break
+        }
+        if text.equal_fold(variable.name, name) && !cut_between(variables.cuts, variable.at, at) {
+            found = variable
+        }
+    }
+    found
+}
+
+/// The bytes of the batch that holds byte `at`, from the `GO` line before it.
+fn batch_start(variables: Variables, at: i64) -> i64 {
+    var start = 0
+    for cut in variables.cuts {
+        if cut.end > at {
+            break
+        }
+        start = cut.end
+    }
+    start
+}
+
+const compound_operators = "+-*/%&|^"
+
+fn into_list(tokens: Token[], index: i64) -> bool {
+    var at = index - 1
+    for at >= 0 && (tokens[at].kind == TokenKind.Comma || (tokens[at].kind == TokenKind.Name && is_variable(tokens[at].text))) {
+        at -= 1
+    }
+    is_named_at(tokens, at, ["INTO"])
+}
+
+/// Whether the variable at token `index` may be given a value there: it is followed by `=`, a compound assignment or OUTPUT, or stands in the list after INTO.
+fn assigned_at(body: str, tokens: Token[], index: i64) -> bool {
+    let next = index + 1
+    if kind_at(tokens, next, TokenKind.Equals) || is_named_at(tokens, next, ["OUTPUT", "OUT"]) {
+        return true
+    }
+    let compound = kind_at(tokens, next, TokenKind.Other) && text.contains(compound_operators, body[tokens[next].start..tokens[next].end]) && kind_at(tokens, next + 1, TokenKind.Equals) && tokens[next].end == tokens[next + 1].start
+    compound || into_list(tokens, index)
+}

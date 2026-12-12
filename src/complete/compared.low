@@ -1,0 +1,409 @@
+import sql
+import std/text
+
+/// Something wrong with a piece of a statement: the bytes it covers, how badly and why, and the bytes of the statement it was read in.
+pub struct Finding {
+    pub start: i64
+    pub end: i64
+    pub level: Level
+    pub message: str
+    pub statement: sql.Range
+}
+
+/// The findings of a text, and what the catalog must still be asked for before the rest can be told.
+pub struct Checked {
+    pub findings: Finding[]
+    pub wants: Want[]
+}
+
+/// One side of a comparison as written: a name or a constant.
+enum Operand {
+    Named(written: Written)
+    Constant(literal: Literal)
+}
+
+struct Placed {
+    operand: Operand
+    last: i64
+    start: i64
+    end: i64
+}
+
+struct Comparison {
+    left: Placed
+    right: Placed
+}
+
+fn leading_words() -> str[] {
+    ["ON", "WHERE", "AND", "OR", "NOT", "WHEN", "HAVING"]
+}
+
+fn touching(tokens: Token[], at: i64) -> bool {
+    tokens[at].end == tokens[at + 1].start
+}
+
+fn other_byte(body: str, tokens: Token[], at: i64, byte: u8) -> bool {
+    kind_at(tokens, at, TokenKind.Other) && tokens[at].end - tokens[at].start == 1 && body[tokens[at].start] == byte
+}
+
+fn operator_width(body: str, tokens: Token[], at: i64) -> i64 {
+    if kind_at(tokens, at, TokenKind.Equals) {
+        return 1
+    }
+    let opens = other_byte(body, tokens, at, '<') || other_byte(body, tokens, at, '>') || other_byte(body, tokens, at, '!')
+    if !opens {
+        return 0
+    }
+    let closes = (kind_at(tokens, at + 1, TokenKind.Equals) || other_byte(body, tokens, at + 1, '>')) && touching(tokens, at)
+    if closes {
+        return 2
+    }
+    if other_byte(body, tokens, at, '!') {
+        return 0
+    }
+    1
+}
+
+fn starts_operand(tokens: Token[], first: i64) -> bool {
+    kind_at(tokens, first - 1, TokenKind.Open) || is_named_at(tokens, first - 1, leading_words())
+}
+
+fn ends_operand(tokens: Token[], last: i64) -> bool {
+    let next = last + 1
+    if next >= tokens.len {
+        return true
+    }
+    if tokens[next].kind == TokenKind.Close {
+        return true
+    }
+    tokens[next].kind == TokenKind.Name && is_keyword(tokens[next].text) && !text.equal_fold(tokens[next].text, "COLLATE")
+}
+
+fn may_be_column(written: Written) -> bool {
+    written.parts.len > 1 || !is_keyword(written.parts[0])
+}
+
+fn is_number(written: Written) -> bool {
+    let lead = written.parts[0]
+    lead.len > 0 && lead[0] >= '0' && lead[0] <= '9'
+}
+
+fn quoted_at(body: str, tokens: Token[], index: i64) -> bool {
+    kind_at(tokens, index, TokenKind.Other) && body[tokens[index].start] == '\''
+}
+
+fn quoted_placed(body: str, tokens: Token[], index: i64, national: bool) -> Placed {
+    let token = tokens[index]
+    let closed = token.end - token.start > 1 && body[token.end - 1] == '\''
+    let content = body[token.start + 1..token.end - 1 when closed else token.end]
+    let first = if national { index - 1 } else { index }
+    Placed { operand: Operand.Constant(Literal.Quoted(content, national)), last: index, start: tokens[first].start, end: token.end }
+}
+
+fn operand_at(body: str, tokens: Token[], index: i64) -> Placed? {
+    if quoted_at(body, tokens, index) {
+        return quoted_placed(body, tokens, index, false)
+    }
+    if !kind_at(tokens, index, TokenKind.Name) {
+        return none
+    }
+    if text.equal_fold(tokens[index].text, "N") && quoted_at(body, tokens, index + 1) && touching(tokens, index) {
+        return quoted_placed(body, tokens, index + 1, true)
+    }
+    let written = written_at(tokens, index)
+    if is_number(written) {
+        return Placed { operand: Operand.Constant(Literal.Number(body[written.start..written.end])), last: written.last, start: written.start, end: written.end }
+    }
+    if !may_be_column(written) {
+        return none
+    }
+    Placed { operand: Operand.Named(written), last: written.last, start: written.start, end: written.end }
+}
+
+fn comparison_at(body: str, tokens: Token[], index: i64) -> Comparison? {
+    if kind_at(tokens, index - 1, TokenKind.Dot) || !starts_operand(tokens, index) {
+        return none
+    }
+    let left = operand_at(body, tokens, index) ?? return none
+    let width = operator_width(body, tokens, left.last + 1)
+    if width == 0 {
+        return none
+    }
+    let right = operand_at(body, tokens, left.last + 1 + width) ?? return none
+    if !ends_operand(tokens, right.last) {
+        return none
+    }
+    Comparison { left, right }
+}
+
+struct Scope {
+    range: sql.Range
+    named: Named
+}
+
+/// The statements of a text and the one a walk through it in order last reached.
+struct Scopes {
+    body: str
+    ranges: sql.Range[]
+    at: i64
+    held: Scope?
+}
+
+fn scope_at(mut scopes: Scopes, at: i64) -> Scope? {
+    for scopes.at < scopes.ranges.len && scopes.ranges[scopes.at].end <= at {
+        scopes.at += 1
+        scopes.held = none
+    }
+    if scopes.at >= scopes.ranges.len {
+        return none
+    }
+    let range = scopes.ranges[scopes.at]
+    if at < range.start {
+        return none
+    }
+    let held = scopes.held ?? {
+        let found = Scope { range, named: named_in(scopes.body[range.start..range.end]) }
+        scopes.held = found
+        found
+    }
+    held
+}
+
+/// What a walk through a text reads its findings with: the catalog, the variables the text declares, and what is still to be asked for.
+struct Reading {
+    resolver: Resolver
+    variables: Variables
+    altering: bool
+    jumping: bool
+    assigned: [str: i64]
+    wants: Want[]
+}
+
+fn side_of(mut reading: Reading, scope: Scope, written: Written) -> Side? {
+    let name = text.join(written.parts, ".")
+    if written.parts.len == 1 && is_variable(name) {
+        let variable = variable_at(reading.variables, name, written.start) ?? return none
+        return Side { name, detail: variable.detail }
+    }
+    let owned = reading.resolver.owned_of(scope.named, written.parts, mut reading.wants) ?? return none
+    let detail = owned.column.detail ?? return none
+    Side { name, detail }
+}
+
+fn names_variable(written: Written) -> bool {
+    written.parts.len == 1 && is_variable(written.parts[0])
+}
+
+fn names_verdict(mut reading: Reading, scope: Scope, left: Written, right: Written) -> Verdict? {
+    if names_variable(left) && names_variable(right) {
+        return none
+    }
+    let left_side = reading.side_of(scope, left) ?? return none
+    let right_side = reading.side_of(scope, right) ?? return none
+    mismatch(left_side, right_side, reading.resolver.known.dialect)
+}
+
+fn constant_verdict(mut reading: Reading, scope: Scope, name: Written, literal: Literal) -> Verdict? {
+    if names_variable(name) {
+        return none
+    }
+    let side = reading.side_of(scope, name) ?? return none
+    literal_mismatch(side, literal, reading.resolver.known.dialect)
+}
+
+fn comparison_verdict(mut reading: Reading, scope: Scope, compared: Comparison) -> Verdict? {
+    match compared.left.operand {
+        Named(left) => {
+            match compared.right.operand {
+                Named(right) => reading.names_verdict(scope, left, right)
+                Constant(literal) => reading.constant_verdict(scope, left, literal)
+            }
+        }
+        Constant(literal) => {
+            match compared.right.operand {
+                Named(right) => reading.constant_verdict(scope, right, literal)
+                Constant(_) => none
+            }
+        }
+    }
+}
+
+fn comparison_finding(mut reading: Reading, scope: Scope, compared: Comparison) -> Finding? {
+    let verdict = reading.comparison_verdict(scope, compared) ?? return none
+    Finding { start: compared.left.start, end: compared.right.end, level: verdict.level, message: verdict.message, statement: scope.range }
+}
+
+fn system_columns() -> str[] {
+    ["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid", "oid"]
+}
+
+fn qualified_column_at(tokens: Token[], index: i64) -> Written? {
+    if !kind_at(tokens, index, TokenKind.Name) || !kind_at(tokens, index - 1, TokenKind.Dot) {
+        return none
+    }
+    if kind_at(tokens, index + 1, TokenKind.Dot) || kind_at(tokens, index + 1, TokenKind.Open) {
+        return none
+    }
+    let written = written_at(tokens, index)
+    if written.parts.len != 2 || introduced(tokens, written.first) {
+        return none
+    }
+    written
+}
+
+fn nearest_column(columns: Column[], name: str) -> Column? {
+    var nearest: Column? = none
+    var least = 3
+    let folded = text.lower(name)
+    for column in columns {
+        let distance = text.edit_distance(text.lower(column.name), folded)
+        if distance < least {
+            least = distance
+            nearest = column
+        }
+    }
+    nearest
+}
+
+fn unknown_column_message(columns: Column[], name: str, table: str) -> str {
+    let nearest = nearest_column(columns, name) ?? return "No column {name} in {table}"
+    "No column {name} in {table}. Did you mean {nearest.name}?"
+}
+
+fn unknown_column_finding(mut reading: Reading, scope: Scope, tokens: Token[], index: i64) -> Finding? {
+    let written = qualified_column_at(tokens, index) ?? return none
+    let name = written.parts[1]
+    if name.starts_with("$") || is_named_at(tokens, index, system_columns()) {
+        return none
+    }
+    let reference = bound_reference(scope.named.references, written.parts[0]) ?? return none
+    let looked = reading.resolver.looked_up(reference)
+    reading.wants.want_noted(looked.want)
+    let path = looked.path ?? return none
+    let columns = looked.columns ?? return none
+    if columns.len == 0 || column_named(columns, name) != none {
+        return none
+    }
+    Finding { start: tokens[index].start, end: tokens[index].end, level: Level.Error, message: unknown_column_message(columns, name, table_shown(reference, some(path))), statement: scope.range }
+}
+
+fn undeclared_finding(tokens: Token[], index: i64) -> Finding? {
+    let token = tokens[index]
+    if kind_at(tokens, index + 1, TokenKind.Equals) && !is_named_at(tokens, index - 1, ["SET"]) {
+        return none
+    }
+    Finding { start: token.start, end: token.end, level: Level.Error, message: "{token.text} is not declared", statement: sql.Range { start: 0, end: token.end } }
+}
+
+fn unset_finding(mut reading: Reading, body: str, tokens: Token[], index: i64, variable: Variable) -> Finding? {
+    let token = tokens[index]
+    if !variable.unset || variable.at == token.start {
+        return none
+    }
+    let key = text.lower(variable.name)
+    if assigned_at(body, tokens, index) {
+        reading.assigned[key] = variable.at
+        return none
+    }
+    if reading.jumping || (reading.assigned[key] ?? -1) == variable.at {
+        return none
+    }
+    Finding { start: token.start, end: token.end, level: Level.Warning, message: "{token.text} has not been set, so it is NULL", statement: sql.Range { start: variable.at, end: token.end } }
+}
+
+fn ends_value(body: str, tokens: Token[], last: i64) -> bool {
+    let next = last + 1
+    if next >= tokens.len || tokens[next].kind == TokenKind.Comma || tokens[next].kind == TokenKind.Name {
+        return true
+    }
+    tokens[next].kind == TokenKind.Other && body[tokens[next].start] == ';'
+}
+
+fn value_finding(body: str, tokens: Token[], index: i64, variable: Variable) -> Finding? {
+    let token = tokens[index]
+    if variable.detail == "" {
+        return none
+    }
+    let equals = assignment_at(tokens, index, variable.at == token.start) ?? return none
+    let value = operand_at(body, tokens, equals + 1) ?? return none
+    if !ends_value(body, tokens, value.last) {
+        return none
+    }
+    match value.operand {
+        Constant(literal) => {
+            let verdict = literal_mismatch(Side { name: token.text, detail: variable.detail }, literal, sql.Dialect.TSql) ?? return none
+            if verdict.level != Level.Error {
+                return none
+            }
+            Finding { start: token.start, end: value.end, level: verdict.level, message: verdict.message, statement: sql.Range { start: variable.at, end: value.end } }
+        }
+        Named(_) => none
+    }
+}
+
+fn variable_finding(mut reading: Reading, body: str, tokens: Token[], index: i64) -> Finding? {
+    let token = tokens[index]
+    if reading.resolver.known.dialect != sql.Dialect.TSql || token.kind != TokenKind.Name || !is_variable(token.text) {
+        return none
+    }
+    let declared = variable_at(reading.variables, token.text, token.start)
+    match declared {
+        some(variable) => {
+            match value_finding(body, tokens, index, variable) {
+                some(finding) => finding
+                none => reading.unset_finding(body, tokens, index, variable)
+            }
+        }
+        none => {
+            var finding = undeclared_finding(tokens, index) ?? return none
+            finding.statement.start = batch_start(reading.variables, token.start)
+            finding
+        }
+    }
+}
+
+fn named_among(tokens: Token[], words: str[]) -> bool {
+    for index in 0..tokens.len {
+        if is_named_at(tokens, index, words) {
+            return true
+        }
+    }
+    false
+}
+
+/// What is wrong in `body`, as far as its columns' types and names tell.
+///
+/// A comparison after ON, WHERE, AND, OR, NOT, WHEN, HAVING or an opening bracket is found when each side is no more than a name or a constant: two columns, or a column and a variable, whose types do not compare cleanly as `mismatch` tells, and a column and a constant as `literal_mismatch` tells. A column is one `describe` finds and a variable one its batch declares; a side that cannot be told makes no finding.
+///
+/// A T-SQL variable is found when no DECLARE item or routine heading before it in its batch declares it; its statement is then the batch as far as the variable. One followed by `=` other than after SET is left, as it may name a procedure's parameter. A whole-number variable given a string holding a letter, in its DECLARE or a SET, is found from its name to the string. A variable a DECLARE gives a type Datum places and no value is found where it is read before anything in the text may set it, by `=`, a compound assignment, OUTPUT or an INTO list, unless the text holds a GOTO; its statement then runs from its declaration.
+///
+/// A name written `alias.column` is found when its alias stands for one catalog table whose columns are read and none has that name, unless the text alters a table. It names the column within two edits of the name, when there is one.
+pub fn findings(known: Known, body: str) -> Checked {
+    let tokens = tokens_of(body)
+    var reading = Reading { resolver: resolver_of(known), variables: variables_in(body, tokens, known.dialect), altering: named_among(tokens, ["ALTER", "sp_rename"]), jumping: named_among(tokens, ["GOTO"]), assigned: [:], wants: [] }
+    var scopes = Scopes { body, ranges: statement_ranges(body), at: 0, held: none }
+    var found: Finding[] = []
+    for index in 0..tokens.len {
+        match reading.variable_finding(body, tokens, index) {
+            some(finding) => found.push(finding)
+            none => {}
+        }
+        let compared = comparison_at(body, tokens, index)
+        let unknown = !reading.altering && kind_at(tokens, index - 1, TokenKind.Dot)
+        if compared == none && !unknown {
+            continue
+        }
+        let scope = scopes.scope_at(tokens[index].start) ?? continue
+        match compared {
+            some(comparison) => {
+                let finding = reading.comparison_finding(scope, comparison) ?? continue
+                found.push(finding)
+            }
+            none => {
+                let finding = reading.unknown_column_finding(scope, tokens, index) ?? continue
+                found.push(finding)
+            }
+        }
+    }
+    Checked { findings: found, wants: reading.wants }
+}

@@ -1,0 +1,292 @@
+import core
+import sql
+import std/slices
+import std/text
+
+/// A dotted name written in a statement: its parts, the tokens it spans and the bytes it covers.
+struct Written {
+    parts: str[]
+    first: i64
+    last: i64
+    start: i64
+    end: i64
+}
+
+/// A column a name stands for and the table it belongs to, as `schema.table` when the catalog lists it.
+struct Owned {
+    table: str
+    column: Column
+}
+
+/// What completion knows, with the columns of each table looked up so far in one pass, so a table named by many comparisons is found in the catalog once.
+struct Resolver {
+    known: Known
+    looked: [str: Looked]
+}
+
+fn resolver_of(known: Known) -> Resolver {
+    Resolver { known, looked: [:] }
+}
+
+fn looked_up(resolver: Resolver, reference: Reference) -> Looked {
+    let key = table_key(reference)
+    let looked = resolver.looked[key] ?? {
+        let found = reference_columns(resolver.known, reference)
+        resolver.looked[key] = found
+        found
+    }
+    looked
+}
+
+/// What a name under the pointer stands for: the bytes of the word and of its statement, the table it names or is a column of, that table's columns when the name is the table, the column or variable with its type, and what the catalog must still be asked for before it can say.
+pub struct Described {
+    pub start: i64
+    pub end: i64
+    pub statement: sql.Range = sql.Range { start: 0, end: 0 }
+    pub table: str? = none
+    pub columns: Column[] = []
+    pub column: Column? = none
+    pub variable: bool = false
+    pub wants: Want[] = []
+}
+
+fn written_at(tokens: Token[], index: i64) -> Written {
+    var first = index
+    for kind_at(tokens, first - 1, TokenKind.Dot) && kind_at(tokens, first - 2, TokenKind.Name) {
+        first -= 2
+    }
+    var last = index
+    for kind_at(tokens, last + 1, TokenKind.Dot) && kind_at(tokens, last + 2, TokenKind.Name) {
+        last += 2
+    }
+    var parts: str[] = []
+    var at = first
+    for at <= last {
+        parts.push(tokens[at].text)
+        at += 2
+    }
+    Written { parts, first, last, start: tokens[first].start, end: tokens[last].end }
+}
+
+/// The tables a statement reads, as written with their aliases, and each table once, without the names its common table expressions define, which are kept apart.
+struct Named {
+    references: Reference[]
+    tables: Reference[]
+    shadows: [str: bool]
+}
+
+fn shadowed(shadows: [str: bool], reference: Reference) -> bool {
+    reference.schema == none && (shadows[text.lower(reference.table)] ?? false)
+}
+
+fn table_key(reference: Reference) -> str {
+    text.lower("{reference.database ?? ""}|{reference.schema ?? ""}|{reference.table}")
+}
+
+fn same_table(left: Reference, right: Reference) -> bool {
+    table_key(left) == table_key(right)
+}
+
+fn shadowing(statement: str) -> [str: bool] {
+    let tokens = tokens_of(statement)
+    let shadows: [str: bool] = [:]
+    for index in 0..tokens.len {
+        if tokens[index].kind == TokenKind.Name && is_named_at(tokens, index + 1, ["AS"]) && kind_at(tokens, index + 2, TokenKind.Open) {
+            shadows[text.lower(tokens[index].text)] = true
+        }
+    }
+    shadows
+}
+
+fn named_in(statement: str) -> Named {
+    let shadows = shadowing(statement)
+    let written = slices.filter(references(statement), fn(reference) { !shadowed(shadows, reference) })
+    let seen: [str: bool] = [:]
+    var tables: Reference[] = []
+    for reference in written {
+        let key = table_key(reference)
+        if seen[key] ?? false {
+            continue
+        }
+        seen[key] = true
+        tables.push(reference)
+    }
+    Named { references: written, tables, shadows }
+}
+
+fn bound_reference(references: Reference[], qualifier: str) -> Reference? {
+    var bound: Reference? = none
+    for found in references {
+        let aliased = match found.alias {
+            some(alias) => text.equal_fold(alias, qualifier)
+            none => false
+        }
+        if !aliased && !text.equal_fold(found.table, qualifier) {
+            continue
+        }
+        match bound {
+            some(held) => {
+                if !same_table(held, found) {
+                    return none
+                }
+            }
+            none => {
+                bound = found
+            }
+        }
+    }
+    bound
+}
+
+fn column_named(columns: Column[], name: str) -> Column? {
+    for column in columns {
+        if text.equal_fold(column.name, name) {
+            return column
+        }
+    }
+    none
+}
+
+fn table_shown(reference: Reference, path: core.Path?) -> str {
+    let found = path ?? return reference.table
+    let schema = core.path_schema(found) ?? return core.path_name(found)
+    "{schema}.{core.path_name(found)}"
+}
+
+fn owned_in(resolver: Resolver, reference: Reference, name: str, mut wants: Want[]) -> Owned? {
+    let looked = resolver.looked_up(reference)
+    wants.want_noted(looked.want)
+    let columns = looked.columns ?? return none
+    let column = column_named(columns, name) ?? return none
+    Owned { table: table_shown(reference, looked.path), column }
+}
+
+fn bare_owned(resolver: Resolver, tables: Reference[], name: str, mut wants: Want[]) -> Owned? {
+    var owned: Owned? = none
+    var sure = true
+    for reference in tables {
+        let looked = resolver.looked_up(reference)
+        wants.want_noted(looked.want)
+        let columns = looked.columns ?? {
+            sure = false
+            continue
+        }
+        let column = column_named(columns, name) ?? continue
+        if owned != none {
+            return none
+        }
+        owned = Owned { table: table_shown(reference, looked.path), column }
+    }
+    if !sure {
+        return none
+    }
+    owned
+}
+
+fn owned_of(resolver: Resolver, named: Named, parts: str[], mut wants: Want[]) -> Owned? {
+    let name = parts[parts.len - 1]
+    match parts.len {
+        1 => resolver.bare_owned(named.tables, name, mut wants)
+        2 => {
+            let reference = bound_reference(named.references, parts[0]) ?? return none
+            resolver.owned_in(reference, name, mut wants)
+        }
+        3 => resolver.owned_in(Reference { schema: some(parts[0]), table: parts[1] }, name, mut wants)
+        4 => resolver.owned_in(Reference { database: some(parts[0]), schema: some(parts[1]), table: parts[2] }, name, mut wants)
+        _ => none
+    }
+}
+
+fn token_under(tokens: Token[], at: i64) -> i64? {
+    for index, token in tokens {
+        if token.start > at {
+            return none
+        }
+        if at < token.end && token.kind == TokenKind.Name {
+            return index
+        }
+    }
+    none
+}
+
+fn introduced(tokens: Token[], first: i64) -> bool {
+    first > 0 && tokens[first - 1].kind == TokenKind.Name && introduces(tokens[first - 1].text)
+}
+
+fn table_described(resolver: Resolver, reference: Reference, mut described: Described) {
+    let looked = resolver.looked_up(reference)
+    var wants: Want[] = []
+    wants.want_noted(looked.want)
+    described.wants = wants
+    if looked.path == none && looked.columns == none {
+        return
+    }
+    described.table = table_shown(reference, looked.path)
+    described.columns = looked.columns ?? []
+}
+
+fn reference_written(parts: str[]) -> Reference? {
+    match parts.len {
+        1 => Reference { table: parts[0] }
+        2 => Reference { schema: some(parts[0]), table: parts[1] }
+        3 => Reference { database: some(parts[0]), schema: some(parts[1]), table: parts[2] }
+        _ => none
+    }
+}
+
+fn variable_described(body: str, tokens: Token[], word: Token, mut described: Described) {
+    let variable = variable_at(variables_in(body, tokens, sql.Dialect.TSql), word.text, word.start) ?? return
+    if variable.detail == "" {
+        return
+    }
+    described.column = Column { name: word.text, detail: some(variable.detail) }
+    described.variable = true
+}
+
+/// What the name at byte `at` of `body` stands for, or none when no name is there. A column is told by the tables its statement reads, as completion finds them: an alias bound to two tables, a bare name two tables share, or a bare name in a statement with a table whose columns are not known yet, stands for nothing. A table named after FROM, JOIN, UPDATE or INTO, and a qualifier or bare name that is an alias or table name, stands for its table with its columns. A variable stands for the type its batch declares it with. A name a common table expression of the statement defines stands for nothing.
+pub fn describe(known: Known, body: str, at: i64) -> Described? {
+    let tokens = tokens_of(body)
+    let index = token_under(tokens, at) ?? return none
+    let word = tokens[index]
+    let written = written_at(tokens, index)
+    let range = statement_range(body, word.start)
+    var described = Described { start: word.start, end: word.end, statement: range }
+    if is_variable(word.text) {
+        if known.dialect == sql.Dialect.TSql {
+            variable_described(body, tokens, word, mut described)
+        }
+        return described
+    }
+    let resolver = resolver_of(known)
+    let named = named_in(body[range.start..range.end])
+    if introduced(tokens, written.first) {
+        let reference = reference_written(written.parts) ?? return described
+        if !shadowed(named.shadows, reference) {
+            resolver.table_described(reference, mut described)
+        }
+        return described
+    }
+    if index < written.last {
+        if index == written.first {
+            let reference = bound_reference(named.references, word.text) ?? return described
+            resolver.table_described(reference, mut described)
+        }
+        return described
+    }
+    var wants: Want[] = []
+    let owned = resolver.owned_of(named, written.parts, mut wants)
+    described.wants = wants
+    match owned {
+        some(found) => {
+            described.table = found.table
+            described.column = found.column
+        }
+        none => {
+            if written.parts.len == 1 {
+                let reference = bound_reference(named.references, word.text) ?? return described
+                resolver.table_described(reference, mut described)
+            }
+        }
+    }
+    described
+}
