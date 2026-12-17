@@ -1,0 +1,63 @@
+import core
+import sql
+import std/slices
+import std/text
+
+const unsupported_code = "0A000"
+const unsupported_class: u8 = 16
+const stop_variable = "ON_ERROR_STOP"
+const stop_always = "ON_ERROR_STOP can only be on: a script goes to the server whole and stops at its first error."
+const second_command = "A psql command with a second backslash on its line is refused, as what follows would be left out; put it on a line of its own."
+
+fn is_display_command(name: str) -> bool {
+    slices.contains(["\\pset", "\\timing", "\\x", "\\a", "\\t", "\\f", "\\H", "\\C", "\\T", "\\echo", "\\qecho", "\\warn", "\\restrict", "\\unrestrict"], name)
+}
+
+fn is_display_variable(name: str) -> bool {
+    slices.contains(["QUIET", "ECHO", "ECHO_HIDDEN", "VERBOSITY", "SHOW_CONTEXT"], name)
+}
+
+fn stops_at_first_error(words: str[]) -> bool {
+    match words.len {
+        2 => true
+        3 => {
+            let value = text.lower(text.trim_suffix(text.trim_prefix(words[2], "'"), "'"))
+            slices.contains(["on", "true", "tru", "tr", "t", "yes", "ye", "y", "1"], value)
+        }
+        _ => false
+    }
+}
+
+fn command_refusal(command: str) -> str? {
+    let words = text.fields(command)
+    let name = words[0]
+    if is_display_command(name) || name == "\\set" && words.len > 1 && is_display_variable(words[1]) {
+        return second_command when text.contains(command[1..], "\\")
+    }
+    if name == "\\set" && words.len > 1 {
+        if words[1] == stop_variable {
+            return stop_always when !stops_at_first_error(words)
+        }
+        return "\\set {words[1]} is refused because psql variables are not filled in here; write the value in the script."
+    }
+    "{name} is a psql command, which a script cannot use here; remove it or run the script with psql."
+}
+
+/// The script as the server can read it, its psql commands blanked out, or the message that refuses the first command whose absence would change what the script does.
+enum Readied {
+    Ready(contents: str)
+    Refused(entry: core.Entry)
+}
+
+fn readied(contents: str, first_line: i64) -> Readied {
+    if !text.contains(contents, "\\") {
+        return Readied.Ready(contents)
+    }
+    let source = sql.source_of(contents)
+    let commands = sql.directives(source)
+    for command in commands {
+        let reason = command_refusal(command.text) ?? continue
+        return Readied.Refused(core.Entry.Message(first_line + command.line, none, unsupported_code, unsupported_class, reason))
+    }
+    Readied.Ready(sql.without_directives(source, commands))
+}

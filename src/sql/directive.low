@@ -1,0 +1,67 @@
+import std/builder
+
+/// A psql command in a Postgres script: the line it is on, counted from 0, where it starts and ends in the body, and its text.
+pub struct Directive {
+    pub line: i64
+    pub start: i64
+    pub end: i64
+    pub text: str
+}
+
+fn is_directive(content: str, dialect: Dialect) -> bool {
+    var at = 0
+    for at < content.len && (content[at] == ' ' || content[at] == '\t') {
+        at += 1
+    }
+    if at >= content.len {
+        return false
+    }
+    match dialect {
+        TSql => content[at] == ':' && !(at + 1 < content.len && content[at + 1] == ':')
+        Postgres => content[at] == '\\'
+    }
+}
+
+fn directive_start(content: str, found: Span[]) -> i64? {
+    for span in found {
+        if content[span.start] == '\\' {
+            return span.start
+        }
+    }
+    none
+}
+
+/// The psql commands of a Postgres script. Each runs from a backslash outside strings, comments and quoted names to the end of its line.
+pub fn directives(source: Source) -> Directive[] {
+    var found: Directive[] = []
+    var state = State.Code
+    for line in 0..line_count(source) {
+        let content = line_text(source, line)
+        let lexed = spans(content, state, Dialect.Postgres)
+        let opened = state
+        state = lexed.end
+        let begin = directive_start(content, if opened == State.Code { lexed.spans } else { after_opening(lexed.spans) }) ?? continue
+        let offset = line_start(source, line)
+        found.push(Directive { line, start: offset + begin, end: offset + content.len, text: trim_whitespace(content[begin..]) })
+    }
+    found
+}
+
+fn after_opening(found: Span[]) -> Span[] {
+    if found.len == 0 {
+        return found
+    }
+    found[1..]
+}
+
+/// The body without the commands in `removed`, each line kept so that line numbers hold.
+pub fn without_directives(source: Source, removed: Directive[]) -> str {
+    var kept = builder.builder()
+    var from = 0
+    for directive in removed {
+        builder.write(mut kept, source.body[from..directive.start])
+        from = directive.end
+    }
+    builder.write(mut kept, source.body[from..])
+    builder.to_str(kept)
+}

@@ -1,0 +1,77 @@
+import core
+import std/sql
+import std/testing
+
+struct ScriptRan {
+    sent: str[]
+    outcome: core.Outcome
+    errors: str[]
+}
+
+fn script_dialect() -> sql.Dialect {
+    let types = sql.ColumnTypes { boolean: "", small: "", medium: "", large: "", unsigned_large: "", single: "", double: "", text: "", short_text: "", binary: "", enumeration: "", document: "", identity: "" }
+    let lock = sql.Lock { key: sql.LockKey.Absent, acquire: "", release: "" }
+    sql.Dialect { system: "fake", default_port: 0, placeholder_prefix: "$", numbered_placeholders: true, open_quote: 34, close_quote: 34, key_return: sql.KeyReturn.Skipped, paging: sql.Paging.Limit, types, upsert: sql.Upsert.Absent, table_guard: sql.TableGuard.IfNotExists, lock, begin_write: "" }
+}
+
+fn script_connection(sent: chan[str]) -> sql.Connection {
+    let query = fn(statement: str, parameters: sql.Value[]) -> sql.Rows ! sql.Error {
+        sql.Rows { columns: [], rows: [], count: 0 }
+    }
+    let each = fn(statement: str, parameters: sql.Value[], visit: fn(sql.Column[], sql.Value[]) -> bool) ! sql.Error {
+    }
+    let stream = fn(statement: str, parameters: sql.Value[], visit: fn(sql.Event) -> bool) ! sql.Error {
+        sent <- statement
+        visit(sql.Event.Done(none))
+    }
+    let execute = fn(statement: str, parameters: sql.Value[]) -> i64 ! sql.Error { 0 }
+    let describe = fn(statement: str) -> sql.Description ! sql.Error {
+        sql.Description { columns: [], parameters: [] }
+    }
+    let on_notice = fn(receive: fn(sql.Notice)) {
+    }
+    let transaction = fn() ! sql.Error {
+    }
+    let nothing = fn() {
+    }
+    let handle = sql.ConnectionHandle { dialect: script_dialect(), query, each, stream, execute, describe, stream_prepared: stream, cancel: nothing, on_notice, begin: transaction, commit: transaction, rollback: transaction, close: nothing }
+    sql.Connection { handle }
+}
+
+fn script_sent(sent: chan[str]) -> str[] {
+    var statements: str[] = []
+    for {
+        select {
+            statement = <-sent => {
+                statements.push(statement ?? "")
+            }
+            else => return statements
+        }
+    }
+}
+
+fn script_ran(script: str) -> ScriptRan ! EndpointError {
+    let sent = chan[str](4)
+    using session = session_through(fn(listener: fn(sql.Notice)) -> sql.Connection ! EndpointError { script_connection(sent) }, false)?
+    let output = core.new_output()
+    defer core.release_output(output)
+    let outcome = session_run(session, script, 1, output, core.new_cancel())
+    ScriptRan { sent: script_sent(sent), outcome, errors: error_codes(output) }
+}
+
+fn test_a_script_reaches_the_server_without_its_psql_commands(t: *testing.T) {
+    let ran = script_ran("\\set ON_ERROR_STOP on\nSELECT 1;") catch {
+        e => return t.fatal(describe_endpoint_error(e))
+    }
+    t.equal_slice(ran.sent, ["\nSELECT 1;"])
+    t.equal_slice(ran.errors, [])
+    t.equal(ran.outcome, core.Outcome.Completed)
+}
+
+fn test_a_script_with_a_refused_psql_command_never_reaches_the_server(t: *testing.T) {
+    let ran = script_ran("SELECT 1;\n\\connect other\nDROP TABLE t;") catch {
+        e => return t.fatal(describe_endpoint_error(e))
+    }
+    t.equal_slice(ran.sent, [])
+    t.equal_slice(ran.errors, ["0A000@2"])
+}
