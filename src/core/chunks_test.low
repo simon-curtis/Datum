@@ -1,4 +1,7 @@
+import std/file
 import std/io
+import std/slices
+import std/sys
 import std/testing
 
 fn test_numbers_round_trip_through_the_varint_encoding(t: *testing.T) {
@@ -69,4 +72,38 @@ fn test_chunks_serve_reads_from_the_cache_after_eviction(t: *testing.T) {
         t.equal_slice(read, [Entry.Rows(u64(start)), Entry.Rows(u64(start + 1)), Entry.Rows(u64(start + 2))])
     }
     t.equal(log.entries.cached.len, 4)
+}
+
+fn spill_size(spill: *Spill) -> i64? {
+    using lease = sys.enter(spill.held) or return none
+    let found = sys.fstat(spill.held.fd) or return none
+    found.size
+}
+
+fn test_a_spill_is_read_through_its_handle_and_leaves_no_file_once_it_closes(t: *testing.T) {
+    let directory = file.temp_dir("datum-spills-") catch { e => return t.fatal("no directory: {e}") }
+    defer file.remove_all(directory) or {}
+    let spill = new_spill(directory) catch { e => return t.fatal("no spill file: {e}") }
+    defer sys.close_on(spill.held)
+    spill.offsets.push(0)
+    spill.written = 3
+    spill.pending = [7, 8, 9]
+    spill.flush_spill() catch { e => return t.fatal("not flushed: {e}") }
+    t.equal_slice(spill.read_spilled(0) catch { e => t.must(e, [u8(0)]) }, [7, 8, 9])
+    sys.close_on(spill.held)
+    let names = file.list(directory) catch { e => t.must(e, ["unread"]) }
+    t.equal_slice(names, [])
+}
+
+fn test_clearing_removes_only_spill_files(t: *testing.T) {
+    let directory = file.temp_dir("datum-spills-") catch { e => return t.fatal("no directory: {e}") }
+    defer file.remove_all(directory) or {}
+    for name in ["datum-spill-0a1b2c3d4e.bin", "datum-spill-kept.txt", "other-datum-spill-1.bin", "notes.sql"] {
+        file.write_text(file.child_path(directory, name), "x") catch { e => return t.fatal("not written: {e}") }
+    }
+    clear_spills(directory)
+    clear_spills(file.child_path(directory, "missing"))
+    var names = file.list(directory) catch { e => t.must(e, ["unread"]) }
+    slices.sort(mut names)
+    t.equal_slice(names, ["datum-spill-kept.txt", "notes.sql", "other-datum-spill-1.bin"])
 }

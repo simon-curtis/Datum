@@ -1,10 +1,12 @@
 import std/file
 import std/io
+import std/sys
 import std/text
 import std/unicode
 
 const cached_chunks = 4
-const spill_pattern = "datum-spill-*.bin"
+const spill_prefix = "datum-spill-"
+const spill_suffix = ".bin"
 const spill_flush_bytes = 1048576
 
 struct Encoder {
@@ -21,8 +23,9 @@ struct Codec[T] {
     decode: fn(*Decoder) -> T ! io.Error
 }
 
+/// Items moved out of memory to a file already marked for deletion, which the system frees once `held` closes, however the process ends.
 struct Spill {
-    path: str
+    held: sys.FdHandle
     offsets: i64[]
     written: i64
     flushed: i64 = 0
@@ -146,24 +149,33 @@ fn chunks_push[T](chunks: *Chunks[T], item: T) ! io.Error {
     }
 }
 
+fn new_spill(directory: str) -> *Spill ! io.Error {
+    using temporary = file.temp_file(directory, "{spill_prefix}*{spill_suffix}")?
+    let held = sys.open(temporary.path, Update, 0o600)?
+    new(Spill { held, offsets: [], written: 0 })
+}
+
 fn open_spill[T](chunks: *Chunks[T]) -> *Spill ! io.Error {
     match chunks.spill {
         some(spill) => return spill
         none => {}
     }
-    using var temporary = file.temp_file("", spill_pattern)?
-    let path = file.keep(mut temporary)
-    let spill = new(Spill { path, offsets: [], written: 0 })
+    let spill = new_spill("")?
     chunks.spill = spill
     spill
+}
+
+fn spill_seek(spill: *Spill, offset: i64) ! io.Error {
+    using lease = sys.enter(spill.held)?
+    let _ = sys.seek(spill.held.fd, offset, FromStart)?
 }
 
 fn flush_spill(spill: *Spill) ! io.Error {
     if spill.pending.len == 0 {
         return
     }
-    using spill_file = file.append(spill.path)?
-    file.write_all(spill_file, spill.pending)?
+    spill.spill_seek(spill.flushed)?
+    sys.write_all_on(spill.held, spill.pending)?
     spill.flushed = spill.written
     spill.pending.truncate(0)
 }
@@ -204,10 +216,19 @@ fn read_spilled(spill: *Spill, index: i64) -> u8[] ! io.Error {
     if start >= spill.flushed {
         return spill.pending[start - spill.flushed..spill_end(spill, index) - spill.flushed]
     }
-    using spill_file = file.open(spill.path)?
-    let _ = file.seek(spill_file, start, Start)?
-    let reader = io.reader(file.stream(spill_file))
+    spill.spill_seek(start)?
+    let reader = io.reader(sys.stream_on(spill.held))
     io.read_exact(reader, spill_end(spill, index) - start)?
+}
+
+/// Removes every spill file still named in `directory`.
+pub fn clear_spills(directory: str) {
+    let names = file.list(directory) or return
+    for name in names {
+        if text.starts_with(name, spill_prefix) && text.ends_with(name, spill_suffix) {
+            file.remove(file.child_path(directory, name)) or {}
+        }
+    }
 }
 
 fn load_chunk[T](chunks: *Chunks[T], index: i64) -> T[] ! io.Error {
@@ -282,7 +303,7 @@ fn chunks_read[T](chunks: *Chunks[T], start: i64, end: i64) -> T[] ! io.Error {
 
 fn release_chunks[T](chunks: *Chunks[T]) {
     match chunks.spill {
-        some(spill) => file.remove(spill.path) or {}
+        some(spill) => sys.close_on(spill.held)
         none => {}
     }
     chunks.spill = none
